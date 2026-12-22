@@ -1,8 +1,7 @@
 //! The supervisor: starts the machine of one instance, passes the launch gate
 //! and serves its session until the machine ends.
 //!
-//! Before the gate it reads the one fixed-size processor report of the guest.
-//! After it, only bounded control messages and terminal bytes.
+//! Of the guest it reads only the fixed-size processor report before the gate.
 
 use std::fs::{self, File};
 use std::io;
@@ -22,6 +21,7 @@ use crate::artifact::{io_error, verify};
 use crate::control::Program;
 use crate::gate::judge;
 use crate::jail::{Access, Bubblewrap, JailKeeper, OpenedFile};
+use crate::relay;
 use crate::{InstanceId, SandboxError, VsockPort};
 
 /// How long a guest may take from the start of its machine to its processor
@@ -29,6 +29,8 @@ use crate::{InstanceId, SandboxError, VsockPort};
 const GATE_DEADLINE: Duration = Duration::from_secs(30);
 /// Pause between two looks for the guest's connection.
 const GATE_POLL: Duration = Duration::from_millis(2);
+/// Environment variable of the program that names the worker's hook socket.
+const HOOK_SOCKET_VARIABLE: &str = "POHUNEK_WORKER_SOCKET_PATH";
 /// Socket directory, in the instance directory.
 const SOCKETS: &str = "s";
 /// Name of the machine's vsock socket in the socket directory.
@@ -83,6 +85,13 @@ pub fn run(state: &Path, instance: &InstanceId, program: Program) -> Result<u8, 
 
     let sockets = directory.join(SOCKETS);
     let [control, terminal] = listen(&sockets, [VsockPort::Control, VsockPort::Terminal])?;
+    // A port without a listener is reset, so a plan without one carries no
+    // report.
+    let hooks = plan
+        .vsock
+        .contains(&VsockPort::Hooks)
+        .then(|| listen_on(&sockets, VsockPort::Hooks))
+        .transpose()?;
     let config = directory.join("config.json");
     let template = directory.join("cpu.json");
     write_json(&config, &vmm::configuration(plan))?;
@@ -121,6 +130,25 @@ pub fn run(state: &Path, instance: &InstanceId, program: Program) -> Result<u8, 
             return Err(SandboxError::NotApplied { reason });
         }
     };
+    // The worker names its hook socket in the program's environment.
+    let hook_socket = program
+        .env
+        .iter()
+        .find(|(name, _)| name == HOOK_SOCKET_VARIABLE)
+        .map(|(_, path)| PathBuf::from(path))
+        .filter(|_| hooks.is_some());
+    let relay = relay::jail(
+        &std::env::current_exe().map_err(|source| io_error(state, source))?,
+        hook_socket.as_deref(),
+    )?
+    .command(&bubblewrap)
+    .map_err(|error| jail_error(&error))?;
+    let guest = session::Guest {
+        control: guest,
+        hooks: hooks.filter(|_| hook_socket.is_some()),
+        relay,
+        keeper: &keeper,
+    };
     let connect_terminal =
         |machine: &mut Child| accept(&terminal, machine, Instant::now() + GATE_DEADLINE);
     session::serve(guest, connect_terminal, &mut machine, program)
@@ -139,26 +167,29 @@ fn listen<const PORTS: usize>(
         _ => {}
     }
     create_private_directory(sockets)?;
-    // Bound through the open directory, so a long state path does not exceed
-    // the length limit of a socket address.
-    let directory = File::open(sockets).map_err(|source| io_error(sockets, source))?;
     let listeners = ports
         .iter()
-        .map(|port| {
-            let path = PathBuf::from(format!(
-                "/proc/self/fd/{}/{VSOCK}_{}",
-                directory.as_raw_fd(),
-                port.number()
-            ));
-            let listener = UnixListener::bind(&path)?;
-            listener.set_nonblocking(true)?;
-            Ok(listener)
-        })
-        .collect::<io::Result<Vec<_>>>()
-        .map_err(|source| io_error(sockets, source))?;
+        .map(|&port| listen_on(sockets, port))
+        .collect::<Result<Vec<_>, _>>()?;
     listeners
         .try_into()
         .map_err(|_listeners| io_error(sockets, io::Error::other("a port has no listener")))
+}
+
+/// Listens for the guest's `port` in the socket directory.
+fn listen_on(sockets: &Path, port: VsockPort) -> Result<UnixListener, SandboxError> {
+    let failed = |source| io_error(sockets, source);
+    // Bound through the open directory, so a long state path does not exceed
+    // the length limit of a socket address.
+    let directory = File::open(sockets).map_err(failed)?;
+    let path = PathBuf::from(format!(
+        "/proc/self/fd/{}/{VSOCK}_{}",
+        directory.as_raw_fd(),
+        port.number()
+    ));
+    let listener = UnixListener::bind(&path).map_err(failed)?;
+    listener.set_nonblocking(true).map_err(failed)?;
+    Ok(listener)
 }
 
 /// Waits for the guest's report and answers it. Returns the control connection,

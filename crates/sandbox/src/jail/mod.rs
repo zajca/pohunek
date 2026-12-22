@@ -270,7 +270,8 @@ pub struct Jail {
     pub program: PathBuf,
     /// The program's arguments.
     pub args: Vec<OsString>,
-    /// Its whole environment.
+    /// Its whole environment. The values stand in bubblewrap's argument list,
+    /// which every process of the user can read, so never a credential.
     pub env: Vec<(OsString, OsString)>,
 }
 

@@ -225,6 +225,9 @@ impl Plan {
         if !self.vsock.contains(&VsockPort::Control) {
             return Err(PlanError::NoControlPort);
         }
+        if !self.vsock.contains(&VsockPort::Terminal) {
+            return Err(PlanError::NoTerminalPort);
+        }
         for (index, port) in self.vsock.iter().enumerate() {
             if self.vsock[..index].contains(port) {
                 return Err(PlanError::RepeatedPort(*port));
@@ -280,6 +283,9 @@ pub enum PlanError {
     /// The guest could not report or be stopped.
     #[error("the plan has no control port")]
     NoControlPort,
+    /// The program would have no terminal.
+    #[error("the plan has no terminal port")]
+    NoTerminalPort,
     /// A port is listed twice.
     #[error("port {0:?} is listed twice")]
     RepeatedPort(VsockPort),

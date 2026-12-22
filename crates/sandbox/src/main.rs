@@ -1,5 +1,6 @@
 //! `pohunek-sandbox`: the host processes of a sandboxed session.
 //!
+//! `relay` is its jailed reader of the guest.
 //! `run` is the supervisor the worker starts in its terminal. It never starts
 //! a session's agent on the host. The arguments after `--` and the supervisor's
 //! own environment are what the guest runs, so neither is written anywhere.
@@ -23,6 +24,10 @@ fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
     let parsed = match arguments.next() {
         Some(role) if role == "run" => parse_run(arguments),
+        Some(role) if role == "relay" => return relay(arguments),
+        // Lets the provider see that this program starts in a jail that holds
+        // nothing else.
+        Some(role) if role == "check" => return ExitCode::SUCCESS,
         _ => None,
     };
     let Some((state, instance, program)) = parsed else {
@@ -30,6 +35,18 @@ fn main() -> ExitCode {
     };
     match pohunek_sandbox::firecracker::run(&state, &instance, program) {
         Ok(status) => ExitCode::from(status),
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+fn relay(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
+    let hook_socket = match (arguments.next(), arguments.next()) {
+        (None, _) => None,
+        (Some(name), Some(path)) if name == "--hook-socket" => Some(PathBuf::from(path)),
+        _ => return fail(USAGE),
+    };
+    match pohunek_sandbox::relay::serve(hook_socket) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&error.to_string()),
     }
 }

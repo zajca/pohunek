@@ -125,13 +125,16 @@ fn reported<'a>(output: &'a str, name: &str) -> &'a str {
 /// The bubblewraps to run: the host's, and an older one when one is named.
 fn bubblewraps(work: &Path) -> Vec<Bubblewrap> {
     let mut all: Vec<Bubblewrap> = bubblewrap(work).into_iter().collect();
-    match std::env::var_os(OLD_BWRAP) {
-        Some(path) => {
-            let old = Bubblewrap::at(PathBuf::from(path)).expect("the older bubblewrap");
-            assert_eq!(old.binding(), BindMethod::CheckedPath, "{OLD_BWRAP}");
-            all.push(old);
-        }
-        None => eprintln!("SKIPPED the path-bound way: {OLD_BWRAP} names no older bubblewrap"),
+    if let Some(named) = std::env::var_os(OLD_BWRAP) {
+        let old = Bubblewrap::at(PathBuf::from(named)).expect("the older bubblewrap");
+        assert_eq!(old.binding(), BindMethod::CheckedPath, "{OLD_BWRAP}");
+        all.push(old);
+    } else {
+        assert!(
+            std::env::var_os(REQUIRE).is_none(),
+            "this host must run both ways of binding: {OLD_BWRAP} names no older bubblewrap"
+        );
+        eprintln!("SKIPPED the path-bound way: {OLD_BWRAP} names no older bubblewrap");
     }
     all
 }

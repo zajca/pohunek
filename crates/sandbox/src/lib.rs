@@ -12,12 +12,14 @@
 mod artifact;
 mod contract;
 pub mod control;
+pub mod filter;
 pub mod firecracker;
 pub mod gate;
 mod host;
 pub mod initrd;
 pub mod jail;
 mod plan;
+pub mod relay;
 
 pub use artifact::{verify, Stamp};
 pub use contract::{

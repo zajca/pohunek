@@ -8,10 +8,12 @@
 //!   binaries of one Firecracker version;
 //! - `POHUNEK_SANDBOX_KERNEL`, `POHUNEK_SANDBOX_ROOTFS`: a guest kernel and
 //!   root image, in a directory only the owner writes;
-//! - `POHUNEK_SANDBOX_GUEST`: the statically linked `pohunek-sandbox-guest`.
+//! - `POHUNEK_SANDBOX_GUEST`: the statically linked `pohunek-sandbox-guest`;
+//! - `POHUNEK_SANDBOX_SUPERVISOR`: the statically linked `pohunek-sandbox`.
 
 use std::fs::File;
-use std::io::{Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 
@@ -33,6 +35,7 @@ const HELPER: &str = "POHUNEK_SANDBOX_CPU_HELPER";
 const KERNEL: &str = "POHUNEK_SANDBOX_KERNEL";
 const ROOTFS: &str = "POHUNEK_SANDBOX_ROOTFS";
 const GUEST: &str = "POHUNEK_SANDBOX_GUEST";
+const SUPERVISOR: &str = "POHUNEK_SANDBOX_SUPERVISOR";
 const REQUIRE: &str = "POHUNEK_SANDBOX_E2E";
 
 /// One set-up provider with its files in a directory of its own.
@@ -58,18 +61,22 @@ impl Host {
 
     /// Like [`Host::set_up`], with `ramdisk` in place of the helper's.
     fn set_up_with(ramdisk: Option<&[u8]>) -> Option<Self> {
-        let (Some(monitor), Some(helper), Some(kernel), Some(rootfs), Some(guest)) = (
+        let (Some(monitor), Some(helper), Some(kernel), Some(rootfs), Some(guest), Some(binary)) = (
             std::env::var_os(MONITOR),
             std::env::var_os(HELPER),
             std::env::var_os(KERNEL),
             std::env::var_os(ROOTFS),
             std::env::var_os(GUEST),
+            std::env::var_os(SUPERVISOR),
         ) else {
             assert!(
                 std::env::var_os(REQUIRE).is_none(),
                 "this host must run the machine scenarios, but its files are not named"
             );
-            eprintln!("SKIPPED, needs KVM and {MONITOR}, {HELPER}, {KERNEL}, {ROOTFS}, {GUEST}");
+            eprintln!(
+                "SKIPPED, needs KVM and {MONITOR}, {HELPER}, {KERNEL}, {ROOTFS}, {GUEST}, \
+                 {SUPERVISOR}"
+            );
             return None;
         };
         let directory = pohunek_test_support::tempdir().expect("fixture directory");
@@ -79,7 +86,7 @@ impl Host {
         std::fs::write(&initrd_path, content).expect("write the initrd");
         let provider = Firecracker {
             state_directory: directory.path().join("state"),
-            supervisor: pohunek_test_support::bin_exe("pohunek-sandbox"),
+            supervisor: binary.into(),
             images: Images {
                 monitor: artifact(monitor.into()),
                 template_helper: artifact(helper.into()),
@@ -118,7 +125,7 @@ impl Host {
             read_only_disks: vec![self.provider.images.root_disk.clone()],
             session_disk: self.session_disk(instance),
             session_disk_mib: 256,
-            vsock: vec![VsockPort::Control, VsockPort::Terminal],
+            vsock: vec![VsockPort::Control, VsockPort::Terminal, VsockPort::Hooks],
             cpus: 1,
             memory_mib: 512,
         }
@@ -139,31 +146,7 @@ impl Host {
 
     /// Starts the supervisor of `plan` on a new terminal of the given size.
     fn start(&self, plan: &Plan, script: &str, rows: u16, cols: u16) -> Supervisor {
-        let mut command = self.command(plan, script);
-
-        let terminal = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
-            .expect("open a terminal");
-        grantpt(&terminal).expect("grant");
-        unlockpt(&terminal).expect("unlock");
-        let slave_path = ptsname(&terminal, Vec::new()).expect("terminal path");
-        let slave = File::options()
-            .read(true)
-            .write(true)
-            .open(slave_path.to_str().expect("UTF-8 path"))
-            .expect("open the terminal's other side");
-        let terminal = File::from(terminal);
-        resize(&terminal, rows, cols);
-        let child = command
-            .stdin(Stdio::from(slave.try_clone().expect("clone")))
-            .stdout(Stdio::from(slave.try_clone().expect("clone")))
-            .stderr(Stdio::from(slave))
-            .spawn()
-            .expect("start the supervisor");
-        Supervisor {
-            child,
-            terminal,
-            seen: String::new(),
-        }
+        Supervisor::on_a_terminal(self.command(plan, script), rows, cols)
     }
 }
 
@@ -197,6 +180,35 @@ impl Drop for Supervisor {
 }
 
 impl Supervisor {
+    /// Starts `command` on a new terminal of the given size.
+    fn on_a_terminal(mut command: Command, rows: u16, cols: u16) -> Self {
+        let terminal = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+            .expect("open a terminal");
+        grantpt(&terminal).expect("grant");
+        unlockpt(&terminal).expect("unlock");
+        let slave_path = ptsname(&terminal, Vec::new()).expect("terminal path");
+        let slave = File::options()
+            .read(true)
+            .write(true)
+            .open(slave_path.to_str().expect("UTF-8 path"))
+            .expect("open the terminal's other side");
+        let terminal = File::from(terminal);
+        resize(&terminal, rows, cols);
+        let child = command
+            .stdin(Stdio::from(slave.try_clone().expect("clone")))
+            .stdout(Stdio::from(slave.try_clone().expect("clone")))
+            .stderr(Stdio::from(slave))
+            .spawn()
+            .expect("start the supervisor");
+        // The command holds the other side open until it is dropped.
+        drop(command);
+        Self {
+            child,
+            terminal,
+            seen: String::new(),
+        }
+    }
+
     /// Reads the terminal until it has shown `wanted`.
     fn expect(&mut self, wanted: &str) {
         let mut buffer = [0; 4096];
@@ -313,6 +325,140 @@ fn a_machine_whose_guest_reports_nothing_ends_as_not_applied() {
         matches!(&ended, SandboxError::NotApplied { reason } if reason.contains("before its report: exit status: 0")),
         "{ended}"
     );
+
+    // Without the helper or the supervisor nothing launches, and the reason
+    // names the file.
+    let without_supervisor = Firecracker {
+        supervisor: host.directory.path().join("no-supervisor"),
+        ..host.provider.clone()
+    };
+    std::fs::remove_file(&host.provider.images.initrd.path).expect("remove the initrd");
+    for (provider, absent) in [
+        (&host.provider, "initrd is absent"),
+        (&without_supervisor, "no-supervisor is absent"),
+    ] {
+        let state = provider.probe();
+        assert!(
+            matches!(&state, Readiness::Missing { what, .. } if what.ends_with(absent)),
+            "{state:?}"
+        );
+        provider.launch(&plan.instance).expect_err(absent);
+    }
+}
+
+#[test]
+fn the_guest_reaches_the_owner_only_through_the_relay() {
+    let Some(host) = Host::set_up() else {
+        return;
+    };
+    // The worker's hook socket, in a directory of its own.
+    let hook_directory = host.directory.path().join("h");
+    std::fs::create_dir(&hook_directory).expect("hook directory");
+    let hook_socket = hook_directory.join("hook.sock");
+    let worker = UnixListener::bind(&hook_socket).expect("hook socket");
+    // Answers the report of each of the two launches.
+    let answering = std::thread::spawn(move || {
+        [(); 2].map(|()| {
+            let (stream, _) = worker.accept().expect("a report");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("read the report");
+            (&stream).write_all(b"accepted\n").expect("answer");
+            line
+        })
+    });
+    // Unique to this run, so a match in an argument list is this value.
+    let secret = format!("synthetic-secret-{}", std::process::id());
+
+    let plan = host.plan("s-relay");
+    host.provider.prepare(&plan).expect("prepare");
+    let script = "python3 -c 'import os,socket\n\
+s=socket.socket(socket.AF_UNIX)\n\
+s.connect(os.environ[\"POHUNEK_WORKER_SOCKET_PATH\"])\n\
+s.sendall(b\"{\\\"type\\\":\\\"identity_report\\\"}\\n\")\n\
+print(\"answer\", s.makefile().readline().strip())'; \
+        printf 'a\\033]52;c;aGk=\\007b\\n'; echo \"token:${TOKEN:+set}\"; read line";
+    let mut command = host.command(&plan, script);
+    command
+        .env("TOKEN", &secret)
+        .env("POHUNEK_WORKER_SOCKET_PATH", &hook_socket);
+    let mut session = Supervisor::on_a_terminal(command, 24, 80);
+    session.expect("answer accepted");
+    session.expect("token:set");
+
+    // The program has the value while no argument list on the host does.
+    let listed = std::fs::read_dir("/proc")
+        .expect("list processes")
+        .filter_map(|entry| std::fs::read(entry.ok()?.path().join("cmdline")).ok())
+        .filter(|cmdline| String::from_utf8_lossy(cmdline).contains(&secret))
+        .count();
+    assert_eq!(listed, 0, "an argument list shows the value");
+
+    session.terminal.write_all(b"\r").expect("type");
+    let (code, output) = session.exit_code();
+    assert_eq!(code, Some(0), "{output:?}");
+    assert!(
+        output.contains("ab") && !output.contains("]52;"),
+        "{output:?}"
+    );
+
+    // Again on the same disk, where the first launch left its hook socket.
+    let mut command = host.command(&plan, script);
+    command.env("POHUNEK_WORKER_SOCKET_PATH", &hook_socket);
+    let mut session = Supervisor::on_a_terminal(command, 24, 80);
+    session.expect("answer accepted");
+    session.terminal.write_all(b"\r").expect("type");
+    let (code, output) = session.exit_code();
+    assert_eq!(code, Some(0), "{output:?}");
+    let report = "{\"type\":\"identity_report\"}\n";
+    assert_eq!(answering.join().expect("worker"), [report, report]);
+
+    // A plan without the hook port carries no report to the worker.
+    let without = Plan {
+        vsock: vec![VsockPort::Control, VsockPort::Terminal],
+        ..host.plan("s-no-hooks")
+    };
+    let mut command = host.command(&without, script);
+    command.env("POHUNEK_WORKER_SOCKET_PATH", &hook_socket);
+    let mut session = Supervisor::on_a_terminal(command, 24, 80);
+    // The read at the end of the script shows that the report was answered or
+    // given up.
+    session.expect("token:");
+    session.terminal.write_all(b"\r").expect("type");
+    let (code, output) = session.exit_code();
+    assert_eq!(code, Some(0), "{output:?}");
+    assert!(!output.contains("accepted"), "{output:?}");
+}
+
+#[test]
+fn a_guest_that_cannot_run_the_program_says_why() {
+    let Some(host) = Host::set_up() else {
+        return;
+    };
+    let plan = host.plan("s-broken");
+    host.provider.prepare(&plan).expect("prepare");
+    let disk = File::options()
+        .write(true)
+        .open(host.session_disk("s-broken"))
+        .expect("open the session disk");
+    // Without a file system the guest cannot put its root on the disk.
+    disk.set_len(0).expect("empty the disk");
+    disk.set_len(16 * 1024 * 1024).expect("size the disk");
+
+    let output = host
+        .command(&plan, "echo ran")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the supervisor");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{shown} {error}");
+    assert!(
+        shown.contains("the guest failed") && shown.contains("mount"),
+        "{shown:?} {error}"
+    );
+    assert!(!shown.contains("ran\r"), "{shown:?}");
 }
 
 #[test]
@@ -320,6 +466,10 @@ fn a_launch_without_an_effective_cpu_template_ends_before_the_session_disk_is_mo
     // Intel's template leaves SVM visible on AMD, which makes it a template
     // that does nothing there.
     if Vendor::of_this_processor() != Some(Vendor::Amd) {
+        assert!(
+            std::env::var_os(REQUIRE).is_none(),
+            "this host must run every machine scenario, and this one needs AMD"
+        );
         eprintln!("SKIPPED, needs an AMD processor to run with another vendor's template");
         return;
     }

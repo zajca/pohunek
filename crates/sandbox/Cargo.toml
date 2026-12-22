@@ -12,7 +12,7 @@ publish = false
 # Descriptor flags and the kill of a held jail.
 nix = { workspace = true, features = ["signal"] }
 # Terminal modes and sizes of the supervisor and the guest, without `unsafe`.
-rustix = { workspace = true, features = ["pty", "termios"] }
+rustix = { workspace = true, features = ["net", "pty", "termios"] }
 serde.workspace = true
 serde_json.workspace = true
 # Digests of the files a launch uses.

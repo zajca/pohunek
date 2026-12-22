@@ -152,7 +152,30 @@ impl Firecracker {
             other => unavailable(&other.to_string(), "Install bubblewrap 0.9 or newer"),
         })?;
         let version = self.monitor_version(&bubblewrap)?;
+        self.check_supervisor(&bubblewrap)?;
         Ok((vendor, bubblewrap, version))
+    }
+
+    /// Runs the supervisor alone in a jail, as the relay runs.
+    fn check_supervisor(&self, bubblewrap: &Bubblewrap) -> Result<(), SandboxError> {
+        let unavailable = |what: String| SandboxError::Unavailable {
+            what,
+            remedy: "Install the statically linked pohunek-sandbox".to_owned(),
+        };
+        let shown = self.supervisor.display();
+        if !self.supervisor.is_file() {
+            return Err(unavailable(format!("{shown} is absent")));
+        }
+        let mut jail = crate::relay::jail(&self.supervisor, None)?;
+        jail.args = vec!["check".into()];
+        run_jail(bubblewrap, &jail)
+            .map(drop)
+            .map_err(|error| match error {
+                RunError::Jail(error) => jail_error(&error),
+                RunError::Run(error) => unavailable(format!(
+                    "{shown} does not start on its own, as a static program does: {error}"
+                )),
+            })
     }
 
     /// Runs the monitor's version command in a jail, which shows that this host
@@ -267,7 +290,7 @@ impl Firecracker {
             read_only_disks: Vec::new(),
             session_disk: self.images.root_disk.path.clone(),
             session_disk_mib: 1,
-            vsock: vec![crate::VsockPort::Control],
+            vsock: vec![crate::VsockPort::Control, crate::VsockPort::Terminal],
             cpus: CHECK_CPUS,
             memory_mib: CHECK_MEMORY_MIB,
         };

@@ -66,7 +66,16 @@ pub fn verify(
     recorded: Option<&Stamp>,
 ) -> Result<(Arc<OpenedFile>, Stamp), SandboxError> {
     let failed = |source| io_error(&artifact.path, source);
-    let opened = OpenedFile::open(&artifact.path).map_err(failed)?;
+    let opened = OpenedFile::open(&artifact.path).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            SandboxError::Unavailable {
+                what: format!("{} is absent", artifact.path.display()),
+                remedy: "Install the file and set the sandbox up again".to_owned(),
+            }
+        } else {
+            failed(source)
+        }
+    })?;
     let metadata = opened.file().metadata().map_err(failed)?;
     if !metadata.is_file() {
         return Err(failed(io::Error::other("not a regular file")));

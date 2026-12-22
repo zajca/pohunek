@@ -68,7 +68,8 @@ fn a_plan_outside_its_rules_is_refused() {
         with("/read_only_disks", json!([])),
         with("/read_only_disks", Value::Array(vec![root; 2])),
         with("/vsock", json!(["terminal"])),
-        with("/vsock", json!(["control", "hooks", "hooks"])),
+        with("/vsock", json!(["control", "hooks"])),
+        with("/vsock", json!(["control", "terminal", "hooks", "hooks"])),
         with("/cpus", json!(0)),
         with("/memory_mib", json!(16)),
     ];
@@ -92,6 +93,7 @@ fn a_plan_outside_its_rules_is_refused() {
             PlanError::DiskCount(0),
             PlanError::DiskCount(2),
             PlanError::NoControlPort,
+            PlanError::NoTerminalPort,
             PlanError::RepeatedPort(VsockPort::Hooks),
             PlanError::Cpus(0),
             PlanError::Memory(16),

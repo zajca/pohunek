@@ -1,8 +1,9 @@
 //! Running inside the machine.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read, Write as _};
 use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -22,12 +23,15 @@ use pohunek_sandbox::control::{
     MAX_HOST_MESSAGE_BYTES,
 };
 use pohunek_sandbox::gate::{report, Answer, CpuReport};
+use pohunek_sandbox::relay::MAX_HOOK_BYTES;
 use pohunek_sandbox::VsockPort;
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcsetwinsize, Winsize};
 
 /// Context id of the host.
 const HOST_CID: u32 = 2;
+/// Environment variable of the program that names its hook socket.
+const HOOK_SOCKET_VARIABLE: &str = "POHUNEK_WORKER_SOCKET_PATH";
 /// Argument with which the helper runs itself to become the program.
 const BECOME_PROGRAM: &str = "--become-program";
 /// The first virtio disk is the root image; the last one is the session disk.
@@ -183,9 +187,18 @@ fn dial(port: VsockPort) -> io::Result<File> {
 /// Runs `program` on a new terminal and returns its exit status and the bytes
 /// of terminal output sent to the host.
 fn serve(control: &mut File, program: &Program, size: Size) -> io::Result<(u8, u64)> {
-    enter_root()?;
+    // Connected first: the host waits for it before it reads why a later step
+    // failed. The socket stays usable in the new root.
     let mut to_host = dial(VsockPort::Terminal)?;
     let mut from_host = to_host.try_clone()?;
+    enter_root()?;
+    if let Some((_, path)) = program
+        .env
+        .iter()
+        .find(|(name, _)| name == HOOK_SOCKET_VARIABLE)
+    {
+        listen_for_hooks(Path::new(path))?;
+    }
 
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
     grantpt(&master)?;
@@ -238,6 +251,42 @@ fn serve(control: &mut File, program: &Program, size: Size) -> io::Result<(u8, u
     // process holds the terminal any more.
     let _ = output_ended.recv_timeout(DRAIN_DEADLINE);
     Ok((status, sent.load(Ordering::Acquire)))
+}
+
+/// Listens where the program's hooks report, and carries each report and its
+/// answer over the hook port.
+fn listen_for_hooks(socket: &Path) -> io::Result<()> {
+    if let Some(directory) = socket.parent() {
+        fs::create_dir_all(directory)?;
+    }
+    // The session disk can hold the socket of an earlier launch.
+    match fs::remove_file(socket) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let listener = UnixListener::bind(socket)?;
+    thread::spawn(move || {
+        for hook in listener.incoming() {
+            let Ok(hook) = hook else {
+                break;
+            };
+            // A report that cannot be carried ends its connection; the hook
+            // sees that as the failure.
+            thread::spawn(move || carry_hook(hook));
+        }
+    });
+    Ok(())
+}
+
+fn carry_hook(mut hook: UnixStream) -> io::Result<()> {
+    let limit = u64::try_from(MAX_HOOK_BYTES).unwrap_or(u64::MAX);
+    let mut report = Vec::new();
+    BufReader::new((&hook).take(limit)).read_until(b'\n', &mut report)?;
+    let mut host = dial(VsockPort::Hooks)?;
+    host.write_all(&report)?;
+    let mut answer = Vec::new();
+    BufReader::new((&mut host).take(limit)).read_until(b'\n', &mut answer)?;
+    hook.write_all(&answer)
 }
 
 /// Waits for `child`, applying the host's messages, and reaps every other

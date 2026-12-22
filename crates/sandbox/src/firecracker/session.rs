@@ -1,23 +1,24 @@
 //! The session of a machine that passed the gate: the supervisor's own terminal
 //! carries the program's, and its signals reach the program.
+//!
+//! The supervisor writes to the guest and never reads from it; a jailed relay
+//! does, and says how the program ended in a fixed-size status.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
-use std::process::Child;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigSet, Signal};
 use rustix::termios::{tcgetattr, tcgetwinsize, tcsetattr, OptionalActions, Termios};
 
-use crate::control::{
-    receive, send, GuestMessage, HostMessage, Program, Size, MAX_GUEST_MESSAGE_BYTES,
-    MAX_HOST_MESSAGE_BYTES,
-};
+use crate::control::{send, HostMessage, Program, Size, MAX_HOST_MESSAGE_BYTES};
+use crate::jail::{JailCommand, JailKeeper};
+use crate::relay::{hand_over, Connections, Status};
 
 /// Size the program's terminal gets when the supervisor has none.
 const DEFAULT_SIZE: Size = Size { rows: 24, cols: 80 };
@@ -28,13 +29,12 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 const STOP_MARGIN: Duration = Duration::from_secs(5);
 /// How long a machine whose program ended has to power off.
 const POWER_OFF_DEADLINE: Duration = Duration::from_secs(10);
-/// How long the output the guest announced may stand still before it is
-/// given up.
-const DRAIN_STALL: Duration = Duration::from_secs(5);
 /// Pause between two looks for the machine's end.
 const POLL: Duration = Duration::from_millis(5);
 /// Copy buffer of the terminal.
 const TERMINAL_BUFFER_BYTES: usize = 16 * 1024;
+/// How long the relay has to pass on the last output after the machine ended.
+const RELAY_DEADLINE: Duration = Duration::from_secs(10);
 /// Exit status of a program whose machine had to be killed: 128 plus SIGKILL.
 const KILLED_STATUS: u8 = 137;
 
@@ -64,7 +64,7 @@ pub(super) fn block_signals() -> io::Result<()> {
 
 enum Event {
     Signal(Signal),
-    Guest(io::Result<GuestMessage>),
+    Guest(io::Result<Status>),
 }
 
 /// Restores the terminal's modes when dropped.
@@ -121,21 +121,41 @@ fn copy(from: &mut impl Read, to: &mut impl Write) {
     }
 }
 
-/// Starts `program` in the machine behind `control`, carries its terminal and
-/// returns its exit status once the machine is gone.
-///
-/// `terminal` yields the guest's terminal connection.
+/// What a session needs beside the machine.
+pub(super) struct Guest<'a> {
+    /// The control connection that passed the gate.
+    pub(super) control: UnixStream,
+    /// Listener of the guest's hook reports, when the session takes them.
+    pub(super) hooks: Option<UnixListener>,
+    /// The jailed relay, ready to start.
+    pub(super) relay: JailCommand,
+    /// Starts the relay's jail.
+    pub(super) keeper: &'a JailKeeper,
+}
+
+/// Starts `program` in the guest, carries its terminal and returns its exit
+/// status once the machine is gone. `terminal` yields the terminal connection
+/// the guest opens once it was told what to run.
 ///
 /// # Errors
 ///
-/// Returns the error of a stream, or of a guest that could not run the program
-/// or ended without saying how it did.
+/// Returns the error of a stream or of the relay, or of a guest that could not
+/// run the program or ended without saying how it did.
 pub(super) fn serve(
-    mut control: UnixStream,
+    guest: Guest<'_>,
     terminal: impl FnOnce(&mut Child) -> Result<UnixStream, String>,
     machine: &mut Child,
     program: Program,
 ) -> io::Result<u8> {
+    let Guest {
+        mut control,
+        hooks,
+        mut relay,
+        keeper,
+    } = guest;
+    // A guest that stops reading must not keep a stop from its deadline.
+    control.set_write_timeout(Some(STOP_GRACE))?;
+
     send(
         &mut control,
         &HostMessage::Start {
@@ -144,75 +164,43 @@ pub(super) fn serve(
         },
         MAX_HOST_MESSAGE_BYTES,
     )?;
-    // A guest that stops reading must not keep a stop from its deadline.
-    control.set_write_timeout(Some(STOP_GRACE))?;
-    let guest = terminal(machine).map_err(io::Error::other)?;
+    let mut terminal = terminal(machine).map_err(io::Error::other)?;
+
+    let (handover, relay_stdin) = UnixStream::pair()?;
+    let (mut status, relay_status) = UnixStream::pair()?;
+    relay
+        .stdin(Stdio::from(OwnedFd::from(relay_stdin)))
+        .stdout(Stdio::from(rustix::io::dup(io::stdout())?));
+    let mut relay = keeper.spawn(relay)?;
+    hand_over(
+        &handover,
+        &Connections {
+            control: control.as_fd(),
+            terminal: terminal.as_fd(),
+            status: relay_status.as_fd(),
+            hooks: hooks.as_ref().map(|hooks| hooks.as_fd()),
+        },
+    )?;
+    // Only the relay holds its side, so its end is seen as the status's end.
+    drop((relay_status, handover, hooks));
 
     let mut from_owner = File::from(rustix::io::dup(io::stdin())?);
-    let mut to_guest = guest.try_clone()?;
-    thread::spawn(move || copy(&mut from_owner, &mut to_guest));
-    let mut from_guest = guest;
-    let shown = Arc::new(AtomicU64::new(0));
-    let counted = Arc::clone(&shown);
-    let output = thread::spawn(move || {
-        copy(
-            &mut from_guest,
-            &mut Counted {
-                inner: io::stdout().lock(),
-                written: counted,
-            },
-        );
-    });
+    thread::spawn(move || copy(&mut from_owner, &mut terminal));
 
     let (events, incoming) = mpsc::channel();
     watch_signals(events.clone());
-    watch_guest(control.try_clone()?, events);
+    thread::spawn(move || {
+        let _ = events.send(Event::Guest(Status::read(&mut status)));
+    });
 
-    let (status, announced) = follow(&mut control, &incoming, machine)?;
-    // The guest ends the machine once the control connection closes, so the
-    // output it announced is awaited first.
-    drain(&shown, announced);
-    drop(control);
-    end(machine)?;
-    // The machine is gone, so the terminal connection has ended.
-    let _ = output.join();
-    Ok(status)
-}
-
-/// Counts what was written through it.
-struct Counted<W> {
-    inner: W,
-    written: Arc<AtomicU64>,
-}
-
-impl<W: Write> Write for Counted<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let written = self.inner.write(buf)?;
-        self.written
-            .fetch_add(written.try_into().unwrap_or(u64::MAX), Ordering::Release);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-/// Waits until `announced` bytes were shown, as long as more keep arriving.
-fn drain(shown: &AtomicU64, announced: u64) {
-    let (mut seen, mut since) = (0, Instant::now());
-    loop {
-        let now = shown.load(Ordering::Acquire);
-        if now >= announced {
-            break;
-        }
-        if now > seen {
-            (seen, since) = (now, Instant::now());
-        } else if since.elapsed() >= DRAIN_STALL {
-            break;
-        }
-        thread::sleep(POLL);
-    }
+    let exit = follow(&mut control, &incoming, machine);
+    // Ends the guest's control connection for every holder, after which the
+    // guest ends the machine.
+    let _ = control.shutdown(std::net::Shutdown::Both);
+    end(machine, POWER_OFF_DEADLINE)?;
+    // The machine is gone, so the relay reaches the end of the output.
+    end(&mut relay, RELAY_DEADLINE)?;
+    exit
 }
 
 fn watch_signals(events: Sender<Event>) {
@@ -226,20 +214,13 @@ fn watch_signals(events: Sender<Event>) {
     });
 }
 
-fn watch_guest(mut control: UnixStream, events: Sender<Event>) {
-    thread::spawn(move || {
-        let message = receive::<GuestMessage>(&mut control, MAX_GUEST_MESSAGE_BYTES);
-        let _ = events.send(Event::Guest(message));
-    });
-}
-
-/// Passes signals to the guest until it reports how the program ended, and
-/// returns that status and the bytes of output it sent.
+/// Passes signals to the guest until the relay says how the program ended, and
+/// returns its exit status.
 fn follow(
     control: &mut UnixStream,
     incoming: &Receiver<Event>,
     machine: &mut Child,
-) -> io::Result<(u8, u64)> {
+) -> io::Result<u8> {
     let mut kill_at: Option<Instant> = None;
     loop {
         // Without a stop under way there is no deadline to wake for.
@@ -250,18 +231,20 @@ fn follow(
             Some(at) => incoming.recv_timeout(at.saturating_duration_since(Instant::now())),
         };
         match event {
-            Ok(Event::Guest(Ok(GuestMessage::Exited {
-                status,
-                output_bytes,
-            }))) => return Ok((status, output_bytes)),
-            Ok(Event::Guest(Ok(GuestMessage::Failed { reason }))) => {
-                return Err(io::Error::other(format!("the guest failed: {reason:?}")))
+            Ok(Event::Guest(Ok(Status::Exited(status)))) => return Ok(status),
+            Ok(Event::Guest(Ok(Status::Failed))) => {
+                return Err(io::Error::other("the guest could not run the program"))
             }
-            Ok(Event::Guest(Err(_))) if kill_at.is_some() => return Ok((KILLED_STATUS, 0)),
+            Ok(Event::Guest(Ok(Status::Lost) | Err(_))) if kill_at.is_some() => {
+                return Ok(KILLED_STATUS)
+            }
+            Ok(Event::Guest(Ok(Status::Lost))) => {
+                return Err(io::Error::other(
+                    "the machine ended without the program's status",
+                ))
+            }
             Ok(Event::Guest(Err(error))) => {
-                return Err(io::Error::other(format!(
-                    "the machine ended without the program's status: {error}"
-                )))
+                return Err(io::Error::other(format!("the relay ended: {error}")))
             }
             Ok(Event::Signal(Signal::SIGWINCH)) => {
                 let message = HostMessage::Resize { size: size() };
@@ -282,18 +265,18 @@ fn follow(
         }
         if kill_at.is_some_and(|at| Instant::now() >= at) {
             machine.kill()?;
-            return Ok((KILLED_STATUS, 0));
+            return Ok(KILLED_STATUS);
         }
     }
 }
 
-/// Waits for the machine to power off, and kills it after the deadline.
-fn end(machine: &mut Child) -> io::Result<()> {
-    let deadline = Instant::now() + POWER_OFF_DEADLINE;
-    while machine.try_wait()?.is_none() {
+/// Waits for `process` to end, and kills it after `patience`.
+fn end(process: &mut Child, patience: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + patience;
+    while process.try_wait()?.is_none() {
         if Instant::now() >= deadline {
-            machine.kill()?;
-            machine.wait()?;
+            process.kill()?;
+            process.wait()?;
             break;
         }
         thread::sleep(POLL);

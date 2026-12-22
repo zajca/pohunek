@@ -8,6 +8,4 @@ supervisor puts its terminal into raw mode, carries input, output and resizes,
 turns `SIGTERM`, `SIGINT` and `SIGHUP` into a stop with a grace period, and
 exits with the program's status.
 
-After the gate the supervisor reads bounded control messages and terminal bytes
-of the guest itself. Release builds do not ship the helper or the initial
-ramdisk yet.
+Release builds do not ship the helper or the initial ramdisk yet.
