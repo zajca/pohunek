@@ -50,26 +50,53 @@ send(confirm, {"status": "ready"})
 
 def report(name, claim):
     claim = dict(claim, runtime_id=os.environ["POHUNEK_WORKER_INSTANCE_ID"],
-                 provider="claude", pid=1, start_identity=1)
-    answer = send(os.environ["POHUNEK_WORKER_SOCKET_PATH"], claim).makefile().readline()
-    with open(record + "/" + name + ".part", "w") as out:
-        out.write(answer)
-    os.rename(record + "/" + name + ".part", record + "/" + name)
+                 provider=os.environ["PROVIDER"], pid=1, start_identity=1)
+    # From a child, as the relay of the real supervisor reports.
+    child = os.fork()
+    if child == 0:
+        answer = send(os.environ["POHUNEK_WORKER_SOCKET_PATH"], claim).makefile().readline()
+        with open(record + "/" + name + ".part", "w") as out:
+            out.write(answer)
+        os.rename(record + "/" + name + ".part", record + "/" + name)
+        os._exit(0)
+    os.waitpid(child, 0)
 
 until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30)
-report("identity", {"type": "identity_report", "sequence": 1,
-                    "expires_at": until.isoformat().replace("+00:00", "Z")})
-report("notification", {"type": "notification_create", "sequence": 2,
-                        "params": json.loads(os.environ["NOTIFICATION"])})
+expires = until.isoformat().replace("+00:00", "Z")
+steps = os.environ["STEPS"].split()
+report("identity", {"type": "identity_report", "sequence": 1, "expires_at": expires,
+                    "reference_kind": "id", "native_reference": "native-synthetic"})
+if "prompt" in steps:
+    report("prompt", {"type": "prompt_accepted", "sequence": 2, "expires_at": expires})
+if "notification" in steps:
+    report("notification", {"type": "notification_create", "sequence": 3,
+                            "params": json.loads(os.environ["NOTIFICATION"])})
+if "release" in steps:
+    report("release", {"type": "identity_release", "sequence": 4})
 time.sleep(30)
 ' "$@"
 "#;
 
+/// One hook schema with its agent and what that agent's hooks report.
+#[derive(Debug, Clone, Copy)]
+struct Agent {
+    schema: &'static str,
+    provider: &'static str,
+    steps: &'static [&'static str],
+}
+
+/// The agent of the scenarios that look at one schema only.
+const CLAUDE: Agent = Agent {
+    schema: NOTIFY_SCHEMA,
+    provider: "claude",
+    steps: &["notification"],
+};
+
 /// A notification as a hook of the agent words it.
-fn notification() -> Value {
+fn notification(provider: &str) -> Value {
     json!({
         "source": {
-            "provider": "claude",
+            "provider": provider,
             "provider_event": "Stop",
             "host_local_source_id": "synthetic",
         },
@@ -116,20 +143,27 @@ async fn worker(
 }
 
 /// An initialize of `/bin/sh` in the stand-in sandbox behaving as `mode`.
-fn sandboxed(root: &Path, mode: &str) -> Initialize {
+fn sandboxed(root: &Path, mode: &str, agent: Agent) -> Initialize {
     let program = root.join("supervisor");
     pohunek_test_support::fs::write_executable(&program, SUPERVISOR).expect("write the script");
     let mut launch = initialize(
         root,
         "echo program",
         protocol::PROTOCOL_VERSION.get(),
-        NOTIFY_SCHEMA,
+        agent.schema,
     );
+    agent.provider.clone_into(&mut launch.launch.agent);
+    agent.provider.clone_into(&mut launch.launch.agent_base);
     launch.environment = SecretEnv::new(
         [
             ("RECORD".to_owned(), root.display().to_string()),
             ("MODE".to_owned(), mode.to_owned()),
-            ("NOTIFICATION".to_owned(), notification().to_string()),
+            (
+                "NOTIFICATION".to_owned(),
+                notification(agent.provider).to_string(),
+            ),
+            ("PROVIDER".to_owned(), agent.provider.to_owned()),
+            ("STEPS".to_owned(), agent.steps.join(" ")),
             ("TOKEN".to_owned(), SECRET.to_owned()),
         ]
         .into(),
@@ -151,13 +185,62 @@ fn journal(root: &Path) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_launch_admits_the_reports_of_every_hook_schema() {
+    // The guest's hooks reach the worker through the relay, a child of the
+    // sandbox's supervisor, whatever the schema asks of an ordinary session.
+    for agent in [
+        Agent {
+            schema: "identity-v1",
+            provider: "hermes",
+            steps: &["notification", "release"],
+        },
+        Agent {
+            schema: "identity-prompt-v1",
+            provider: "pi",
+            steps: &["prompt", "release"],
+        },
+        Agent {
+            schema: NOTIFY_SCHEMA,
+            provider: "claude",
+            steps: &["notification", "release"],
+        },
+    ] {
+        let root = crate::test_support::scoped_dir("ph-sandbox-schema-");
+        let notifications = crate::test_support::scoped_dir("ph-sandbox-schema-data-");
+        let daemon = DaemonStub::spawn(&root, &notifications);
+        let (worker, task, _control) = worker(&root).await;
+        worker
+            .initialize(sandboxed(&root, "ready", agent))
+            .await
+            .expect("the supervisor confirmed");
+
+        for step in std::iter::once(&"identity").chain(agent.steps) {
+            let answer: Value =
+                serde_json::from_str(&read_when_present(root.join(step)).await).expect("an answer");
+            // A notification is answered by what the daemon says of it, and the
+            // stub holds no session, so only its arrival is checked.
+            if *step != "notification" {
+                assert_eq!(answer["ok"], json!(true), "{agent:?} {step}: {answer}");
+            }
+        }
+        assert_eq!(
+            daemon.request_lines().len(),
+            usize::from(agent.steps.contains(&"notification")),
+            "{agent:?}: what is forwarded"
+        );
+        drop(worker);
+        task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_sandboxed_launch_runs_the_supervisor_and_attests_the_channel() {
     let root = crate::test_support::scoped_dir("ph-sandbox-launch-");
     let notifications = crate::test_support::scoped_dir("ph-sandbox-launch-data-");
     let daemon = DaemonStub::spawn(&root, &notifications);
     let (worker, task, control) = worker(&root).await;
     worker
-        .initialize(sandboxed(&root, "ready"))
+        .initialize(sandboxed(&root, "ready", CLAUDE))
         .await
         .expect("the supervisor confirmed");
 
@@ -234,7 +317,7 @@ async fn a_sandboxed_launch_runs_the_supervisor_and_attests_the_channel() {
         "pid": std::process::id(),
         "start_identity": 1,
         "sequence": 3,
-        "params": notification(),
+        "params": notification("claude"),
     });
     let mut stream = UnixStream::connect(&hook).await.expect("connect");
     stream
@@ -266,7 +349,7 @@ async fn a_launch_the_sandbox_does_not_confirm_is_refused() {
     ] {
         let root = crate::test_support::scoped_dir("ph-sandbox-refused-");
         let (worker, task, _control) = worker(&root).await;
-        let launch = sandboxed(&root, mode);
+        let launch = sandboxed(&root, mode, CLAUDE);
         // The repeated request of the same transaction learns the same.
         for attempt in [1, 2] {
             let refused = worker
@@ -309,7 +392,7 @@ async fn an_older_worker_connection_is_never_sent_a_sandboxed_launch() {
     .expect("handshake");
 
     let refused = previous
-        .initialize(sandboxed(&root, "ready"))
+        .initialize(sandboxed(&root, "ready", CLAUDE))
         .await
         .expect_err("refused");
     assert!(

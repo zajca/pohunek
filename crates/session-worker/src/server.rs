@@ -5339,6 +5339,11 @@ fn standing_launch_refusal(
 /// speak for it. Refusing the whole report keeps a descendant from setting the
 /// root's launch identity, its native reference, or the claim ordering the
 /// root's own reports must pass.
+///
+/// A sandboxed generation's root is the supervisor, which runs no hook. The
+/// guest's reports come from its relay, and the reporter's admission already
+/// requires a peer below the supervisor, where only the relay's jail is shown
+/// the hook socket.
 fn root_report_from_root(
     shared: &Shared,
     peer: &PeerContext,
@@ -5346,7 +5351,10 @@ fn root_report_from_root(
     root: &ProcessIdentity,
 ) -> bool {
     let rule = shared.launch_rule.get();
-    if pid != root.pid || !rule.is_some_and(LaunchRule::designates_root_alone) {
+    if pid != root.pid
+        || shared.sandboxed.load(Ordering::Acquire)
+        || !rule.is_some_and(LaunchRule::designates_root_alone)
+    {
         return true;
     }
     let peer = peer.identity();
