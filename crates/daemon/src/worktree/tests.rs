@@ -178,6 +178,39 @@ fn bounded_command_drains_output_larger_than_pipe_buffer() {
     assert_eq!(output.stdout.len(), 200_000);
 }
 
+/// `req` for a project of its repository that allows the hook scripts the
+/// main checkout holds now.
+fn allowing(mgr: &WorktreeManager, mut req: WorktreeRequest) -> WorktreeRequest {
+    let allowed_hooks = pohunek_service_config::repo_hooks::scripts(&req.repo, &req.repo)
+        .into_iter()
+        .filter_map(|(event, script)| match script {
+            pohunek_service_config::repo_hooks::Script::Ready { sha256, .. } => {
+                Some(protocol::AllowedHook { event, sha256 })
+            }
+            _ => None,
+        })
+        .collect();
+    let repo = crate::worktree::canonical_or_original(&req.repo);
+    let record = crate::store::ProjectRecord {
+        git_common_dir: repo.join(".git"),
+        repo_root: repo,
+        custom_name: None,
+        origin_url: None,
+        default_base_branch: None,
+        is_bare: false,
+        source: protocol::ProjectSource::Manual,
+        added_at: "2026-01-01T00:00:00Z".to_owned(),
+        last_used_at: "2026-01-01T00:00:00Z".to_owned(),
+        allowed_hooks,
+        hooks_notice: None,
+    };
+    req.project_id = Some(record.id());
+    mgr.store
+        .record_project(&record)
+        .expect("record the permission");
+    req
+}
+
 fn request(session: &str, repo: &Path, branch: &str) -> WorktreeRequest {
     WorktreeRequest {
         session_id: session.to_owned(),
@@ -1360,6 +1393,7 @@ fn fetched_commit_stays_referenced_until_the_worktree_is_created() {
     let mgr = manager("pinned");
     let mut req = request("s-1", &downstream, "feat/x");
     req.base_branch = Some("stacked/base".to_owned());
+    let req = allowing(&mgr, req);
     let bound = mgr
         .bind(&req, &crate::runtime::SearchPath::process())
         .expect("bind");
@@ -1709,10 +1743,12 @@ fn a_branch_a_pre_create_hook_moves_off_the_base_is_reported_as_checked_out() {
     );
     git_in(&repo, &["branch", "feat/y", "main"]);
     let moved_to = git_stdout(&repo, &["rev-parse", "main~1"]);
+    let mgr = manager("base-moved");
     let mut req = request("s-1", &repo, "feat/y");
     req.base_branch = Some("main".to_owned());
 
-    let bound = manager("base-moved")
+    let req = allowing(&mgr, req);
+    let bound = mgr
         .bind(&req, &crate::runtime::SearchPath::process())
         .expect("bind the moved branch");
 
@@ -1836,7 +1872,7 @@ fn failing_setup_script_keeps_the_worktree_with_a_warning() {
 
     let bound = mgr
         .bind(
-            &request("s-1", &repo, "feat/x"),
+            &allowing(&mgr, request("s-1", &repo, "feat/x")),
             &crate::runtime::SearchPath::process(),
         )
         .expect("bind keeps worktree despite setup failure");
@@ -1894,7 +1930,7 @@ fn failing_setup_script_warning_detail_excludes_script_stderr() {
 
     let bound = mgr
         .bind(
-            &request("s-1", &repo, "feat/x"),
+            &allowing(&mgr, request("s-1", &repo, "feat/x")),
             &crate::runtime::SearchPath::process(),
         )
         .expect("bind keeps worktree");
@@ -1940,7 +1976,7 @@ fn hanging_setup_script_is_terminated_with_its_forked_children() {
     let started = Instant::now();
     let bound = mgr
         .bind(
-            &request("s-1", &repo, "feat/x"),
+            &allowing(&mgr, request("s-1", &repo, "feat/x")),
             &crate::runtime::SearchPath::process(),
         )
         .expect("bind returns despite a hanging setup script");
@@ -2338,7 +2374,7 @@ fn post_create_hook_runs_with_cleared_env_and_exact_allowlist() {
     );
     let bound = mgr
         .bind(
-            &request("s-hook", &repo, "feat/x"),
+            &allowing(&mgr, request("s-hook", &repo, "feat/x")),
             &crate::runtime::SearchPath::process(),
         )
         .expect("bind runs post-create hook");
@@ -2408,7 +2444,7 @@ fn post_create_hook_in_hooks_dir_shadows_legacy_setup() {
 
     let bound = mgr
         .bind(
-            &request("s-1", &repo, "feat/x"),
+            &allowing(&mgr, request("s-1", &repo, "feat/x")),
             &crate::runtime::SearchPath::process(),
         )
         .expect("bind");
@@ -2434,13 +2470,13 @@ fn reused_worktree_fires_no_create_hook() {
         "#!/bin/sh\necho ran >> \"$POHUNEK_REPO/create-count\"\n",
     );
     mgr.bind(
-        &request("s-1", &repo, "feat/x"),
+        &allowing(&mgr, request("s-1", &repo, "feat/x")),
         &crate::runtime::SearchPath::process(),
     )
     .expect("first bind");
     let again = mgr
         .bind(
-            &request("s-1", &repo, "feat/x"),
+            &allowing(&mgr, request("s-1", &repo, "feat/x")),
             &crate::runtime::SearchPath::process(),
         )
         .expect("reuse bind");
@@ -2472,7 +2508,7 @@ fn remove_hooks_fire_on_cleanup_with_post_remove_in_repository() {
         "#!/bin/sh\ntouch \"$POHUNEK_REPO/post-remove-ran\"\n",
     );
     mgr.bind(
-        &request("s-1", &repo, "feat/x"),
+        &allowing(&mgr, request("s-1", &repo, "feat/x")),
         &crate::runtime::SearchPath::process(),
     )
     .expect("bind");
@@ -2562,7 +2598,7 @@ fn host_global_and_in_repo_post_create_run_host_global_first() {
     );
 
     mgr.bind(
-        &request("s-1", &repo, "feat/x"),
+        &allowing(&mgr, request("s-1", &repo, "feat/x")),
         &crate::runtime::SearchPath::process(),
     )
     .expect("bind");
@@ -2587,7 +2623,7 @@ fn each_create_hook_logs_its_start_and_its_duration_and_outcome() {
     commit_hook(&repo, "post-create", "#!/bin/sh\nexit 3\n");
 
     mgr.bind(
-        &request("s-timed", &repo, "feat/x"),
+        &allowing(&mgr, request("s-timed", &repo, "feat/x")),
         &crate::runtime::SearchPath::process(),
     )
     .expect("bind");

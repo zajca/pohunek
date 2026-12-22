@@ -138,6 +138,20 @@ impl Scene {
         self.git(&["commit", "-q", "-m", "a pull request with hooks"]);
     }
 
+    /// Registers the repository and allows the hook scripts of its checkout,
+    /// so a session without the switch runs them.
+    async fn allow_repo_hooks(&self) {
+        let repo = path_str(&self.repo).to_owned();
+        let (code, added) = self.harness.json(&["project", "add", &repo]).await;
+        assert_eq!(code, 0, "{added}");
+        let project = added["ok"]["id"].as_str().expect("project id").to_owned();
+        let (code, allowed) = self
+            .harness
+            .json(&["project", "hooks", "allow", &project, "--yes"])
+            .await;
+        assert_eq!(code, 0, "{allowed}");
+    }
+
     /// An in-repo script for every event plus the legacy setup script, each
     /// appending to `repo.log`.
     fn repo_hook_files(&self) -> Vec<(String, String)> {
@@ -314,6 +328,7 @@ async fn a_switched_session_runs_no_repository_hook_through_its_life_and_a_resta
 async fn without_the_switch_every_repository_hook_runs() {
     let scene = Scene::start(Vec::new(), &EVENTS).await;
     scene.init_repo(&scene.repo_hook_files());
+    scene.allow_repo_hooks().await;
 
     let id = scene.created_on_branch("review/pr-8", false).await;
     scene.wait_for_host("agent-state").await;
@@ -346,6 +361,7 @@ async fn a_legacy_setup_script_runs_only_without_the_switch() {
         scene.appending("repo.log", "repo:setup:$POHUNEK_SESSION_ID"),
     )];
     scene.init_repo(&setup);
+    scene.allow_repo_hooks().await;
 
     let skipped = scene.created_on_branch("review/legacy-skip", true).await;
     assert_eq!(scene.entries("host.log"), vec!["post-create".to_owned()]);
@@ -387,6 +403,7 @@ async fn linked_hook_paths_cannot_bring_the_repository_layer_back() {
     std::os::unix::fs::symlink(&outside, scene.repo.join(".pohunek")).expect("link .pohunek");
     scene.git(&["add", "-A"]);
     scene.git(&["commit", "-q", "-m", "link the hooks"]);
+    scene.allow_repo_hooks().await;
 
     let skipped = scene.created_on_branch("review/linked-skip", true).await;
     assert_eq!(scene.entries("host.log"), vec!["post-create".to_owned()]);
@@ -414,6 +431,7 @@ async fn linked_hook_paths_cannot_bring_the_repository_layer_back() {
 async fn a_required_hook_only_the_repository_could_run_refuses_the_switched_create() {
     let scene = Scene::start(vec![RequiredHook::PostCreate], &["pre-create"]).await;
     scene.init_repo(&scene.repo_hook_files());
+    scene.allow_repo_hooks().await;
 
     let (code, refused) = scene.new_on_branch("review/refused", true).await;
     assert_ne!(code, 0, "{refused}");

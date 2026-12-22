@@ -236,10 +236,14 @@ impl Scene {
             .to_owned()
     }
 
+    /// Stops and removes the session. Where the host has a `session-stop`
+    /// script, waits for it, so the event has fired when this returns.
     async fn stop_and_remove(&self, id: &str) {
         let stops = self.host_count("session-stop");
         self.ok(&["session", "stop", id]).await;
-        self.wait_for_host("session-stop", stops, 1).await;
+        if self.harness.host_hooks_dir().join("session-stop").is_file() {
+            self.wait_for_host("session-stop", stops, 1).await;
+        }
         self.ok(&["session", "rm", id]).await;
     }
 }
@@ -698,6 +702,10 @@ async fn a_store_of_the_previous_schema_allows_no_script() {
         })
         .collect();
     fs::write(&store, previous).expect("write the previous schema");
+    // The step the daemon binary runs before it builds its session registry.
+    pohunek_daemon::store::Store::new(store)
+        .migrate_to_current()
+        .expect("migrate the store");
     let scene = Scene {
         harness: Harness::start_over(surviving).await,
         repo,

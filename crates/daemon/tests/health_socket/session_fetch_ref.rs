@@ -272,6 +272,7 @@ impl Rig {
     }
 
     async fn new_session(&mut self, params: SessionNewParams) -> Response {
+        super::allow_repo_hooks(&mut self.control, self.repo.cwd()).await;
         create_session_with_params(&mut self.control, params).await
     }
 
