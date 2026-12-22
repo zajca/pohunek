@@ -197,6 +197,13 @@ fn install_hostile(repo: &Path, marker: &Path) {
         ("filter.hostile.process", program),
         ("filter.hostile.required", "true"),
         ("diff.external", program),
+        ("core.alternateRefsCommand", program),
+        ("core.sshCommand", program),
+        ("core.gitProxy", program),
+        ("core.pager", program),
+        ("core.askPass", program),
+        ("gpg.program", program),
+        ("commit.gpgSign", "true"),
     ] {
         git(repo, &["config", key, value]);
     }
@@ -1084,6 +1091,16 @@ fn a_claude_conversation_arrives_byte_identical_and_only_once() {
     installed.undo().expect("undo");
     assert!(!at.exists());
 
+    // A link where the folder would be leads outside the runtime's tree.
+    let outside = root.join("elsewhere");
+    std::fs::create_dir(&outside).expect("dir");
+    std::os::unix::fs::symlink(&outside, &at).expect("symlink");
+    let error =
+        install_conversation(&transfer, &target, &cwd, &section, &into).expect_err("a link");
+    assert_eq!(error.refusal_code(), Some("unsafe_path"), "{error}");
+    assert_eq!(std::fs::read_dir(&outside).expect("list").count(), 0);
+    std::fs::remove_file(&at).expect("remove the link");
+
     // Another folder of the target holds the reference: a second copy would
     // make resume fail.
     write(
@@ -1226,4 +1243,127 @@ fn a_link_or_a_hostile_declaration_never_selects_a_file_outside_the_conversation
             "{to}"
         );
     }
+}
+
+#[test]
+fn a_start_time_from_the_conversation_cannot_shape_a_path() {
+    let (_guard, root) = homes();
+    let cwd = root.join("work tree_1");
+    for (index, time) in ["../../../../escape", "2026-12-01T08:09:10/../..Z", ".."]
+        .into_iter()
+        .enumerate()
+    {
+        let transfer = transfer_of("codex");
+        let home = root.join(format!("source-home/{index}"));
+        write(
+            &home,
+            &format!("sessions/2026/12/01/rollout-2026-12-01T08-09-10-{REFERENCE}.jsonl"),
+            &format!(
+                "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{REFERENCE}\",\
+                 \"timestamp\":\"{time}\",\"cwd\":\"/old\"}}}}\n"
+            ),
+        );
+        let (out, into) = areas(&root.join(format!("areas-{index}")));
+        let section = export_conversation(&transfer, &home, REFERENCE, &out).expect("export");
+        send_conversation(&out, &into, &section);
+        let target = root.join(format!("target-home/{index}"));
+        let error = install_conversation(&transfer, &target, &cwd, &section, &into)
+            .expect_err("a hostile time");
+        assert_eq!(error.refusal_code(), Some("broken_conversation"), "{time}");
+        assert!(!target.join("sessions").exists(), "{time}");
+    }
+}
+
+#[test]
+fn a_program_of_an_alternate_object_store_never_runs() {
+    let hosts = Hosts::new();
+    hosts.work();
+    let shared = hosts.root.join("shared");
+    git(
+        &hosts.root,
+        &["clone", "-q", "--shared", "target", "shared"],
+    );
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let marker = hosts.root.join("marker");
+    install_hostile(&shared, &marker);
+
+    let taken = capture(&context, &hosts.worktree, &shared, &out, MOVE);
+    send_bundle(&out, &into, &taken.code);
+    import(
+        &context,
+        &shared,
+        &taken.code,
+        &into,
+        &hosts.root.join("arrived"),
+        None,
+        MOVE,
+    )
+    .expect("import");
+
+    assert!(!marker.exists(), "a repository program ran");
+}
+
+#[test]
+fn large_file_content_of_a_kept_worktree_is_never_replaced_by_its_pointer() {
+    let hosts = Hosts::new();
+    let content = "the large content\n";
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
+        sha(content.as_bytes()),
+        content.len()
+    );
+    write(&hosts.worktree, ".gitattributes", "*.bin filter=lfs\n");
+    write(&hosts.worktree, "asset.bin", &pointer);
+    git(&hosts.worktree, &["add", "-A"]);
+    git(&hosts.worktree, &["commit", "-q", "-m", "large file"]);
+    write(&hosts.worktree, "asset.bin", content);
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let taken = capture(&context, &hosts.worktree, &hosts.target, &out, MOVE);
+    assert_eq!(taken.left_behind.lfs, vec!["asset.bin".to_owned()]);
+    send_bundle(&out, &into, &taken.code);
+    let arrived = hosts.root.join("arrived");
+    import(
+        &context,
+        &hosts.target,
+        &taken.code,
+        &into,
+        &arrived,
+        None,
+        MOVE,
+    )
+    .expect("there");
+    write(&arrived, "asset.bin", "changed on the target\n");
+
+    let area = |name: &str| {
+        Staging::open(&hosts.root.join(name), DEFAULT_MOVE_LIMITS)
+            .expect("staging")
+            .area(MOVE_BACK)
+            .expect("area")
+    };
+    let (back_out, back_in) = (area("back-out"), area("back-in"));
+    let returned = capture(&context, &arrived, &hosts.source, &back_out, MOVE_BACK);
+    send_bundle(&back_out, &back_in, &returned.code);
+    let (imported, _undo) = import(
+        &context,
+        &hosts.source,
+        &returned.code,
+        &back_in,
+        &hosts.root.join("fresh"),
+        Some(KeptWorktree {
+            path: hosts.worktree.clone(),
+            sent: taken.state,
+        }),
+        MOVE_BACK,
+    )
+    .expect("back");
+
+    assert!(!imported.in_place, "{imported:?}");
+    assert_eq!(
+        std::fs::read_to_string(hosts.worktree.join("asset.bin")).expect("kept"),
+        content
+    );
 }

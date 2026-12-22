@@ -339,7 +339,7 @@ fn slug_folder(cwd: &str) -> Result<String, ContentError> {
         })
         .collect();
     if folder.len() > MAX_SLUG_UNITS {
-        // Claude shortens such a name by a rule this handler does not mirror.
+        // How Claude Code names the folder of a longer path is not verified.
         return Err(refused("cwd_too_long", "the worktree path is too long"));
     }
     Ok(folder)

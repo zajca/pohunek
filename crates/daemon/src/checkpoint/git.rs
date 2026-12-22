@@ -27,8 +27,10 @@ const POLL_START: Duration = Duration::from_millis(1);
 const POLL_LIMIT: Duration = Duration::from_millis(20);
 
 /// Settings of every run: no background maintenance, no line-ending
-/// conversion, strict path checks and no transport except a local file.
-const SETTINGS: [&str; 10] = [
+/// conversion, strict path and object checks, no transport except a local
+/// file, and a harmless stand-in for the program a repository may name to
+/// list the refs of an alternate object store.
+const SETTINGS: &[&str] = &[
     "gc.auto=0",
     "submodule.recurse=false",
     "maintenance.auto=false",
@@ -39,6 +41,14 @@ const SETTINGS: [&str; 10] = [
     "protocol.allow=never",
     "protocol.file.allow=always",
     "core.quotePath=false",
+    "core.alternateRefsCommand=true",
+    "fetch.fsckObjects=true",
+    "transfer.fsckObjects=true",
+    // Git only warns about these names by default.
+    "fetch.fsck.fullPathname=error",
+    "fetch.fsck.hasDot=error",
+    "fetch.fsck.hasDotdot=error",
+    "fetch.fsck.hasDotgit=error",
 ];
 
 /// Variables of every run: no lazy fetch of a partial clone (it would start a

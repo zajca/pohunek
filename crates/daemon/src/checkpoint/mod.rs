@@ -37,6 +37,11 @@
 //! The session is stopped: files are not written while they are read. A
 //! registered worktree binding, the runtime package choice and the launch are
 //! the caller's work.
+//!
+//! [`install_conversation`] refuses while its host holds any copy of the
+//! reference, a lone companion directory included. A host that gives a session
+//! away therefore moves both the conversation file and the `<reference>/`
+//! directory out of the runtime's store, or the way back is refused.
 
 // Rust guideline compliant 2026-12-22
 
@@ -48,15 +53,20 @@ mod manifest;
 mod snapshot;
 mod staging;
 
+#[doc(inline)]
 pub use conversation::{export_conversation, install_conversation, InstalledConversation};
+#[doc(inline)]
 pub use import::{import_code, CodeImport, Destination, ImportRequest, Imported, KeptWorktree};
+#[doc(inline)]
 pub use manifest::{
     BundlePart, CodeSection, ConversationPart, ConversationSection, HostRef, LeftBehind, Manifest,
     ManifestParts, PartRole, RuntimeSection, MANIFEST_FORMAT, MAX_MANIFEST_BYTES,
 };
+#[doc(inline)]
 pub use snapshot::{
     inspect, release_refs, snapshot, target_haves, Inspection, Snapshot, SnapshotRequest, TreeState,
 };
+#[doc(inline)]
 pub use staging::{Area, PartWriter, Received, Staging, BUNDLE_PART};
 
 use std::fmt::Write as _;

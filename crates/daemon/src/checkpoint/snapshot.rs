@@ -785,7 +785,6 @@ fn scan(git: &Git<'_>) -> Result<Inspection, ContentError> {
     })
 }
 
-/// A stable digest of `state`, for a record that only has to compare it.
 impl TreeState {
     /// The SHA-256 of the state's fields.
     #[must_use]

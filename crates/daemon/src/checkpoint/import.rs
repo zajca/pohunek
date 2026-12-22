@@ -489,10 +489,46 @@ fn kept_applies(
         return Ok(false);
     }
     let sent = read_tree_entries(git, &kept.sent.worktree_tree)?;
+    if !holds_what_it_replaces(git, &kept.path, &sent, worktree)? {
+        return Ok(false);
+    }
     let root = Root::open(&kept.path)?;
     for path in worktree.keys().filter(|path| !sent.contains_key(*path)) {
         // An ignored file has the name of a moved one; it is never overwritten.
         if root.kind(path)?.is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether every file the update would replace or remove holds exactly the
+/// object sent away, so that an undo restores it.
+///
+/// A large file whose pointer was sent holds its content on disk instead.
+fn holds_what_it_replaces(
+    git: &Git<'_>,
+    kept: &Path,
+    sent: &Tree,
+    moved: &Tree,
+) -> Result<bool, ContentError> {
+    let root = Root::open(kept)?;
+    let inside = Git::new(git.context(), kept, git.scratch());
+    for (path, entry) in sent {
+        if moved.get(path) == Some(entry) || !matches!(root.kind(path)?, Some(Kind::File { .. })) {
+            continue;
+        }
+        let content = git.scratch_file();
+        File::create(&content)
+            .and_then(|mut copy| {
+                let mut file = root.open_file(path).map_err(std::io::Error::other)?;
+                std::io::copy(&mut file, &mut copy)
+            })
+            .map_err(ContentError::io("read a kept file"))?;
+        let content = content
+            .to_str()
+            .ok_or_else(|| ContentError::refused("unsafe_path", "the staging path is not UTF-8"))?;
+        if inside.line(&["hash-object", "--no-filters", content])? != entry.oid {
             return Ok(false);
         }
     }
