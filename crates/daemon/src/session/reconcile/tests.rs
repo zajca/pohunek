@@ -7184,6 +7184,7 @@ generation "$1"
             stop_reason: None,
             activity: None,
             repo_layer: crate::worktree::RepoHookLayer::Run,
+            permissions: None,
             search_path: crate::runtime::SearchPath::process(),
         };
         let runner = tokio::task::spawn_blocking(move || {

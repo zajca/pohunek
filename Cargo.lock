@@ -1819,9 +1819,12 @@ dependencies = [
 name = "pohunek-service-config"
 version = "0.48.0"
 dependencies = [
+ "libc",
  "pohunek-platform",
+ "pohunek-protocol",
  "pohunek-test-support",
  "serde",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "toml",

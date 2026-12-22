@@ -1,0 +1,177 @@
+//! Whether a checkout's hook script may run.
+//!
+//! A repository script runs only when the owner allowed it for the project: the
+//! project record names each allowed script by its event and the SHA-256 of its
+//! content. The decision is taken when the hook fires, from the store, so a
+//! permission given or cleared reaches sessions that already run.
+
+// Rust guideline compliant 2026-06-26
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use pohunek_service_config::repo_hooks::{self, Script, Unusable};
+use protocol::{ErrorClass, ProtocolError, RepoHookKind, HOOK_REQUIRED_NOT_ALLOWED_CODE};
+use tracing::{debug, info, warn};
+
+use super::{error, HookContext, HookEvent, RepoHookLayer};
+
+/// The in-repo layer of one hook firing.
+#[derive(Debug)]
+pub(super) enum RepoHook {
+    /// The checkout has no script for the event.
+    Absent,
+    /// The session skips the in-repo layer; nothing was looked up.
+    Skipped,
+    /// The checkout has a script that may not run.
+    Off { path: PathBuf, reason: Off },
+    /// The script that runs, as read and matched.
+    Allowed { path: PathBuf, bytes: Vec<u8> },
+}
+
+/// Why a script the checkout has does not run.
+#[derive(Debug, Clone)]
+pub(crate) enum Off {
+    /// The project's permission does not name this content for this event.
+    NotAllowed,
+    /// The script can never run.
+    Unusable(Unusable),
+    /// The checkout belongs to no registered project.
+    NoProject,
+    /// The permission could not be read.
+    StoreUnavailable,
+}
+
+impl fmt::Display for Off {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAllowed => formatter.write_str("is not allowed"),
+            Self::Unusable(reason) => reason.fmt(formatter),
+            Self::NoProject => formatter.write_str("belongs to no registered project"),
+            Self::StoreUnavailable => formatter.write_str("has no readable permission"),
+        }
+    }
+}
+
+impl HookEvent {
+    /// The protocol name of the event.
+    pub(crate) fn repo_event(self) -> RepoHookKind {
+        match self {
+            Self::PreCreate => RepoHookKind::PreCreate,
+            Self::PostCreate => RepoHookKind::PostCreate,
+            Self::PreRemove => RepoHookKind::PreRemove,
+            Self::PostRemove => RepoHookKind::PostRemove,
+            Self::SessionStart => RepoHookKind::SessionStart,
+            Self::SessionStop => RepoHookKind::SessionStop,
+            Self::AgentState => RepoHookKind::AgentState,
+        }
+    }
+}
+
+/// Reads the in-repo script of `event` under `dir` and decides whether it runs.
+///
+/// A script that does not run is logged with its reason.
+pub(super) fn resolve(event: HookEvent, dir: &Path, ctx: &HookContext) -> RepoHook {
+    if ctx.repo_layer == RepoHookLayer::Skip {
+        return RepoHook::Skipped;
+    }
+    let (path, outcome) = match repo_hooks::read(dir, event.repo_event()) {
+        Script::Absent => return RepoHook::Absent,
+        Script::Unusable { path, reason } => (path, Err(Off::Unusable(reason))),
+        Script::Ready {
+            path,
+            bytes,
+            sha256,
+        } => (path, permitted(event, &sha256, ctx).map(|()| bytes)),
+    };
+    match outcome {
+        Ok(bytes) => RepoHook::Allowed { path, bytes },
+        Err(reason) => {
+            log_off(event, &path, &reason, ctx);
+            RepoHook::Off { path, reason }
+        }
+    }
+}
+
+/// Whether the project's record allows `sha256` for `event`.
+fn permitted(event: HookEvent, sha256: &str, ctx: &HookContext) -> Result<(), Off> {
+    let (Some(store), Some(project_id)) = (&ctx.permissions, &ctx.project_id) else {
+        return Err(Off::NoProject);
+    };
+    let projects = store.load_projects().map_err(|err| {
+        warn!(
+            event = event.as_env(),
+            project_id = %project_id,
+            error = %err,
+            "the repository hook permission cannot be read"
+        );
+        Off::StoreUnavailable
+    })?;
+    // The exact id, never a label: a label is free text that may equal the id
+    // of a project that is gone.
+    let project = projects
+        .iter()
+        .find(|project| project.id() == *project_id)
+        .ok_or(Off::NoProject)?;
+    project
+        .allowed_hooks
+        .iter()
+        .any(|allowed| allowed.event == event.repo_event() && allowed.sha256 == sha256)
+        .then_some(())
+        .ok_or(Off::NotAllowed)
+}
+
+fn log_off(event: HookEvent, path: &Path, reason: &Off, ctx: &HookContext) {
+    let project_id = ctx.project_id.as_deref().unwrap_or_default();
+    // `agent-state` fires on every activity change.
+    if event == HookEvent::AgentState {
+        debug!(
+            event = event.as_env(),
+            project_id,
+            script = %path.display(),
+            reason = %reason,
+            "repository hook is off"
+        );
+    } else {
+        info!(
+            event = event.as_env(),
+            project_id,
+            script = %path.display(),
+            reason = %reason,
+            "repository hook is off"
+        );
+    }
+}
+
+/// The `hook_required_not_allowed` error of a create whose required `event`
+/// hook has a script that may not run.
+///
+/// The failed create removes its checkout and keeps `branch`, so the hint names
+/// a second checkout of it to read the script from.
+pub(super) fn required_not_allowed(
+    event: HookEvent,
+    script: &Path,
+    reason: &Off,
+    project_id: Option<&str>,
+    branch: &str,
+) -> ProtocolError {
+    let recover = match reason {
+        Off::Unusable(_) => format!("fix {} on branch {branch}, then retry", script.display()),
+        _ => format!(
+            "run `git worktree add --detach <dir> {branch}` in the repository, then \
+             `pohunek project hooks allow {} --checkout <dir>` in a terminal outside pohunek \
+             sessions, then retry",
+            project_id.unwrap_or("<project>")
+        ),
+    };
+    error(
+        ErrorClass::Configuration,
+        HOOK_REQUIRED_NOT_ALLOWED_CODE,
+        format!(
+            "hooks.required lists {} and its repository script {} {reason}",
+            event.as_env(),
+            script.display()
+        ),
+        Some(recover),
+    )
+}

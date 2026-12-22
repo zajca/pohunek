@@ -33,9 +33,11 @@
 //! paths, the ownership gate) and persists through that shared store.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::num::NonZeroUsize;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,6 +59,7 @@ mod fetch_ref;
 mod git_output;
 mod remote;
 mod removal;
+mod repo_hook_permission;
 mod repo_hooks;
 mod stderr_drain;
 mod stderr_tail;
@@ -67,16 +70,12 @@ use fetch_ref::delete_session_fetched_ref;
 pub(crate) use remote::note_backup;
 use remote::{create_remote_worktree, plan_remote_branch, verify_start, RemotePlan};
 pub(crate) use removal::{PruneRequest, RemovalLimit, RemoveOne};
+use repo_hook_permission::RepoHook;
 use repo_hooks::{check_required_layer, host_hook_script};
 pub(crate) use repo_hooks::{
     git_config_count, git_hooks_env_conflict, git_hooks_off_pairs, host_hook_scripts, RepoHookLayer,
 };
 use stderr_tail::{CaptureSettings, HookOrigin, StderrCapture};
-
-/// Relative path of the optional per-repository setup script, run inside a
-/// freshly created worktree. A non-zero exit (or any spawn failure) is recorded
-/// as a [`SessionWarningKind::SetupScript`] warning and never aborts binding.
-const SETUP_SCRIPT_REL: &str = ".pohunek/setup";
 
 /// Interpreter used to run the setup script, so a script without an executable
 /// bit (the common case for a committed `.pohunek/setup`) still runs.
@@ -751,6 +750,7 @@ impl WorktreeManager {
             stop_reason: None,
             activity: None,
             repo_layer: git.layer,
+            permissions: Some(Arc::clone(&self.store)),
             search_path: git.search_path.clone(),
         };
         run_hook_layers(
@@ -791,6 +791,7 @@ impl WorktreeManager {
             stop_reason: None,
             activity: None,
             repo_layer: git.layer,
+            permissions: Some(Arc::clone(&self.store)),
             search_path: git.search_path.clone(),
         };
         // Remove-hook warnings are only logged, so their stderr is never kept.
@@ -1977,6 +1978,9 @@ pub(crate) struct HookContext {
     /// Whether the in-repo layer runs after the host-global one. Selects the
     /// scripts; never exported to the hook.
     pub repo_layer: RepoHookLayer,
+    /// The store that holds the project's permission for in-repo scripts;
+    /// without one, none of them runs.
+    pub permissions: Option<Arc<Store>>,
     /// The search path of the operation that fires the hook: the hook's
     /// `PATH`, its interpreter and the `git` of its config listing resolve on
     /// it.
@@ -2048,35 +2052,12 @@ fn host_git_hooks_off(
     git_hooks_off_pairs(0, &hooks).map_err(|error| error.msg)
 }
 
-/// Resolve a hook's in-repo script path: `<in_repo_dir>/.pohunek/hooks/<event>`,
-/// or — for `post-create` only — the legacy `.pohunek/setup` fallback (never both).
-/// `None` without a lookup when `layer` skips the in-repo layer.
-fn resolve_in_repo_hook(
-    event: HookEvent,
-    in_repo_dir: &Path,
-    layer: RepoHookLayer,
-) -> Option<PathBuf> {
-    if layer == RepoHookLayer::Skip {
-        return None;
-    }
-    let hook = in_repo_dir.join(".pohunek/hooks").join(event.as_env());
-    if hook.is_file() {
-        return Some(hook);
-    }
-    if event == HookEvent::PostCreate {
-        let legacy = in_repo_dir.join(SETUP_SCRIPT_REL);
-        if legacy.is_file() {
-            return Some(legacy);
-        }
-    }
-    None
-}
-
 /// Run the lifecycle hooks for `event`, composing the **host-global layer first,
 /// then the in-repo layer** (each an independent, env-cleared spawn; a failure in
 /// one is its own warning and does not stop the other). In-repo hooks are looked
-/// up under `in_repo_dir` unless `ctx.repo_layer` skips that layer; the
-/// host-global layer under `<config_dir>/hooks/`.
+/// up under `in_repo_dir` and run only when `ctx.repo_layer` keeps that layer
+/// and the project's permission names their content; the host-global layer is
+/// under `<config_dir>/hooks/`.
 ///
 /// Each hook runs with a **cleared environment** plus only the [`hook_env`]
 /// allowlist (closing the env-inheritance exfil gap: a hostile committed hook can
@@ -2106,15 +2087,23 @@ pub(crate) fn run_hook(
     );
 }
 
-/// The first script of a required hook that did not succeed.
+/// Why a required hook did not succeed.
 #[derive(Debug)]
-pub(crate) struct RequiredHookFailure {
-    layer: HookLayer,
-    /// The failing script's warning detail: its path and how it ended. It never
-    /// carries the hook's output.
-    detail: String,
-    /// Scripts of the later layer that did not run because of the failure.
-    not_run: Vec<PathBuf>,
+pub(crate) enum RequiredHookFailure {
+    /// A script ran, or could not be started, and did not succeed.
+    Failed {
+        layer: HookLayer,
+        /// The failing script's warning detail: its path and how it ended. It
+        /// never carries the hook's output.
+        detail: String,
+        /// Scripts of the later layer that did not run because of the failure.
+        not_run: Vec<PathBuf>,
+    },
+    /// The checkout has a script that may not run; no script of the event ran.
+    NotAllowed {
+        script: PathBuf,
+        reason: repo_hook_permission::Off,
+    },
 }
 
 /// [`run_hook`], stopping at the first script that does not succeed when
@@ -2136,6 +2125,17 @@ fn run_hook_layers(
 ) -> Option<RequiredHookFailure> {
     let env = hook_env(event, ctx);
     let cwd = &ctx.cwd_or(in_repo_dir);
+    // Resolved once, before any script of the event runs: the bytes that pass
+    // the permission are the bytes that run.
+    let repo_hook = repo_hook_permission::resolve(event, in_repo_dir, ctx);
+    if required {
+        if let RepoHook::Off { path, reason } = &repo_hook {
+            return Some(RequiredHookFailure::NotAllowed {
+                script: path.clone(),
+                reason: reason.clone(),
+            });
+        }
+    }
     // Host-global layer first (composed, not overridden).
     if let Some(host_script) = host_hook_script(config_dir, event) {
         let outcome = match host_git_hooks_off(ctx.repo_layer, &ctx.search_path, cwd, &env) {
@@ -2147,6 +2147,7 @@ fn run_hook_layers(
                         layer: HookLayer::Host,
                         session_id: &ctx.session_id,
                         script: &host_script,
+                        source: None,
                         cwd,
                         env: &host_env,
                         timeout,
@@ -2159,22 +2160,24 @@ fn run_hook_layers(
             Err(err) => hook_not_spawned(event, &host_script, &err, warnings),
         };
         if required && outcome != HookRunOutcome::Succeeded {
-            return Some(RequiredHookFailure {
+            return Some(RequiredHookFailure::Failed {
                 layer: HookLayer::Host,
                 detail: last_warning_detail(warnings, outcome),
-                not_run: resolve_in_repo_hook(event, in_repo_dir, ctx.repo_layer)
-                    .into_iter()
-                    .collect(),
+                not_run: match repo_hook {
+                    RepoHook::Allowed { path, .. } => vec![path],
+                    _ => Vec::new(),
+                },
             });
         }
     }
-    if let Some(in_repo_script) = resolve_in_repo_hook(event, in_repo_dir, ctx.repo_layer) {
+    if let RepoHook::Allowed { path, bytes } = &repo_hook {
         let outcome = run_timed_hook(
             &HookRun {
                 event,
                 layer: HookLayer::Repository,
                 session_id: &ctx.session_id,
-                script: &in_repo_script,
+                script: path,
+                source: Some(bytes),
                 cwd,
                 env: &env,
                 timeout,
@@ -2184,7 +2187,7 @@ fn run_hook_layers(
             stderr_tails.as_mut(),
         );
         if required && outcome != HookRunOutcome::Succeeded {
-            return Some(RequiredHookFailure {
+            return Some(RequiredHookFailure::Failed {
                 layer: HookLayer::Repository,
                 detail: last_warning_detail(warnings, outcome),
                 not_run: Vec::new(),
@@ -2215,11 +2218,24 @@ fn post_create_error(
     req: &WorktreeRequest,
     source: Option<&WorktreeSource>,
 ) -> ProtocolError {
+    let backup = source.and_then(|source| source.backup_ref.as_deref());
+    if let RequiredHookFailure::NotAllowed { script, reason } = failure {
+        let err = repo_hook_permission::required_not_allowed(
+            HookEvent::PostCreate,
+            script,
+            reason,
+            req.project_id.as_deref(),
+            &req.branch,
+        );
+        return match backup {
+            Some(backup) => note_backup(err, &req.branch, backup),
+            None => err,
+        };
+    }
     let tail = stderr_tails
         .iter()
         .find(|tail| tail.warning + 1 == warnings.len())
         .map(|tail| tail.text.as_str());
-    let backup = source.and_then(|source| source.backup_ref.as_deref());
     required_hook_error(
         HookEvent::PostCreate,
         failure,
@@ -2240,15 +2256,22 @@ fn required_hook_error(
     stderr_tail: Option<&str>,
     (branch, backup): (&str, Option<&str>),
 ) -> ProtocolError {
+    let RequiredHookFailure::Failed {
+        layer,
+        detail,
+        not_run,
+    } = failure
+    else {
+        unreachable!("a script that may not run has its own error");
+    };
     let mut msg = format!(
         "the required {} hook failed on the {} layer: {}",
         event.as_env(),
-        failure.layer.as_str(),
-        failure.detail
+        layer.as_str(),
+        detail
     );
-    if !failure.not_run.is_empty() {
-        let skipped: Vec<_> = failure
-            .not_run
+    if !not_run.is_empty() {
+        let skipped: Vec<_> = not_run
             .iter()
             .map(|script| script.display().to_string())
             .collect();
@@ -2326,7 +2349,7 @@ impl HookRunOutcome {
 
 /// Which configuration layer a hook script comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HookLayer {
+pub(crate) enum HookLayer {
     /// `<config_dir>/hooks/`, shared by every project on the host.
     Host,
     /// The repository's own hook.
@@ -2349,6 +2372,9 @@ struct HookRun<'a> {
     layer: HookLayer,
     session_id: &'a str,
     script: &'a Path,
+    /// The script's content, run in place of the file at `script`; `None` runs
+    /// the file.
+    source: Option<&'a [u8]>,
     cwd: &'a Path,
     env: &'a [(String, String)],
     timeout: Duration,
@@ -2408,6 +2434,7 @@ fn run_one_hook(
     let HookRun {
         event,
         script,
+        source,
         cwd,
         env,
         timeout,
@@ -2419,6 +2446,11 @@ fn run_one_hook(
         Err(err) => return hook_not_spawned(event, script, &err, warnings),
     };
     let mut builder = Command::new(interpreter);
+    // An allowed script runs as the bytes that were read and matched, so a
+    // change of the file after the match has no effect; `$0` stays its path.
+    if let Some(source) = source {
+        builder.arg("-c").arg(OsStr::from_bytes(source));
+    }
     builder
         .arg(script)
         .current_dir(cwd)

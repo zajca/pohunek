@@ -325,6 +325,7 @@ mod inventory;
 mod memory;
 pub mod preflight;
 mod recovery_note;
+pub mod repo_hooks;
 pub mod runtimes;
 
 use attach::RawAttach;
