@@ -59,6 +59,7 @@ where
 {
     tokio::time::timeout(RETRY_BOUND, async {
         while !reached().await {
+            // timing-allowed: #2919 only paused-clock tests call this helper, so the poll is virtual time
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
