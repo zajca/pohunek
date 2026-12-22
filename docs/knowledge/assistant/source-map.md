@@ -607,6 +607,15 @@ Daemon, sessions, integrations, and project state:
 - `crates/daemon/src/project/candidates.rs` — `project.candidates` aggregation, bounds and path filters.
 - `crates/daemon/src/external/history.rs` — the bounded, symlink-safe read of agent history heads for `project.candidates`.
 - `crates/daemon/src/worktree/mod.rs`
+- `crates/daemon/src/worktree/repo_hook_permission.rs` — whether a repository
+  hook script runs.
+- `crates/daemon/src/worktree/submodules.rs` — unsaved work of submodules for a
+  session that skips its checkout's hooks.
+- `crates/daemon/src/api/handler/project_hooks.rs` — the permission methods and
+  the notice of off scripts.
+- `crates/service-config/src/repo_hooks.rs` — the reader of repository hook
+  scripts shared by daemon and CLI.
+- `crates/cli/src/commands/project_hooks.rs` — `project hooks`.
 - `crates/daemon/src/worktree/repo_hooks.rs` — hook layer selection for
   `skip_repo_hooks`, the `hook_required_skipped` check, the host-global
   script presence `host.inspect` reports as `host_hooks`, and git's own hooks

@@ -2851,11 +2851,13 @@ that remain are cheap, free-by-default, or inherited:
   | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with pruning | the sweep: X's descendants; worktrees: those of X and its descendants |
   | Spawn | `session.new` | parent attested as X, `spawn_profiles` applied |
   | Owner only | `session.adopt`, the profile-file package methods, `package.setup_resolve` | `owner_only` |
+  | Owner terminal | `project.allow_hooks`, `project.revoke_hooks` | `owner_terminal_only`, `OwnerShell` included; a remote connection is refused with `local_only_method` |
   | Host-mutating | `package.install`/`link`/`set_enabled`/`select`/`uninstall`, `plugin.index.apply`, `integration.install`/`uninstall`, `command.run`, `project.add`/`rename`/`remove`, `assistant.materialize` | `profile_limited` when X's profile sets `spawn_profiles` or cannot be read |
   | Open by design | `session.report_*`, `session.release_agent`, `notification.create` | allowed |
 
   `Unknown` and `Unattributed` callers are refused by every rule that checks the
-  caller; `Owner` and `OwnerShell` pass them all. A session whose profile sets
+  caller; `Owner` and `OwnerShell` pass them all, except that `OwnerShell` does
+  not pass the owner-terminal rule. A session whose profile sets
   no limit keeps the host-mutating methods. A worktree removal is refused as a
   whole, before anything is deleted, when a session holding one of the affected
   worktrees (as its owner or through its `worktree_path`) is neither X nor its descendant,
@@ -2867,8 +2869,8 @@ that remain are cheap, free-by-default, or inherited:
   `session.input` only and not while the parent's activity is `blocked`.
   Everything else is refused with `runtime/session_right_denied`; its message
   carries `reason=not_descendant`, `parent_blocked`, `unknown_caller` or
-  `unattributed_caller` (the method rules add `owner_only` and
-  `profile_limited`). The
+  `unattributed_caller` (the method rules add `owner_only`,
+  `owner_terminal_only` and `profile_limited`). The
   origin-session guard runs first and keeps `plugin_self_target_denied`; a
   `Session(X)` caller that targets X itself gets the same code even when the
   request carries no markers, and `session.attach` of X keeps
@@ -2896,7 +2898,9 @@ that remain are cheap, free-by-default, or inherited:
   `session_adopt_refused`. The package methods that write profile files
   (`package.create_profile`, `package.create_preset`,
   `package.remove_profile`, `package.bind_profile`) are owner only in the same
-  way, and so is `package.setup_resolve`. A session holds the `[rights]` its profile had at launch or resume,
+  way, and so is `package.setup_resolve`. The repository hook permission
+  (`project.allow_hooks`, `project.revoke_hooks`) is stricter: only `Owner` on
+  the local socket changes it. A session holds the `[rights]` its profile had at launch or resume,
   narrowed by the file as it reads now, so an edit never widens a running
   session. An `owner_equivalent` profile keeps its own `spawn_profiles` list.
   `[rights]` is read from the owner-private profile file, never from a
