@@ -225,12 +225,21 @@ impl Scene {
         inspected["ok"].clone()
     }
 
-    async fn stop_and_remove(&self, id: &str) {
+    /// Stops the session and waits for the host `session-stop` script.
+    async fn stop(&self, id: &str) {
         let (code, stopped) = self.harness.json(&["session", "stop", id]).await;
         assert_eq!(code, 0, "{stopped}");
         self.wait_for_host("session-stop").await;
+    }
+
+    async fn remove(&self, id: &str) {
         let (code, removed) = self.harness.json(&["session", "rm", id]).await;
         assert_eq!(code, 0, "{removed}");
+    }
+
+    async fn stop_and_remove(&self, id: &str) {
+        self.stop(id).await;
+        self.remove(id).await;
     }
 
     /// The worktrees git lists for the fixture repository.
@@ -334,7 +343,14 @@ async fn without_the_switch_every_repository_hook_runs() {
     scene.wait_for_host("agent-state").await;
     let inspected = scene.inspected(&id).await;
     assert!(inspected.get("skip_repo_hooks").is_none(), "{inspected}");
-    scene.stop_and_remove(&id).await;
+    scene.stop(&id).await;
+    // The removal deletes the directory the repository script starts in.
+    let stopped = format!("repo:session-stop:{id}");
+    wait_until("the repository session-stop hook", || async {
+        scene.repo_entries_of(&id).contains(&stopped).then_some(())
+    })
+    .await;
+    scene.remove(&id).await;
 
     for event in EVENTS {
         let entry = format!("repo:{event}:{id}");
