@@ -125,7 +125,7 @@ fn the_descriptor_declares_the_verified_pi_launch_contract() {
     match &definition.binding().provenance {
         BindingProvenance::Package { package, .. } => {
             assert_eq!(package.id.as_str(), PACKAGE_ID);
-            assert_eq!(package.version.as_str(), "1.5.0");
+            assert_eq!(package.version.as_str(), "1.6.0");
             assert_eq!(
                 definition
                     .integration_handler()

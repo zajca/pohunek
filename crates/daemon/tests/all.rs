@@ -61,6 +61,8 @@ mod manifest_diagnostics;
 mod manifest_skip_state;
 #[path = "memory_pressure.rs"]
 mod memory_pressure;
+#[path = "move_content.rs"]
+mod move_content;
 #[path = "notification_store_format3.rs"]
 mod notification_store_format3;
 #[path = "notifications_unavailable.rs"]

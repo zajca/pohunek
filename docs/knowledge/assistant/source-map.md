@@ -202,6 +202,9 @@ Release packaging and contributor verification:
   gate over the baseline verdicts; fails a changed package whose version is
   not above the released versions, and reports `undecided` for an absent
   catalog.
+- `crates/daemon/src/checkpoint/` — the content of a session move: the git
+  snapshot and bundle, the manifest, the staging directories and the
+  `jsonl-file-v1` conversation handler behind `[transfer]`.
 - `crates/knowledge/src/log.rs` — knowledge-log fragments, the files of the
   log.d directory next to `docs/knowledge/log.md`, which the release fold
   removes with its last fragment: the fragment rules, the entry order, the assembled

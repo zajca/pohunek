@@ -136,6 +136,7 @@ The features this core implements:
 | `version-probe-prerelease-v1` | 0.46.0 | `version_probe.parser = "semver-prerelease-line-v1"` |
 | `detect-skip-state-v1` | 0.47.0 | detection manifest rule key `skip_state_update` (no descriptor key; enforced against the manifest the descriptor names) |
 | `version-probe-deny-list-v1` | 0.48.0 | `version_probe` with `deny` (see [Version probe](#version-probe)) |
+| `transfer-v1` | 0.49.0 | `[transfer]` (see [Session transfer](#session-transfer)) |
 
 The core owns an append-only table of its features. A row is never removed or
 renamed, because a published descriptor may require it; the table equals a
@@ -865,6 +866,52 @@ The root follows `[config_home]` (`CLINE_DIR`). A profile that sets only
 `CLINE_DATA_DIR` moves the store without moving the config home, so its
 sessions are not followed. The `project.candidates` history source reads
 `jsonl-head-v1` files only and lists no Cline session.
+
+## Session transfer
+
+The optional `[transfer]` table (feature `transfer-v1`) says what of one
+conversation a session move carries and where it goes on the other host. It
+needs a `[config_home]` table, which names the root. A runtime without it
+cannot move its sessions.
+
+```toml
+requires = ["transfer-v1"]
+
+[transfer]
+handler = "jsonl-file-v1"
+dir = "projects"
+file_name = "{reference}.jsonl"
+folder = "claude-cwd-v1"
+companions = ["{reference}/"]
+id_path = ["sessionId"]
+login_check = ["auth", "status"]
+```
+
+| Key | Meaning |
+|---|---|
+| `handler` | `jsonl-file-v1`: one JSON Lines file and its companion directory |
+| `dir` | conversation tree below the config home; plain relative components |
+| `file_name` | a `.jsonl` name holding `{reference}`, optionally `{timestamp}` |
+| `folder` | `claude-cwd-v1`, `date-v1` (`YYYY/MM/DD`) or `pi-cwd-v1` |
+| `companions` | empty, or `["{reference}/"]` |
+| `id_path` | key path of the native reference inside a record |
+| `cwd_header` | key path of the first record's `cwd`, replaced by the target worktree; absent keeps the content byte for byte |
+| `timestamp_path` | key path of the start time; required with `date-v1` or `{timestamp}` |
+| `resume_cwd_args` | arguments a resume appends, `{cwd}` replaced by the worktree |
+| `login_check` | arguments of a login check; only the exit code counts |
+
+A key path is the list of object keys, as in `[transcripts] id_path`. The
+handler reads only files named after the session's reference, so no
+declaration can select a login file. An install is refused while the target
+holds any copy of the reference, in any folder.
+
+The packages in this repository declare: Claude Code keeps the records as they
+are and moves the `{reference}/` directory; Codex moves one rollout file and
+resumes with `--cd`; Pi moves one session file and gets the header `cwd`
+replaced. A package in another repository adds `transfer-v1` to `requires`,
+declares `[config_home]` and `[transfer]`, and needs no core change when its
+runtime keeps one JSON Lines file per conversation in one of the three folder
+layouts.
 
 ## Hook schemas and integration handlers
 

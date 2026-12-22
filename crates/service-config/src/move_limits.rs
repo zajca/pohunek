@@ -1,0 +1,199 @@
+//! The optional `[move]` table: what a session move may stage and how long it
+//! keeps it.
+//!
+//! ```toml
+//! [move]                                           # optional; every key optional
+//! max_part_bytes = 1073741824                      # one part: a bundle or a file
+//! max_move_bytes = 4294967296                      # everything of one move
+//! max_staging_bytes = 17179869184                  # all staged moves together
+//! max_age_days = 7                                 # staged data expires after this
+//! git_timeout_ms = 600000                          # one git command of a move
+//! ```
+
+// Rust guideline compliant 2026-12-22
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{millis, ConfigError, SECONDS_PER_DAY};
+
+/// Largest accepted byte limit: 1 TiB.
+const MAX_MOVE_LIMIT_BYTES: u64 = 1 << 40;
+/// Smallest accepted byte limit: 1 MiB.
+const MIN_MOVE_LIMIT_BYTES: u64 = 1 << 20;
+/// Smallest and largest accepted `move.max_age_days`.
+const AGE_DAYS: std::ops::RangeInclusive<u64> = 1..=365;
+/// Smallest and largest accepted `move.git_timeout_ms`.
+const GIT_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=86_400_000;
+
+/// Size, age and time limits of session moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveLimits {
+    /// Largest part.
+    pub max_part_bytes: u64,
+    /// Most bytes one move stages.
+    pub max_move_bytes: u64,
+    /// Most bytes all staged moves hold together.
+    pub max_staging_bytes: u64,
+    /// Age after which staged data expires.
+    pub max_age: Duration,
+    /// Longest run of one git command of a move.
+    pub git_timeout: Duration,
+}
+
+/// The limits of a host whose `service.toml` names none: a part fits a large
+/// repository's first bundle, and staged data lives seven days.
+pub const DEFAULT_MOVE_LIMITS: MoveLimits = MoveLimits {
+    max_part_bytes: 1 << 30,
+    max_move_bytes: 4 << 30,
+    max_staging_bytes: 16 << 30,
+    max_age: Duration::from_secs(7 * SECONDS_PER_DAY),
+    git_timeout: Duration::from_mins(10),
+};
+
+/// The optional `[move]` table: a key is omitted while it equals its default.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RawMoveLimits {
+    #[serde(default = "default_part", skip_serializing_if = "is_default_part")]
+    max_part_bytes: u64,
+    #[serde(default = "default_move", skip_serializing_if = "is_default_move")]
+    max_move_bytes: u64,
+    #[serde(
+        default = "default_staging",
+        skip_serializing_if = "is_default_staging"
+    )]
+    max_staging_bytes: u64,
+    #[serde(default = "default_age", skip_serializing_if = "is_default_age")]
+    max_age_days: u64,
+    #[serde(
+        default = "default_timeout",
+        skip_serializing_if = "is_default_timeout"
+    )]
+    git_timeout_ms: u64,
+}
+
+impl RawMoveLimits {
+    /// Whether every key equals its default, so the whole table is omitted.
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// A value of every key that is not its default, used only to derive the
+    /// set of known keys.
+    pub(crate) fn known_keys_sample() -> Self {
+        Self {
+            max_part_bytes: default_part() + 1,
+            max_move_bytes: default_move() + 1,
+            max_staging_bytes: default_staging() + 1,
+            max_age_days: default_age() + 1,
+            git_timeout_ms: default_timeout() + 1,
+        }
+    }
+
+    /// The validated limits.
+    pub(crate) fn typed(&self) -> Result<MoveLimits, ConfigError> {
+        let bytes = MIN_MOVE_LIMIT_BYTES..=MAX_MOVE_LIMIT_BYTES;
+        for (key, value, range) in [
+            ("move.max_part_bytes", self.max_part_bytes, bytes),
+            (
+                "move.max_move_bytes",
+                self.max_move_bytes,
+                self.max_part_bytes..=MAX_MOVE_LIMIT_BYTES,
+            ),
+            (
+                "move.max_staging_bytes",
+                self.max_staging_bytes,
+                self.max_move_bytes..=MAX_MOVE_LIMIT_BYTES,
+            ),
+            ("move.max_age_days", self.max_age_days, AGE_DAYS),
+            ("move.git_timeout_ms", self.git_timeout_ms, GIT_TIMEOUT_MS),
+        ] {
+            if !range.contains(&value) {
+                return Err(ConfigError::OutOfRange {
+                    key,
+                    value,
+                    min: *range.start(),
+                    max: *range.end(),
+                });
+            }
+        }
+        Ok(MoveLimits {
+            max_part_bytes: self.max_part_bytes,
+            max_move_bytes: self.max_move_bytes,
+            max_staging_bytes: self.max_staging_bytes,
+            max_age: Duration::from_secs(self.max_age_days * SECONDS_PER_DAY),
+            git_timeout: Duration::from_millis(self.git_timeout_ms),
+        })
+    }
+}
+
+impl Default for RawMoveLimits {
+    fn default() -> Self {
+        Self::from(DEFAULT_MOVE_LIMITS)
+    }
+}
+
+impl From<MoveLimits> for RawMoveLimits {
+    fn from(limits: MoveLimits) -> Self {
+        Self {
+            max_part_bytes: limits.max_part_bytes,
+            max_move_bytes: limits.max_move_bytes,
+            max_staging_bytes: limits.max_staging_bytes,
+            max_age_days: limits.max_age.as_secs() / SECONDS_PER_DAY,
+            git_timeout_ms: millis(limits.git_timeout),
+        }
+    }
+}
+
+fn default_part() -> u64 {
+    DEFAULT_MOVE_LIMITS.max_part_bytes
+}
+fn default_move() -> u64 {
+    DEFAULT_MOVE_LIMITS.max_move_bytes
+}
+fn default_staging() -> u64 {
+    DEFAULT_MOVE_LIMITS.max_staging_bytes
+}
+fn default_age() -> u64 {
+    DEFAULT_MOVE_LIMITS.max_age.as_secs() / SECONDS_PER_DAY
+}
+fn default_timeout() -> u64 {
+    millis(DEFAULT_MOVE_LIMITS.git_timeout)
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_part(value: &u64) -> bool {
+    *value == default_part()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_move(value: &u64) -> bool {
+    *value == default_move()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_staging(value: &u64) -> bool {
+    *value == default_staging()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_age(value: &u64) -> bool {
+    *value == default_age()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_timeout(value: &u64) -> bool {
+    *value == default_timeout()
+}

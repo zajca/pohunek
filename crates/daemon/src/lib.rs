@@ -39,6 +39,7 @@ pub(crate) mod bounded_run;
 pub mod capabilities;
 pub mod catalog_anchor;
 pub(crate) mod checkout_trust;
+pub mod checkpoint;
 pub mod discovery;
 pub mod doctor;
 

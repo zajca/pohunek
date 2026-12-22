@@ -93,6 +93,7 @@ pub(crate) fn write_service_file_at(
         loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
         attach_ownership: pohunek_service_config::DEFAULT_ATTACH_OWNERSHIP,
         recovery_note: pohunek_service_config::DEFAULT_RECOVERY_NOTE,
+        move_limits: pohunek_service_config::DEFAULT_MOVE_LIMITS,
         open_files: OPEN_FILES,
     })
     .expect("valid service configuration");

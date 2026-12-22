@@ -101,7 +101,7 @@ const GOLDEN_MANIFEST_NAME: &str = "claude";
 const PACKAGE_ID: &str = "pohunek.runtime.claude";
 
 /// Version of the package the descriptor declares.
-const PACKAGE_VERSION: &str = "2.4.0";
+const PACKAGE_VERSION: &str = "2.5.0";
 
 /// Package version the golden built-in descriptor declares.
 const GOLDEN_PACKAGE_VERSION: &str = "1.0.0";
@@ -770,6 +770,11 @@ fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
         assert!(package.contains_key(section), "[{section}] is declared");
     }
     package.remove("transcripts");
+    // What a session move carries exists only in the package.
+    assert!(
+        package.remove("transfer").is_some(),
+        "[transfer] is declared"
+    );
     // The session name reaches Claude through `--name` in the joined form.
     let naming = package.remove("naming").expect("a [naming] table");
     assert_eq!(
@@ -792,8 +797,8 @@ fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
     assert_eq!(agent_skill["dir"].as_str(), Some("skills"));
     assert_eq!(
         package["requires"].as_array().map(Vec::len),
-        Some(7),
-        "the descriptor requires exactly the naming, placement, program-status gate, agent skill, staleness, setup and launch-hook features"
+        Some(8),
+        "the descriptor requires exactly the naming, placement, program-status gate, agent skill, staleness, setup, launch-hook and transfer features"
     );
     package.remove("requires");
     // The package delivers the built-in's hooks per launch instead of
