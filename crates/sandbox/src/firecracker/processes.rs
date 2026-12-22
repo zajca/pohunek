@@ -30,6 +30,7 @@ pub(super) struct Identity {
 struct Status {
     state: char,
     parent: u32,
+    threads: u32,
     start: u64,
 }
 
@@ -41,6 +42,7 @@ fn status(pid: u32) -> Option<Status> {
     Some(Status {
         state: fields.first()?.chars().next()?,
         parent: fields.get(1)?.parse().ok()?,
+        threads: fields.get(17)?.parse().ok()?,
         start: fields.get(19)?.parse().ok()?,
     })
 }
@@ -54,11 +56,16 @@ impl Identity {
         })
     }
 
-    /// Whether this very process has not finished ending. A dead one that only
-    /// waits to be collected holds no memory and no file.
+    /// Whether this very process has not finished ending.
+    ///
+    /// The state is the first thread's: it can be a zombie while others still
+    /// run and share the files. A zombie with no other thread holds no memory
+    /// and no file.
     fn runs(self) -> bool {
-        status(self.pid)
-            .is_some_and(|status| status.start == self.start && !matches!(status.state, 'Z' | 'X'))
+        status(self.pid).is_some_and(|status| {
+            status.start == self.start
+                && !(matches!(status.state, 'Z' | 'X') && status.threads <= 1)
+        })
     }
 }
 

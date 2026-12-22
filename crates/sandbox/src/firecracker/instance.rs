@@ -29,7 +29,7 @@ const MONITOR_RUNS: &str = "a process of the instance's machine has not ended";
 /// What ending an instance established.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum End {
-    /// No process of it is left.
+    /// No process holds its lock, and its recorded machine has ended.
     Gone,
     /// Some may be left, and why.
     Uncertain(String),
