@@ -80,6 +80,10 @@ const RUNTIME_ATTESTATIONS_DIR: &str = "attestations";
 /// Every binary a version directory holds.
 pub const BINARIES: [&str; 3] = [CLI_NAME, DAEMON_EXECUTABLE_NAME, WORKER_EXECUTABLE_NAME];
 
+/// The programs of sandboxed sessions. Only `x86_64` Linux releases ship them,
+/// and a version directory may lack them.
+const SANDBOX_HELPERS: [&str; 2] = ["pohunek-sandbox", "pohunek-sandbox-guest"];
+
 /// Mode of installed binaries and of the directories holding them.
 ///
 /// Binaries are not secret; they only must not be writable by other users.
@@ -398,7 +402,15 @@ async fn fill(staging: &TrustedDir, from: &Path, version: &str) -> Result<(), Er
         copy_binary(&from.join(binary), &staging.path().join(binary))?;
     }
     copy_runtime(from, staging.path())?;
-    for binary in BINARIES {
+    let mut helpers = Vec::new();
+    for helper in SANDBOX_HELPERS {
+        let source = from.join(helper);
+        if source.symlink_metadata().is_ok() {
+            copy_binary(&source, &staging.path().join(helper))?;
+            helpers.push(helper);
+        }
+    }
+    for binary in BINARIES.into_iter().chain(helpers) {
         probe(&staging.path().join(binary), binary, version).await?;
     }
     std::fs::set_permissions(staging.path(), Permissions::from_mode(PUBLIC_MODE))
@@ -808,6 +820,10 @@ pub fn verify_installed(layout: &InstallLayout, dir: &Path) -> Result<VerifiedVe
                 detail: "it is missing".to_owned(),
             });
         }
+    }
+    // A helper that is there is held to the same trust rules.
+    for helper in SANDBOX_HELPERS {
+        open_binary(&directory, helper)?;
     }
     open_anchor(&directory)?;
     open_channel(&directory)?;
@@ -1594,6 +1610,22 @@ fn same_binaries(versions: &TrustedDir, staged: &str, version: &str) -> Result<b
         let (left_path, right_path) = (staged.path().join(binary), existing.path().join(binary));
         if !same_contents((&mut left, &left_path), (&mut right, &right_path))? {
             return Ok(false);
+        }
+    }
+    for helper in SANDBOX_HELPERS {
+        match (
+            open_binary(&staged, helper)?,
+            open_binary(&existing, helper)?,
+        ) {
+            (None, None) => {}
+            (Some(mut left), Some(mut right)) => {
+                let (left_path, right_path) =
+                    (staged.path().join(helper), existing.path().join(helper));
+                if !same_contents((&mut left, &left_path), (&mut right, &right_path))? {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
         }
     }
     let anchors_match = same_optional_file(&staged, &existing, ANCHOR_FILE_NAME, open_anchor)?

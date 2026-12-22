@@ -30,6 +30,8 @@ fn main() -> ExitCode {
         Some(role) if role == "run" => parse_run(arguments),
         Some(role) if role == "relay" => return relay(arguments),
         Some(role) if role == "host" => return host(),
+        // The installer checks each program it copies by this answer.
+        Some(role) if role == "--version" => return version(),
         Some(role) if role == "egress" => return egress(arguments),
         // Lets the provider see that this program starts in a jail that holds
         // nothing else.
@@ -42,6 +44,14 @@ fn main() -> ExitCode {
     match pohunek_sandbox::firecracker::run(&state, &instance, session) {
         Ok(status) => ExitCode::from(status),
         Err(error) => fail(&error.to_string()),
+    }
+}
+
+fn version() -> ExitCode {
+    let version = env!("CARGO_PKG_VERSION");
+    match writeln!(std::io::stdout(), "pohunek-sandbox {version}") {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_closed) => ExitCode::FAILURE,
     }
 }
 

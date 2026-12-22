@@ -16,7 +16,25 @@ mod network;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn main() -> std::process::ExitCode {
+    // The installer checks each program it copies by this answer.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|name| name == "--version")
+    {
+        return print_version();
+    }
     machine::main()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn print_version() -> std::process::ExitCode {
+    use std::io::Write as _;
+
+    let version = env!("CARGO_PKG_VERSION");
+    match writeln!(std::io::stdout(), "pohunek-sandbox-guest {version}") {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(_closed) => std::process::ExitCode::FAILURE,
+    }
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

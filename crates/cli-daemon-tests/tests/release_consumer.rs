@@ -130,6 +130,11 @@ fn consume(inputs: &Inputs) {
     // detached before the environment is removed.
     let processes = ProcessGuard::new(host.env.root());
 
+    // A release build runs no sandboxed sessions, whatever its archive holds.
+    let (code, sandbox) = host.json(&["sandbox", "status"]);
+    assert_ne!(code, 0, "{sandbox}");
+    assert_eq!(sandbox["ok"]["state"], "off", "{sandbox}");
+
     install_official(&host, &inputs.package, &catalog, &facts);
     let prepared = (driver.prepare)(&host.env);
     let outcome = run_scenario(&host, &facts, driver, &prepared, &upstream);
