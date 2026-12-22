@@ -5,6 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::jail::BindMethod;
 use crate::plan::{InstanceId, Plan, PlanError};
 
 /// What a sandbox provider does for one host.
@@ -58,6 +59,8 @@ pub enum Readiness {
         version: String,
         /// Largest machine this host is given.
         limits: VmLimits,
+        /// How the host's files are given to the jail.
+        binding: BindMethod,
     },
     /// Something is missing.
     Missing {

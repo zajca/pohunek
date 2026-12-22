@@ -9,13 +9,19 @@
 
 #![forbid(unsafe_code)]
 
+mod artifact;
 mod contract;
+pub mod firecracker;
+pub mod gate;
+mod host;
 pub mod jail;
 mod plan;
 
+pub use artifact::{verify, Stamp};
 pub use contract::{
     LaunchCommand, Provider, Readiness, ReapOutcome, SandboxError, StopOutcome, VmLimits,
 };
+pub use host::{jail_refusal, Vendor};
 pub use plan::{
     Artifact, Digest, InstanceId, Plan, PlanError, VsockPort, MAX_CPUS, MAX_MEMORY_MIB,
     MIN_MEMORY_MIB,

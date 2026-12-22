@@ -95,6 +95,10 @@ The assistant must:
 - A worker's hook socket, the path in `POHUNEK_WORKER_SOCKET_PATH`, accepts hook
   reports only. It cannot take the controller lease or open a data stream, and
   the control socket accepts no hook report.
+- A sandbox's jail gets a checked host file by its descriptor where bubblewrap
+  can bind one; otherwise by its path under directories only the owner can
+  write, held until the file inside matches, which leaves the path open only to
+  programs that already run as the owner.
 - Treat kernel peer identity as the only source of a caller's process identity
   on the private worker paths. It is read from the accepted socket on both
   Linux and macOS before a request is parsed, and re-read before each decision

@@ -3,28 +3,43 @@
 //! The jailed program is this test binary running one of its ignored tests. A
 //! host that cannot make an unprivileged user namespace skips these scenarios
 //! and says so; `POHUNEK_SANDBOX_E2E=1` turns the skip into a failure.
+//!
+//! `POHUNEK_SANDBOX_OLD_BWRAP` names a bubblewrap without `--ro-bind-fd`, such
+//! as 0.9.0, so that the path-bound way of giving a jail an opened file runs
+//! too.
 
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::linux::net::SocketAddrExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 
 use nix::fcntl::{fcntl, FcntlArg};
-use pohunek_sandbox::jail::{Access, Bubblewrap, Jail, JailKeeper, Mount, Network, Source};
+use pohunek_sandbox::jail::{
+    Access, BindMethod, Bubblewrap, Jail, JailError, JailKeeper, Mount, Network, OpenedFile, Source,
+};
 use rustix::fs::{flock, FlockOperation};
 use rustix::io::{fcntl_setfd, FdFlags};
 
 /// Turns a skipped jail scenario into a failure.
 const REQUIRE: &str = "POHUNEK_SANDBOX_E2E";
+/// Names a bubblewrap that cannot bind an opened file.
+const OLD_BWRAP: &str = "POHUNEK_SANDBOX_OLD_BWRAP";
 /// Path of the test binary inside a jail.
 const PROBE: &str = "/probe";
 /// The writable directory inside a jail.
 const WORK: &str = "/work";
+/// What the probe is given where only the opened file matters.
+const PROBE_NOTHING: [(&str, &str); 3] = [
+    ("PROBE_TCP", "127.0.0.1:9"),
+    ("PROBE_ABSTRACT", "pohunek-sandbox-nothing"),
+    ("PROBE_SECRET", "/nothing"),
+];
 /// Where the opened file is shown inside a jail.
 const GIVEN: &str = "/given";
 /// Descriptors the probe looks at, more than a test process holds.
@@ -107,15 +122,27 @@ fn reported<'a>(output: &'a str, name: &str) -> &'a str {
         .1
 }
 
+/// The bubblewraps to run: the host's, and an older one when one is named.
+fn bubblewraps(work: &Path) -> Vec<Bubblewrap> {
+    let mut all: Vec<Bubblewrap> = bubblewrap(work).into_iter().collect();
+    match std::env::var_os(OLD_BWRAP) {
+        Some(path) => {
+            let old = Bubblewrap::at(PathBuf::from(path)).expect("the older bubblewrap");
+            assert_eq!(old.binding(), BindMethod::CheckedPath, "{OLD_BWRAP}");
+            all.push(old);
+        }
+        None => eprintln!("SKIPPED the path-bound way: {OLD_BWRAP} names no older bubblewrap"),
+    }
+    all
+}
+
 #[test]
 fn a_jailed_process_reaches_only_what_it_was_given() {
     let work = pohunek_test_support::tempdir().expect("work directory");
     let outside = pohunek_test_support::tempdir().expect("directory outside the jail");
     let secret = outside.path().join("secret");
     std::fs::write(&secret, "host file").expect("write the host file");
-    let Some(bwrap) = bubblewrap(work.path()) else {
-        return;
-    };
+    let bwraps = bubblewraps(work.path());
     // hermetic-allowed: #2929 the listener is kept and only the jailed probe connects to it
     let tcp = TcpListener::bind("127.0.0.1:0").expect("listen on loopback");
     let tcp_address = tcp.local_addr().expect("loopback address").to_string();
@@ -128,17 +155,17 @@ fn a_jailed_process_reaches_only_what_it_was_given() {
     // A descriptor the caller left inheritable must not reach the jail.
     let inherited = File::open(&secret).expect("open the host file");
     fcntl_setfd(&inherited, FdFlags::empty()).expect("make the descriptor inheritable");
-    // An opened file is shown as it was opened, whatever its path names later.
     let given = outside.path().join("given");
     std::fs::write(&given, "checked").expect("write the given file");
-    let opened = Arc::new(File::open(&given).expect("open the given file"));
-    std::fs::rename(&given, outside.path().join("moved")).expect("move the given file");
-    std::fs::write(&given, "swapped").expect("put another file in its place");
+    let opened = Arc::new(OpenedFile::open(&given).expect("open the given file"));
     let keeper = JailKeeper::new().expect("keeper");
 
     // The host's network is the control: the same program reaches both
     // listeners there, so failing to reach them is the namespace's doing.
-    for (network, reaches) in [(Network::Isolated, "no"), (Network::Host, "yes")] {
+    let cases = bwraps.iter().flat_map(|bwrap| {
+        [(Network::Isolated, "no"), (Network::Host, "yes")].map(|case| (bwrap, case))
+    });
+    for (bwrap, (network, reaches)) in cases {
         let mut jail = jail(
             "probe_child",
             network,
@@ -149,16 +176,12 @@ fn a_jailed_process_reaches_only_what_it_was_given() {
                 ("PROBE_SECRET", secret.to_str().expect("UTF-8 path")),
             ],
         );
-        if bwrap.binds_opened_files() {
-            jail.mounts.push(Mount {
-                source: Source::Opened(Arc::clone(&opened)),
-                inside: GIVEN.into(),
-                access: Access::ReadOnly,
-            });
-        } else {
-            eprintln!("SKIPPED, this bubblewrap cannot bind an opened file");
-        }
-        let mut command = jail.command(&bwrap).expect("jail command");
+        jail.mounts.push(Mount {
+            source: Source::Opened(Arc::clone(&opened)),
+            inside: GIVEN.into(),
+            access: Access::ReadOnly,
+        });
+        let mut command = jail.command(bwrap).expect("jail command");
         command.stdout(Stdio::piped()).stderr(Stdio::inherit());
         let output = keeper
             .spawn(command)
@@ -174,14 +197,103 @@ fn a_jailed_process_reaches_only_what_it_was_given() {
         assert_eq!(reported(&output, "write_system"), "no");
         assert_eq!(reported(&output, "write_work"), "yes");
         assert_eq!(reported(&output, "new_namespace"), "no");
-        assert_eq!(reported(&output, "descriptors"), "");
-        if bwrap.binds_opened_files() {
-            assert_eq!(reported(&output, "given"), "checked");
-        }
+        assert_eq!(
+            reported(&output, "descriptors"),
+            "",
+            "{:?}",
+            bwrap.binding()
+        );
+        assert_eq!(
+            reported(&output, "given"),
+            "checked",
+            "{:?}",
+            bwrap.binding()
+        );
         assert_eq!(
             reported(&output, "environment"),
             "PROBE_ABSTRACT,PROBE_SECRET,PROBE_TCP,PWD"
         );
+    }
+}
+
+#[test]
+fn a_jail_never_shows_another_file_than_the_one_opened() {
+    let work = pohunek_test_support::tempdir().expect("work directory");
+    let outside = pohunek_test_support::tempdir().expect("directory outside the jail");
+    let keeper = JailKeeper::new().expect("keeper");
+    for (index, bwrap) in bubblewraps(work.path()).iter().enumerate() {
+        let given = outside.path().join(format!("given-{index}"));
+        std::fs::write(&given, "checked").expect("write the given file");
+        let opened = Arc::new(OpenedFile::open(&given).expect("open the given file"));
+        let mut jail = jail(
+            "probe_child",
+            Network::Isolated,
+            work.path(),
+            &PROBE_NOTHING,
+        );
+        jail.mounts.push(Mount {
+            source: Source::Opened(Arc::clone(&opened)),
+            inside: GIVEN.into(),
+            access: Access::ReadOnly,
+        });
+        let mut command = jail.command(bwrap).expect("jail command");
+        command.stdout(Stdio::piped()).stderr(Stdio::inherit());
+        std::fs::rename(&given, outside.path().join(format!("moved-{index}")))
+            .expect("move the given file");
+        std::fs::write(&given, "swapped").expect("put another file in its place");
+
+        let ran = keeper.spawn(command).and_then(Child::wait_with_output);
+        match bwrap.binding() {
+            BindMethod::OpenedFile => {
+                let output = String::from_utf8(ran.expect("run").stdout).expect("UTF-8");
+                assert_eq!(reported(&output, "given"), "checked");
+                std::fs::remove_file(work.path().join("new")).expect("reset the work directory");
+            }
+            BindMethod::CheckedPath => {
+                let error = ran.expect_err("another file is shown");
+                assert!(error.to_string().contains("another file"), "{error}");
+                // The probe leaves this file when it runs.
+                assert!(!work.path().join("new").exists(), "the program ran anyway");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_path_others_can_write_is_not_bound() {
+    let work = pohunek_test_support::tempdir().expect("work directory");
+    let outside = pohunek_test_support::tempdir().expect("directory outside the jail");
+    let shared = outside.path().join("shared");
+    std::fs::create_dir(&shared).expect("create the directory");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o770))
+        .expect("let the group write");
+    let given = shared.join("given");
+    std::fs::write(&given, "checked").expect("write the given file");
+    let link = outside.path().join("link");
+    std::os::unix::fs::symlink(&given, &link).expect("link");
+    OpenedFile::open(&link).expect_err("a link is not opened");
+
+    let opened = Arc::new(OpenedFile::open(&given).expect("open the given file"));
+    let mut jail = jail(
+        "probe_child",
+        Network::Isolated,
+        work.path(),
+        &PROBE_NOTHING,
+    );
+    jail.mounts.push(Mount {
+        source: Source::Opened(opened),
+        inside: GIVEN.into(),
+        access: Access::ReadOnly,
+    });
+    for bwrap in bubblewraps(work.path()) {
+        let built = jail.command(&bwrap);
+        match bwrap.binding() {
+            BindMethod::OpenedFile => drop(built.expect("the descriptor is bound")),
+            BindMethod::CheckedPath => assert!(
+                matches!(&built, Err(JailError::Writable(path)) if *path == shared),
+                "{built:?}"
+            ),
+        }
     }
 }
 

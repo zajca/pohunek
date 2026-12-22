@@ -9,18 +9,24 @@ description = "Sandbox provider contract, machine plan and host jail of sandboxe
 publish = false
 
 [dependencies]
-# Descriptor flags before a jail starts; `fs` is already on for the workspace.
-nix.workspace = true
+# Descriptor flags and the kill of a held jail.
+nix = { workspace = true, features = ["signal"] }
 serde.workspace = true
+serde_json.workspace = true
+# Digests of the files a launch uses.
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 pohunek-test-support = { workspace = true }
 # `tempfile::TempDir` names the guard type that pohunek-test-support returns.
 tempfile.workspace = true
-serde_json.workspace = true
 # Exclusive file locks that prove a jailed process is gone.
 rustix = { workspace = true, features = ["fs"] }
+
+[[bin]]
+name = "pohunek-sandbox"
+path = "src/main.rs"
 
 [[test]]
 name = "all"

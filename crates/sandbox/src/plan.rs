@@ -183,6 +183,8 @@ pub struct Plan {
     pub read_only_disks: Vec<Artifact>,
     /// The one raw disk the guest writes. The host never mounts it.
     pub session_disk: PathBuf,
+    /// Size in MiB with which the session disk is created.
+    pub session_disk_mib: u32,
     /// Ports the guest reaches.
     pub vsock: Vec<VsockPort>,
     /// Virtual processors.
@@ -203,6 +205,9 @@ impl Plan {
         }
         if !(MIN_MEMORY_MIB..=MAX_MEMORY_MIB).contains(&self.memory_mib) {
             return Err(PlanError::Memory(self.memory_mib));
+        }
+        if self.session_disk_mib == 0 {
+            return Err(PlanError::DiskSize);
         }
         if self.read_only_disks.is_empty() || self.read_only_disks.len() > MAX_READ_ONLY_DISKS {
             return Err(PlanError::DiskCount(self.read_only_disks.len()));
@@ -260,6 +265,9 @@ pub enum PlanError {
     /// The memory size is out of range.
     #[error("{0} MiB of memory are outside {MIN_MEMORY_MIB} to {MAX_MEMORY_MIB}")]
     Memory(u32),
+    /// The session disk would hold nothing.
+    #[error("the session disk has no size")]
+    DiskSize,
     /// No disk, or too many.
     #[error("{0} read-only disks are outside 1 to {MAX_READ_ONLY_DISKS}")]
     DiskCount(usize),

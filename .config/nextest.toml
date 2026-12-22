@@ -39,6 +39,8 @@ hermes-pty = { max-threads = 1 }
 # 180 s slow-timeout termination. At most two run beside each other.
 # Used by profile.macos only; see its overrides below.
 assistant-case-table = { max-threads = 2 }
+# Scenarios that boot a virtual machine take memory and processors of the host.
+sandbox-vm = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = '''
@@ -53,6 +55,11 @@ or (package(=pohunek-cli-daemon-tests) and binary(=all) and test(=claude_package
 or (package(=pohunek-cli-daemon-tests) and binary(=all) and test(=claude_package::the_child_guard_terminates_a_non_dumpable_helper_when_the_test_unwinds))
 '''
 test-group = 'unreadable-holders'
+
+# One virtual machine at a time.
+[[profile.default.overrides]]
+filter = 'package(=pohunek-sandbox) and test(/^vm::/)'
+test-group = 'sandbox-vm'
 
 # A sandbox scenario that cannot run on this host passes and says why it was
 # skipped; this keeps that line in the output.

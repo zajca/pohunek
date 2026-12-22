@@ -6,20 +6,31 @@
 //! network namespace too, which also hides the host's abstract Unix sockets.
 //! It inherits no descriptor of the caller: before a jail starts, every one
 //! above the standard streams is marked close-on-exec.
+//!
+//! A file the caller opened and checked reaches the jail in one of two ways
+//! ([`BindMethod`]). Newer bubblewrap binds the descriptor. Older bubblewrap
+//! binds the path, which must lie where only the owner can write, and holds the
+//! jail until the file seen inside is the opened one.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd as _, RawFd};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use nix::errno::Errno;
-use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+use nix::fcntl::OFlag;
+use nix::unistd::Uid;
+
+mod start;
+
+use start::Held;
+pub use start::JailCommand;
 
 /// Where distributions install bubblewrap. A fixed list, because the `PATH` of
 /// a session must not choose the program that jails it.
@@ -51,61 +62,87 @@ const BASE_ARGUMENTS: [&str; 12] = [
 /// Argument of [`BASE_ARGUMENTS`] that a jail with the host's network leaves out.
 const UNSHARE_NETWORK: &str = "--unshare-net";
 
-/// First release that binds an opened file (`--bind-fd`, `--ro-bind-fd`).
-const FIRST_WITH_OPENED_SOURCES: Version = (0, 10, 0);
+/// Options every jail relies on; a bubblewrap without one cannot jail.
+const REQUIRED_OPTIONS: [&str; 5] = [
+    "--disable-userns",
+    "--die-with-parent",
+    "--new-session",
+    "--info-fd",
+    "--block-fd",
+];
 
-/// The descriptors of this process, one entry per open one.
-const DESCRIPTOR_DIRECTORY: &str = "/proc/self/fd";
+/// The option whose presence selects [`BindMethod::OpenedFile`].
+const BIND_OPENED_OPTION: &str = "--ro-bind-fd";
 
-/// First descriptor above the standard streams.
-const FIRST_OTHER_DESCRIPTOR: RawFd = 3;
+/// Permission bits that let another user change a file or directory.
+const OTHERS_WRITE: u32 = 0o022;
+/// Permission bit that keeps others from replacing entries they do not own.
+const STICKY: u32 = 0o1000;
 
-/// Held while descriptor flags are prepared for one spawn.
-static SPAWNING: Mutex<()> = Mutex::new(());
-
-/// A release of bubblewrap: major, minor and patch.
-type Version = (u32, u32, u32);
+/// How a jail is given a file the caller opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindMethod {
+    /// Bubblewrap binds the descriptor itself.
+    OpenedFile,
+    /// Bubblewrap binds the path, and the jail is held until the file it shows
+    /// is the opened one.
+    CheckedPath,
+}
 
 /// The bubblewrap program of this host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bubblewrap {
     path: PathBuf,
-    version: Version,
+    binding: BindMethod,
 }
 
 impl Bubblewrap {
-    /// Finds bubblewrap in the system locations and asks for its version.
+    /// Finds bubblewrap in the system locations.
     ///
     /// # Errors
     ///
-    /// Returns [`JailError::Missing`] when no location holds it,
-    /// [`JailError::Spawn`] when it cannot start and [`JailError::Refused`]
-    /// when it does not name a version.
+    /// Returns [`JailError::Missing`] when no location holds it, and the errors
+    /// of [`Bubblewrap::at`].
     pub fn discover() -> Result<Self, JailError> {
         let path = BWRAP_LOCATIONS
             .iter()
             .map(Path::new)
             .find(|path| path.is_file())
             .ok_or(JailError::Missing)?;
-        let output = Command::new(path)
-            .arg("--version")
+        Self::at(path)
+    }
+
+    /// Asks the bubblewrap at `path` which options it has.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JailError::Spawn`] when it cannot start and
+    /// [`JailError::Unsupported`] when an option every jail needs is absent.
+    pub fn at(path: impl Into<PathBuf>) -> Result<Self, JailError> {
+        let path = path.into();
+        check_path(&path)?;
+        let output = Command::new(&path)
+            .arg("--help")
             .env_clear()
             .output()
             .map_err(JailError::Spawn)?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let version = parse_version(&text)
-            .ok_or_else(|| JailError::Refused(format!("unknown version: {}", text.trim())))?;
-        Ok(Self {
-            path: path.to_path_buf(),
-            version,
-        })
+        let help = String::from_utf8_lossy(&output.stdout);
+        let has = |option: &str| help.split_whitespace().any(|word| word == option);
+        if let Some(option) = REQUIRED_OPTIONS.into_iter().find(|option| !has(option)) {
+            return Err(JailError::Unsupported(option));
+        }
+        let binding = if has(BIND_OPENED_OPTION) {
+            BindMethod::OpenedFile
+        } else {
+            BindMethod::CheckedPath
+        };
+        Ok(Self { path, binding })
     }
 
-    /// Whether this release binds an opened file, so that what was checked is
-    /// what the jail sees.
+    /// How this bubblewrap is given opened files.
     #[must_use]
-    pub fn binds_opened_files(&self) -> bool {
-        self.version >= FIRST_WITH_OPENED_SOURCES
+    pub fn binding(&self) -> BindMethod {
+        self.binding
     }
 
     /// The program's path.
@@ -161,14 +198,54 @@ pub enum Access {
     Device,
 }
 
+/// A file or directory held open, with the path it was opened from.
+#[derive(Debug)]
+pub struct OpenedFile {
+    file: File,
+    path: PathBuf,
+}
+
+impl OpenedFile {
+    /// Opens the file or directory at the absolute `path`, which must not be a
+    /// symbolic link.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the open.
+    pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
+        let path = path.into();
+        let file = File::options()
+            .read(true)
+            .custom_flags(OFlag::O_NOFOLLOW.bits())
+            .open(&path)?;
+        Ok(Self { file, path })
+    }
+
+    /// The open file.
+    #[must_use]
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// The path it was opened from.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn raw(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+}
+
 /// What a mount shows.
 #[derive(Debug, Clone)]
 pub enum Source {
     /// The file or directory at an absolute host path when the jail starts.
     Path(PathBuf),
-    /// A file or directory the caller opened and checked; a later change of
-    /// its path does not change what the jail sees. Needs bubblewrap 0.10.
-    Opened(Arc<File>),
+    /// A file or directory the caller opened and checked; the jail shows that
+    /// one or does not run.
+    Opened(Arc<OpenedFile>),
 }
 
 /// One host file or directory visible in a jail.
@@ -205,12 +282,14 @@ impl Jail {
     /// # Errors
     ///
     /// Returns [`JailError::Path`] for a mount or program path that is relative
-    /// or walks upwards, [`JailError::Repeated`] for two mounts at one place
-    /// and [`JailError::OpenedSource`] for an opened file that this bubblewrap
-    /// cannot bind, or one given as a device.
+    /// or walks upwards, [`JailError::Repeated`] for two mounts at one place,
+    /// [`JailError::OpenedDevice`] for an opened file given as a device and
+    /// [`JailError::Writable`] for an opened file that someone else could
+    /// replace where bubblewrap binds paths.
     pub fn command(&self, bwrap: &Bubblewrap) -> Result<JailCommand, JailError> {
         let mut command = Command::new(bwrap.path());
         let mut passed = Vec::new();
+        let mut expected = Vec::new();
         command.env_clear();
         for argument in BASE_ARGUMENTS {
             if argument != UNSHARE_NETWORK || self.network == Network::Isolated {
@@ -238,24 +317,44 @@ impl Jail {
                     };
                     command.arg(flag).arg(host);
                 }
-                Source::Opened(file) => {
-                    let flag = match mount.access {
-                        Access::ReadOnly => "--ro-bind-fd",
-                        Access::ReadWrite => "--bind-fd",
+                Source::Opened(opened) => {
+                    let (by_descriptor, by_path) = match mount.access {
+                        Access::ReadOnly => ("--ro-bind-fd", "--ro-bind"),
+                        Access::ReadWrite => ("--bind-fd", "--bind"),
                         Access::Device => {
-                            return Err(JailError::OpenedSource(mount.inside.clone()))
+                            return Err(JailError::OpenedDevice(mount.inside.clone()))
                         }
                     };
-                    if !bwrap.binds_opened_files() {
-                        return Err(JailError::OpenedSource(mount.inside.clone()));
+                    match bwrap.binding {
+                        BindMethod::OpenedFile => {
+                            command.arg(by_descriptor).arg(opened.raw().to_string());
+                            passed.push(Arc::clone(opened));
+                        }
+                        BindMethod::CheckedPath => {
+                            check_only_owner_writes(opened.path())?;
+                            command.arg(by_path).arg(opened.path());
+                            expected.push((mount.inside.clone(), Arc::clone(opened)));
+                        }
                     }
-                    command.arg(flag).arg(file.as_raw_fd().to_string());
-                    passed.push(Arc::clone(file));
                 }
             }
             command.arg(&mount.inside);
         }
         check_path(&self.program)?;
+        let held = if expected.is_empty() {
+            None
+        } else {
+            let info = io::pipe().map_err(JailError::Spawn)?;
+            let release = io::pipe().map_err(JailError::Spawn)?;
+            command
+                .args(["--info-fd", &info.1.as_raw_fd().to_string()])
+                .args(["--block-fd", &release.0.as_raw_fd().to_string()]);
+            Some(Held {
+                info,
+                release,
+                expected,
+            })
+        };
         command
             .args(["--remount-ro", "/", "--chdir", "/", "--"])
             .arg(&self.program)
@@ -264,85 +363,40 @@ impl Jail {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .process_group(0);
-        Ok(JailCommand { command, passed })
+        Ok(JailCommand {
+            command,
+            passed,
+            held,
+        })
     }
 }
 
-/// A jail ready to start. A [`JailKeeper`] starts it.
-#[derive(Debug)]
-pub struct JailCommand {
-    command: Command,
-    /// Files bubblewrap inherits to bind them; it closes them before the
-    /// jailed program runs.
-    passed: Vec<Arc<File>>,
-}
-
-impl JailCommand {
-    /// Sets the standard input of the jailed process.
-    pub fn stdin(&mut self, stream: Stdio) -> &mut Self {
-        self.command.stdin(stream);
-        self
-    }
-
-    /// Sets the standard output of the jailed process.
-    pub fn stdout(&mut self, stream: Stdio) -> &mut Self {
-        self.command.stdout(stream);
-        self
-    }
-
-    /// Sets the standard error of the jailed process.
-    pub fn stderr(&mut self, stream: Stdio) -> &mut Self {
-        self.command.stderr(stream);
-        self
-    }
-
-    /// Starts the jail from the calling thread, letting through no descriptor
-    /// but the standard streams and the files of its opened mounts.
-    fn spawn(mut self) -> io::Result<Child> {
-        let _alone = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
-        close_others_on_exec()?;
-        for file in &self.passed {
-            set_flags(file.as_raw_fd(), FdFlag::empty())?;
-        }
-        let child = self.command.spawn();
-        for file in &self.passed {
-            set_flags(file.as_raw_fd(), FdFlag::FD_CLOEXEC)?;
-        }
-        child
-    }
-}
-
-/// Marks every descriptor above the standard streams close-on-exec.
-fn close_others_on_exec() -> io::Result<()> {
-    let mut open = Vec::new();
-    for entry in std::fs::read_dir(DESCRIPTOR_DIRECTORY)? {
-        if let Some(descriptor) = entry?.file_name().to_str().and_then(|n| n.parse().ok()) {
-            open.push(descriptor);
-        }
-    }
-    for descriptor in open {
-        if descriptor >= FIRST_OTHER_DESCRIPTOR {
-            match set_flags(descriptor, FdFlag::FD_CLOEXEC) {
-                // Closed since it was listed, like the listing's own.
-                Err(error) if error.raw_os_error() == Some(Errno::EBADF as i32) => {}
-                other => other?,
-            }
+/// Requires that only the owner or root can change what `path` names.
+///
+/// Every component the caller owns must be no symbolic link and writable by no
+/// one else; a component of root must not be writable by others either, unless
+/// it is sticky.
+fn check_only_owner_writes(path: &Path) -> Result<(), JailError> {
+    check_path(path)?;
+    let owner = Uid::effective().as_raw();
+    let refused = |component: &Path| JailError::Writable(component.to_path_buf());
+    for component in path.ancestors() {
+        let metadata =
+            std::fs::symlink_metadata(component).map_err(|_missing| refused(component))?;
+        let link = metadata.file_type().is_symlink();
+        let open_to_others = !link && metadata.mode() & OTHERS_WRITE != 0;
+        let safe = if metadata.uid() == owner {
+            !link && !open_to_others
+        } else if metadata.uid() == 0 {
+            !open_to_others || (metadata.is_dir() && metadata.mode() & STICKY != 0)
+        } else {
+            false
+        };
+        if !safe {
+            return Err(refused(component));
         }
     }
     Ok(())
-}
-
-fn set_flags(descriptor: RawFd, flags: FdFlag) -> io::Result<()> {
-    fcntl(descriptor, FcntlArg::F_SETFD(flags))
-        .map(drop)
-        .map_err(io::Error::from)
-}
-
-/// Reads the release from the output of `bwrap --version`.
-fn parse_version(output: &str) -> Option<Version> {
-    let mut parts = output.split_whitespace().nth(1)?.split('.');
-    let mut number = || parts.next()?.parse().ok();
-    Some((number()?, number()?, number()?))
 }
 
 fn check_path(path: &Path) -> Result<(), JailError> {
@@ -435,9 +489,15 @@ pub enum JailError {
     /// A path is relative or walks upwards.
     #[error("jail path {} is not a direct absolute path", .0.display())]
     Path(PathBuf),
-    /// An opened file that cannot be bound.
-    #[error("jail path {} needs an opened file, which takes bubblewrap 0.10 or newer and no device", .0.display())]
-    OpenedSource(PathBuf),
+    /// Bubblewrap lacks an option every jail needs.
+    #[error("bubblewrap has no {0} option")]
+    Unsupported(&'static str),
+    /// An opened file was given as a device node.
+    #[error("jail path {} cannot show an opened file as a device", .0.display())]
+    OpenedDevice(PathBuf),
+    /// Someone else could replace a file bubblewrap binds by its path.
+    #[error("{} is a link or writable by another user", .0.display())]
+    Writable(PathBuf),
     /// Two mounts name one place.
     #[error("jail path {} is mounted twice", .0.display())]
     Repeated(PathBuf),
