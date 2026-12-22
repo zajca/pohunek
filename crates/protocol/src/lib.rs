@@ -110,14 +110,14 @@ pub use error::{
     official_package_id, official_package_install_only_step, official_package_install_step,
     ErrorClass, ErrorDetails, InputNotSubmittedReason, ProcessExit, ProtocolError,
     AGENT_OPTION_CHOICE_MISSING_CODE, GIT_HOOKS_ENV_CONFLICT_CODE, HEARTBEAT_OUT_OF_RANGE_CODE,
-    HOOK_REQUIRED_SKIPPED_CODE, SESSION_ATTENTION_ISOLATION_UNSUPPORTED_CODE,
-    SESSION_LIST_TREE_FILTERS_UNSUPPORTED_CODE, SESSION_LOSS_GROUPS_UNSUPPORTED_CODE,
-    SESSION_NEW_AGENT_OPTIONS_UNSUPPORTED_CODE, SESSION_NEW_CONTEXT_PIN_UNSUPPORTED_CODE,
-    SESSION_NEW_FETCH_REF_UNSUPPORTED_CODE, SESSION_NEW_REQUEST_ID_UNSUPPORTED_CODE,
-    SESSION_NEW_SKIP_REPO_HOOKS_UNSUPPORTED_CODE, SESSION_REMOVE_TREE_UNSUPPORTED_CODE,
-    SESSION_REQUEST_CONFLICT_CODE, SESSION_REQUEST_IN_PROGRESS_CODE,
-    SESSION_RETENTION_SELECTOR_UNSUPPORTED_CODE, SESSION_SEARCH_UNSUPPORTED_CODE,
-    SUBSCRIBE_HEARTBEAT_UNSUPPORTED_CODE,
+    HOOK_REQUIRED_NOT_ALLOWED_CODE, HOOK_REQUIRED_SKIPPED_CODE,
+    SESSION_ATTENTION_ISOLATION_UNSUPPORTED_CODE, SESSION_LIST_TREE_FILTERS_UNSUPPORTED_CODE,
+    SESSION_LOSS_GROUPS_UNSUPPORTED_CODE, SESSION_NEW_AGENT_OPTIONS_UNSUPPORTED_CODE,
+    SESSION_NEW_CONTEXT_PIN_UNSUPPORTED_CODE, SESSION_NEW_FETCH_REF_UNSUPPORTED_CODE,
+    SESSION_NEW_REQUEST_ID_UNSUPPORTED_CODE, SESSION_NEW_SKIP_REPO_HOOKS_UNSUPPORTED_CODE,
+    SESSION_REMOVE_TREE_UNSUPPORTED_CODE, SESSION_REQUEST_CONFLICT_CODE,
+    SESSION_REQUEST_IN_PROGRESS_CODE, SESSION_RETENTION_SELECTOR_UNSUPPORTED_CODE,
+    SESSION_SEARCH_UNSUPPORTED_CODE, SUBSCRIBE_HEARTBEAT_UNSUPPORTED_CODE,
 };
 #[doc(inline)]
 pub use governance::{
@@ -189,13 +189,14 @@ pub use package::{
 };
 #[doc(inline)]
 pub use project::{
-    ActionSummary, CandidateLimit, CandidateSessions, CandidateSource, ProjectActionParams,
-    ProjectActionResult, ProjectActionsParams, ProjectActionsResult, ProjectAddParams,
-    ProjectCandidate, ProjectCandidatesParams, ProjectCandidatesResult, ProjectInfo,
-    ProjectListFilter, ProjectListParams, ProjectPromptParams, ProjectPromptResult,
-    ProjectRemoveParams, ProjectRemoveResult, ProjectRenameParams, ProjectShowParams,
-    ProjectShowResult, ProjectSource, ProjectWorktree, PromptLayer, ProviderKind,
-    WorktreeRemoveParams, WorktreeRemoveResult,
+    ActionSummary, AllowedHook, CandidateLimit, CandidateSessions, CandidateSource,
+    ProjectActionParams, ProjectActionResult, ProjectActionsParams, ProjectActionsResult,
+    ProjectAddParams, ProjectAllowHooksParams, ProjectCandidate, ProjectCandidatesParams,
+    ProjectCandidatesResult, ProjectInfo, ProjectListFilter, ProjectListParams,
+    ProjectPromptParams, ProjectPromptResult, ProjectRemoveParams, ProjectRemoveResult,
+    ProjectRenameParams, ProjectRevokeHooksParams, ProjectShowParams, ProjectShowResult,
+    ProjectSource, ProjectWorktree, PromptLayer, ProviderKind, RepoHookKind, WorktreeRemoveParams,
+    WorktreeRemoveResult,
 };
 #[doc(inline)]
 pub use recovery::{

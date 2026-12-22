@@ -42,8 +42,9 @@ use persisted_shape::{
     string_values, unit_values, EnumEntry, Leaves, SnapshotGuard,
 };
 use protocol::{
-    AgentActivity, BackgroundKind, BackgroundStatus, BindingProvenance, CwdSource, ProjectSource,
-    RuntimeState, SessionInfo, SessionState, SessionWarningKind, StateSource, SubagentLifecycle,
+    AgentActivity, AllowedHook, BackgroundKind, BackgroundStatus, BindingProvenance, CwdSource,
+    ProjectSource, RepoHookKind, RuntimeState, SessionInfo, SessionState, SessionWarningKind,
+    StateSource, SubagentLifecycle,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -84,6 +85,7 @@ const SHAPE_SNAPSHOTS: &[(u32, &str)] = &[
     (22, include_str!("fixtures/shape/schema-22.txt")),
     (23, include_str!("fixtures/shape/schema-23.txt")),
     (24, include_str!("fixtures/shape/schema-24.txt")),
+    (25, include_str!("fixtures/shape/schema-25.txt")),
 ];
 
 /// A profile revision: 64 lowercase hex digits.
@@ -189,7 +191,9 @@ fn project_json() -> Value {
         "is_bare": true,
         "source": "manual",
         "added_at": "2026-01-01T00:00:00Z",
-        "last_used_at": "2026-01-01T00:00:01Z"
+        "last_used_at": "2026-01-01T00:00:01Z",
+        "allowed_hooks": [{"event": "post-create", "sha256": "ab12"}],
+        "hooks_notice": "cd34"
     })
 }
 
@@ -405,8 +409,13 @@ fn assert_every_field_is_reviewed(
         source,
         added_at: _,
         last_used_at: _,
+        allowed_hooks,
+        hooks_notice: _,
     } = project;
     let _: &ProjectSource = source;
+    for AllowedHook { event, sha256: _ } in allowed_hooks {
+        let _: &RepoHookKind = event;
+    }
     let SessionRecord {
         schema_version: _,
         session_id: _,
@@ -786,6 +795,13 @@ fn persisted_enums() -> Vec<EnumEntry> {
         own("project.source"),
         unit_values!(ProjectSource: Auto, Manual; skip Unknown),
     );
+    add(
+        own("project.allowed_hooks[].event"),
+        unit_values!(
+            RepoHookKind: PreCreate, PostCreate, PreRemove, PostRemove, SessionStart,
+            SessionStop, AgentState; skip Unknown
+        ),
+    );
 
     add(
         under(RESUME_ROOTS, "native_launch.reference_kind"),
@@ -881,6 +897,8 @@ const ABSOLUTE_FREE: &[&str] = &[
     "project.default_base_branch",
     "project.added_at",
     "project.last_used_at",
+    "project.allowed_hooks[].sha256",
+    "project.hooks_notice",
     "session.session_id",
     "session.transaction.id",
     "session.transaction.phase",

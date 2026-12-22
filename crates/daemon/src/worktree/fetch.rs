@@ -18,7 +18,7 @@ use tracing::warn;
 use super::{
     admin_lock, check_fetch_source, git_capture, git_command, git_run, output_failure_message,
     run_output_bounded, run_output_bounded_then, share_within, GitScope, OutputPolicy,
-    GIT_COMMAND_TIMEOUT,
+    RepoHookLayer, GIT_COMMAND_TIMEOUT,
 };
 
 /// Namespace for the short-lived per-request refs a base-branch fetch lands in.
@@ -155,6 +155,11 @@ pub(super) fn fetch_command(
         .arg("--no-tags");
     for extra in scope.extra_args() {
         cmd.arg(extra);
+    }
+    // A recursing fetch runs inside each submodule under its configuration,
+    // and a per-submodule setting outranks `-c`.
+    if git.layer == RepoHookLayer::Skip {
+        cmd.arg("--no-recurse-submodules");
     }
     cmd.arg("origin")
         .arg("--end-of-options")

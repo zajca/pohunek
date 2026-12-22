@@ -7187,6 +7187,7 @@ generation "$1"
             stop_reason: None,
             activity: None,
             repo_layer: crate::worktree::RepoHookLayer::Run,
+            permissions: None,
             search_path: crate::runtime::SearchPath::process(),
         };
         let runner = tokio::task::spawn_blocking(move || {
@@ -7219,7 +7220,6 @@ generation "$1"
         fixture
             .supervisor
             .script_job(id.clone(), present(ServiceState::Failed, None));
-
         Box::pin(fixture.registry.reconcile_workers())
             .await
             .expect("reconcile");

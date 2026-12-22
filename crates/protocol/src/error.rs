@@ -41,6 +41,9 @@ pub const SESSION_NEW_SKIP_REPO_HOOKS_UNSUPPORTED_CODE: &str =
 /// Error code of a `session.new` with `skip_repo_hooks` whose `hooks.required`
 /// names an event that only the skipped in-repo layer could run.
 pub const HOOK_REQUIRED_SKIPPED_CODE: &str = "hook_required_skipped";
+/// Error code of a create whose `hooks.required` names an event for which the
+/// checkout has a script the owner has not allowed.
+pub const HOOK_REQUIRED_NOT_ALLOWED_CODE: &str = "hook_required_not_allowed";
 /// Error code of a launch with `skip_repo_hooks` whose agent environment
 /// carries `GIT_CONFIG_PARAMETERS` or a `GIT_CONFIG_COUNT` that is not a
 /// number, or in which git cannot list the configured hooks (or names one
@@ -921,8 +924,8 @@ impl ProtocolError {
     /// The caller runs inside a session's process tree and the request is one
     /// its rights do not cover. `reason` is a stable machine-readable code
     /// (`not_descendant`, `parent_blocked`, `owner_only`, `profile_limited`,
-    /// `spawn_profile_not_allowed`, `origin_mismatch`, `unknown_caller` or
-    /// `unattributed_caller`); the message carries nothing else of the request.
+    /// `spawn_profile_not_allowed`, `origin_mismatch`, `owner_terminal_only`,
+    /// `unknown_caller` or `unattributed_caller`); the message carries nothing else of the request.
     #[must_use]
     pub fn session_right_denied(reason: &'static str) -> Self {
         let recover = if reason == "unattributed_caller" {
@@ -930,6 +933,8 @@ impl ProtocolError {
              retry once its worker reconnects, or restart the daemon job (`pohunek service status` \
              names it; `systemctl --user restart <job>` or `launchctl kickstart -k gui/$(id -u)/<label>`), which \
              reattaches every live worker"
+        } else if reason == "owner_terminal_only" {
+            "ask the owner to run the request in a terminal outside pohunek sessions"
         } else if reason == "profile_limited" {
             "ask the owner to run the request: this session's profile limits its rights"
         } else {

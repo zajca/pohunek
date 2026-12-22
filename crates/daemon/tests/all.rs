@@ -39,6 +39,8 @@ mod forwarded_identity;
 mod frozen_worker_stop;
 #[path = "health_socket.rs"]
 mod health_socket;
+#[path = "hook_permission_transport.rs"]
+mod hook_permission_transport;
 #[path = "host_discover_bounds.rs"]
 mod host_discover_bounds;
 #[path = "host_lock_readiness.rs"]
@@ -153,6 +155,8 @@ mod store_schema_21;
 mod store_schema_22;
 #[path = "store_schema_23.rs"]
 mod store_schema_23;
+#[path = "store_schema_24.rs"]
+mod store_schema_24;
 #[path = "store_schema_5.rs"]
 mod store_schema_5;
 #[path = "store_schema_6.rs"]

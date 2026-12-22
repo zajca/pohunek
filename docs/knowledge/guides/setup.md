@@ -128,7 +128,11 @@ a file with the key reports it as an unknown key and does not enforce it. A
 session started with `session new --no-repo-hooks` runs only the host's hook
 scripts, so a required event needs a host script under `hooks/` in the config
 directory: without one that start fails with `hook_required_skipped` before
-anything runs. See the hooks guide in [worktrees](../concepts/worktrees.md).
+anything runs. A repository's own hooks run only after
+`pohunek project hooks allow <project>`; where `post-create` is required, a
+start whose checkout has a script that is not allowed fails with
+`hook_required_not_allowed`. Before removing sessions that were started while
+repository hooks ran without permission, allow the hooks their cleanup needs. See the hooks guide in [worktrees](../concepts/worktrees.md).
 The optional `[checkout_trust] trusted_repositories = ["owner/repo"]` key lists the
 GitHub repositories whose checkouts a runtime may launch with its
 `trusted_checkout_args` (see [runtime packages](runtime-packages.md#trusted-checkout-arguments)).

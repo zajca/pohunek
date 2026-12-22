@@ -283,6 +283,8 @@ fn project(common_dir: &str, repo_root: &str, custom_name: Option<&str>) -> Proj
         source: ProjectSource::Auto,
         added_at: "2026-06-19T00:00:00Z".to_owned(),
         last_used_at: "2026-06-19T00:00:00Z".to_owned(),
+        allowed_hooks: Vec::new(),
+        hooks_notice: None,
     }
 }
 
@@ -316,7 +318,7 @@ fn resume_round_trips_and_upserts_by_session_id() {
 fn resume_line_with_an_invalid_launch_spec_is_dropped() {
     let store = Store::new(temp_store_path("resume-native-launch-corrupt"));
     let corrupt = concat!(
-        r#"{"kind":"resume","schema_version":24,"session_id":"s-bad","agent":"claude","agent_base":"claude","#,
+        r#"{"kind":"resume","schema_version":25,"session_id":"s-bad","agent":"claude","agent_base":"claude","#,
         r#""cwd":"/w","cols":80,"rows":24,"native_session_id":"n","#,
         r#""native_launch":{"reference_kind":"id","resume_args":[{"literal":"--resume"}]}}"#,
         "\n"
@@ -332,7 +334,7 @@ fn resume_line_with_an_invalid_launch_spec_is_dropped() {
 fn resume_line_pairing_an_assignment_with_a_path_kind_is_dropped() {
     let store = Store::new(temp_store_path("resume-assigned-path-corrupt"));
     let corrupt = concat!(
-        r#"{"kind":"resume","schema_version":24,"session_id":"s-bad","agent":"claude","agent_base":"claude","#,
+        r#"{"kind":"resume","schema_version":25,"session_id":"s-bad","agent":"claude","agent_base":"claude","#,
         r#""cwd":"/w","cols":80,"rows":24,"native_session_id":"n","#,
         r#""native_launch":{"reference_kind":"path","resume_args":[{"literal":"--session"},"reference"],"#,
         r#""assigned":{"launch_args":[{"literal":"--session-id"},"reference"],"existence":{"check":"none"}}}}"#,
@@ -443,7 +445,7 @@ fn resume_line_with_a_malformed_profile_revision_is_dropped() {
     for malformed in ["\"nothex\"", "\"ABCDEF\"", "7"] {
         let line = format!(
             concat!(
-                r#"{{"kind":"resume","schema_version":24,"session_id":"s-bad","agent":"claude","#,
+                r#"{{"kind":"resume","schema_version":25,"session_id":"s-bad","agent":"claude","#,
                 r#""agent_base":"claude","cwd":"/w","cols":80,"rows":24,"native_session_id":"n","#,
                 r#""profile_revision":{}}}"#,
                 "\n"
@@ -532,7 +534,7 @@ fn kinds_outside_the_runtime_id_grammar_are_neither_loaded_nor_persisted() {
     write_private(
         &path,
         concat!(
-            r#"{"kind":"resume","schema_version":24,"session_id":"s-future","agent":"future-agent","#,
+            r#"{"kind":"resume","schema_version":25,"session_id":"s-future","agent":"future-agent","#,
             r#""agent_base":"Future Agent","cwd":"/w","cols":80,"rows":24}"#,
             "\n"
         ),

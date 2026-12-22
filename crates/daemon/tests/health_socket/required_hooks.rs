@@ -129,6 +129,7 @@ impl Rig {
     }
 
     async fn new_session(&mut self) -> Response {
+        super::branch_source::allow_repo_hooks(&mut self.control, self.repo.cwd()).await;
         create_worktree_session(
             &mut self.control,
             RuntimeRef::shell(),
@@ -334,6 +335,7 @@ async fn succeeding_required_hooks_and_a_missing_script_create_the_session() {
 
     rig.host_hook("post-create", "#!/bin/sh\nexit 0\n");
     rig.committed_script("hooks/post-create", "#!/bin/sh\nexit 0\n");
+    super::branch_source::allow_repo_hooks(&mut rig.control, rig.repo.cwd()).await;
     let second = create_worktree_session(
         &mut rig.control,
         RuntimeRef::shell(),
