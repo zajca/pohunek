@@ -116,7 +116,7 @@ const GOLDEN_MANIFEST_NAME: &str = "codex";
 pub(super) const PACKAGE_ID: &str = "pohunek.runtime.codex";
 
 /// Version of the package the descriptor declares.
-const PACKAGE_VERSION: &str = "1.12.0";
+const PACKAGE_VERSION: &str = "1.13.0";
 
 /// Package version the golden built-in descriptor declares.
 const GOLDEN_PACKAGE_VERSION: &str = "1.0.0";
@@ -361,6 +361,11 @@ fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
         assert!(package.contains_key(section), "[{section}] is declared");
     }
     package.remove("transcripts");
+    // What a session move carries exists only in the package.
+    assert!(
+        package.remove("transfer").is_some(),
+        "[transfer] is declared"
+    );
     // The `--no-daemon` launch input comes from the Codex handler, and the
     // placement feature exists only in the package.
     let placement = package.remove("placement").expect("a [placement] table");

@@ -6,9 +6,9 @@
 
 schema = 1
 id = "pohunek.runtime.pi"
-version = "1.5.0"
+version = "1.6.0"
 runtime_api = 1
-requires = ["input-refuse-while-blocked-v1", "naming-launch-args-v1", "placement-v1", "program-status-gate-v1", "integration-pi-launch-hook-v1"]
+requires = ["input-refuse-while-blocked-v1", "naming-launch-args-v1", "placement-v1", "program-status-gate-v1", "integration-pi-launch-hook-v1", "transfer-v1"]
 
 [runtime]
 id = "pi"
@@ -96,3 +96,15 @@ relocating_settings = [
   { base = "root", path = "settings.json", key = "sessionDir" },
   { base = "cwd", path = ".pi/settings.json", key = "sessionDir" },
 ]
+
+# What a session move carries: the session file. Its folder follows from the
+# worktree path, and `--session` of a file whose header names another directory
+# asks to fork, so the header `cwd` becomes the worktree on the target.
+[transfer]
+handler = "jsonl-file-v1"
+dir = "sessions"
+file_name = "{timestamp}_{reference}.jsonl"
+folder = "pi-cwd-v1"
+id_path = ["id"]
+cwd_header = ["cwd"]
+timestamp_path = ["timestamp"]

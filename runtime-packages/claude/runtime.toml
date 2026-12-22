@@ -6,9 +6,9 @@
 
 schema = 1
 id = "pohunek.runtime.claude"
-version = "2.4.0"
+version = "2.5.0"
 runtime_api = 1
-requires = ["naming-launch-args-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "program-status-staleness-v1", "package-setup-v1", "integration-claude-launch-hook-v1"]
+requires = ["naming-launch-args-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "program-status-staleness-v1", "package-setup-v1", "integration-claude-launch-hook-v1", "transfer-v1"]
 
 [runtime]
 id = "claude"
@@ -90,3 +90,18 @@ dir = "skills"
 [transcripts]
 parser = "jsonl-head-v1"
 dir = "projects"
+
+# What a session move carries: the conversation file and the directory beside
+# it that holds large tool outputs and subagent conversations. The project
+# folder follows from the worktree path, and the records keep their `cwd`, so
+# the resumed agent sees that it moved. No key names a login file.
+[transfer]
+handler = "jsonl-file-v1"
+dir = "projects"
+file_name = "{reference}.jsonl"
+folder = "claude-cwd-v1"
+companions = ["{reference}/"]
+id_path = ["sessionId"]
+# Exit code only; the output is discarded. A pass means a login seems present,
+# not that the vendor accepts it: any API key passes.
+login_check = ["auth", "status"]

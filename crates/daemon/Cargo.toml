@@ -53,7 +53,7 @@ pohunek-worker-protocol = { workspace = true }
 pohunek-session-worker = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 hmac = { workspace = true }
 thiserror = { workspace = true }

@@ -1732,7 +1732,7 @@ static ADMIN_LOCKS: Mutex<Option<HashMap<PathBuf, Arc<AdminLock>>>> = Mutex::new
 
 /// The lock of one repository's `worktrees/` admin directory.
 #[derive(Default)]
-struct AdminLock {
+pub(crate) struct AdminLock {
     rw: RwLock<()>,
     /// Exclusive requests that are waiting. Shared requests hold back while it
     /// is non-zero, so a steady stream of fetches cannot starve an add, a remove
@@ -1749,7 +1749,7 @@ struct AdminLock {
 ///
 /// Every spelling of one repository resolves to the same lock; distinct
 /// repositories get distinct locks and so never wait on each other.
-fn admin_lock(repo: &Path, git: &GitScope) -> Result<Arc<AdminLock>, String> {
+pub(crate) fn admin_lock(repo: &Path, git: &GitScope) -> Result<Arc<AdminLock>, String> {
     let common_dir = git_capture(
         repo,
         git,
@@ -1794,7 +1794,10 @@ impl Drop for Waiting<'_> {
 
 /// Take `lock` shared, waiting at most `timeout` for an exclusive holder or
 /// waiter to finish; see [`lock_within`].
-fn share_within(lock: &AdminLock, timeout: Duration) -> Result<RwLockReadGuard<'_, ()>, String> {
+pub(crate) fn share_within(
+    lock: &AdminLock,
+    timeout: Duration,
+) -> Result<RwLockReadGuard<'_, ()>, String> {
     #[cfg(test)]
     let _waiting = Waiting::register(&lock.readers_waiting);
     acquire_within(timeout, || {
@@ -1831,7 +1834,7 @@ fn acquire_within<G>(
 /// Run a git command that rewrites `repo`'s `worktrees/` admin directory while
 /// holding that repository's [`admin_lock`]. The command keeps its own
 /// [`GIT_COMMAND_TIMEOUT`]; the lock wait is bounded by the same value.
-fn run_admin_command(repo: &Path, git: &GitScope, cmd: Command) -> Result<(), String> {
+pub(crate) fn run_admin_command(repo: &Path, git: &GitScope, cmd: Command) -> Result<(), String> {
     run_admin_command_within(repo, git, cmd, GIT_COMMAND_TIMEOUT)
 }
 

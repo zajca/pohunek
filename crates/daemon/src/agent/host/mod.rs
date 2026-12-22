@@ -29,6 +29,7 @@ mod registry;
 mod setup;
 mod source;
 mod transcripts;
+mod transfer;
 
 pub use ::package::version_probe::{
     is_data_driven, LineTemplate, LineTemplateError, ProbeVersion, VersionAssessment,
@@ -81,6 +82,10 @@ pub use transcripts::{
     HeadKeyPath, HeadPaths, TranscriptParser, Transcripts, CLINE_SESSION_PARSER_ID,
     JSONL_HEAD_V1_PARSER_ID, MAX_HEAD_PATH_KEYS, MAX_HEAD_PATH_KEY_BYTES, MAX_TRANSCRIPT_DEPTH,
     MAX_TRANSCRIPT_DIR_BYTES, MAX_TRANSCRIPT_DIR_COMPONENTS, MUSE_SESSION_PARSER_ID,
+};
+pub use transfer::{
+    FolderLayout, Transfer, CWD_PLACEHOLDER, JSONL_FILE_V1_HANDLER_ID, REFERENCE_PLACEHOLDER,
+    TIMESTAMP_PLACEHOLDER,
 };
 
 #[cfg(test)]
