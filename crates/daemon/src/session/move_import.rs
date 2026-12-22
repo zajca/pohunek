@@ -1103,6 +1103,10 @@ impl SessionRegistry {
         let Some(mut record) = self.find_move(move_id).await? else {
             return Ok(());
         };
+        // The call that ran `post-create` may have written it already.
+        if record.step == step && record.reason == reason {
+            return Ok(());
+        }
         record.step = step;
         record.reason = reason;
         record.updated_at = timestamp_now();

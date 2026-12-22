@@ -132,13 +132,20 @@ async fn serve(target: &Host, stop: &CancellationToken) -> u16 {
 async fn a_releasing_move_waits_for_the_target_and_follows_its_answer() {
     // No answer: nothing but the target's word ends a releasing move.
     let rig = releasing("settle-silent").await;
-    let silent = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .and_then(|listener| listener.local_addr())
-        .expect("a port nothing listens on")
-        .port();
+    // A target that hangs up on every connection, so no call is answered.
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
+    let silent = listener.local_addr().expect("address").port();
+    let hangs_up = tokio::spawn(async move {
+        while let Ok((connection, _peer)) = listener.accept().await {
+            drop(connection);
+        }
+    });
     let settler = Settler::new(rig.registry.clone(), links_to(silent), SOURCE.to_owned());
     assert!(settler.pass().await, "the answer is still owed");
     assert_eq!(custody(&rig), (CustodyState::Releasing, 1));
+    hangs_up.abort();
 
     // A target that never committed revokes the move: the source owns again.
     let stop = CancellationToken::new();
