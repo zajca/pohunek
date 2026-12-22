@@ -50,6 +50,11 @@ const MKE2FS_LOCATIONS: [&str; 4] = [
 ];
 /// Where distributions install Git, which imports what a guest committed.
 const GIT_LOCATIONS: [&str; 3] = ["/usr/bin/git", "/bin/git", "/run/current-system/sw/bin/git"];
+const MIB: u64 = 1024 * 1024;
+/// Smallest seed image, which also holds the file system's tables.
+const MIN_SEED_MIB: u64 = 32;
+/// Block size of the images.
+const BLOCK_BYTES: u64 = 4096;
 /// Processors and memory of the machine the setup check boots a template for.
 const CHECK_CPUS: u8 = 1;
 const CHECK_MEMORY_MIB: u32 = 512;
@@ -357,6 +362,7 @@ impl Firecracker {
             read_only_disks: Vec::new(),
             session_disk: self.images.root_disk.path.clone(),
             session_disk_mib: 1,
+            checkout: None,
             network: None,
             vsock: vec![crate::VsockPort::Control, crate::VsockPort::Terminal],
             cpus: CHECK_CPUS,
@@ -451,6 +457,28 @@ impl Firecracker {
         write_json(&record, &instance)?;
         drop(claim);
         Ok(())
+    }
+
+    /// Writes the ext4 image at `disk` that holds the files of `repository`,
+    /// unless it is already there.
+    ///
+    /// The repository is one the host made; the guest only reads the image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError`] when the files cannot be read or the image
+    /// cannot be written.
+    pub fn seed(&self, repository: &Path, disk: &Path) -> Result<(), SandboxError> {
+        if disk.exists() {
+            return Ok(());
+        }
+        let size = tree_bytes(repository).map_err(|source| io_error(repository, source))?;
+        // Room for the file system's own tables beside the files.
+        let mib = (size.saturating_mul(2) / MIB).saturating_add(MIN_SEED_MIB);
+        let mib = u32::try_from(mib).map_err(|_overflow| {
+            io_error(repository, io::Error::other("the repository is too large"))
+        })?;
+        format_disk(disk, mib, Some(repository))
     }
 
     /// Returns the supervisor command of a prepared instance.
@@ -643,6 +671,30 @@ fn create_session_disk(path: &Path, mib: u32) -> Result<(), SandboxError> {
     if path.exists() {
         return Ok(());
     }
+    format_disk(path, mib, None)
+}
+
+/// Bytes of the files and directories of `root`, links not followed.
+fn tree_bytes(root: &Path) -> io::Result<u64> {
+    let mut total = 0_u64;
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            // A file takes at least one block.
+            total = total.saturating_add(metadata.len().max(BLOCK_BYTES));
+            if metadata.is_dir() {
+                directories.push(entry.path());
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Creates the ext4 disk of `mib` MiB at `path`, holding the files of `content`
+/// when given.
+fn format_disk(path: &Path, mib: u32, content: Option<&Path>) -> Result<(), SandboxError> {
     let formatter = installed(&MKE2FS_LOCATIONS, "mke2fs", "Install e2fsprogs")?;
     // Formatted under another name, so a disk at `path` is always complete.
     let staged = path.with_extension("new");
@@ -655,8 +707,12 @@ fn create_session_disk(path: &Path, mib: u32) -> Result<(), SandboxError> {
         .open(&staged)
         .map_err(failed)?;
     file.set_len(u64::from(mib) * 1024 * 1024).map_err(failed)?;
-    let status = Command::new(formatter)
-        .args(["-q", "-F", "-t", "ext4"])
+    let mut command = Command::new(formatter);
+    command.args(["-q", "-F", "-t", "ext4"]);
+    if let Some(content) = content {
+        command.arg("-d").arg(content);
+    }
+    let status = command
         .arg(&staged)
         .env_clear()
         .stdin(Stdio::null())

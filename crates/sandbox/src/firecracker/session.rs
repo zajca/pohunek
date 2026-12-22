@@ -20,6 +20,7 @@ use crate::control::{send, HostMessage, Program, Size, MAX_HOST_MESSAGE_BYTES};
 use crate::egress;
 use crate::jail::{JailCommand, JailKeeper};
 use crate::relay::{hand_over, Connections, Status};
+use crate::Checkout;
 
 /// Size the program's terminal gets when the supervisor has none.
 const DEFAULT_SIZE: Size = Size { rows: 24, cols: 80 };
@@ -150,6 +151,7 @@ pub(super) fn serve(
     terminal: impl FnOnce(&mut Child) -> Result<UnixStream, String>,
     machine: &mut Child,
     program: Program,
+    checkout: Option<Checkout>,
     stop_grace: Duration,
 ) -> io::Result<u8> {
     let Guest {
@@ -173,6 +175,7 @@ pub(super) fn serve(
             program,
             size: size(),
             network,
+            checkout,
         },
         MAX_HOST_MESSAGE_BYTES,
     )?;

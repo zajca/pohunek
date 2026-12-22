@@ -40,6 +40,13 @@ pub enum Action {
     Probe,
     /// Checks the installed files and the host, and records both.
     Setup,
+    /// Writes the seed image of a repository the daemon made.
+    Seed {
+        /// The bare repository.
+        repository: PathBuf,
+        /// The image, left as it is when already there.
+        disk: PathBuf,
+    },
     /// Writes down an instance and creates its session disk.
     Prepare {
         /// The machine of the instance.
@@ -132,6 +139,10 @@ fn answer(provider: &Firecracker, action: Action) -> Result<Reply, SandboxError>
         },
         Action::Setup => {
             provider.setup()?;
+            Reply::Done
+        }
+        Action::Seed { repository, disk } => {
+            provider.seed(&repository, &disk)?;
             Reply::Done
         }
         Action::Prepare { plan } => {

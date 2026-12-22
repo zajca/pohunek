@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod artifact;
+mod checkout;
 mod contract;
 pub mod control;
 mod deadline;
@@ -26,6 +27,7 @@ mod plan;
 pub mod relay;
 
 pub use artifact::{verify, Stamp};
+pub use checkout::Checkout;
 pub use contract::{
     LaunchCommand, Provider, Readiness, ReapOutcome, SandboxError, StopOutcome, VmLimits,
 };

@@ -24,7 +24,7 @@ use pohunek_sandbox::control::{
 };
 use pohunek_sandbox::gate::{report, Answer, CpuReport};
 use pohunek_sandbox::relay::MAX_HOOK_BYTES;
-use pohunek_sandbox::VsockPort;
+use pohunek_sandbox::{Checkout, VsockPort};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcsetwinsize, Winsize};
 
@@ -36,6 +36,13 @@ const HOOK_SOCKET_VARIABLE: &str = "POHUNEK_WORKER_SOCKET_PATH";
 const BECOME_PROGRAM: &str = "--become-program";
 /// The first virtio disk is the root image; the last one is the session disk.
 const ROOT_DISK: &str = "/dev/vda";
+/// The second virtio disk of a machine with a checkout is its seed.
+const SEED_DISK: &str = "/dev/vdb";
+/// Where the seed is mounted.
+const SEED_PATH: &str = "/run/seed";
+/// Git of the root image, and where it finds its own programs.
+const GIT: &str = "/usr/bin/git";
+const GUEST_PATH: &str = "/usr/bin:/bin";
 /// Letters of the virtio disks in the order the host attaches them.
 const DISK_LETTERS: &str = "abcdefghij";
 /// Pause between two looks for the program's end.
@@ -79,11 +86,12 @@ fn run() -> io::Result<()> {
         program,
         size,
         network,
+        checkout,
     } = started
     else {
         return Err(io::Error::other("the host sent no program to run"));
     };
-    let outcome = serve(&mut control, &program, size, network);
+    let outcome = serve(&mut control, &program, size, network, checkout.as_ref());
     let message = match outcome {
         Ok((status, output_bytes)) => GuestMessage::Exited {
             status,
@@ -121,8 +129,8 @@ fn early_mounts() -> io::Result<()> {
 }
 
 /// Puts the writable overlay of the session disk on the root image and makes it
-/// this process's root.
-fn enter_root() -> io::Result<()> {
+/// this process's root, with the seed disk mounted when there is a checkout.
+fn enter_root(seeded: bool) -> io::Result<()> {
     let session_disk = DISK_LETTERS
         .chars()
         .map(|letter| format!("/dev/vd{letter}"))
@@ -172,9 +180,75 @@ fn enter_root() -> io::Result<()> {
     mounted("tmpfs", "/root/dev/shm", "tmpfs", MsFlags::MS_NOSUID, None)?;
     mounted("tmpfs", "/root/tmp", "tmpfs", MsFlags::MS_NOSUID, None)?;
     mounted("tmpfs", "/root/run", "tmpfs", MsFlags::MS_NOSUID, None)?;
+    if seeded {
+        // Mounted at one path on every launch, which the clone's alternate names.
+        // The devices moved into the new root with `/dev`.
+        mounted(
+            &format!("/root{SEED_DISK}"),
+            &format!("/root{SEED_PATH}"),
+            "ext4",
+            MsFlags::MS_RDONLY,
+            Some("noload"),
+        )?;
+    }
     // This binary stays reachable through /proc/self/exe after the change.
     std::os::unix::fs::chroot("/root")?;
     std::env::set_current_dir("/")
+}
+
+/// Clones the seed at the checkout's path, unless an earlier launch did: the
+/// work on the session disk stays as it was left.
+fn check_out(checkout: &Checkout) -> io::Result<()> {
+    if Path::new(&checkout.path).join(".git").exists() {
+        return Ok(());
+    }
+    // The seed's files belong to the host user's number.
+    git(&[
+        "-c",
+        "safe.directory=*",
+        "clone",
+        "-q",
+        "--shared",
+        "--no-checkout",
+    ])
+    .arg(SEED_PATH)
+    .arg(&checkout.path)
+    .status()
+    .and_then(succeeded)?;
+    let inside = |arguments: &[&str]| {
+        git(&["-C"])
+            .arg(&checkout.path)
+            .args(arguments)
+            .status()
+            .and_then(succeeded)
+    };
+    inside(&["checkout", "-q", "-B", &checkout.branch, &checkout.commit])?;
+    inside(&["config", "user.name", &checkout.author_name])?;
+    inside(&["config", "user.email", &checkout.author_email])?;
+    inside(&["config", "commit.gpgSign", "false"])?;
+    // Nothing is fetched or pushed from inside.
+    inside(&["remote", "remove", "origin"])
+}
+
+fn git(arguments: &[&str]) -> Command {
+    let mut command = Command::new(GIT);
+    command
+        .args(arguments)
+        .env_clear()
+        .env("PATH", GUEST_PATH)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    command
+}
+
+fn succeeded(status: std::process::ExitStatus) -> io::Result<()> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "the checkout cannot be prepared: git ended with {status}"
+        )))
+    }
 }
 
 /// Connects a stream to the host port `port`.
@@ -196,12 +270,16 @@ fn serve(
     program: &Program,
     size: Size,
     network: bool,
+    checkout: Option<&Checkout>,
 ) -> io::Result<(u8, u64)> {
     // Connected first: the host waits for it before it reads why a later step
     // failed. The socket stays usable in the new root.
     let mut to_host = dial(VsockPort::Terminal)?;
     let mut from_host = to_host.try_clone()?;
-    enter_root()?;
+    enter_root(checkout.is_some())?;
+    if let Some(checkout) = checkout {
+        check_out(checkout)?;
+    }
     if network {
         crate::network::start(dial)?;
     }

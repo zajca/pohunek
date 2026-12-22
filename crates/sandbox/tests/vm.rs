@@ -26,8 +26,8 @@ use pohunek_sandbox::egress::Policy;
 use pohunek_sandbox::firecracker::{run, Firecracker, Images, Session};
 use pohunek_sandbox::host_command::{Action, Reply, Request};
 use pohunek_sandbox::{
-    initrd, Artifact, InstanceId, Plan, Readiness, ReapOutcome, SandboxError, StopOutcome, Vendor,
-    VsockPort,
+    initrd, Artifact, Checkout, InstanceId, Plan, Readiness, ReapOutcome, SandboxError,
+    StopOutcome, Vendor, VsockPort,
 };
 use rustix::fs::{flock, FlockOperation};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
@@ -138,6 +138,7 @@ impl Host {
             read_only_disks: vec![self.provider.images.root_disk.clone()],
             session_disk: self.session_disk(instance),
             session_disk_mib: 256,
+            checkout: None,
             network: None,
             vsock: vec![VsockPort::Control, VsockPort::Terminal, VsockPort::Hooks],
             cpus: 1,
@@ -314,6 +315,96 @@ fn a_program_in_the_machine_gets_a_terminal_input_resizes_and_a_stop() {
             .all(|(index, line)| *line == (index + 1).to_string()),
         "a line is missing or damaged"
     );
+}
+
+/// Runs the host's git over `repository`, without the owner's configuration.
+fn host_git(repository: &Path, arguments: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(arguments)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "{arguments:?}: {output:?}");
+    String::from_utf8(output.stdout)
+        .expect("text")
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn a_checkout_from_the_seed_disk_takes_commits_that_survive_a_launch() {
+    let Some(host) = Host::set_up() else {
+        return;
+    };
+    let seed = host.directory.path().join("seed.git");
+    let source = host.directory.path().join("source");
+    std::fs::create_dir(&source).expect("create the repository");
+    host_git(&source, &["init", "-q", "-b", "main"]);
+    std::fs::write(source.join("tracked"), "from the host\n").expect("write a file");
+    host_git(&source, &["add", "tracked"]);
+    host_git(
+        &source,
+        &[
+            "-c",
+            "user.name=Host",
+            "-c",
+            "user.email=host@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    let commit = host_git(&source, &["rev-parse", "HEAD"]);
+    host_git(
+        &source,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            ".",
+            seed.to_str().expect("UTF-8 path"),
+        ],
+    );
+    let image = host.directory.path().join("seed.ext4");
+    host.provider
+        .seed(&seed, &image)
+        .expect("write the seed disk");
+
+    let mut plan = host.plan("s-checkout");
+    plan.read_only_disks.push(artifact(image));
+    plan.checkout = Some(Checkout {
+        path: "/home/owner/work/project".to_owned(),
+        commit,
+        branch: "sandbox/scenario".to_owned(),
+        author_name: "Inside".to_owned(),
+        author_email: "inside@example.invalid".to_owned(),
+    });
+    let mut session = host.start(
+        &plan,
+        "cd /home/owner/work/project && cat tracked && git rev-parse --abbrev-ref HEAD \
+         && echo change >> tracked && git commit -qam inside && echo made:$(git rev-list --count HEAD):$(git log -1 --format=%an)",
+        24,
+        100,
+    );
+    session.expect("from the host");
+    session.expect("sandbox/scenario");
+    session.expect("made:2:Inside");
+    let (code, output) = session.exit_code();
+    assert_eq!(code, Some(0), "{output}");
+
+    // The next launch leaves the work as it was.
+    let mut session = host.start(
+        &plan,
+        "cd /home/owner/work/project && echo kept:$(git rev-list --count HEAD):$(tail -1 tracked)",
+        24,
+        100,
+    );
+    session.expect("kept:2:change");
+    let (code, output) = session.exit_code();
+    assert_eq!(code, Some(0), "{output}");
 }
 
 #[test]

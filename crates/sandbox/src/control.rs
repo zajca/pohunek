@@ -12,6 +12,7 @@ use std::path::{Component, Path};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::checkout::{Checkout, MAX_CHECKOUT_MESSAGE_BYTES};
 use crate::PlanError;
 
 /// Longest message of the host: a program's arguments and environment.
@@ -70,8 +71,11 @@ impl Program {
                 cols: u16::MAX,
             },
             network: false,
+            checkout: None,
         };
-        serde_json::to_vec(&start).is_ok_and(|message| message.len() <= MAX_HOST_MESSAGE_BYTES)
+        serde_json::to_vec(&start).is_ok_and(|message| {
+            message.len() <= MAX_HOST_MESSAGE_BYTES - MAX_CHECKOUT_MESSAGE_BYTES
+        })
     }
 }
 
@@ -109,6 +113,8 @@ pub enum HostMessage {
         size: Size,
         /// Whether the guest sets up its network.
         network: bool,
+        /// The repository it works in, from the seed disk.
+        checkout: Option<Checkout>,
     },
     /// The terminal changed size.
     Resize {

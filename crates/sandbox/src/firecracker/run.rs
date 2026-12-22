@@ -204,16 +204,7 @@ fn run_session(
     }
     // A report has a way to the host only when the plan has the port.
     let hook_socket = hook_socket.filter(|_| hooks.is_some());
-    let relay = relay::jail(
-        &std::env::current_exe().map_err(|source| io_error(state, source))?,
-        hook_socket.as_deref(),
-    )?;
-    let relay = Jail {
-        keep_open: Some(Arc::clone(&claim)),
-        ..relay
-    }
-    .command(&bubblewrap)
-    .map_err(|error| jail_error(&error))?;
+    let relay = relay_command(state, hook_socket.as_deref(), &bubblewrap, &claim)?;
     // The follower of the resolver file lives as long as the session.
     let (egress, _resolver) = egress_of(plan, &bubblewrap, &directory, &claim)?.unzip();
     let guest = session::Guest {
@@ -225,8 +216,32 @@ fn run_session(
     };
     let connect_terminal =
         |machine: &mut Child| accept(&terminal, machine, Instant::now() + GATE_DEADLINE);
-    session::serve(guest, connect_terminal, &mut machine, program, stop_grace)
-        .map_err(|source| io_error(&directory, source))
+    let checkout = plan.checkout.clone();
+    session::serve(
+        guest,
+        connect_terminal,
+        &mut machine,
+        program,
+        checkout,
+        stop_grace,
+    )
+    .map_err(|source| io_error(&directory, source))
+}
+
+/// The jail of the relay of the instance `claim` holds, ready to start.
+fn relay_command(
+    state: &Path,
+    hook_socket: Option<&Path>,
+    bubblewrap: &Bubblewrap,
+    claim: &Arc<File>,
+) -> Result<JailCommand, SandboxError> {
+    let supervisor = std::env::current_exe().map_err(|source| io_error(state, source))?;
+    Jail {
+        keep_open: Some(Arc::clone(claim)),
+        ..relay::jail(&supervisor, hook_socket)?
+    }
+    .command(bubblewrap)
+    .map_err(|error| jail_error(&error))
 }
 
 /// Removes what the guest of an earlier launch reported, so the record is of
