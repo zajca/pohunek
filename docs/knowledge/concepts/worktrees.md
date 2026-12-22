@@ -183,8 +183,39 @@ not apply to it. A required hook that outlasts the client's request timeout
 ends the call with the outcome-unknown error while the daemon rolls back: check
 `session list` before retrying.
 
+## Allowing repository hooks
+
+A repository's hook scripts (`.pohunek/hooks/<event>` and the legacy
+`.pohunek/setup`, which counts as `post-create`) run only once the owner allows
+them for the project: `pohunek project hooks allow <project>`, in a terminal on
+the host outside every pohunek session. Host scripts need no permission.
+
+- The permission names each script by event and SHA-256 of its content, so a
+  changed, new or moved script is off until allowed again. `allow` adds to the
+  permission; `revoke` clears it. `project rm` drops it.
+- The decision is taken when the hook fires, so it also reaches running
+  sessions. The daemon reads the script once and runs those bytes with
+  `sh -c`: `$0` is the script's path and `BASH_SOURCE` is empty.
+- An allowed script that runs other files of the checkout (`make`,
+  `npm install`) runs them as they are.
+- `pre-create` and `post-remove` are read from the repository the worktree is
+  created from (`--repo`, else the project's main checkout), which may be a
+  linked worktree; the other events are read from the session's worktree or
+  directory. Allow such a script with `--checkout` of that repository.
+- A plain folder that belongs to no project cannot allow its scripts.
+- `session new` announces off scripts, with each command to run, and again only
+  when the set of off scripts changes. A start from inside a session neither
+  shows the notice nor uses it up.
+- A required `post-create` whose script is off fails the create with
+  `hook_required_not_allowed` before any `post-create` script runs; the branch
+  is kept, so `git worktree add --detach <dir> <branch>` gives a checkout to
+  read and allow it from, and the create can be retried.
+- Git's own hooks, filters and textconv drivers do not depend on the
+  permission.
+
 A checkout carries its own hook layer, so a pull-request head started with
-`--base-branch refs/pull/<n>/head` would run scripts its author wrote. `pohunek
+`--base-branch refs/pull/<n>/head` runs those of them whose content the
+project's permission already names. `pohunek
 session new --no-repo-hooks` (`skip_repo_hooks` on `session.new`) runs none of
 the repository layer, neither `.pohunek/hooks/<event>` nor the legacy
 `.pohunek/setup`, for any event of that session and for its whole life:
@@ -231,6 +262,13 @@ runs the copies the checkout carries. With it:
   `hook.*` setting, so the hook pairs change nothing there. Project detection
   runs its read-only git queries, which fire no hook event and apply no
   filter, with the hook path and fsmonitor settings for every session.
+- The daemon's git does not look inside submodules (`git status` and
+  `git diff` would run there under the submodule's own configuration). The
+  check for unsaved work reads each populated submodule itself, turning off
+  what that checkout configures, and keeps the worktree when it cannot tell;
+  `session diff` shows a submodule in the short form, names moved submodule
+  commits and marks no uncommitted work inside a submodule with `-dirty`. A
+  fetch recurses into no submodule.
 - The agent's environment gets `core.hooksPath=/dev/null`,
   `core.fsmonitor=false` and the off settings of every configured hook as
   more `GIT_CONFIG_COUNT` pairs (`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`),

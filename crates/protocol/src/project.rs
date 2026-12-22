@@ -48,6 +48,96 @@ impl ProjectSource {
     }
 }
 
+/// Lifecycle event of a repository hook script (`.pohunek/hooks/<event>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "RepoHookKind.ts"))]
+#[serde(rename_all = "kebab-case", remote = "Self")]
+pub enum RepoHookKind {
+    /// Before `git worktree add`.
+    PreCreate,
+    /// After `git worktree add`; the legacy `.pohunek/setup` counts as this.
+    PostCreate,
+    /// Before `git worktree remove`.
+    PreRemove,
+    /// After `git worktree remove`.
+    PostRemove,
+    /// After a session's process is launched.
+    SessionStart,
+    /// When a session ends.
+    SessionStop,
+    /// When the detected agent activity changes.
+    AgentState,
+    /// A value a newer daemon sent that this build does not know. Only the
+    /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
+    /// rejects the value and the daemon never holds or emits one.
+    #[doc(hidden)]
+    #[serde(rename = "unknown", skip_deserializing)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    Unknown,
+}
+
+crate::tolerant_enum!(RepoHookKind);
+
+impl RepoHookKind {
+    /// Every event, in the order a session meets them.
+    pub const ALL: [Self; 7] = [
+        Self::PreCreate,
+        Self::PostCreate,
+        Self::PreRemove,
+        Self::PostRemove,
+        Self::SessionStart,
+        Self::SessionStop,
+        Self::AgentState,
+    ];
+
+    /// The wire string, which is also the script's file name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreCreate => "pre-create",
+            Self::PostCreate => "post-create",
+            Self::PreRemove => "pre-remove",
+            Self::PostRemove => "post-remove",
+            Self::SessionStart => "session-start",
+            Self::SessionStop => "session-stop",
+            Self::AgentState => "agent-state",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// One repository hook script the owner allowed to run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "AllowedHook.ts"))]
+pub struct AllowedHook {
+    /// The event the script is allowed to run for.
+    pub event: RepoHookKind,
+    /// SHA-256 of the script's bytes, 64 lowercase hex digits.
+    pub sha256: String,
+}
+
+/// Parameters for `project.allow_hooks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ProjectAllowHooksParams.ts"))]
+pub struct ProjectAllowHooksParams {
+    /// The `<id|label>` reference to resolve.
+    pub reference: String,
+    /// The scripts to add to the project's permission.
+    pub hooks: Vec<AllowedHook>,
+}
+
+/// Parameters for `project.revoke_hooks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ProjectRevokeHooksParams.ts"))]
+pub struct ProjectRevokeHooksParams {
+    /// The `<id|label>` reference to resolve.
+    pub reference: String,
+}
+
 /// Summary of one project, the wire/list shape returned by `project.*` methods
 /// (mirrors [`crate::SessionInfo`]'s role for sessions). The `id` and `label` are
 /// the daemon-derived display handles; the canonical `git_common_dir` is the key.
@@ -79,6 +169,10 @@ pub struct ProjectInfo {
     pub added_at: String,
     /// Last-used timestamp (RFC3339).
     pub last_used_at: String,
+    /// The repository hook scripts the owner allowed; absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<AllowedHook>>"))]
+    pub allowed_hooks: Vec<AllowedHook>,
 }
 
 /// Parameters for `project.list`.

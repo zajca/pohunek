@@ -138,6 +138,20 @@ impl Scene {
         self.git(&["commit", "-q", "-m", "a pull request with hooks"]);
     }
 
+    /// Registers the repository and allows the hook scripts of its checkout,
+    /// so a session without the switch runs them.
+    async fn allow_repo_hooks(&self) {
+        let repo = path_str(&self.repo).to_owned();
+        let (code, added) = self.harness.json(&["project", "add", &repo]).await;
+        assert_eq!(code, 0, "{added}");
+        let project = added["ok"]["id"].as_str().expect("project id").to_owned();
+        let (code, allowed) = self
+            .harness
+            .json(&["project", "hooks", "allow", &project, "--yes"])
+            .await;
+        assert_eq!(code, 0, "{allowed}");
+    }
+
     /// An in-repo script for every event plus the legacy setup script, each
     /// appending to `repo.log`.
     fn repo_hook_files(&self) -> Vec<(String, String)> {
@@ -211,12 +225,21 @@ impl Scene {
         inspected["ok"].clone()
     }
 
-    async fn stop_and_remove(&self, id: &str) {
+    /// Stops the session and waits for the host `session-stop` script.
+    async fn stop(&self, id: &str) {
         let (code, stopped) = self.harness.json(&["session", "stop", id]).await;
         assert_eq!(code, 0, "{stopped}");
         self.wait_for_host("session-stop").await;
+    }
+
+    async fn remove(&self, id: &str) {
         let (code, removed) = self.harness.json(&["session", "rm", id]).await;
         assert_eq!(code, 0, "{removed}");
+    }
+
+    async fn stop_and_remove(&self, id: &str) {
+        self.stop(id).await;
+        self.remove(id).await;
     }
 
     /// The worktrees git lists for the fixture repository.
@@ -314,12 +337,20 @@ async fn a_switched_session_runs_no_repository_hook_through_its_life_and_a_resta
 async fn without_the_switch_every_repository_hook_runs() {
     let scene = Scene::start(Vec::new(), &EVENTS).await;
     scene.init_repo(&scene.repo_hook_files());
+    scene.allow_repo_hooks().await;
 
     let id = scene.created_on_branch("review/pr-8", false).await;
     scene.wait_for_host("agent-state").await;
     let inspected = scene.inspected(&id).await;
     assert!(inspected.get("skip_repo_hooks").is_none(), "{inspected}");
-    scene.stop_and_remove(&id).await;
+    scene.stop(&id).await;
+    // The removal deletes the directory the repository script starts in.
+    let stopped = format!("repo:session-stop:{id}");
+    wait_until("the repository session-stop hook", || async {
+        scene.repo_entries_of(&id).contains(&stopped).then_some(())
+    })
+    .await;
+    scene.remove(&id).await;
 
     for event in EVENTS {
         let entry = format!("repo:{event}:{id}");
@@ -346,6 +377,7 @@ async fn a_legacy_setup_script_runs_only_without_the_switch() {
         scene.appending("repo.log", "repo:setup:$POHUNEK_SESSION_ID"),
     )];
     scene.init_repo(&setup);
+    scene.allow_repo_hooks().await;
 
     let skipped = scene.created_on_branch("review/legacy-skip", true).await;
     assert_eq!(scene.entries("host.log"), vec!["post-create".to_owned()]);
@@ -387,6 +419,7 @@ async fn linked_hook_paths_cannot_bring_the_repository_layer_back() {
     std::os::unix::fs::symlink(&outside, scene.repo.join(".pohunek")).expect("link .pohunek");
     scene.git(&["add", "-A"]);
     scene.git(&["commit", "-q", "-m", "link the hooks"]);
+    scene.allow_repo_hooks().await;
 
     let skipped = scene.created_on_branch("review/linked-skip", true).await;
     assert_eq!(scene.entries("host.log"), vec!["post-create".to_owned()]);
@@ -414,6 +447,7 @@ async fn linked_hook_paths_cannot_bring_the_repository_layer_back() {
 async fn a_required_hook_only_the_repository_could_run_refuses_the_switched_create() {
     let scene = Scene::start(vec![RequiredHook::PostCreate], &["pre-create"]).await;
     scene.init_repo(&scene.repo_hook_files());
+    scene.allow_repo_hooks().await;
 
     let (code, refused) = scene.new_on_branch("review/refused", true).await;
     assert_ne!(code, 0, "{refused}");
@@ -1057,5 +1091,213 @@ async fn an_agent_environment_that_could_turn_git_hooks_back_on_refuses_the_swit
         let (code, removed) = scene.harness.json(&["session", "rm", &control]).await;
         assert_eq!(code, 0, "{removed}");
     }
+    scene.harness.stop().await;
+}
+
+/// Initializes `directory` as a repository with one committed file `f` whose
+/// attributes name the `probe` filter and diff drivers.
+fn init_probed_repo(directory: &Path) {
+    fs::create_dir_all(directory).expect("create the repository");
+    git_in(directory, &["-c", "init.defaultBranch=main", "init", "-q"]);
+    fs::write(
+        directory.join(".gitattributes"),
+        "f filter=probe diff=probe\n",
+    )
+    .expect("write the attributes");
+    fs::write(directory.join("f"), "content\n").expect("write the file");
+    git_in(directory, &["add", "-A"]);
+    git_in(directory, &["commit", "-q", "-m", "content"]);
+}
+
+fn git_in(directory: &Path, args: &[&str]) -> String {
+    let output = pohunek_test_support::git::command()
+        .args(["-c", "protocol.file.allow=always"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(directory)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Gives every file a new modification time, so git reads each one again
+/// through its filter.
+fn make_stat_dirty(files: &[PathBuf], round: u64) {
+    for file in files {
+        let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(round);
+        fs::File::options()
+            .write(true)
+            .open(file)
+            .and_then(|file| file.set_modified(time))
+            .expect("set the modification time");
+    }
+}
+
+/// Filter drivers, hooks and textconv drivers that only a submodule, or a
+/// submodule inside it, configures never run for a switched session: not for
+/// its diff and not for its removal. Work inside the nested submodule still
+/// keeps the worktree.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one session's life: control, diff, held removal and removal in order"
+)]
+async fn a_switched_session_runs_no_program_a_submodule_configures() {
+    let scene = Scene::start(Vec::new(), &[]).await;
+    let sources = scene.harness.env.root().join("sources");
+    let inner = sources.join("inner");
+    let outer = sources.join("outer");
+    init_probed_repo(&inner);
+    init_probed_repo(&outer);
+    git_in(&outer, &["submodule", "add", "-q", path_str(&inner), "n"]);
+    git_in(&outer, &["commit", "-q", "-m", "nest"]);
+    scene.init_repo(&[]);
+    git_in(
+        &scene.repo,
+        &["submodule", "add", "-q", path_str(&outer), "m"],
+    );
+    git_in(&scene.repo, &["commit", "-q", "-m", "add the submodule"]);
+
+    // The removal holds a worktree with work only below the session it was
+    // asked for, so the switched session is the child of another one.
+    let parent = scene
+        .harness
+        .json(&["session", "new", "--agent", "shell"])
+        .await;
+    assert_eq!(parent.0, 0, "{}", parent.1);
+    let parent = parent.1["ok"]["id"].as_str().expect("parent id").to_owned();
+    let repo = path_str(&scene.repo).to_owned();
+    let child = scene
+        .harness
+        .run_with_env(
+            &[
+                "session",
+                "new",
+                "--agent",
+                "shell",
+                "--repo",
+                &repo,
+                "--branch",
+                "review/submodules",
+                "--no-repo-hooks",
+                "--json",
+            ],
+            &[
+                ("POHUNEK_SESSION_ID", &parent),
+                ("POHUNEK_DAEMON_ID", "d-submodules"),
+            ],
+        )
+        .await;
+    let child: Value = serde_json::from_slice(&child.stdout).expect("session JSON");
+    let id = child["ok"]["id"].as_str().expect("session id").to_owned();
+    let worktree = PathBuf::from(
+        scene.inspected(&id).await["worktree_path"]
+            .as_str()
+            .expect("a worktree"),
+    );
+    git_in(
+        &worktree,
+        &["submodule", "update", "-q", "--init", "--recursive"],
+    );
+    let markers = scene.logs.join("markers");
+    fs::create_dir_all(&markers).expect("create the marker directory");
+    for (name, checkout) in [
+        ("outer", worktree.join("m")),
+        ("inner", worktree.join("m/n")),
+    ] {
+        let program = |kind: &str| {
+            format!(
+                "touch '{}'; cat",
+                markers.join(format!("{name}-{kind}")).display()
+            )
+        };
+        git_in(
+            &checkout,
+            &["config", "filter.probe.clean", &program("filter")],
+        );
+        git_in(
+            &checkout,
+            &["config", "diff.probe.textconv", &program("textconv")],
+        );
+        git_in(
+            &checkout,
+            &["config", "hook.probe.command", &program("hook")],
+        );
+        git_in(
+            &checkout,
+            &["config", "hook.probe.event", "post-index-change"],
+        );
+    }
+    git_in(&worktree, &["config", "diff.submodule", "diff"]);
+    let files = [worktree.join("m/f"), worktree.join("m/n/f")];
+    let ran = || {
+        let mut names: Vec<_> = fs::read_dir(&markers)
+            .expect("read the markers")
+            .map(|entry| {
+                entry
+                    .expect("marker")
+                    .file_name()
+                    .into_string()
+                    .expect("name")
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let clear = || {
+        for name in ran() {
+            fs::remove_file(markers.join(name)).expect("remove a marker");
+        }
+    };
+
+    // Control: plain git in the same checkout runs what the submodules name.
+    make_stat_dirty(&files, 1);
+    git_in(&worktree, &["status", "--porcelain"]);
+    for name in ["outer-filter", "inner-filter"] {
+        assert!(ran().contains(&name.to_owned()), "{:?}", ran());
+    }
+    clear();
+
+    make_stat_dirty(&files, 2);
+    let diff = scene.harness.run(&["session", "diff", &id]).await;
+    assert!(
+        diff.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    assert_eq!(ran(), Vec::<String>::new(), "session diff");
+
+    let (code, stopped) = scene.harness.json(&["session", "stop", &id]).await;
+    assert_eq!(code, 0, "{stopped}");
+    fs::write(&files[1], "work nobody committed\n").expect("edit the nested file");
+    let kept = scene
+        .harness
+        .run(&["session", "rm", &parent, "--with-children"])
+        .await;
+    let report = String::from_utf8_lossy(&kept.stdout).into_owned();
+    assert!(
+        report.contains("worktree_held: worktree_uncommitted"),
+        "{report}"
+    );
+    assert_eq!(ran(), Vec::<String>::new(), "the unsaved-work check");
+
+    fs::write(&files[1], "content\n").expect("restore the nested file");
+    make_stat_dirty(&files, 3);
+    let removed = scene
+        .harness
+        .run(&["session", "rm", &parent, "--with-children"])
+        .await;
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stdout)
+    );
+    assert_eq!(ran(), Vec::<String>::new(), "the removal");
+    assert!(!worktree.exists(), "the worktree is gone");
     scene.harness.stop().await;
 }

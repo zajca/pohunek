@@ -27,6 +27,7 @@ mod integration;
 mod notification;
 mod package;
 mod project;
+mod project_hooks;
 mod session;
 #[cfg(test)]
 mod spawn_origin_tests;
@@ -615,7 +616,8 @@ async fn handle_negotiated(
         method::SUBSCRIBE => subscribe::handle_subscribe(request, &state.sessions),
         method::SESSION_NEW => match attested_spawn_origin(request, state).await {
             Ok(spawned_by) => {
-                session::handle_session_new(request, &state.sessions, spawned_by).await
+                let caller = caller_class(state).await;
+                session::handle_session_new(request, &state.sessions, spawned_by, &caller).await
             }
             Err(error) => Response::err(selected_version, request.id(), error)
                 .expect("deserialized request ids satisfy response validation"),
@@ -747,6 +749,12 @@ async fn handle_negotiated(
         method::PROJECT_ADD => project::handle_project_add(request, &state.sessions).await,
         method::PROJECT_SHOW => project::handle_project_show(request, &state.sessions).await,
         method::PROJECT_RENAME => project::handle_project_rename(request, &state.sessions).await,
+        method::PROJECT_ALLOW_HOOKS => {
+            project_hooks::handle_project_allow_hooks(request, &state.sessions).await
+        }
+        method::PROJECT_REVOKE_HOOKS => {
+            project_hooks::handle_project_revoke_hooks(request, &state.sessions).await
+        }
         method::PROJECT_REMOVE => project::handle_project_remove(request, state).await,
         method::PROJECT_PROMPT => project::handle_project_prompt(request, &state.sessions).await,
         method::PROJECT_ACTION => project::handle_project_action(request, &state.sessions).await,

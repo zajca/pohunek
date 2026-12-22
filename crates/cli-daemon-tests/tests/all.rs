@@ -60,6 +60,8 @@ mod plugin_run;
 mod project_actions_bounds;
 #[path = "project_list_paging.rs"]
 mod project_list_paging;
+#[path = "repo_hook_permission.rs"]
+mod repo_hook_permission;
 #[path = "retention_selector.rs"]
 mod retention_selector;
 #[path = "service_preflight.rs"]

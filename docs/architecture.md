@@ -1041,7 +1041,7 @@ release-notes line for each one that changed.
 `metadata.jsonl` holds four record kinds: session, resume, worktree and project.
 Each line carries `schema_version`; a line without it is schema 1. The current
 value is `STORE_SCHEMA_VERSION` (`crates/service-config/src/lib.rs`, currently
-24), and `SessionRecord.info` embeds the protocol type `SessionInfo`, so a
+25), and `SessionRecord.info` embeds the protocol type `SessionInfo`, so a
 protocol field that reaches `info` is a persisted-shape change too.
 
 Startup order in `crates/daemon/src/main.rs`:
@@ -2851,11 +2851,13 @@ that remain are cheap, free-by-default, or inherited:
   | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with pruning | the sweep: X's descendants; worktrees: those of X and its descendants |
   | Spawn | `session.new` | parent attested as X, `spawn_profiles` applied |
   | Owner only | `session.adopt`, the profile-file package methods, `package.setup_resolve` | `owner_only` |
+  | Owner terminal | `project.allow_hooks`, `project.revoke_hooks` | `owner_terminal_only`, `OwnerShell` included; a remote connection is refused with `local_only_method` |
   | Host-mutating | `package.install`/`link`/`set_enabled`/`select`/`uninstall`, `plugin.index.apply`, `integration.install`/`uninstall`, `command.run`, `project.add`/`rename`/`remove`, `assistant.materialize` | `profile_limited` when X's profile sets `spawn_profiles` or cannot be read |
   | Open by design | `session.report_*`, `session.release_agent`, `notification.create` | allowed |
 
   `Unknown` and `Unattributed` callers are refused by every rule that checks the
-  caller; `Owner` and `OwnerShell` pass them all. A session whose profile sets
+  caller; `Owner` and `OwnerShell` pass them all, except that `OwnerShell` does
+  not pass the owner-terminal rule. A session whose profile sets
   no limit keeps the host-mutating methods. A worktree removal is refused as a
   whole, before anything is deleted, when a session holding one of the affected
   worktrees (as its owner or through its `worktree_path`) is neither X nor its descendant,
@@ -2867,8 +2869,8 @@ that remain are cheap, free-by-default, or inherited:
   `session.input` only and not while the parent's activity is `blocked`.
   Everything else is refused with `runtime/session_right_denied`; its message
   carries `reason=not_descendant`, `parent_blocked`, `unknown_caller` or
-  `unattributed_caller` (the method rules add `owner_only` and
-  `profile_limited`). The
+  `unattributed_caller` (the method rules add `owner_only`,
+  `owner_terminal_only` and `profile_limited`). The
   origin-session guard runs first and keeps `plugin_self_target_denied`; a
   `Session(X)` caller that targets X itself gets the same code even when the
   request carries no markers, and `session.attach` of X keeps
@@ -2896,7 +2898,9 @@ that remain are cheap, free-by-default, or inherited:
   `session_adopt_refused`. The package methods that write profile files
   (`package.create_profile`, `package.create_preset`,
   `package.remove_profile`, `package.bind_profile`) are owner only in the same
-  way, and so is `package.setup_resolve`. A session holds the `[rights]` its profile had at launch or resume,
+  way, and so is `package.setup_resolve`. The repository hook permission
+  (`project.allow_hooks`, `project.revoke_hooks`) is stricter: only `Owner` on
+  the local socket changes it. A session holds the `[rights]` its profile had at launch or resume,
   narrowed by the file as it reads now, so an edit never widens a running
   session. An `owner_equivalent` profile keeps its own `spawn_profiles` list.
   `[rights]` is read from the owner-private profile file, never from a
@@ -3083,7 +3087,7 @@ never `unreachable!()`.
 | `PackageFault`, `PackageSelectionBlockReason`, `PackageInstallStatus` | display | | done |
 | `CommandExposure` | safe | read as the widest exposure (`peers`) wherever it is shown for consent | [#1690](https://github.com/zajca/pohunek/issues/1690) |
 | `PackageFindingKind` | display | the finding is kept, so the doctor exit stays non-zero | done |
-| `NotificationSeverity`, `ProjectSource`, `ProviderKind`, `PromptLayer`, `ConceptType`, `QuarantineReason` | display | `ProviderKind::Unknown` is never the `none` kind; an unknown `ConceptType` decodes as unknown and the launch continues | done |
+| `NotificationSeverity`, `ProjectSource`, `ProviderKind`, `PromptLayer`, `ConceptType`, `QuarantineReason`, `RepoHookKind` | display | `ProviderKind::Unknown` is never the `none` kind; an unknown `ConceptType` decodes as unknown and the launch continues | done |
 | `NotificationStatus` | safe | never matches `--unread` or `--status` filters | done |
 | `NotificationKind` | safe | a record of an unknown kind is listed as `unknown` and never matches `--kind`; the daemon never emits `turn_completed`, `session_finished`, `error` or `system`, which only older records and clients carry | done |
 | `ConceptIntent` | drop | an unknown element is dropped from `intents` | done |

@@ -17,7 +17,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 
 const SCHEMA_17: &str = include_str!("../../daemon-store/src/fixtures/schema-17/metadata.jsonl");
 const CURRENT_SCHEMA: &str =
-    include_str!("../../daemon-store/src/fixtures/schema-24/metadata.jsonl");
+    include_str!("../../daemon-store/src/fixtures/schema-25/metadata.jsonl");
 
 /// The digest the current-schema fixture records as its context pin.
 const CONTEXT_PIN: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

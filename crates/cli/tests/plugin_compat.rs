@@ -310,6 +310,7 @@ fn host_inspect_adds_only_the_two_optional_keys() {
             "attach_default_ownership",
             "package_create_profile_program_supported",
             "package_setup_supported",
+            "project_hooks_supported",
             "runtime_api",
             "runtime_features",
             "session_claim_ownership_supported",

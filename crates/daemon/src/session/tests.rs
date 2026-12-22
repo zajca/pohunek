@@ -6498,9 +6498,9 @@ async fn session_start_hook_is_terminated_after_hook_timeout() {
         stop_reason: None,
         activity: None,
         repo_layer: crate::worktree::RepoHookLayer::Run,
+        permissions: None,
         search_path: crate::runtime::SearchPath::process(),
     };
-
     // The hook is parked on the gate until the test releases it, so `run_hook`
     // returns only if it enforces the timeout.
     let mut runner = tokio::task::spawn_blocking(move || {

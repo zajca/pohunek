@@ -22,7 +22,8 @@ The assistant must:
 - Prefer structured `--json` inspection commands for state.
 - Verify changes before claiming they work.
 - Keep remote confirmation behavior intact.
-- Treat hooks as executable code requiring explicit review.
+- Treat hooks as executable code requiring explicit review. A repository's
+  hook script runs only when the owner allowed its content for the project.
 - Keep daemon-managed hook assets inside an explicit owner-private config-root
   trust anchor. Status must inspect each asset through one no-follow descriptor
   for type, effective-UID ownership, mode, and content, and must reject any

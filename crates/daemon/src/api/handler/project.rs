@@ -25,7 +25,7 @@ use crate::session::SessionRegistry;
 
 /// Resolve the project manager, or a typed error response when the daemon has no
 /// metadata store configured (so projects are unavailable).
-fn require_projects(
+pub(super) fn require_projects(
     request: &Request,
     sessions: &SessionRegistry,
 ) -> Result<Arc<ProjectManager>, Response> {
@@ -43,7 +43,7 @@ fn require_projects(
 }
 
 /// Run a blocking project operation off the async runtime and build its response.
-async fn run_project_blocking<T, F>(request: &Request, op: F) -> Response
+pub(super) async fn run_project_blocking<T, F>(request: &Request, op: F) -> Response
 where
     T: serde::Serialize + Send + 'static,
     F: FnOnce() -> Result<T, ProtocolError> + Send + 'static,

@@ -141,7 +141,7 @@ const HOOK_GAP: &str = "gap";
 const CONFIRM_ANSWERS: [&str; 2] = ["y", "yes"];
 
 /// Question asked once after the preview, on the terminal's error stream.
-const CONFIRM_PROMPT: &str = "Apply this plan? [y/N] ";
+pub(crate) const CONFIRM_PROMPT: &str = "Apply this plan? [y/N] ";
 
 /// Package status the install engine leaves a package in once it installed it.
 const ENGINE_INSTALLED: &str = "installed";
@@ -492,7 +492,7 @@ pub(crate) async fn run(
     if !json {
         print!("{}", render_plan(&plan));
     }
-    if !yes && !confirm()? {
+    if !yes && !confirm(CONFIRM_PROMPT)? {
         return Err(CliError::SetupDeclined);
     }
     let report = apply_in(&context, plan, &planner).await?;
@@ -1833,14 +1833,14 @@ fn installed_version_dir(
     Ok((layout, dir))
 }
 
-/// Asks once whether to apply the plan.
+/// Asks `prompt` once, on the error stream.
 ///
 /// # Errors
 ///
 /// Returns [`CliError::Io`] when the answer cannot be read.
-pub(crate) fn confirm() -> Result<bool, CliError> {
+pub(crate) fn confirm(prompt: &str) -> Result<bool, CliError> {
     let mut stderr = io::stderr();
-    write!(stderr, "{CONFIRM_PROMPT}")?;
+    write!(stderr, "{prompt}")?;
     stderr.flush()?;
     let mut answer = String::new();
     io::stdin().read_line(&mut answer)?;

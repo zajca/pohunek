@@ -1746,6 +1746,14 @@ async fn unplaced_callers_and_unregistered_owners_keep_a_worktree() {
     for (method, params) in [
         (method::PROJECT_ADD, serde_json::json!({})),
         (method::WORKTREE_REMOVE, remove()),
+        (
+            method::PROJECT_ALLOW_HOOKS,
+            serde_json::json!({"reference": "any", "hooks": []}),
+        ),
+        (
+            method::PROJECT_REVOKE_HOOKS,
+            serde_json::json!({"reference": "any"}),
+        ),
     ] {
         let peer = std::sync::Arc::clone(&outside);
         let answer = call(state_for(Some(peer)), method, params).await;
