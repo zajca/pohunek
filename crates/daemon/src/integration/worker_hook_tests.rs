@@ -17,7 +17,7 @@ use pohunek_worker_protocol::{
 use protocol::method;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
 
 use crate::api::{dispatch_line, DaemonState, Dispatch, HealthInfo};
 use crate::runtime::Worker;
@@ -734,46 +734,6 @@ async fn a_real_stop_failure_hook_becomes_the_session_condition_and_clears_on_th
     daemon.release_session(&session).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn worker_rejects_a_notification_claim_from_outside_the_session() {
-    let root = crate::test_support::scoped_dir("ph-notify-spoof-");
-    let notifications = crate::test_support::scoped_dir("ph-notify-spoof-data-");
-    let daemon = DaemonStub::spawn(&root, &notifications);
-    let (worker, task, socket) =
-        start_worker(&root, "sleep 30", protocol::PROTOCOL_VERSION.get()).await;
-    let instance = worker
-        .worker_instance_id()
-        .await
-        .expect("worker instance")
-        .to_string();
-
-    let claim = json!({
-        "type": "notification_create",
-        "runtime_id": instance,
-        "provider": "claude",
-        "pid": std::process::id(),
-        "start_identity": 1,
-        "sequence": 1,
-        "params": {"title": "spoofed"},
-    });
-    let mut stream = UnixStream::connect(&socket).await.expect("connect worker");
-    stream
-        .write_all(format!("{claim}\n").as_bytes())
-        .await
-        .expect("send claim");
-    let mut reply = String::new();
-    BufReader::new(stream)
-        .read_line(&mut reply)
-        .await
-        .expect("worker reply");
-    let reply: Value = serde_json::from_str(&reply).expect("reply is JSON");
-
-    assert_eq!(reply["ok"], json!(false));
-    assert!(daemon.request_lines().is_empty(), "nothing is forwarded");
-    drop(worker);
-    task.abort();
-}
-
 /// Runs the real notify asset with a worker socket that answers `reply`
 /// (or never exists when `None`) and the stub daemon socket as fallback.
 async fn run_hook_with_worker_reply(
@@ -930,6 +890,8 @@ async fn a_report_of_a_newer_asset_set_is_refused_by_a_session_on_an_older_schem
         Some("claude")
     );
 }
+
+mod hook_socket;
 
 /// Subagent lifecycle scenarios: real state hooks run inside a real worker's
 /// PTY, report provider subagent events through the worker socket, and

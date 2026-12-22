@@ -29,7 +29,7 @@ crates/client/src/transport.rs 4393
 crates/daemon/src/detect/mod.rs 3660
 crates/daemon/src/integration/mod.rs 7257
 crates/daemon/src/integration/removal_tests.rs 3471
-crates/daemon/src/integration/worker_hook_tests.rs 8607
+crates/daemon/src/integration/worker_hook_tests.rs 8569
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4162
 crates/daemon/src/session/mod.rs 11591
@@ -50,5 +50,5 @@ crates/protocol/tests/roundtrip.rs 6951
 crates/service-config/src/lib.rs 4326
 crates/service-config/tests/service_config.rs 3538
 crates/session-worker/src/pty.rs 5341
-crates/session-worker/src/server.rs 11346
+crates/session-worker/src/server.rs 11175
 crates/xtask/src/hermes.rs 7476

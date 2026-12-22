@@ -1802,7 +1802,7 @@ async fn identity_reports_are_bound_to_the_process_they_name() {
             &["first", "second"],
         )
         .await;
-    let socket = controller.socket_path().to_path_buf();
+    let socket = pohunek_platform::paths::worker_hook_socket(controller.socket_path());
     let child = controller
         .inspect()
         .await

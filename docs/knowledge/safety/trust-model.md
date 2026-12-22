@@ -92,6 +92,9 @@ The assistant must:
   Never proxy a worker endpoint over an overlay, unlink a failed socket without
   proving unit inactivity and exact identity, or edit worker/runtime ids by
   hand.
+- A worker's hook socket, the path in `POHUNEK_WORKER_SOCKET_PATH`, accepts hook
+  reports only. It cannot take the controller lease or open a data stream, and
+  the control socket accepts no hook report.
 - Treat kernel peer identity as the only source of a caller's process identity
   on the private worker paths. It is read from the accepted socket on both
   Linux and macOS before a request is parsed, and re-read before each decision

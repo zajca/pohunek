@@ -2647,7 +2647,14 @@ default.
   daemon.sock
   daemon.lock
   workers/<session-id>/control.sock
+  workers/<session-id>/h/hook.sock
 ```
+
+A worker listens on two sockets per session. `control.sock` serves the daemon:
+control requests and data streams. `h/hook.sock`, alone in its directory,
+accepts one hook report per connection and nothing else, and the control socket
+accepts no hook report. `POHUNEK_WORKER_SOCKET_PATH` names the hook socket, so
+a program that is given the hook directory cannot reach the control socket.
 
 The resolver validates the complete encoded daemon and worker socket paths,
 including the native terminator, before mutating the filesystem. It rejects an
