@@ -61,6 +61,11 @@ impl SessionRegistry {
             .collect())
     }
 
+    /// Removes what a move the settlement ended had staged here.
+    pub async fn discard_settled_move(&self, move_id: &str) {
+        self.discard_outgoing(move_id).await;
+    }
+
     /// Records that the target knows how the move `move_id` ended.
     ///
     /// # Errors
@@ -130,8 +135,16 @@ impl SessionRegistry {
             })
     }
 
-    fn is_move_driven(&self, move_id: &str) -> bool {
+    pub(super) fn is_move_driven(&self, move_id: &str) -> bool {
         self.driven().contains(move_id)
+    }
+
+    /// Resolves once no driver carries the move `move_id`.
+    #[cfg(test)]
+    pub(crate) async fn wait_for_driver(&self, move_id: &str) {
+        while self.is_move_driven(move_id) {
+            tokio::task::yield_now().await;
+        }
     }
 
     fn driven(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {

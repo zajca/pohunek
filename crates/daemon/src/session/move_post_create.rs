@@ -14,14 +14,14 @@ use protocol::{
 };
 
 use super::{runtime_error, timestamp_now, SessionRegistry};
-use crate::store::{MoveRecord, MoveRole, PostCreate};
-use crate::worktree::RepoHookLayer;
+use crate::store::{MoveRecord, PostCreate};
+use crate::worktree::{latest_incoming, RepoHookLayer};
 
 /// What running an owed `post-create` leaves to note on the session.
 #[derive(Debug, Default)]
 pub(super) struct PreparedWorktree {
     /// The move whose hook ran; absent when none was owed.
-    move_id: Option<String>,
+    pub(super) move_id: Option<String>,
     warnings: Vec<SessionWarning>,
 }
 
@@ -41,7 +41,7 @@ impl SessionRegistry {
             return Ok(nothing);
         };
         let move_id = record.move_id.clone();
-        let Some(_running) = self.try_drive_move(&move_id) else {
+        let Some(running) = self.try_drive_move(&move_id) else {
             return Err(runtime_error(
                 "session_starting",
                 "the session is being prepared to start",
@@ -89,6 +89,9 @@ impl SessionRegistry {
         }
         if let Some(error) = failed {
             self.write_post_create(&move_id, PostCreate::Failed).await?;
+            // A resume asked once the step says the start failed finds it free.
+            drop(running);
+            self.fail_moved_start(id, &move_id, &error.code).await;
             return Err(error);
         }
         self.write_post_create(&move_id, PostCreate::Done).await?;
@@ -115,47 +118,77 @@ impl SessionRegistry {
                 info = entry.published_info();
             }
             drop(sessions);
+            self.persist_resume_binding(&info.id).await;
             self.emit(protocol::event::SESSION_UPDATED, &info);
         }
-        let _guard = self.lock_lifecycle(&info.id).await;
-        let failed_before = self
-            .find_move(&move_id)
+        self.end_moved_start(&info.id, &move_id, MoveStep::Running, None)
+            .await;
+        info
+    }
+
+    /// Ends the start of the move as failed with `reason`, when it is still
+    /// under way.
+    pub(super) async fn fail_moved_start(&self, id: &SessionId, move_id: &str, reason: &str) {
+        self.end_moved_start(id, move_id, MoveStep::StartFailed, Some(reason))
+            .await;
+    }
+
+    async fn end_moved_start(
+        &self,
+        id: &SessionId,
+        move_id: &str,
+        step: MoveStep,
+        reason: Option<&str>,
+    ) {
+        let _guard = self.lock_lifecycle(id).await;
+        let under_way = self
+            .find_move(move_id)
             .await
             .ok()
             .flatten()
-            .filter(|record| record.step == MoveStep::StartFailed);
-        if let Some(mut record) = failed_before {
-            record.step = MoveStep::Running;
-            record.reason = None;
+            .filter(|record| {
+                matches!(
+                    record.step,
+                    MoveStep::Committed | MoveStep::Starting | MoveStep::StartFailed
+                ) && record.step != step
+            });
+        if let Some(mut record) = under_way {
+            record.step = step;
+            record.reason = reason.map(str::to_owned);
             record.updated_at = timestamp_now();
             if let Err(error) = self.commit_move_step(None, &record).await {
                 tracing::warn!(move_id, code = %error.code, "the start of a move was not written");
             }
         }
-        info
     }
 
     /// The incoming move whose `post-create` `id` still owes, while this host
     /// owns the session.
     async fn owed_post_create(&self, id: &SessionId) -> Result<Option<MoveRecord>, ProtocolError> {
-        let move_id = {
-            let sessions = self.inner.sessions.read().await;
-            sessions
-                .get(id)
-                .and_then(|entry| entry.custody.as_deref())
-                .filter(|custody| custody.state == CustodyState::Owner)
-                .and_then(|custody| custody.move_id.clone())
-        };
-        let Some(move_id) = move_id else {
+        let owns = self
+            .inner
+            .sessions
+            .read()
+            .await
+            .get(id)
+            .is_some_and(|entry| {
+                entry
+                    .custody
+                    .as_deref()
+                    .is_some_and(|custody| custody.state == CustodyState::Owner)
+            });
+        if !owns {
             return Ok(None);
-        };
-        Ok(self.find_move(&move_id).await?.filter(|record| {
-            record.role == MoveRole::Target
-                && matches!(
+        }
+        let moves = self.load_moves().await?;
+        Ok(latest_incoming(&moves, &id.0)
+            .filter(|record| {
+                matches!(
                     record.post_create,
                     Some(PostCreate::Pending | PostCreate::Started | PostCreate::Failed)
                 )
-        }))
+            })
+            .cloned())
     }
 
     async fn write_post_create(

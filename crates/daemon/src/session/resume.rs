@@ -582,6 +582,25 @@ impl SessionRegistry {
         // A moved session whose worktree still owes its `post-create` runs it
         // before its agent starts.
         let prepared = self.run_moved_post_create(id).await?;
+        let move_id = prepared.move_id.clone();
+        match Box::pin(self.resume_launch(id, change, recovery_note)).await {
+            Ok(info) => Ok(self.note_moved_post_create(info, prepared).await),
+            Err(error) => {
+                if let Some(move_id) = &move_id {
+                    self.fail_moved_start(id, move_id, &error.code).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The launch of [`Self::resume_configured`].
+    async fn resume_launch(
+        &self,
+        id: &SessionId,
+        change: ProfileChange,
+        recovery_note: Option<bool>,
+    ) -> Result<SessionInfo, ProtocolError> {
         // The resume resolves and launches on the `PATH` the manager holds now,
         // and every step of it runs on this one snapshot.
         let search_path = self.refreshed_search_path().await;
@@ -636,7 +655,6 @@ impl SessionRegistry {
                 return Err(error);
             }
         };
-        let info = self.note_moved_post_create(info, prepared).await;
         self.persist_resume_binding(&info.id).await;
         Ok(info)
     }

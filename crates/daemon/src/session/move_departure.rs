@@ -3,6 +3,7 @@
 
 // Rust guideline compliant 2026-06-26
 
+use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +23,9 @@ use crate::checkpoint::{
 use crate::runtime::environment::effective_variable;
 use crate::session_move::repository;
 use crate::store::{MoveRole, ResumeBinding, SentContent, SessionRecord, WorktreeBinding};
+
+/// Starts the name of the area planning reads a session in.
+const PLAN_AREA_PREFIX: &str = "plan-";
 
 /// A session that could leave, as it stands.
 #[derive(Debug, Clone)]
@@ -196,21 +200,12 @@ impl SessionRegistry {
                 "the agent keeps the conversation where a move cannot read it",
             ));
         }
-        let reference = recovery
-            .native_session_id
-            .clone()
-            .or_else(|| {
-                recovery
-                    .native_session_path
-                    .as_deref()
-                    .and_then(|path| Path::new(path).file_stem()?.to_str().map(str::to_owned))
-            })
-            .ok_or_else(|| {
-                vec![finding(
-                    "missing_conversation",
-                    "the agent has reported no conversation to move",
-                )]
-            })?;
+        let reference = conversation_reference(&recovery).ok_or_else(|| {
+            vec![finding(
+                "missing_conversation",
+                "the agent has reported no conversation to move",
+            )]
+        })?;
         let (state, conversation_bytes, hook_scripts) = self
             .inspect_content(id, &worktree.path, &transfer, &config_home, &reference)
             .await
@@ -306,7 +301,7 @@ impl SessionRegistry {
         let (worktree, transfer) = (worktree.to_path_buf(), transfer.clone());
         let (config_home, reference) = (config_home.to_path_buf(), reference.to_owned());
         // Its own area: a move of the session may be staging under its own id.
-        let area_id = format!("plan-{}-{}", id.0, ulid::Ulid::new());
+        let area_id = format!("{PLAN_AREA_PREFIX}{}-{}", id.0, ulid::Ulid::new());
         tokio::task::spawn_blocking(move || {
             let area = Staging::open(&root, context.limits)?.area(&area_id)?;
             let read = inspect(&context, &worktree, area.path()).and_then(|inspection| {
@@ -355,6 +350,84 @@ impl SessionRegistry {
         .map_err(|error| super::move_stream::content_error(&error))
     }
 
+    /// `departure` as the stopped agent left its record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error, or `missing_conversation`.
+    pub(crate) async fn reread_departure(
+        &self,
+        mut departure: Departure,
+    ) -> Result<Departure, protocol::ProtocolError> {
+        let gone = |what: &str| {
+            super::move_stream::content_error(&ContentError::refused(
+                "missing_conversation",
+                what.to_owned(),
+            ))
+        };
+        let record = self
+            .load_durable_session_record(&departure.session_id)
+            .await?
+            .ok_or_else(|| gone("the session has no record"))?;
+        let recovery = record
+            .recovery
+            .clone()
+            .ok_or_else(|| gone("the session has no conversation"))?;
+        departure.reference = conversation_reference(&recovery)
+            .ok_or_else(|| gone("the agent has reported no conversation"))?;
+        departure.record = record;
+        departure.recovery = recovery;
+        Ok(departure)
+    }
+
+    /// Removes what an outgoing move staged here, whoever ended it.
+    pub(super) async fn discard_outgoing(&self, move_id: &str) {
+        let Ok(Some(record)) = self.find_move(move_id).await else {
+            return;
+        };
+        if record.role != MoveRole::Source || self.is_move_driven(move_id) {
+            return;
+        }
+        let owned = record.session_id;
+        let worktree = self
+            .with_store(move |store| store.find_worktree_for_session(&owned))
+            .await
+            .ok()
+            .flatten()
+            .map(|binding| binding.path);
+        self.discard_departure(move_id, worktree.as_deref().unwrap_or(Path::new("")))
+            .await;
+    }
+
+    /// Removes the areas planning left when a daemon ended under it.
+    pub(super) async fn sweep_plan_areas(&self) {
+        let Ok(root) = self.move_root() else {
+            return;
+        };
+        let swept = tokio::task::spawn_blocking(move || {
+            let entries = match std::fs::read_dir(&root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            for entry in entries {
+                let entry = entry?;
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(PLAN_AREA_PREFIX)
+                {
+                    std::fs::remove_dir_all(entry.path())?;
+                }
+            }
+            Ok(())
+        })
+        .await;
+        if !matches!(swept, Ok(Ok(()))) {
+            tracing::warn!("what planning left was not removed");
+        }
+    }
+
     /// Removes what the capture of `move_id` left: the refs in the repository
     /// and the staged parts.
     pub(crate) async fn discard_departure(&self, move_id: &str, worktree: &Path) {
@@ -399,6 +472,14 @@ impl SessionRegistry {
             })
         })
     }
+}
+
+/// The id of the conversation the record names; the file is named after it.
+fn conversation_reference(recovery: &ResumeBinding) -> Option<String> {
+    recovery.native_session_id.clone().or_else(|| {
+        let path = recovery.native_session_path.as_deref()?;
+        Path::new(path).file_stem()?.to_str().map(str::to_owned)
+    })
 }
 
 /// What the session's record alone says against a move.
@@ -570,9 +651,13 @@ fn runtime_section(departure: &Departure) -> RuntimeSection {
 /// The SHA-256 of the first `len` bytes of `path`, compared with what a target
 /// holds before a part is continued.
 pub(crate) fn prefix_digest(path: &Path, len: u64) -> std::io::Result<String> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(len)
-        .read_to_end(&mut bytes)?;
-    Ok(sha256_hex(&bytes))
+    use sha2::Digest as _;
+    let mut prefix = std::fs::File::open(path)?.take(len);
+    let mut hasher = sha2::Sha256::new();
+    std::io::copy(&mut prefix, &mut hasher)?;
+    let mut digest = String::new();
+    for byte in hasher.finalize() {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    Ok(digest)
 }

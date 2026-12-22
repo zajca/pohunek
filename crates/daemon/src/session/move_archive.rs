@@ -80,7 +80,8 @@ impl SessionRegistry {
         &self,
         record: &MoveRecord,
     ) -> Result<bool, ProtocolError> {
-        let Some(sent) = record.sent.clone().filter(|_| record.archived) else {
+        // Also after an archive that failed half way, which left no mark.
+        let Some(sent) = record.sent.clone() else {
             return Ok(true);
         };
         let archive = self.archive_directory(&record.move_id)?;

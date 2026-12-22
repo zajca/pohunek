@@ -118,6 +118,7 @@ fn registry_over(
     root: &std::path::Path,
     host: RuntimeHost,
     agents: PathBuf,
+    workers: &mut Option<Workers>,
     configure: impl FnOnce(&mut SessionRegistryConfig),
 ) -> SessionRegistry {
     let mut config = SessionRegistryConfig {
@@ -128,14 +129,23 @@ fn registry_over(
         move_staging_root: Some(root.join("moves")),
         ..SessionRegistryConfig::default()
     };
-    let (runtime_root, state_root) = test_worker_roots(&config);
+    // One set of worker directories and one launcher, which holds the workers,
+    // for every daemon over these files.
+    let (runtime_root, state_root, launcher) = workers
+        .get_or_insert_with(|| {
+            let (runtime_root, state_root) = test_worker_roots(&config);
+            let launcher = Arc::new(crate::runtime::InProcessWorkerLauncher::new(
+                runtime_root.clone(),
+                state_root.clone(),
+            ));
+            (runtime_root, state_root, launcher)
+        })
+        .clone();
     config.supervision = Some(crate::session::test_supervision(&runtime_root, &state_root));
-    config.worker_runtime_root = Some(runtime_root.clone());
-    config.worker_state_root = Some(state_root.clone());
+    config.worker_runtime_root = Some(runtime_root);
+    config.worker_state_root = Some(state_root);
+    config.session_move = true;
     configure(&mut config);
-    let launcher: Arc<dyn crate::runtime::WorkerLauncher> = Arc::new(
-        crate::runtime::InProcessWorkerLauncher::new(runtime_root, state_root),
-    );
     SessionRegistry::new_with_runtimes_and_launcher(
         config,
         host,
@@ -144,11 +154,16 @@ fn registry_over(
     )
 }
 
+/// The worker directories of a test host and the launcher that holds its
+/// workers.
+type Workers = (PathBuf, PathBuf, Arc<dyn crate::runtime::WorkerLauncher>);
+
 /// A target host.
 pub(super) struct Target {
     pub(super) registry: SessionRegistry,
     pub(super) root: PathBuf,
     pub(super) repo: PathBuf,
+    workers: Option<Workers>,
     /// The login check passes while this file exists.
     login: PathBuf,
 }
@@ -252,7 +267,8 @@ impl Target {
         )
         .expect("profile");
 
-        let registry = registry_over(&root, host, agents, configure);
+        let mut workers = None;
+        let registry = registry_over(&root, host, agents, &mut workers, configure);
 
         let repo = root.join("clone");
         fs::create_dir(&repo).expect("repo dir");
@@ -273,6 +289,7 @@ impl Target {
             registry,
             root,
             repo,
+            workers,
             login,
         }
     }
@@ -280,8 +297,19 @@ impl Target {
     /// Replaces the daemon with a new one over the same files, which settles
     /// what the old one left, as a restart does.
     pub(super) async fn restart(&mut self) {
+        let report = self.registry.shutdown().await;
+        assert!(report.is_quiescent(), "{report:?}");
+        for (_, entry) in self.registry.inner.sessions.write().await.drain() {
+            entry.cancel_runtime_watchers();
+        }
         let host = movable_host(&self.root.join("agent"), JSON_TRUST);
-        self.registry = registry_over(&self.root, host, self.root.join("agents"), |_| {});
+        self.registry = registry_over(
+            &self.root,
+            host,
+            self.root.join("agents"),
+            &mut self.workers,
+            |_| {},
+        );
         self.registry.reconcile_workers().await.expect("reconcile");
     }
 

@@ -14,7 +14,7 @@ use super::move_preflight::Target;
 use super::*;
 use crate::api::{ControlTransport, OverlaySource};
 use crate::governance::HostGovernanceService;
-use crate::session_move::drive::Driver;
+use crate::session_move::drive::{Driver, Halt};
 use crate::session_move::peer::PeerLinks;
 use crate::session_move::settle::Settler;
 use crate::session_move::tests::{peer, ScriptedOverlay, CALLER};
@@ -81,6 +81,7 @@ pub(super) fn driver(source: &Target, host_id: &str, port: u16) -> Driver {
         peers: PeerLinks::new(overlays("peer-b", IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
         host_id: SOURCE.to_owned(),
         config_dir: source.root.clone().into(),
+        halt: None,
     }
 }
 
@@ -333,4 +334,189 @@ async fn taking_a_session_back_restores_its_conversation() {
     assert_eq!(live_conversations(&source), 1);
     assert!(!record_of(&source, &moved).archived);
     assert_eq!(custody(&source), Some((CustodyState::Owner, 3)));
+}
+
+/// Says the running agent of `host` waits for input, as its detector would.
+async fn idle(host: &Target) {
+    host.registry
+        .inner
+        .sessions
+        .write()
+        .await
+        .get_mut(&session())
+        .expect("a session")
+        .info
+        .activity = Some(protocol::AgentActivity::Idle);
+}
+
+fn launches(host: &Target) -> usize {
+    fs::read_to_string(host.root.join("resumed")).map_or(0, |runs| runs.lines().count())
+}
+
+async fn running(host: &Target) -> bool {
+    !host
+        .registry
+        .inspect(&session())
+        .await
+        .expect("inspect")
+        .state
+        .is_terminal()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_idle_agent_is_stopped_and_starts_on_the_target() {
+    let source = Target::new("drive-live-source");
+    let target = Target::new("drive-live-target");
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    wait_for_file_contains(&source.root.join("resumed"), REFERENCE).await;
+    idle(&source).await;
+
+    let moved = driver(&source, &target_id, port)
+        .move_session(session(), &target_id, false)
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    assert_eq!(ended(&source, &moved).await, MoveStep::Away);
+    assert!(!running(&source).await, "the source agent still runs");
+    assert_eq!(started(&target, &moved).await, MoveStep::Running);
+    wait_for_file_contains(&target.root.join("resumed"), REFERENCE).await;
+    assert!(running(&target).await);
+    target.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_move_of_a_live_agent_resumes_it_once() {
+    let source = Target::new("drive-resume-source");
+    let target = Target::new("drive-resume-target");
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    wait_for_file_contains(&source.root.join("resumed"), REFERENCE).await;
+    // The target cannot take the conversation, so the stage fails.
+    let held = target.root.join("relocated-home/sessions/elsewhere");
+    fs::create_dir_all(&held).expect("conversation folder");
+    fs::write(held.join(format!("{REFERENCE}.jsonl")), "{}\n").expect("conversation");
+    idle(&source).await;
+
+    let moved = driver(&source, &target_id, port)
+        .move_session(session(), &target_id, false)
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    assert_eq!(ended(&source, &moved).await, MoveStep::RolledBack);
+    wait_until("the agent to run again", || async {
+        (launches(&source) == 2 && running(&source).await).then_some(())
+    })
+    .await;
+    assert_eq!(custody(&source), Some((CustodyState::Owner, 1)));
+    assert!(!record_of(&source, &moved).restart_on_rollback);
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// Ends the source's daemon at `halt` of a move of a live agent, starts the
+/// next one and lets it settle. Never two running agents, never none that can
+/// run.
+async fn a_source_that_dies_at(halt: Halt, tag: &str) {
+    let mut source = Target::new(&format!("kill-{tag}-source"));
+    let target = Target::new(&format!("kill-{tag}-target"));
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    wait_for_file_contains(&source.root.join("resumed"), REFERENCE).await;
+    idle(&source).await;
+    let mut dying = driver(&source, &target_id, port);
+    dying.halt = Some(halt);
+    let moved = dying
+        .move_session(session(), &target_id, false)
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    let reached = match halt {
+        Halt::Fenced => MoveStep::Fenced,
+        Halt::Stopping | Halt::Stopped => MoveStep::Stopping,
+        Halt::Captured | Halt::Sent => MoveStep::Captured,
+        Halt::Staged => MoveStep::Staged,
+        Halt::Releasing | Halt::Committed => MoveStep::Releasing,
+    };
+    wait_until("the driver to reach its halt", || async {
+        (record_of(&source, &moved).step == reached).then_some(())
+    })
+    .await;
+    dying.sessions.wait_for_driver(&moved).await;
+
+    source.restart().await;
+    let settler = Settler::new(
+        source.registry.clone(),
+        PeerLinks::new(overlays("peer-b", IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+        SOURCE.to_owned(),
+    );
+    wait_until("the move to settle", || async {
+        (!Box::pin(settler.pass()).await).then_some(())
+    })
+    .await;
+
+    let committed = halt == Halt::Committed;
+    if committed {
+        assert_eq!(custody(&source), Some((CustodyState::Away, 2)), "{halt:?}");
+        assert_eq!(custody(&target), Some((CustodyState::Owner, 2)), "{halt:?}");
+        assert_eq!(started(&target, &moved).await, MoveStep::Running);
+        assert!(!running(&source).await, "{halt:?}: two agents");
+        wait_until("the conversation to be archived", || async {
+            record_of(&source, &moved).archived.then_some(())
+        })
+        .await;
+        target.registry.stop(&session()).await.expect("stop");
+    } else {
+        // A releasing move the target never heard a commit of is revoked.
+        assert_eq!(
+            custody(&source).map(|held| held.0),
+            Some(CustodyState::Owner),
+            "{halt:?}"
+        );
+        assert_eq!(custody(&target), None, "{halt:?}");
+        assert_eq!(record_of(&source, &moved).step, MoveStep::RolledBack);
+        // The agent the move stopped, or never stopped, runs here again.
+        wait_until("the agent to run", || async {
+            running(&source).await.then_some(())
+        })
+        .await;
+        assert!(launches(&source) <= 2, "{halt:?}: {}", launches(&source));
+        assert!(
+            !source.root.join("moves").join(&moved).exists(),
+            "{halt:?}: left behind"
+        );
+        source.registry.stop(&session()).await.expect("stop");
+    }
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_dies_before_the_stop_keeps_its_agent() {
+    a_source_that_dies_at(Halt::Fenced, "fenced").await;
+    a_source_that_dies_at(Halt::Stopping, "stopping").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_dies_before_anything_left_resumes_its_agent() {
+    a_source_that_dies_at(Halt::Stopped, "stopped").await;
+    a_source_that_dies_at(Halt::Captured, "captured").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_dies_after_sending_takes_the_session_back_from_the_target() {
+    a_source_that_dies_at(Halt::Sent, "sent").await;
+    a_source_that_dies_at(Halt::Staged, "staged").await;
+    a_source_that_dies_at(Halt::Releasing, "releasing").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_dies_after_the_target_committed_stays_away() {
+    a_source_that_dies_at(Halt::Committed, "committed").await;
 }

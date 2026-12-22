@@ -213,6 +213,13 @@ export type HostCapabilities = {
    */
   session_adopt_supported?: boolean;
   /**
+   * Whether the daemon moves sessions to and from other hosts.
+   *
+   * A daemon that predates moves omits it, which decodes as `false`.
+   * `false` is likewise omitted on the wire.
+   */
+  session_move_supported?: boolean;
+  /**
    * Whether `session.screen` reports `links`.
    *
    * A daemon that predates the field omits the flag, which decodes as

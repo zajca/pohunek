@@ -852,10 +852,14 @@ impl SessionRegistry {
         for record in &records {
             self.refresh_custody_view(record).await;
         }
+        self.sweep_plan_areas().await;
         self.expire_incoming_moves(None).await;
         for record in records {
             let move_id = record.move_id.clone();
-            if let Err(error) = self.settle_move(record).await {
+            let settled = self.settle_move(record).await;
+            // A move no driver carries needs nothing it staged.
+            self.discard_outgoing(&move_id).await;
+            if let Err(error) = settled {
                 warn!(
                     move_id,
                     error = %error,

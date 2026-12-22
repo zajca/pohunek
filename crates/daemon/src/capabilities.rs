@@ -437,6 +437,7 @@ fn capability_snapshot(
         session_remove_tree_supported: true,
         session_loss_groups_supported: true,
         session_adopt_supported: true,
+        session_move_supported: false,
         session_screen_links_supported: true,
         project_hooks_supported: true,
         session_claim_ownership_supported: true,

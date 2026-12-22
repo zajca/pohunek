@@ -77,6 +77,8 @@ pub(super) async fn handle_session_move(request: &Request, state: &DaemonState) 
             peers: PeerLinks::new(state.discovery.registry().clone()),
             host_id: own_host_id(state)?,
             config_dir: config_dir(state)?,
+            #[cfg(test)]
+            halt: None,
         };
         driver
             .move_session(params.session_id, &params.to, params.plan_only)

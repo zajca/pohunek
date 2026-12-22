@@ -17,7 +17,7 @@ use super::{
     host_hook_script, repo_hook_permission, required_hook_error, run_hook_layers, HookContext,
     HookEvent, RepoHookLayer, RequiredHookFailure, StderrTails, WorktreeManager,
 };
-use crate::store::{MoveRole, PostCreate, ProjectRecord, WorktreeBinding};
+use crate::store::{MoveOutcome, MoveRecord, MoveRole, PostCreate, ProjectRecord, WorktreeBinding};
 
 /// What the hook rules of this host say about a moved worktree.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -164,11 +164,23 @@ impl WorktreeManager {
     /// never ran `post-create`.
     pub(crate) fn awaits_post_create(&self, session_id: &str) -> bool {
         self.store.load_moves().is_ok_and(|moves| {
-            moves
-                .into_iter()
-                .filter(|record| record.role == MoveRole::Target && record.session_id == session_id)
-                .max_by_key(|record| record.epoch_to)
+            latest_incoming(&moves, session_id)
                 .is_some_and(|record| record.post_create == Some(PostCreate::Pending))
         })
     }
+}
+
+/// The latest move that brought `session_id` here and was committed.
+pub(crate) fn latest_incoming<'a>(
+    moves: &'a [MoveRecord],
+    session_id: &str,
+) -> Option<&'a MoveRecord> {
+    moves
+        .iter()
+        .filter(|record| {
+            record.role == MoveRole::Target
+                && record.session_id == session_id
+                && record.outcome == Some(MoveOutcome::Committed)
+        })
+        .max_by_key(|record| record.epoch_to)
 }

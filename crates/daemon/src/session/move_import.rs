@@ -50,6 +50,7 @@ use crate::store::{
     MoveRole, PostCreate, ResumeBinding, RuntimeRecord, SessionRecord, StoredInputRules,
     WorktreeBinding, WorktreeStatus, STORE_SCHEMA_VERSION,
 };
+use crate::worktree::latest_incoming;
 
 /// The file that names every change of an import.
 const JOURNAL_FILE: &str = "journal.json";
@@ -389,7 +390,14 @@ impl SessionRegistry {
         // stays even when the write reports a failure.
         let mut record = record;
         record.step = MoveStep::Staged;
-        record.post_create = staged.new_worktree.then_some(PostCreate::Pending);
+        record.post_create = if staged.new_worktree {
+            Some(PostCreate::Pending)
+        } else {
+            // A kept worktree still owes what it never finished.
+            latest_incoming(&self.load_moves().await?, &session_id.0)
+                .and_then(|earlier| earlier.post_create)
+                .filter(|state| *state != PostCreate::Done)
+        };
         record.updated_at = timestamp_now();
         self.write_incoming(record).await?;
         Ok(staged)

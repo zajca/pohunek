@@ -382,12 +382,10 @@ impl SessionRegistry {
             .iter_mut()
             .find(|record| record.move_id == move_id && record.role == MoveRole::Source)
         {
-            if record.archived {
-                if !self.restore_archived_conversation(record).await? {
-                    record.reason = Some("conversation_expired".to_owned());
-                }
-                record.archived = false;
+            if !self.restore_archived_conversation(record).await? && record.archived {
+                record.reason = Some("conversation_expired".to_owned());
             }
+            record.archived = false;
         }
         let claim = OwnerClaim {
             epoch,
@@ -558,6 +556,7 @@ impl SessionRegistry {
             None => None,
         };
         drop(persist);
+        self.inner.move_written.notify_one();
         if let Some(info) = published {
             self.emit(protocol::event::SESSION_UPDATED, &info);
         }

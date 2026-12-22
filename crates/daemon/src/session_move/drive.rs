@@ -40,7 +40,27 @@ pub(crate) struct Driver {
     pub(crate) host_id: String,
     /// The directory of `move.toml`.
     pub(crate) config_dir: Arc<Path>,
+    /// Where a scenario ends the daemon under a move.
+    #[cfg(test)]
+    pub(crate) halt: Option<Halt>,
 }
+
+/// A point of a move at which its daemon can die: the driver does nothing
+/// after it, not even cleaning up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Halt {
+    Fenced,
+    Stopping,
+    Stopped,
+    Captured,
+    Sent,
+    Staged,
+    Releasing,
+    Committed,
+}
+
+/// The code of the error that carries a halt out of the driver.
+const HALTED: &str = "move_driver_halted";
 
 /// What a plan found: the facts to move, when nothing stands in the way.
 struct Plan {
@@ -66,6 +86,24 @@ fn failed(code: &'static str, message: impl Into<String>) -> ProtocolError {
 }
 
 impl Driver {
+    /// Ends the driver here when a scenario asked for it.
+    #[cfg_attr(
+        not(test),
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "only a test build holds a halt point"
+        )
+    )]
+    fn reach(&self, point: Halt) -> Result<(), ProtocolError> {
+        #[cfg(test)]
+        if self.halt == Some(point) {
+            return Err(failed(HALTED, "the scenario ends the daemon here"));
+        }
+        let _ = point;
+        Ok(())
+    }
+
     /// Plans the move of `id` to the host `to` and, unless `plan_only` or
     /// something stands in the way, starts it.
     ///
@@ -170,6 +208,12 @@ impl Driver {
             peer_id: entry.peer.peer_id.clone(),
             label: entry.peer.host_id.clone(),
         };
+        if !self.target_takes_moves(&peer).await? {
+            return Ok(refused(vec![finding(
+                "move_unsupported_on_target",
+                "the daemon of the host does not take moved sessions",
+            )]));
+        }
         let check = self.check(&departure, move_id, &peer).await?;
         if check.host_id != peer.host_id {
             blockers.push(finding(
@@ -192,6 +236,16 @@ impl Driver {
             },
             ready,
         })
+    }
+
+    async fn target_takes_moves(&self, peer: &HostRef) -> Result<bool, ProtocolError> {
+        let limits = self.sessions.move_limits();
+        let mut target = self.peers.connect(peer, limits.git_timeout).await?;
+        let capabilities = target
+            .call::<method::HostInspect>(())
+            .await
+            .map_err(call_error)?;
+        Ok(capabilities.session_move_supported)
     }
 
     async fn check(
@@ -238,6 +292,7 @@ impl Driver {
         let worktree = ready.departure.worktree.path.clone();
         match Box::pin(self.carry(move_id, ready)).await {
             Ok(()) => info!(session_id = %id.0, move_id, "a move reached its commit"),
+            Err(error) if error.code == HALTED => return,
             Err(error) => {
                 warn!(session_id = %id.0, move_id, code = %error.code, "a move failed");
                 // Refused once a commit may have been sent: the target's answer
@@ -268,6 +323,7 @@ impl Driver {
         let id = departure.session_id.clone();
         self.step(move_id, MoveStep::Fenced, SourceProgress::default())
             .await?;
+        self.reach(Halt::Fenced)?;
         // A prompt accepted just before the fence cancels the move.
         if let Some(blocker) = self.sessions.busy_blockers(&id).await.into_iter().next() {
             return Err(failed("move_blocked", blocker.code));
@@ -282,7 +338,11 @@ impl Driver {
                 },
             )
             .await?;
+        self.reach(Halt::Stopping)?;
         self.sessions.stop_source_move(move_id).await?;
+        self.reach(Halt::Stopped)?;
+        // The agent may have started another conversation since the check.
+        let departure = self.sessions.reread_departure(departure).await?;
 
         let departing = self
             .sessions
@@ -324,14 +384,18 @@ impl Driver {
         )
         .await?;
 
+        self.reach(Halt::Captured)?;
         self.send(move_id, &record, &peer, &departing).await?;
+        self.reach(Halt::Sent)?;
         self.step(move_id, MoveStep::Staged, SourceProgress::default())
             .await?;
+        self.reach(Halt::Staged)?;
         // Durable before the commit leaves this host.
         self.step(move_id, MoveStep::Releasing, SourceProgress::default())
             .await?;
+        self.reach(Halt::Releasing)?;
         self.commit(move_id, &record, &peer, departing.manifest_digest)
-            .await;
+            .await?;
         Ok(())
     }
 
@@ -397,7 +461,11 @@ impl Driver {
             .await
             .map_err(call_error)?;
         if !opened.complete && opened.received > 0 {
-            let held = prefix_digest(&part.path, opened.received).map_err(|_io| unreadable())?;
+            let (path, received) = (part.path.clone(), opened.received);
+            let held = tokio::task::spawn_blocking(move || prefix_digest(&path, received))
+                .await
+                .map_err(|_joined| unreadable())?
+                .map_err(|_io| unreadable())?;
             if opened.sha256.as_deref() != Some(held.as_str()) {
                 opened = target
                     .call::<method::HandoverOpen>(open(true))
@@ -417,11 +485,13 @@ impl Driver {
         file.seek(SeekFrom::Start(opened.received))
             .await
             .map_err(|_io| unreadable())?;
-        let answer = target
-            .attach_raw(&stream_id)
+        let idle = self.sessions.move_limits().stream_idle_timeout;
+        let stream = tokio::time::timeout(idle, target.attach_raw(&stream_id))
             .await
-            .map_err(call_error)?
-            .send_move_part(&mut file)
+            .map_err(|_silent| failed("move_peer_unreachable", "the part stream did not open"))?
+            .map_err(call_error)?;
+        let answer = stream
+            .send_move_part(&mut file, idle)
             .await
             .map_err(call_error)?;
         if answer.complete {
@@ -439,7 +509,7 @@ impl Driver {
         record: &MoveRecord,
         peer: &HostRef,
         manifest_digest: String,
-    ) {
+    ) -> Result<(), ProtocolError> {
         let asked = async {
             let limits = self.sessions.move_limits();
             let mut target = self.peers.connect(peer, limits.git_timeout).await?;
@@ -452,6 +522,7 @@ impl Driver {
                 })
                 .await
                 .map_err(call_error)?;
+            self.reach(Halt::Committed)?;
             if let Some(outcome) = answer.outcome {
                 let outcome = match outcome {
                     HandoverOutcome::Committed => MoveOutcome::Committed,
@@ -461,8 +532,13 @@ impl Driver {
             }
             Ok::<_, ProtocolError>(())
         };
-        if let Err(error) = asked.await {
-            warn!(move_id, code = %error.code, "a commit got no answer; it is asked for again");
+        match asked.await {
+            Err(error) if error.code == HALTED => Err(error),
+            Err(error) => {
+                warn!(move_id, code = %error.code, "a commit got no answer; it is asked for again");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
         }
     }
 }

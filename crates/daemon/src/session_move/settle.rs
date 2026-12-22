@@ -156,7 +156,11 @@ impl Settler {
             }
             Ok::<_, protocol::ProtocolError>(true)
         };
-        settled.await.unwrap_or_else(|error| {
+        let done = settled.await;
+        if matches!(done, Ok(true)) {
+            self.sessions.discard_settled_move(&unsettled.move_id).await;
+        }
+        done.unwrap_or_else(|error| {
             warn!(
                 move_id = %unsettled.move_id,
                 code = %error.code,
