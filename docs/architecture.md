@@ -2601,6 +2601,18 @@ selects `off`, `prefill` or `submit` with an optional template, a profile
 overrides either key, and `session resume --no-recovery-note` opts out per call.
 A session resumed after a clean exit recovers no crash and gets no note.
 
+### Move admission
+
+Who a daemon moves sessions to and accepts them from is the owner-private file
+`~/.config/pohunek/move.toml` (mode `0600`), read again for every decision. An
+absent file admits nobody. A `handover.*` method is served on an overlay
+connection only, to a caller whose claimed `HostId` and whose overlay peer id
+are one `receive` entry. The `HostId` is self-reported; the peer id comes from
+the connection's address, which exactly one peer across all configured
+overlays must list. An overlay that cannot be read refuses the call. The
+allow-list is written on the local control socket only, because every overlay
+caller carries owner rights.
+
 ### Session custody
 
 A session has one owning host. A record may carry `custody`: an ownership

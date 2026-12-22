@@ -784,7 +784,8 @@ async fn run() -> Result<(), DaemonError> {
         overlay_source,
     )
     .with_notifications(notifications.clone())
-    .with_attention_coordinator(attention_coordinator.clone());
+    .with_attention_coordinator(attention_coordinator.clone())
+    .with_move_config_dir(paths.config_home.join(pohunek_platform::paths::APP_DIR));
     let package_commands = state.package_commands.clone();
     let shutdown_package_commands = package_commands.clone();
     tasks.add_step("package_commands", Stage::Driver, move || async move {
@@ -804,7 +805,8 @@ async fn run() -> Result<(), DaemonError> {
     )
     .with_notifications(notifications.clone())
     .with_attention_coordinator(attention_coordinator.clone())
-    .with_package_commands(package_commands.clone());
+    .with_package_commands(package_commands.clone())
+    .with_move_config_dir(paths.config_home.join(pohunek_platform::paths::APP_DIR));
     // Reconciliation and every required local listener are ready. A manual
     // foreground launch has no NOTIFY_SOCKET and this is a no-op.
     pohunek_daemon::notify::ready()?;

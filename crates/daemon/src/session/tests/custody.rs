@@ -8,6 +8,7 @@ use crate::session::{ClaimEffect, SourceMoveRequest, SourceProgress};
 use crate::store::{DesiredState, MoveOutcome, MoveRequester};
 use protocol::{
     CustodyState, HostRef, MoveStep, SessionAdoptParams, SessionInputParams, SessionTakeBackParams,
+    SupersedeEffect,
 };
 
 const NATIVE_ID: &str = "fixture-custody-conversation";
@@ -309,6 +310,75 @@ async fn take_back_raises_the_epoch_and_every_later_record_keeps_it() {
     let stopped = rig.registry.inspect(&id).await.expect("inspect");
     assert!(stopped.state.is_terminal(), "{:?}", stopped.state);
     assert_fenced(&rig, "session_moved").await;
+    rig.remove().await;
+}
+
+#[tokio::test]
+async fn only_the_host_of_a_recorded_move_can_supersede_a_session() {
+    let rig = resumable("custody-supersede").await;
+    let id = rig.session.id.clone();
+    drive(&rig, "m-1", MoveStep::Away).await;
+
+    assert_eq!(
+        code(
+            rig.registry
+                .supersede_from_peer(&id, "m-1", 7, host("c"))
+                .await
+        ),
+        "move_peer_not_allowed"
+    );
+    assert_eq!(custody(&rig), (CustodyState::Away, 1));
+
+    assert_eq!(
+        rig.registry
+            .supersede_from_peer(&id, "m-1", 2, host("b"))
+            .await
+            .expect("the recorded host took the session back"),
+        SupersedeEffect::Superseded
+    );
+    assert_eq!(custody(&rig), (CustodyState::Superseded, 2));
+    rig.remove().await;
+}
+
+#[tokio::test]
+async fn a_supersede_notice_is_answered_only_once_it_is_durable() {
+    let rig = resumable("custody-supersede-durable").await;
+    let id = rig.session.id.clone();
+    drive(&rig, "m-1", MoveStep::Away).await;
+    rig.registry
+        .take_back(&SessionTakeBackParams {
+            session_id: id.clone(),
+            confirm: true,
+        })
+        .await
+        .expect("take the session back");
+    rig.registry.resume(&id).await.expect("run it here");
+
+    rig.registry
+        .inner
+        .store
+        .as_ref()
+        .expect("store")
+        .fail_parent_sync_after_renames(2);
+    assert_eq!(
+        code(
+            rig.registry
+                .supersede_from_peer(&id, "m-1", 3, host("b"))
+                .await
+        ),
+        "session_store_failed"
+    );
+    let stopped = rig.registry.inspect(&id).await.expect("inspect");
+    assert!(stopped.state.is_terminal(), "{:?}", stopped.state);
+
+    assert_eq!(
+        rig.registry
+            .supersede_from_peer(&id, "m-1", 3, host("b"))
+            .await
+            .expect("the repeated notice"),
+        SupersedeEffect::Superseded
+    );
+    assert_eq!(custody(&rig), (CustodyState::Superseded, 3));
     rig.remove().await;
 }
 

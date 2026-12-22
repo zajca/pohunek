@@ -45,6 +45,7 @@ pub mod doctor;
 
 pub mod runtime;
 pub mod session;
+pub mod session_move;
 pub mod shutdown;
 pub mod test_hooks;
 

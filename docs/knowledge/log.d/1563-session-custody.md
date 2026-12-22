@@ -7,3 +7,6 @@
 - New method `session.take_back` (local control socket, owner only) returns a
   moved session to this host. No CLI command and no move exist yet.
 - Store schema 25 adds `custody` and the `move` record kind.
+- `move.peers`, `move.allow_target`, `move.allow_source` manage the move
+  allow-list `move.toml`; `handover.resolve` and `handover.supersede` answer
+  admitted peer daemons.

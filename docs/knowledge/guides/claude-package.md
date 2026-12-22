@@ -88,10 +88,11 @@ On a host without the package nothing serves `claude`:
 
 ## What the package declares
 
-The package is version `2.4.0`. Every descriptor fact below equals the
+The package is version `2.5.0`. Every descriptor fact below equals the
 built-in Claude descriptor release 0.34.2 shipped (package version `1.0.0`),
 except the version probe, the transcript tree (`[transcripts]`), the input
-readiness (`[input] ready`) and the session name arguments (`[naming]`), which
+readiness (`[input] ready`), the session name arguments (`[naming]`) and the
+session transfer table (`[transfer]`), which
 that descriptor does not declare, and the integration handler, which delivers
 the same hooks per launch instead of installing them. The
 detection manifest is the v0.34.2 built-in one
