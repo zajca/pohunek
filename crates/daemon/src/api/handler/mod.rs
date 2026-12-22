@@ -756,12 +756,6 @@ async fn handle_negotiated(
         method::PROJECT_ANSWER_HOOKS => {
             project_hooks::handle_project_answer_hooks(request, &state.sessions).await
         }
-        method::PROJECT_ALLOW_HOOKS => {
-            project_hooks::handle_project_allow_hooks(request, &state.sessions).await
-        }
-        method::PROJECT_REVOKE_HOOKS => {
-            project_hooks::handle_project_revoke_hooks(request, &state.sessions).await
-        }
         method::PROJECT_REMOVE => project::handle_project_remove(request, state).await,
         method::PROJECT_PROMPT => project::handle_project_prompt(request, &state.sessions).await,
         method::PROJECT_ACTION => project::handle_project_action(request, &state.sessions).await,

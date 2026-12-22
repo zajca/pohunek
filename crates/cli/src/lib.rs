@@ -2764,8 +2764,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 ProjectAction::Actions { reference, json } => {
                     commands::project::run_actions(&host, &paths, &reference, json).await?;
                 }
-                ProjectAction::Hooks { action } => {
-                    commands::project_hooks::run(&host, &paths, action).await?;
+                ProjectAction::Hooks(args) => {
+                    commands::project_hooks::run(&host, &paths, args).await?;
                 }
             }
             Ok(ExitCode::SUCCESS)

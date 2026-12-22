@@ -178,22 +178,6 @@ impl ProjectManager {
         Ok(record)
     }
 
-    /// Adds `hooks` to the project's permission.
-    pub fn allow_hooks(
-        &self,
-        reference: &str,
-        hooks: Vec<RepoHookScript>,
-    ) -> Result<ProjectInfo, ProtocolError> {
-        self.update_record(reference, |record| {
-            push_newest(&mut record.allowed_hooks, hooks);
-        })
-    }
-
-    /// Clears the project's permission.
-    pub fn revoke_hooks(&self, reference: &str) -> Result<ProjectInfo, ProtocolError> {
-        self.update_record(reference, |record| record.allowed_hooks.clear())
-    }
-
     /// Records the owner's answer on `hooks`: an allowed script leaves the
     /// declined ones and the other way round. A declined script of a required
     /// `post-create` is not kept, so the next start asks again.
@@ -510,7 +494,6 @@ fn to_info(record: &ProjectRecord) -> ProjectInfo {
         is_bare: record.is_bare,
         added_at: record.added_at.clone(),
         last_used_at: record.last_used_at.clone(),
-        allowed_hooks: record.allowed_hooks.clone(),
     }
 }
 

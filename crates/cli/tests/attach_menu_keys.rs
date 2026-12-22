@@ -477,6 +477,11 @@ fn result_for(request: &Request) -> Value {
         protocol::method::SESSION_ATTACH => json!({ "stream_id": STREAM_ID }),
         protocol::method::SESSION_DETACH => json!({ "detached": true, "error": null }),
         protocol::method::SESSION_INSPECT => session(),
+        protocol::method::SESSION_NEW => {
+            let mut created = session();
+            created["warnings"] = json!([{ "kind": "hook", "message": SCRIPTS_OFF }]);
+            created
+        }
         protocol::method::SESSION_STOP => json!({ "stopped": true }),
         protocol::method::SUBSCRIBE => json!({ "subscribed": true }),
         // Terminal resize and the like: acknowledged, and recorded by method.
@@ -504,6 +509,28 @@ fn detach(attach: &mut Attach) {
         "the detach request reaches the fixture: {:?}",
         attach.fixture.methods()
     );
+}
+
+/// The line a start without a question carries about its scripts.
+const SCRIPTS_OFF: &str = "Repository scripts are off until you allow them: post-create.";
+
+/// The dialog of a session started from the menu, which cannot take an answer,
+/// says which scripts are off.
+#[test]
+fn a_session_started_from_the_menu_says_which_scripts_are_off() {
+    let mut attach = attach_with_fixture();
+    open_menu(&mut attach);
+    attach.expect_highlighted("Kill session", "the menu opens on the kill item");
+    attach.type_key(b"n");
+
+    poll_until("the dialog to say which scripts are off", || {
+        let output = attach.output.lock().expect("output lock");
+        let shown = String::from_utf8_lossy(&output);
+        (shown.contains("New session created") && shown.contains("post-create.")).then_some(())
+    });
+
+    attach.type_key(LEGACY_ESCAPE);
+    detach(&mut attach);
 }
 
 #[test]

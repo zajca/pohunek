@@ -62,6 +62,8 @@ mod project_actions_bounds;
 mod project_list_paging;
 #[path = "repo_hook_permission.rs"]
 mod repo_hook_permission;
+#[path = "repo_hook_question.rs"]
+mod repo_hook_question;
 #[path = "retention_selector.rs"]
 mod retention_selector;
 #[path = "service_preflight.rs"]

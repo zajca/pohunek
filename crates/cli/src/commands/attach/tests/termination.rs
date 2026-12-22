@@ -175,6 +175,7 @@ async fn menu_task_result_from_abandoned_generation_resolves_reopened_busy() {
             action: MenuTaskAction::NewSession,
             outcome: Ok(MenuOutcome::NewSession {
                 id: "s-created".to_owned(),
+                notice: None,
             }),
         }),
         &target,

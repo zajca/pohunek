@@ -98,7 +98,7 @@ pub(crate) struct Servers {
     pub(crate) addr: SocketAddr,
     pub(crate) socket: PathBuf,
     /// The metadata store, when the registry owns one.
-    store: Option<PathBuf>,
+    pub(crate) store: Option<PathBuf>,
     plugins: PathBuf,
     /// Directory the daemon reads host profiles from.
     agents: PathBuf,

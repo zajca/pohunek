@@ -129,8 +129,14 @@ impl CreateGate {
             }
         };
         let review = self.gate().review(candidates);
-        if let Some(refusal) = answer_needed(&review, &RepoHookKind::ALL).filter(|_| self.ask) {
-            return Err(refusal);
+        let unusable = review
+            .scripts
+            .iter()
+            .any(|script| script.required && script.state == RepoHookState::Unusable);
+        if let Some(refusal) =
+            answer_needed(&review, &RepoHookKind::ALL).filter(|_| self.ask && !unusable)
+        {
+            return Err(naming_the_requirement(refusal));
         }
         let named = commit_id(repository, revision, &git.search_path);
         match required_refusal(&review, named.as_deref().unwrap_or(revision)) {
@@ -139,7 +145,8 @@ impl CreateGate {
         }
     }
 
-    /// Judges the checked-out files, just before `post-create`.
+    /// Judges the checked-out files, just before `post-create`. `new_branch`
+    /// names the branch this create made, which outlives its refusal.
     ///
     /// # Errors
     ///
@@ -148,15 +155,28 @@ impl CreateGate {
         &self,
         worktree: &Path,
         repository: &Path,
+        new_branch: Option<&str>,
         warnings: &mut Vec<SessionWarning>,
     ) -> Result<(), ProtocolError> {
-        warnings.extend(check_directory(
+        let line = check_directory(
             &self.gate(),
             worktree,
             repository,
             &RepoHookKind::ALL,
             self.ask,
-        )?);
+        )
+        .map_err(|refusal| {
+            let mut refusal = naming_the_requirement(refusal);
+            if let Some(review) = refusal
+                .details
+                .as_mut()
+                .and_then(|details| details.hook_review.as_mut())
+            {
+                review.kept_branch = new_branch.map(str::to_owned);
+            }
+            refusal
+        })?;
+        warnings.extend(line);
         Ok(())
     }
 }
@@ -346,6 +366,8 @@ impl Gate<'_> {
             project_id: self.project.id(),
             scripts,
             answerable: false,
+            kept_branch: None,
+            requires_post_create: false,
         }
     }
 
@@ -401,6 +423,8 @@ pub(crate) fn answer_needed(review: &HookReview, events: &[RepoHookKind]) -> Opt
             .cloned()
             .collect(),
         answerable: true,
+        kept_branch: None,
+        requires_post_create: false,
     };
     Some(
         error(
@@ -417,6 +441,19 @@ pub(crate) fn answer_needed(review: &HookReview, events: &[RepoHookKind]) -> Opt
             ..ErrorDetails::default()
         }),
     )
+}
+
+/// Marks the question of a create that runs `post-create`: with a required one
+/// among the scripts it asks about, declining them starts nothing.
+fn naming_the_requirement(mut refusal: ProtocolError) -> ProtocolError {
+    if let Some(review) = refusal
+        .details
+        .as_mut()
+        .and_then(|details| details.hook_review.as_mut())
+    {
+        review.requires_post_create = review.scripts.iter().any(|script| script.required);
+    }
+    refusal
 }
 
 /// The `hook_required_not_allowed` error when the required `post-create` script

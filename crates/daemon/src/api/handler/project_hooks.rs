@@ -9,9 +9,8 @@
 use std::path::PathBuf;
 
 use protocol::{
-    HookReview, ProjectAllowHooksParams, ProjectAnswerHooksParams, ProjectHookScriptsParams,
-    ProjectRevokeHooksParams, ProtocolError, RepoHookScript, Request, Response, SessionId,
-    SessionWarning,
+    HookReview, ProjectAnswerHooksParams, ProjectHookScriptsParams, ProtocolError, RepoHookScript,
+    Request, Response, SessionId, SessionWarning,
 };
 
 use super::project::{require_projects, run_project_blocking};
@@ -93,44 +92,6 @@ pub(super) async fn handle_project_answer_hooks(
         )
     })
     .await
-}
-
-/// `project.allow_hooks`: add scripts to a project's permission.
-pub(super) async fn handle_project_allow_hooks(
-    request: &Request,
-    sessions: &SessionRegistry,
-) -> Response {
-    let params = match parse_params::<ProjectAllowHooksParams>(request) {
-        Ok(params) => params,
-        Err(err) => return error_value(request, err),
-    };
-    if let Some(err) = invalid_digest(&params.hooks) {
-        return error_value(request, err);
-    }
-    let projects = match require_projects(request, sessions) {
-        Ok(projects) => projects,
-        Err(response) => return response,
-    };
-    run_project_blocking(request, move || {
-        projects.allow_hooks(&params.reference, params.hooks)
-    })
-    .await
-}
-
-/// `project.revoke_hooks`: clear a project's permission.
-pub(super) async fn handle_project_revoke_hooks(
-    request: &Request,
-    sessions: &SessionRegistry,
-) -> Response {
-    let params = match parse_params::<ProjectRevokeHooksParams>(request) {
-        Ok(params) => params,
-        Err(err) => return error_value(request, err),
-    };
-    let projects = match require_projects(request, sessions) {
-        Ok(projects) => projects,
-        Err(response) => return response,
-    };
-    run_project_blocking(request, move || projects.revoke_hooks(&params.reference)).await
 }
 
 /// Judges the scripts the resume of `id` can fire: the line the answer carries,

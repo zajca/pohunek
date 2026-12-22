@@ -202,6 +202,16 @@ pub struct HookReview {
     /// outside every session.
     #[serde(default)]
     pub answerable: bool,
+    /// The new branch a refused create leaves behind, when its checkout was
+    /// already made for the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub kept_branch: Option<String>,
+    /// Whether this start cannot go without a script it asks about: the host's
+    /// `hooks.required` names `post-create` and the start runs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+    pub requires_post_create: bool,
 }
 
 /// Parameters for `project.hook_scripts`.
@@ -235,26 +245,6 @@ pub struct ProjectAnswerHooksParams {
     pub allow: bool,
 }
 
-/// Parameters for `project.allow_hooks`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "ProjectAllowHooksParams.ts"))]
-pub struct ProjectAllowHooksParams {
-    /// The `<id|label>` reference to resolve.
-    pub reference: String,
-    /// The scripts to add to the project's permission.
-    pub hooks: Vec<RepoHookScript>,
-}
-
-/// Parameters for `project.revoke_hooks`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "ProjectRevokeHooksParams.ts"))]
-pub struct ProjectRevokeHooksParams {
-    /// The `<id|label>` reference to resolve.
-    pub reference: String,
-}
-
 /// Summary of one project, the wire/list shape returned by `project.*` methods
 /// (mirrors [`crate::SessionInfo`]'s role for sessions). The `id` and `label` are
 /// the daemon-derived display handles; the canonical `git_common_dir` is the key.
@@ -286,10 +276,6 @@ pub struct ProjectInfo {
     pub added_at: String,
     /// Last-used timestamp (RFC3339).
     pub last_used_at: String,
-    /// The repository hook scripts the owner allowed; absent when none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<RepoHookScript>>"))]
-    pub allowed_hooks: Vec<RepoHookScript>,
 }
 
 /// Parameters for `project.list`.

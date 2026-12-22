@@ -99,9 +99,7 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         | method::PACKAGE_REMOVE_PROFILE
         | method::PACKAGE_SETUP_RESOLVE
         | method::PROJECT_HOOK_SCRIPTS => CallerRule::OwnerOnly,
-        method::PROJECT_ALLOW_HOOKS
-        | method::PROJECT_ANSWER_HOOKS
-        | method::PROJECT_REVOKE_HOOKS => CallerRule::OwnerTerminal,
+        method::PROJECT_ANSWER_HOOKS => CallerRule::OwnerTerminal,
         method::PACKAGE_INSTALL
         | method::PACKAGE_LINK
         | method::PACKAGE_SET_ENABLED

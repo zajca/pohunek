@@ -295,6 +295,19 @@ impl Client {
         self.inner.call::<M>(params).await.map_err(map_client_error)
     }
 
+    /// `session.new`, asking about unanswered repository scripts when
+    /// `ask_repo_hooks` is set.
+    pub(crate) async fn session_new_asking(
+        &mut self,
+        params: protocol::SessionNewParams,
+        ask_repo_hooks: bool,
+    ) -> Result<protocol::SessionNewResult, CliError> {
+        self.inner
+            .session_new_asking(params, ask_repo_hooks)
+            .await
+            .map_err(map_client_error)
+    }
+
     /// `host.inspect` with explicit parameters.
     pub(crate) async fn host_inspect_with(
         &mut self,

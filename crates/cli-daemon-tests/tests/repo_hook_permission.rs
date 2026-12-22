@@ -20,7 +20,8 @@ use serde_json::Value;
 #[path = "support/plugin_harness.rs"]
 mod plugin_harness;
 
-use plugin_harness::{path_str, Harness};
+pub(crate) use plugin_harness::path_str;
+use plugin_harness::Harness;
 
 /// Every lifecycle hook event, as the hook file names spell them.
 const EVENTS: [&str; 7] = [
@@ -44,14 +45,32 @@ args = ["-c", 'while :; do printf "\033]9;4;3\007"; sleep 0.3; printf "\033]9;4;
 "#;
 
 /// A scenario's daemon, its fixture repository and the two hook logs.
-struct Scene {
+pub(crate) struct Scene {
     harness: Harness,
-    repo: PathBuf,
+    pub(crate) repo: PathBuf,
     logs: PathBuf,
 }
 
 impl Scene {
-    async fn start(required: Vec<RequiredHook>, host_events: &[&str]) -> Self {
+    /// The hermetic environment of the daemon.
+    pub(crate) fn env(&self) -> &pohunek_test_support::env::TestEnv {
+        &self.harness.env
+    }
+
+    pub(crate) async fn session_count(&self) -> usize {
+        self.ok(&["session", "list"])
+            .await
+            .as_array()
+            .expect("sessions")
+            .len()
+    }
+
+    /// Removes every session and stops the daemon.
+    pub(crate) async fn stop_all(self) {
+        self.harness.stop().await;
+    }
+
+    pub(crate) async fn start(required: Vec<RequiredHook>, host_events: &[&str]) -> Self {
         let harness = Harness::start_durable_with_host_hooks(required).await;
         let logs = harness.env.root().join("hook-logs");
         fs::create_dir_all(&logs).expect("create the hook log directory");
@@ -75,7 +94,7 @@ impl Scene {
     }
 
     /// A repository script that records its event, `tag` and `$0`.
-    fn script(&self, event: &str, tag: &str) -> String {
+    pub(crate) fn script(&self, event: &str, tag: &str) -> String {
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"repo:{event}:{tag} $0\" >> '{}'\n",
             self.logs.join("repo.log").display()
@@ -90,7 +109,7 @@ impl Scene {
             .collect()
     }
 
-    fn init_repo(&self, files: &[(String, String)]) {
+    pub(crate) fn init_repo(&self, files: &[(String, String)]) {
         fs::create_dir_all(&self.repo).expect("create the repository");
         self.git(&["-c", "init.defaultBranch=main", "init", "-q"]);
         self.git(&["config", "user.email", "test@example.com"]);
@@ -100,7 +119,7 @@ impl Scene {
         self.commit(files, "initial");
     }
 
-    fn commit(&self, files: &[(String, String)], message: &str) {
+    pub(crate) fn commit(&self, files: &[(String, String)], message: &str) {
         for (relative, body) in files {
             let path = self.repo.join(relative);
             fs::create_dir_all(path.parent().expect("script parent")).expect("create directory");
@@ -110,7 +129,7 @@ impl Scene {
         self.git(&["commit", "-q", "-m", message]);
     }
 
-    fn git(&self, args: &[&str]) -> String {
+    pub(crate) fn git(&self, args: &[&str]) -> String {
         let output = pohunek_test_support::git::command()
             .args(args)
             .current_dir(&self.repo)
@@ -133,7 +152,7 @@ impl Scene {
     }
 
     /// The repository-script entries of `event`, without their `$0`.
-    fn ran(&self, event: &str) -> Vec<String> {
+    pub(crate) fn ran(&self, event: &str) -> Vec<String> {
         let prefix = format!("repo:{event}:");
         self.log("repo.log")
             .iter()
@@ -158,7 +177,7 @@ impl Scene {
     }
 
     /// Waits until the repository script of `event` with `tag` ran.
-    async fn wait_for_repo(&self, event: &str, tag: &str) {
+    pub(crate) async fn wait_for_repo(&self, event: &str, tag: &str) {
         wait_until(&format!("the repository {event} hook {tag}"), || async {
             self.ran(event)
                 .iter()
@@ -168,13 +187,13 @@ impl Scene {
         .await;
     }
 
-    async fn ok(&self, args: &[&str]) -> Value {
+    pub(crate) async fn ok(&self, args: &[&str]) -> Value {
         let (code, document) = self.harness.json(args).await;
         assert_eq!(code, 0, "{args:?}: {document}");
         document["ok"].clone()
     }
 
-    async fn project_add(&self) -> String {
+    pub(crate) async fn project_add(&self) -> String {
         let repo = path_str(&self.repo).to_owned();
         self.ok(&["project", "add", &repo]).await["id"]
             .as_str()
@@ -183,31 +202,60 @@ impl Scene {
     }
 
     async fn allow(&self, project: &str) -> Value {
-        self.ok(&["project", "hooks", "allow", project, "--yes"])
-            .await
+        self.ok(&["project", "hooks", project, "--yes"]).await
     }
 
     async fn allow_from(&self, project: &str, checkout: &str) -> Value {
-        self.ok(&[
-            "project",
-            "hooks",
-            "allow",
-            project,
-            "--checkout",
-            checkout,
-            "--yes",
-        ])
-        .await
+        self.ok(&["project", "hooks", project, "--checkout", checkout, "--yes"])
+            .await
     }
 
-    async fn allowed(&self, project: &str) -> usize {
-        self.ok(&["project", "show", project]).await["project"]["allowed_hooks"]
-            .as_array()
-            .map_or(0, Vec::len)
+    /// Restarts the daemon over its store written back as schema 24, the way
+    /// the first start after an upgrade finds it. Running sessions survive.
+    pub(crate) async fn upgraded(self) -> Self {
+        let Self {
+            harness,
+            repo,
+            logs,
+        } = self;
+        let root = harness.env.root().to_path_buf();
+        let surviving = harness.shut_down().await;
+        let store = find_store(&root);
+        let text = fs::read_to_string(&store).expect("read the store");
+        assert!(text.contains("\"schema_version\":"), "{text}");
+        let mut previous = String::new();
+        for line in text.lines() {
+            let mut record: Value = serde_json::from_str(line).expect("a store line");
+            record["schema_version"] = 24.into();
+            previous.push_str(&record.to_string());
+            previous.push('\n');
+        }
+        fs::write(&store, previous).expect("write the previous schema");
+        // The step the daemon binary runs before it builds its session registry.
+        pohunek_daemon::store::Store::new(store)
+            .migrate_to_current()
+            .expect("migrate the store");
+        Self {
+            harness: Harness::start_over(surviving).await,
+            repo,
+            logs,
+        }
+    }
+
+    /// How many scripts the permission of the only project names.
+    fn allowed(&self) -> usize {
+        let store = find_store(self.harness.env.root());
+        fs::read_to_string(store)
+            .expect("read the store")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("a store line"))
+            .filter(|record| record["kind"] == "project")
+            .map(|record| record["allowed_hooks"].as_array().map_or(0, Vec::len))
+            .sum()
     }
 
     /// `session new` of the toggling agent in a worktree on `branch`.
-    async fn new_on(&self, branch: &str, extra: &[&str]) -> (i32, Value) {
+    pub(crate) async fn new_on(&self, branch: &str, extra: &[&str]) -> (i32, Value) {
         let repo = path_str(&self.repo).to_owned();
         let mut args = vec![
             "session", "new", "--agent", "toggler", "--repo", &repo, "--branch", branch,
@@ -216,7 +264,7 @@ impl Scene {
         self.harness.json(&args).await
     }
 
-    async fn created_on(&self, branch: &str) -> Value {
+    pub(crate) async fn created_on(&self, branch: &str) -> Value {
         let (code, created) = self.new_on(branch, &[]).await;
         assert_eq!(code, 0, "{created}");
         created["ok"].clone()
@@ -247,7 +295,7 @@ impl Scene {
             .await
     }
 
-    async fn worktree_of(&self, id: &str) -> String {
+    pub(crate) async fn worktree_of(&self, id: &str) -> String {
         self.ok(&["session", "inspect", id]).await["worktree_path"]
             .as_str()
             .expect("a worktree session")
@@ -325,11 +373,12 @@ async fn scripts_of_every_event_run_only_once_allowed() {
 
     let project = scene.project_add().await;
     let allowed = scene.allow(&project).await;
-    let mut names: Vec<&str> = allowed["allowed_hooks"]
+    let mut names: Vec<&str> = allowed["scripts"]
         .as_array()
-        .expect("the permission")
+        .expect("the scripts")
         .iter()
-        .filter_map(|hook| hook["event"].as_str())
+        .filter(|script| script["state"] == "allowed")
+        .filter_map(|script| script["event"].as_str())
         .collect();
     names.sort_unstable();
     let mut events = EVENTS;
@@ -357,7 +406,7 @@ async fn scripts_of_every_event_run_only_once_allowed() {
 }
 
 /// Rows 3, 4 and 10: while a session runs, a new script is off, a changed one
-/// is off until it is restored, and `revoke` turns the next event off.
+/// is off until it is restored, and declining turns the next event off.
 #[tokio::test]
 async fn a_running_session_follows_the_permission_and_the_content() {
     let scene = Scene::start(Vec::new(), &["agent-state", "session-stop"]).await;
@@ -397,7 +446,23 @@ async fn a_running_session_follows_the_permission_and_the_content() {
     })
     .await;
 
-    scene.ok(&["project", "hooks", "revoke", &project]).await;
+    // Decline what the session's own checkout holds.
+    let review = scene
+        .ok(&["project", "hooks", &project, "--checkout", &directory])
+        .await;
+    let hooks: Vec<Value> = review["scripts"]
+        .as_array()
+        .expect("scripts")
+        .iter()
+        .map(|script| serde_json::json!({"event": script["event"], "sha256": script["sha256"]}))
+        .collect();
+    rpc(
+        &scene,
+        "project.answer_hooks",
+        serde_json::json!({"reference": project, "hooks": hooks, "allow": false}),
+    )
+    .await
+    .expect("record the answer");
     settle().await;
     let revoked = scene.ran("agent-state").len();
     settle().await;
@@ -526,7 +591,7 @@ async fn an_earlier_allowed_version_stays_allowed() {
     let first = scene.created_on("feature/first").await;
     scene.commit(&remove("v2"), "second version");
     scene.allow(&project).await;
-    assert_eq!(scene.allowed(&project).await, 2);
+    assert_eq!(scene.allowed(), 2);
 
     scene.ok(&["session", "stop", &id_of(&first)]).await;
     scene.ok(&["session", "rm", &id_of(&first)]).await;
@@ -660,20 +725,20 @@ async fn the_permission_lives_as_long_as_the_project_record() {
     scene.ok(&["project", "rename", &project, "renamed"]).await;
     let created = scene.created_on("feature/kept").await;
     assert_eq!(scene.ran("post-create"), ["v1"]);
-    assert_eq!(scene.allowed(&project).await, 1);
+    assert_eq!(scene.allowed(), 1);
     scene.stop_and_remove(&id_of(&created)).await;
 
     scene.ok(&["project", "rm", &project]).await;
     assert_eq!(scene.project_add().await, project);
-    assert_eq!(scene.allowed(&project).await, 0);
+    assert_eq!(scene.allowed(), 0);
     scene.harness.stop().await;
 }
 
-/// Rows 20 and 21: `allow` names why a script cannot run and records nothing,
-/// needs a terminal or `--yes`, and shows script text with its control
+/// `project hooks` names why a script cannot run and records nothing for it,
+/// only shows without a terminal, and writes script text with its control
 /// characters escaped.
 #[tokio::test]
-async fn allow_shows_scripts_safely_and_refuses_what_cannot_run() {
+async fn project_hooks_shows_scripts_safely_and_records_nothing_that_cannot_run() {
     let scene = Scene::start(Vec::new(), &[]).await;
     scene.init_repo(&[]);
     let project = scene.project_add().await;
@@ -688,33 +753,27 @@ async fn allow_shows_scripts_safely_and_refuses_what_cannot_run() {
         ("-e\ntrue\n", "starts with '-' or '+'"),
     ] {
         write_script(&hook, body);
-        let (code, refused) = scene
-            .harness
-            .json(&["project", "hooks", "allow", &project, "--yes"])
-            .await;
-        assert_ne!(code, 0, "{refused}");
-        assert_eq!(refused["err"]["code"], "hooks_not_allowable", "{refused}");
-        let message = refused["err"]["msg"].as_str().expect("message");
-        assert!(message.contains(reason), "{message}");
+        let review = scene.ok(&["project", "hooks", &project, "--yes"]).await;
+        let script = &review["scripts"][0];
+        assert_eq!(script["state"], "unusable", "{review}");
+        let why = script["reason"].as_str().expect("a reason");
+        assert!(why.contains(reason), "{why}");
     }
-    assert_eq!(scene.allowed(&project).await, 0);
+    assert_eq!(scene.allowed(), 0);
 
     write_script(&hook, "#!/bin/sh\necho '\u{1b}[2J'\n");
-    let asked = scene
-        .harness
-        .run(&["project", "hooks", "allow", &project])
-        .await;
-    assert!(!asked.status.success());
+    let asked = scene.harness.run(&["project", "hooks", &project]).await;
+    assert!(asked.status.success());
     let shown = String::from_utf8(asked.stdout).expect("UTF-8 output");
-    assert!(shown.contains("sha256 "), "{shown}");
+    assert!(shown.contains("2 lines, new"), "{shown}");
     assert!(shown.contains("\\u{1b}[2J"), "{shown}");
     assert!(!shown.contains('\u{1b}'), "{shown:?}");
     assert!(
-        String::from_utf8_lossy(&asked.stderr).contains("consent"),
+        String::from_utf8_lossy(&asked.stderr).contains("Nothing was changed"),
         "{}",
         String::from_utf8_lossy(&asked.stderr)
     );
-    assert_eq!(scene.allowed(&project).await, 0);
+    assert_eq!(scene.allowed(), 0);
     scene.harness.stop().await;
 }
 
@@ -758,33 +817,7 @@ async fn scripts_in_use_keep_running_after_the_upgrade() {
     let created = scene.created_on("feature/upgrade").await;
     let id = id_of(&created);
 
-    let Scene {
-        harness,
-        repo,
-        logs,
-    } = scene;
-    let root = harness.env.root().to_path_buf();
-    let surviving = harness.shut_down().await;
-    let store = find_store(&root);
-    let text = fs::read_to_string(&store).expect("read the store");
-    assert!(text.contains("\"schema_version\":"), "{text}");
-    let mut previous = String::new();
-    for line in text.lines() {
-        let mut record: Value = serde_json::from_str(line).expect("a store line");
-        record["schema_version"] = 24.into();
-        previous.push_str(&record.to_string());
-        previous.push('\n');
-    }
-    fs::write(&store, previous).expect("write the previous schema");
-    // The step the daemon binary runs before it builds its session registry.
-    pohunek_daemon::store::Store::new(store)
-        .migrate_to_current()
-        .expect("migrate the store");
-    let scene = Scene {
-        harness: Harness::start_over(surviving).await,
-        repo,
-        logs,
-    };
+    let scene = scene.upgraded().await;
 
     let seen = scene.host_count("agent-state");
     scene.wait_for_host("agent-state", seen, 2).await;
@@ -792,7 +825,9 @@ async fn scripts_in_use_keep_running_after_the_upgrade() {
         .as_str()
         .expect("project id")
         .to_owned();
-    assert_eq!(scene.allowed(&project).await, 1);
+    let inspected = scene.ok(&["session", "inspect", &id]).await;
+    assert_eq!(inspected["project_id"], project.as_str(), "{inspected}");
+    assert_eq!(scene.allowed(), 1);
     scene.wait_for_repo("agent-state", "v1").await;
     let next = scene.created_on("feature/after").await;
     assert_eq!(notices(&next), Vec::new());

@@ -1343,8 +1343,8 @@ pub(super) async fn allow_repo_hooks(control: &mut Framed<UnixStream, LinesCodec
             .collect();
     let request = Request::make(
         "allow-hooks",
-        method::PROJECT_ALLOW_HOOKS,
-        serde_json::json!({ "reference": project.id, "hooks": hooks }),
+        method::PROJECT_ANSWER_HOOKS,
+        serde_json::json!({ "reference": project.id, "hooks": hooks, "allow": true }),
     );
     ok_payload(exchange(control, &request).await);
 }

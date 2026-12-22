@@ -17,6 +17,7 @@ pub(crate) mod daemon;
 pub(crate) mod discovery_cache;
 pub(crate) mod doctor;
 pub(crate) mod health;
+pub(crate) mod hooks_question;
 pub(crate) mod host;
 pub(crate) mod host_fanout;
 pub(crate) mod integration;

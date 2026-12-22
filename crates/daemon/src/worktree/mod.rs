@@ -585,12 +585,12 @@ impl WorktreeManager {
             None => None,
         };
         let gate = self.create_gate(req);
+        let existed = branch_exists(&repository, git, &req.branch);
+        let new_branch = matches!(existed, Ok(false)).then_some(req.branch.as_str());
         if let Some(gate) = &gate {
             let revision = match &remote {
                 Some(plan) => plan.source(&req.branch).commit,
-                None if matches!(branch_exists(&repository, git, &req.branch), Ok(true)) => {
-                    format!("refs/heads/{}", req.branch)
-                }
+                None if matches!(existed, Ok(true)) => format!("refs/heads/{}", req.branch),
                 None => start_point.clone(),
             };
             gate.before_checkout(&repository, &revision, git)?;
@@ -706,7 +706,7 @@ impl WorktreeManager {
             }
         })?;
         if let Some(gate) = &gate {
-            gate.after_checkout(&path, &repository, &mut warnings)?;
+            gate.after_checkout(&path, &repository, new_branch, &mut warnings)?;
         }
         // Post-create hook (replaces the legacy `.pohunek/setup` script, which it
         // still falls back to): runs IN the freshly created worktree.

@@ -1747,14 +1747,6 @@ async fn unplaced_callers_and_unregistered_owners_keep_a_worktree() {
         (method::PROJECT_ADD, serde_json::json!({})),
         (method::WORKTREE_REMOVE, remove()),
         (
-            method::PROJECT_ALLOW_HOOKS,
-            serde_json::json!({"reference": "any", "hooks": []}),
-        ),
-        (
-            method::PROJECT_REVOKE_HOOKS,
-            serde_json::json!({"reference": "any"}),
-        ),
-        (
             method::PROJECT_ANSWER_HOOKS,
             serde_json::json!({"reference": "any", "hooks": [], "allow": true}),
         ),

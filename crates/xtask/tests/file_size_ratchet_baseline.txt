@@ -7,7 +7,8 @@
 # raised: crates/cli-daemon-tests/tests/claude_package.rs 6306 #2762 moved unchanged from crates/cli/tests/claude_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 3.x as a different major than min and refuses it
 # raised: crates/cli-daemon-tests/tests/codex_package.rs 5535 #2762 moved unchanged from crates/cli/tests/codex_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 1.x and 2.x as different majors than min and refuses them
 # raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
-# raised: crates/cli/src/commands/session.rs 5035 #2917 the warning kind label gains the untested runtime version row
+# raised: crates/cli/src/commands/session.rs 5070 #2917 the warning kind label gains the untested runtime version row; #2937 the start and the resume ask about repository scripts and repeat the request
+# raised: crates/client/src/transport.rs 4425 #2937 the session start carries the hook question beside the typed parameters
 # raised: crates/cli/src/service/engine_tests.rs 13440 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439
 # raised: crates/daemon/src/runtime/client.rs 4179 #2929 the client negotiates the sandbox capability and refuses a sandbox launch an older worker would ignore
 # raised: crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252 #424 the scenario drives a note for a packaged agent
@@ -24,12 +25,12 @@ crates/cli-daemon-tests/tests/codex_package.rs 5535
 crates/cli-daemon-tests/tests/hermes_package.rs 3947
 crates/cli-daemon-tests/tests/pi_package.rs 3682
 crates/cli/src/commands/attach.rs 3824
-crates/cli/src/commands/session.rs 5035
+crates/cli/src/commands/session.rs 5070
 crates/cli/src/lib.rs 3139
 crates/cli/src/service/engine.rs 4799
 crates/cli/src/service/engine_tests.rs 13440
 crates/cli/tests/session_process_api.rs 3759
-crates/client/src/transport.rs 4393
+crates/client/src/transport.rs 4425
 crates/daemon/src/detect/mod.rs 3660
 crates/daemon/src/integration/mod.rs 7257
 crates/daemon/src/integration/removal_tests.rs 3471

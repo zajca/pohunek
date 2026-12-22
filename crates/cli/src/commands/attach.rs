@@ -73,10 +73,10 @@ use self::status::{
     load_initial_status_snapshot, recv_status_update, shutdown_status_updates,
     spawn_status_updates, StatusUpdates,
 };
+pub(crate) use self::terminal::RawTerminal;
 use self::terminal::{
     apply_resize_after_signal_registration, apply_terminal_resize, current_terminal_dimensions,
     flush_output_before_restore, is_tty, prepare_attach_terminal, terminal_size, write_available,
-    RawTerminal,
 };
 
 const IO_BUFFER_BYTES: usize = 8192;

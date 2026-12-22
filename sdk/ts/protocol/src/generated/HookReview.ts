@@ -20,4 +20,14 @@ export type HookReview = {
    * outside every session.
    */
   answerable: boolean;
+  /**
+   * The new branch a refused create leaves behind, when its checkout was
+   * already made for the question.
+   */
+  kept_branch?: string;
+  /**
+   * Whether this start cannot go without a script it asks about: the host's
+   * `hooks.required` names `post-create` and the start runs it.
+   */
+  requires_post_create?: boolean;
 };
