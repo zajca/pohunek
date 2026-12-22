@@ -24,6 +24,9 @@ use crate::error::CliError;
 use crate::paths::Paths;
 use crate::target::is_local_host;
 
+/// Question asked after the scripts, on the terminal's error stream.
+const CONFIRM_PROMPT: &str = "Allow these scripts? [y/N] ";
+
 /// The subcommands of `project hooks`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum HooksAction {
@@ -159,7 +162,10 @@ fn checkout_of(project: &ProjectInfo, checkout: Option<PathBuf>) -> Result<PathB
     let directory = std::fs::canonicalize(&directory).map_err(|error| {
         refusal(
             "hooks_checkout_unreadable",
-            &format!("{} cannot be read: {error}", directory.display()),
+            &format!(
+                "{} cannot be read: {error}",
+                escaped(directory.as_os_str().as_encoded_bytes())
+            ),
             "pass a checkout of the project with --checkout",
         )
     })?;
@@ -370,7 +376,10 @@ async fn allow(
     if scripts.is_empty() {
         return Err(refusal(
             "hooks_not_found",
-            &format!("{} has no hook scripts", directory.display()),
+            &format!(
+                "{} has no hook scripts",
+                escaped(directory.as_os_str().as_encoded_bytes())
+            ),
             "pass the checkout that holds them with --checkout",
         ));
     }
@@ -380,7 +389,8 @@ async fn allow(
         print!("{}", review(&scripts));
     }
     if !yes {
-        if !io::stdin().is_terminal() {
+        // The question is asked only where the scripts were seen.
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err(refusal(
                 "hooks_consent_required",
                 "allowing scripts needs your consent; nothing was changed",
@@ -388,7 +398,7 @@ async fn allow(
             ));
         }
         eprintln!("These scripts will run on this host as your user.");
-        if !crate::commands::setup_host::confirm()? {
+        if !crate::commands::setup_host::confirm(CONFIRM_PROMPT)? {
             return Err(refusal(
                 "hooks_declined",
                 "the scripts were not confirmed; nothing was changed",

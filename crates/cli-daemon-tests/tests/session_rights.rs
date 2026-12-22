@@ -1293,8 +1293,9 @@ const HOST_MUTATING_METHODS: &[&str] = &[
     "assistant.materialize",
 ];
 
-/// Methods every session is refused, limited or not.
+/// Methods only the owner calls, from a terminal outside every session.
 const OWNER_TERMINAL_METHODS: &[&str] = &["project.allow_hooks", "project.revoke_hooks"];
+/// Methods every session is refused, limited or not.
 const OWNER_ONLY_METHODS: &[&str] = &[
     "session.adopt",
     "package.bind_profile",

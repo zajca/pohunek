@@ -29,7 +29,7 @@ use serde::Serialize;
 use super::{canonical_path, connect_ingest, ingest_package, Ingest, InstallArgs, Source};
 use crate::commands::render_json;
 use crate::commands::setup_host::{
-    confirm, pending_blocked_detail, refusal_text, verify_sealed_archive,
+    confirm, pending_blocked_detail, refusal_text, verify_sealed_archive, CONFIRM_PROMPT,
 };
 use crate::error::CliError;
 use crate::service::runtimes::DaemonRuntimes;
@@ -212,7 +212,7 @@ async fn offline(args: &InstallArgs, dir: &Path, runtime: &RuntimeId) -> Result<
     if !args.json {
         print!("{}", render(&plan, "plan"));
     }
-    if !args.yes && !confirm()? {
+    if !args.yes && !confirm(CONFIRM_PROMPT)? {
         return Err(CliError::ReleaseInstallDeclined);
     }
     let applied = steps

@@ -403,7 +403,9 @@ async fn install_and_retry(
         eprintln!("pohunek: {recover}");
         return Err(with_recover(CliError::SetupConsentRequired, Some(recover)));
     }
-    if !opts.yes && !crate::commands::setup_host::confirm()? {
+    if !opts.yes
+        && !crate::commands::setup_host::confirm(crate::commands::setup_host::CONFIRM_PROMPT)?
+    {
         return Err(CliError::SetupDeclined);
     }
     let mut client = crate::client::Client::connect_with_request_timeout(

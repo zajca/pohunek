@@ -17,8 +17,6 @@ mod host_capabilities;
 mod host_record_previous;
 #[path = "package_setup_wire.rs"]
 mod package_setup_wire;
-#[path = "repo_hook_kind.rs"]
-mod repo_hook_kind;
 #[path = "roundtrip.rs"]
 mod roundtrip;
 #[path = "runtime_exit_previous.rs"]
