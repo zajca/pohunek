@@ -54,6 +54,12 @@ or (package(=pohunek-cli-daemon-tests) and binary(=all) and test(=claude_package
 '''
 test-group = 'unreadable-holders'
 
+# A sandbox scenario that cannot run on this host passes and says why it was
+# skipped; this keeps that line in the output.
+[[profile.default.overrides]]
+filter = 'package(=pohunek-sandbox)'
+success-output = 'immediate'
+
 [profile.default.archive]
 # Daemon tests spawn the real durable worker from the profile
 # directory of their own test binaries (`target/debug/pohunek-sessiond`), and

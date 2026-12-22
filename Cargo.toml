@@ -22,6 +22,7 @@ members = [
     "crates/shape-guard",
     "crates/xtask",
     "crates/netbird",
+    "crates/sandbox",
     "crates/overlay",
     "crates/overlay-tailscale",
     "crates/terminal",

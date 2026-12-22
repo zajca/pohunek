@@ -1816,6 +1816,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pohunek-sandbox"
+version = "0.48.0"
+dependencies = [
+ "nix 0.29.0",
+ "pohunek-test-support",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "pohunek-service-config"
 version = "0.48.0"
 dependencies = [

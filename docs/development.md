@@ -18,6 +18,7 @@ workspace (rooted at the repository root, spanning `sdk/ts/*`) for the TypeScrip
 | `crates/host-state` | `pohunek-host-state`: owner-private durable host-state filesystem primitives and the strict identity, approval-key and governance record codecs (internal, `publish = false`). |
 | `crates/native-session` | `pohunek-native-session`: native session references, launch templates, and reference strategies and existence checks (internal, `publish = false`). |
 | `crates/daemon-store` | `pohunek-daemon-store`: the JSON-lines metadata store - session resume, worktree, and project records with startup schema migration (internal, `publish = false`). |
+| `crates/sandbox` | `pohunek-sandbox`: the provider contract of sandboxed sessions, the machine plan and the bubblewrap jail of the sandbox's host processes (internal, `publish = false`). |
 | `crates/worker-protocol` | Versioned owner-private daemon-to-worker protocol and framing. |
 | `crates/session-worker` | `pohunek-sessiond`: one durable PTY runtime owner per live session. |
 | `crates/cli` | `pohunek`: every command over the control protocol; its `prompt` module is the shared prompt rendering and `link.*` metadata schema. |

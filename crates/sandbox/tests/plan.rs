@@ -1,0 +1,96 @@
+//! A plan that asks for something a sandbox never does is refused.
+
+use pohunek_sandbox::{Plan, PlanError, VsockPort};
+use serde_json::{json, Value};
+
+fn plan() -> Value {
+    let artifact =
+        |name: &str| json!({"path": format!("/images/{name}"), "sha256": "a".repeat(64)});
+    json!({
+        "instance": "s-01EXAMPLE",
+        "kernel": artifact("vmlinux"),
+        "initrd": artifact("initrd"),
+        "read_only_disks": [artifact("root.ext4")],
+        "session_disk": "/instances/s-01EXAMPLE/session.ext4",
+        "vsock": ["control", "terminal", "hooks"],
+        "cpus": 2,
+        "memory_mib": 2048,
+    })
+}
+
+/// `plan()` with the value at `pointer` replaced.
+fn with(pointer: &str, value: Value) -> Value {
+    let mut changed = plan();
+    *changed.pointer_mut(pointer).expect("field of the plan") = value;
+    changed
+}
+
+fn parse(value: Value) -> Result<Plan, serde_json::Error> {
+    serde_json::from_value(value)
+}
+
+#[test]
+fn a_plan_cannot_name_what_a_sandbox_never_has() {
+    parse(plan())
+        .expect("the base plan parses")
+        .validate()
+        .expect("the base plan is accepted");
+
+    for field in ["network_interfaces", "shared_directories", "snapshot"] {
+        let mut extended = plan();
+        extended[field] = json!(["/anything"]);
+        parse(extended).expect_err(field);
+    }
+    for (case, value) in [
+        ("an id that walks upwards", with("/instance", json!("../x"))),
+        (
+            "an id that reads as an option",
+            with("/instance", json!("-x")),
+        ),
+        ("an empty id", with("/instance", json!(""))),
+        ("a short digest", with("/kernel/sha256", json!("abc"))),
+    ] {
+        parse(value).expect_err(case);
+    }
+}
+
+#[test]
+fn a_plan_outside_its_rules_is_refused() {
+    let root = plan()["read_only_disks"][0].clone();
+    let cases = [
+        with("/kernel/path", json!("vmlinux")),
+        with("/initrd/path", json!("/images/../initrd")),
+        with("/session_disk", json!("session.ext4")),
+        with("/session_disk", json!("/images/root.ext4")),
+        with("/read_only_disks", json!([])),
+        with("/read_only_disks", Value::Array(vec![root; 9])),
+        with("/vsock", json!(["terminal"])),
+        with("/vsock", json!(["control", "hooks", "hooks"])),
+        with("/cpus", json!(0)),
+        with("/memory_mib", json!(16)),
+    ];
+    let errors: Vec<PlanError> = cases
+        .into_iter()
+        .map(|case| {
+            parse(case.clone())
+                .expect("the case parses")
+                .validate()
+                .expect_err(&case.to_string())
+        })
+        .collect();
+    assert!(matches!(
+        errors.as_slice(),
+        [
+            PlanError::Path(_),
+            PlanError::Path(_),
+            PlanError::Path(_),
+            PlanError::SharedDisk,
+            PlanError::DiskCount(0),
+            PlanError::DiskCount(9),
+            PlanError::NoControlPort,
+            PlanError::RepeatedPort(VsockPort::Hooks),
+            PlanError::Cpus(0),
+            PlanError::Memory(16),
+        ]
+    ));
+}
