@@ -22,6 +22,7 @@ use super::{
 use crate::artifact::{io_error, verify};
 use crate::control::Program;
 use crate::egress;
+use crate::egress::resolver::{self, Follower};
 use crate::gate::{judge, CpuReport};
 use crate::jail::{Access, Bubblewrap, Jail, JailCommand, JailKeeper, OpenedFile};
 use crate::relay;
@@ -37,6 +38,8 @@ const GATE_POLL: Duration = Duration::from_millis(2);
 const SOCKETS: &str = "s";
 /// Name of the machine's vsock socket in the socket directory.
 const VSOCK: &str = "v";
+/// Directory of the egress jail's resolver file, in the instance directory.
+const RESOLVER_DIRECTORY: &str = "resolver";
 /// The processor bits the guest reported, in the instance directory.
 const GATE_RECORD: &str = "gate.json";
 
@@ -209,7 +212,8 @@ fn run_session(
     }
     .command(&bubblewrap)
     .map_err(|error| jail_error(&error))?;
-    let egress = egress_of(plan, &bubblewrap, &sockets, &claim)?;
+    // The follower of the resolver file lives as long as the session.
+    let (egress, _resolver) = egress_of(plan, &bubblewrap, &directory, &claim)?.unzip();
     let guest = session::Guest {
         control: guest,
         egress,
@@ -251,25 +255,34 @@ fn checked_files(
     Ok((monitor, files))
 }
 
+/// An egress process to start with its guest port, and what renews its
+/// resolver file.
+type Egress = ((JailCommand, UnixListener), Follower);
+
 /// The jail and guest port of the session's egress, when it has a network.
 fn egress_of(
     plan: &Plan,
     bubblewrap: &Bubblewrap,
-    sockets: &Path,
+    directory: &Path,
     claim: &Arc<File>,
-) -> Result<Option<(JailCommand, UnixListener)>, SandboxError> {
+) -> Result<Option<Egress>, SandboxError> {
     let Some(policy) = &plan.network else {
         return Ok(None);
     };
-    let program = std::env::current_exe().map_err(|source| io_error(sockets, source))?;
-    let jail = egress::jail(&program, policy)?;
+    let program = std::env::current_exe().map_err(|source| io_error(directory, source))?;
+    let resolved = directory.join(RESOLVER_DIRECTORY);
+    create_private_directory(&resolved)?;
+    let follower = resolver::follow(resolver::RESOLVER_FILE.into(), resolved.clone())
+        .map_err(|source| io_error(&resolved, source))?;
+    let jail = egress::jail(&program, policy, &resolved)?;
     let command = Jail {
         keep_open: Some(Arc::clone(claim)),
         ..jail
     }
     .command(bubblewrap)
     .map_err(|error| jail_error(&error))?;
-    Ok(Some((command, listen_on(sockets, VsockPort::Net)?)))
+    let listener = listen_on(&directory.join(SOCKETS), VsockPort::Net)?;
+    Ok(Some(((command, listener), follower)))
 }
 
 /// Replaces the socket directory and listens for the guest's `ports`.

@@ -16,9 +16,6 @@ use crate::SandboxError;
 pub const MAX_REQUEST_BYTES: usize = 512;
 /// The egress program inside its jail.
 const PROGRAM: &str = "/pohunek-sandbox";
-/// The host file that names the DNS servers. Names are asked for with a final
-/// dot, which no hosts file entry matches, so none is given to the jail.
-const RESOLVER_FILE: &str = "/etc/resolv.conf";
 
 /// What the guest asks for, one per connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,7 +36,9 @@ pub enum Request {
 }
 
 /// The jail of an egress process: `supervisor` is this program, linked
-/// statically, and `policy` is what it lets through.
+/// statically, `policy` is what it lets through, and `resolver` a directory
+/// that holds the resolver file and is all the jail has as `/etc`. It reads no
+/// hosts file: a name is asked with its final dot, which no entry matches.
 ///
 /// It has the host's network, so it restricts its own sockets before it serves.
 ///
@@ -47,24 +46,21 @@ pub enum Request {
 ///
 /// Returns [`SandboxError`] when the program cannot be opened or the policy
 /// cannot be written.
-pub fn jail(supervisor: &Path, policy: &Policy) -> Result<Jail, SandboxError> {
+pub fn jail(supervisor: &Path, policy: &Policy, resolver: &Path) -> Result<Jail, SandboxError> {
     let failed = |source| crate::artifact::io_error(supervisor, source);
     let program = OpenedFile::open(supervisor).map_err(failed)?;
-    let mut mounts = vec![Mount {
-        source: Source::Opened(Arc::new(program)),
-        inside: PROGRAM.into(),
-        access: Access::ReadOnly,
-    }];
-    // Often a link into a directory that changes at run time.
-    match std::fs::canonicalize(RESOLVER_FILE) {
-        Ok(target) => mounts.push(Mount {
-            source: Source::Path(target),
-            inside: RESOLVER_FILE.into(),
+    let mounts = vec![
+        Mount {
+            source: Source::Opened(Arc::new(program)),
+            inside: PROGRAM.into(),
             access: Access::ReadOnly,
-        }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(failed(error)),
-    }
+        },
+        Mount {
+            source: Source::Path(resolver.to_path_buf()),
+            inside: "/etc".into(),
+            access: Access::ReadOnly,
+        },
+    ];
     let policy = serde_json::to_string(policy).map_err(|error| failed(error.into()))?;
     Ok(Jail {
         network: Network::Host,

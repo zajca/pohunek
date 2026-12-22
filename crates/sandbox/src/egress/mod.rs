@@ -5,6 +5,7 @@
 //! judges the resolved address by its class and by the route the kernel would
 //! use, and connects to exactly that address.
 
+pub(crate) mod resolver;
 #[cfg(target_os = "linux")]
 mod route;
 #[cfg(target_os = "linux")]

@@ -14,5 +14,9 @@ the route the kernel would use: only a default route is accepted, or two IPv4
 server on the same link and every VPN that takes only a part are refused. Names
 are asked with a final dot, so the hosts file is not consulted.
 
+The jail's `/etc` is a read-only directory that holds only a copy of the host's
+resolver file. The supervisor renews the copy by a rename while the session
+runs, so a change of network is followed.
+
 A process that takes over `egress` can still open TCP connections from the
 host, private networks included.

@@ -576,15 +576,17 @@ fn a_guest_reaches_a_public_server_by_name_and_nothing_private() {
 }
 
 /// Answers the address of `pohunek.test` and "no such name" for the rest.
-const NAME_SERVER: &str = "import socket, struct
+const NAME_SERVER: &str = "import socket, struct, sys
 server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-server.bind(('45.0.0.9', 53))
+server.bind((sys.argv[1], 53))
+label = sys.argv[2].encode()
+wanted = bytes([len(label)]) + label + b'\\x04test\\x00'
 print('listening', flush=True)
 while True:
     query, sender = server.recvfrom(512)
     end = query.index(0, 12) + 5
     name, kind = query[12:end - 4], query[end - 4:end - 2]
-    known = name.lower() == b'\\x07pohunek\\x04test\\x00'
+    known = name.lower() == wanted
     answer = known and kind == b'\\x00\\x01'
     flags = b'\\x81\\x80' if known else b'\\x81\\x83'
     reply = query[:2] + flags + query[4:6] + struct.pack('>HHH', int(answer), 0, 0) + query[12:end]
@@ -592,6 +594,21 @@ while True:
         reply += b'\\xc0\\x0c' + struct.pack('>HHIH', 1, 1, 60, 4) + bytes([45, 0, 0, 9])
     server.sendto(reply, sender)
 ";
+/// A name server in `peer` at `address` that knows `<label>.test`.
+fn name_server(peer: &Peer, address: &str, label: &str) -> Child {
+    let mut names = peer
+        .command("python3")
+        .args(["-I", "-c", NAME_SERVER, address, label])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the name server");
+    let mut listening = String::new();
+    BufReader::new(names.stdout.take().expect("piped output"))
+        .read_line(&mut listening)
+        .expect("the name server listens");
+    names
+}
+
 /// How long the peer's web server may take to listen.
 const SERVER_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -616,6 +633,7 @@ fn network_child() {
         "link set lo up",
         "addr add 10.99.0.1/24 dev peer0",
         "addr add 45.0.0.9/32 dev lo",
+        "addr add 45.0.0.10/32 dev lo",
         "addr add 10.0.0.1/32 dev lo",
         "link set peer0 up",
     ] {
@@ -642,28 +660,17 @@ fn network_child() {
         assert!(Instant::now() < deadline, "the server does not listen");
         std::thread::yield_now();
     }
-    // The name exists only here: the resolver file of these namespaces names a
-    // server behind the gateway.
-    let mut names = peer
-        .command("python3")
-        .args(["-I", "-c", NAME_SERVER])
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("start the name server");
-    let mut listening = String::new();
-    BufReader::new(names.stdout.take().expect("piped output"))
-        .read_line(&mut listening)
-        .expect("the name server listens");
-    let resolver = host.directory.path().join("resolv.conf");
-    std::fs::write(&resolver, "nameserver 45.0.0.9\n").expect("write the resolver file");
-    let target = std::fs::canonicalize("/etc/resolv.conf").expect("the resolver file");
-    let bound = Command::new("mount")
-        .arg("--bind")
-        .arg(&resolver)
-        .arg(target)
+    // The names exist only here: the resolver file of these namespaces names a
+    // server behind the gateway. The file is one of the namespaces' own, which
+    // is later replaced as a network change replaces it.
+    let mut first = name_server(&peer, "45.0.0.9", "pohunek");
+    let second = name_server(&peer, "45.0.0.10", "second");
+    let mounted = Command::new("mount")
+        .args(["-t", "tmpfs", "tmpfs", "/etc"])
         .status()
         .expect("run mount");
-    assert!(bound.success(), "bind the resolver file");
+    assert!(mounted.success(), "an /etc of these namespaces");
+    std::fs::write("/etc/resolv.conf", "nameserver 45.0.0.9\n").expect("write the resolver file");
 
     let plan = Plan {
         network: Some(Policy {
@@ -676,19 +683,29 @@ fn network_child() {
     let script = "curl -sS -m 20 http://pohunek.test/file; \
         curl -sS -m 20 http://45.0.0.9/file; \
         curl -sS -m 20 http://10.0.0.1/file || echo private-refused; \
-        curl -sS -m 20 http://no-such.invalid/ || echo name-unknown";
+        curl -sS -m 20 http://no-such.invalid/ || echo name-unknown; \
+        echo moved; read line; tries=0; \
+        until curl -sS -m 5 http://second.test/file; do \
+        tries=$((tries + 1)); [ $tries -ge 8 ] && break; sleep 0.25; done";
     let mut session = host.start(&plan, script, 24, 200);
+    session.expect("moved");
+    // The first server is gone, and the file that names the second takes the
+    // old one's place by a rename.
+    first.kill().expect("stop the first name server");
+    std::fs::write("/etc/resolv.new", "nameserver 45.0.0.10\n").expect("write the new file");
+    std::fs::rename("/etc/resolv.new", "/etc/resolv.conf").expect("replace the resolver file");
+    session.terminal.write_all(b"\r").expect("type");
     let (code, output) = session.exit_code();
-    for mut process in [web, names] {
+    for mut process in [web, first, second] {
         process.kill().expect("stop a server");
         process.wait().expect("reap a server");
     }
 
     assert_eq!(code, Some(0), "{output}");
-    // Once by name and once by the literal address.
+    // By name, by the literal address, and by a name only the new server knows.
     assert_eq!(
         output.matches("served-through-egress").count(),
-        2,
+        3,
         "{output}"
     );
     assert!(output.contains("private-refused"), "{output}");
