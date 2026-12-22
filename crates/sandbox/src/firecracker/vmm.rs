@@ -124,6 +124,7 @@ pub(super) fn jail(
         mounts: all,
         program: MONITOR.into(),
         args: args.iter().map(Into::into).collect(),
+        keep_open: None,
         env: Vec::new(),
     }
 }

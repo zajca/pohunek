@@ -26,8 +26,9 @@ pub const MAX_HOOK_BYTES: usize = 64 * 1024;
 const HOOK_BURST: u32 = 100;
 /// Hook reports per second the limit refills.
 const HOOKS_PER_SECOND: u32 = 20;
-/// How long a peer may take for one hook report or its answer.
-const HOOK_DEADLINE: Duration = Duration::from_secs(5);
+/// How long a peer may take for one hook report or its answer: longer than the
+/// longest a worker waits for the daemon before it answers (10 seconds).
+const HOOK_DEADLINE: Duration = Duration::from_secs(15);
 /// How long the output the guest announced may stand still before it is
 /// given up.
 const DRAIN_STALL: Duration = Duration::from_secs(5);
@@ -77,6 +78,7 @@ pub fn jail(supervisor: &Path, hook_socket: Option<&Path>) -> Result<Jail, Sandb
         mounts,
         program: PROGRAM.into(),
         args,
+        keep_open: None,
         env: Vec::new(),
     })
 }

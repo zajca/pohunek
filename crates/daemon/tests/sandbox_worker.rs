@@ -1,0 +1,416 @@
+//! A real session worker running the real sandbox supervisor in a real machine.
+//!
+//! Runs when the variables below name the host files, and otherwise says that
+//! it was skipped; `POHUNEK_SANDBOX_E2E=1` turns the skip into a failure.
+//! They are those of the sandbox crate's machine scenarios, and
+//! `POHUNEK_SANDBOX_SUPERVISOR` is the statically linked `pohunek-sandbox`.
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use pohunek_daemon::runtime::{Worker, WorkerError};
+use pohunek_sandbox::egress::Policy;
+use pohunek_sandbox::firecracker::{Firecracker, Images};
+use pohunek_sandbox::{initrd, Artifact, Digest, InstanceId, Plan, ReapOutcome, VsockPort};
+use pohunek_test_support::env::TestEnv;
+use pohunek_test_support::wait::wait_until;
+use pohunek_test_support::worker_binary;
+use pohunek_worker_protocol::{
+    BaseEnv, ControlCode, DaemonId, Dimensions, Initialize, InitializeLimits, InputFragment,
+    InputPolicy, LaunchIdentity, RuntimePhase, SandboxLaunch, SecretBytes, SecretEnv, SessionId,
+    StopPolicy, TransactionId, CURRENT_VERSION,
+};
+use sha2::{Digest as _, Sha256};
+
+const SESSION_ID: &str = "s-2929001";
+const DAEMON_ID: &str = "daemon-sandbox-worker";
+
+/// What the program in the machine does, step by step.
+const PROGRAM: &str = r#"
+stty size
+python3 -I -c '
+import datetime, json, os, socket
+until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30)
+claim = {"type": "identity_report", "runtime_id": os.environ["POHUNEK_WORKER_INSTANCE_ID"],
+         "provider": "claude", "pid": 1, "start_identity": 1, "sequence": 1,
+         "expires_at": until.isoformat().replace("+00:00", "Z")}
+s = socket.socket(socket.AF_UNIX)
+s.connect(os.environ["POHUNEK_WORKER_SOCKET_PATH"])
+s.sendall((json.dumps(claim) + "\n").encode())
+print("reported", json.loads(s.makefile().readline())["ok"])'
+read line; echo "got:$line"
+while [ "$(stty size)" != "40 120" ]; do sleep 0.05; done
+trap 'echo stopping; exit 3' TERM
+echo resized
+while :; do sleep 0.05; done
+"#;
+
+struct Host {
+    env: TestEnv,
+    provider: Firecracker,
+}
+
+fn artifact(path: PathBuf) -> Artifact {
+    let hexadecimal = Sha256::digest(std::fs::read(&path).expect("read the host file"))
+        .iter()
+        .fold(String::new(), |mut text, byte| {
+            write!(text, "{byte:02x}").expect("write to a string");
+            text
+        });
+    Artifact {
+        sha256: Digest::new(hexadecimal).expect("a SHA-256"),
+        path,
+    }
+}
+
+impl Host {
+    fn set_up() -> Option<Self> {
+        let named = [
+            std::env::var_os("POHUNEK_SANDBOX_FIRECRACKER"),
+            std::env::var_os("POHUNEK_SANDBOX_CPU_HELPER"),
+            std::env::var_os("POHUNEK_SANDBOX_KERNEL"),
+            std::env::var_os("POHUNEK_SANDBOX_ROOTFS"),
+            std::env::var_os("POHUNEK_SANDBOX_GUEST"),
+            std::env::var_os("POHUNEK_SANDBOX_SUPERVISOR"),
+        ]
+        .map(|value| value.map(PathBuf::from));
+        let [Some(monitor), Some(helper), Some(kernel), Some(rootfs), Some(guest), Some(supervisor)] =
+            named
+        else {
+            assert!(
+                std::env::var_os("POHUNEK_SANDBOX_E2E").is_none(),
+                "this host must run the machine scenarios, but its files are not named"
+            );
+            eprintln!("SKIPPED, needs KVM and the POHUNEK_SANDBOX_* files");
+            return None;
+        };
+        let env = TestEnv::new().expect("fixture environment");
+        let ramdisk = env.root().join("initrd");
+        let guest = std::fs::read(guest).expect("read the guest helper");
+        std::fs::write(&ramdisk, initrd::archive(&guest)).expect("write the initrd");
+        let provider = Firecracker {
+            state_directory: env.root().join("sandbox"),
+            supervisor,
+            images: Images {
+                monitor: artifact(monitor),
+                template_helper: artifact(helper),
+                kernel: artifact(kernel),
+                initrd: artifact(ramdisk),
+                root_disk: artifact(rootfs),
+            },
+        };
+        provider.setup().expect("set the sandbox up");
+        Some(Self { env, provider })
+    }
+
+    /// Prepares an instance and names it to a worker.
+    fn prepare(&self, instance: &str) -> SandboxLaunch {
+        let id = InstanceId::new(instance).expect("instance id");
+        let plan = Plan {
+            instance: id.clone(),
+            kernel: self.provider.images.kernel.clone(),
+            initrd: self.provider.images.initrd.clone(),
+            read_only_disks: vec![self.provider.images.root_disk.clone()],
+            session_disk: self
+                .provider
+                .state_directory
+                .join("instances")
+                .join(instance)
+                .join("session.ext4"),
+            session_disk_mib: 256,
+            network: None::<Policy>,
+            vsock: vec![VsockPort::Control, VsockPort::Terminal, VsockPort::Hooks],
+            cpus: 1,
+            memory_mib: 512,
+        };
+        self.provider.prepare(&plan).expect("prepare");
+        let launch = self.provider.launch(&id).expect("launch command");
+        SandboxLaunch {
+            instance: instance.to_owned(),
+            supervisor: launch.program,
+            arguments: launch
+                .args
+                .into_iter()
+                .map(|argument| argument.into_string().expect("UTF-8 argument"))
+                .collect(),
+        }
+    }
+
+    /// Starts a real worker process for `session` with a root of its own.
+    async fn worker(&self, session: &str) -> (tokio::process::Child, Worker, PathBuf) {
+        let root = self.env.root().join(session);
+        for directory in [
+            "runtime/pohunek/workers",
+            "state/pohunek/workers",
+            "data/pohunek",
+            "config/pohunek",
+            "cache/pohunek",
+            "home",
+        ] {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root.join(directory))
+                .expect("create fixture directory");
+        }
+        let process = tokio::process::Command::new(worker_binary())
+            .args(["--session-id", session])
+            .args(["--worker-generation", "abcd2345"])
+            .arg("--daemon-socket-path")
+            .arg(root.join("runtime/pohunek/daemon.sock"))
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", root.join("runtime"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("HOME", root.join("home"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start pohunek-sessiond");
+        let socket = root
+            .join("runtime/pohunek/workers")
+            .join(session)
+            .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
+        let worker = wait_until("the worker to listen", || async {
+            Worker::connect(&socket, session, DAEMON_ID).await.ok()
+        })
+        .await;
+        (process, worker, root)
+    }
+}
+
+/// An initialize of a shell that runs `script` in the sandbox.
+async fn initialize(
+    worker: &Worker,
+    session: &str,
+    script: &str,
+    sandbox: SandboxLaunch,
+) -> Initialize {
+    Initialize {
+        session_id: SessionId::new(session).expect("session id"),
+        daemon_instance_id: Some(DaemonId::new(DAEMON_ID).expect("daemon id")),
+        transaction_id: TransactionId::new("create-sandbox").expect("transaction id"),
+        expected_worker_id: worker.worker_id().await,
+        launch: LaunchIdentity {
+            agent: "claude".to_owned(),
+            agent_base: "claude".to_owned(),
+            reference_kind: None,
+        },
+        executable: PathBuf::from("/bin/sh"),
+        arguments: vec!["-c".to_owned(), script.to_owned()],
+        cwd: PathBuf::from("/"),
+        dimensions: Dimensions::new(100, 30).expect("dimensions"),
+        environment: SecretEnv::new(BTreeMap::new()).expect("environment"),
+        base_environment: BaseEnv::new(BTreeMap::from([(
+            "PATH".to_owned(),
+            "/usr/bin:/bin".to_owned(),
+        )]))
+        .expect("base environment"),
+        limits: InitializeLimits::new(1_048_576, 1_048_576, 128, 60_000).expect("limits"),
+        stop_policy: StopPolicy::new(10_000).expect("stop policy"),
+        input_policy: InputPolicy::new(3000).expect("input policy"),
+        hook_protocol_version: CURRENT_VERSION,
+        public_protocol_version: 7,
+        hook_schema: Some("identity-subagent-v1".to_owned()),
+        answers_program_status_probe: false,
+        probe_foreground_programs: Vec::new(),
+        placement_check_interval_ms: None,
+        placement_owned_helpers: Vec::new(),
+        handshake_file: None,
+        sandbox: Some(sandbox),
+    }
+}
+
+/// Waits until the session's output shows `wanted`.
+async fn shows(worker: &Worker, wanted: &str) {
+    wait_until(wanted, || async {
+        let page = worker
+            .read_output(None, 64 * 1024, Duration::from_millis(100))
+            .await
+            .expect("read output");
+        String::from_utf8_lossy(page.data.expose())
+            .contains(wanted)
+            .then_some(())
+    })
+    .await;
+}
+
+/// Every process below `root`, each with its start time.
+fn descendants(root: u32) -> Vec<(u32, String)> {
+    let stat = |pid: u32| {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields: Vec<&str> = text.rsplit_once(") ")?.1.split(' ').collect();
+        Some((
+            fields[1].parse::<u32>().ok()?,
+            fields[19].to_owned(),
+            fields[0].to_owned(),
+        ))
+    };
+    let all: Vec<_> = std::fs::read_dir("/proc")
+        .expect("list processes")
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| stat(pid).map(|fields| (pid, fields)))
+        .collect();
+    let mut found = Vec::new();
+    let mut parents = vec![root];
+    while let Some(parent) = parents.pop() {
+        for (pid, (of, started, _)) in &all {
+            if *of == parent {
+                parents.push(*pid);
+                found.push((*pid, started.clone()));
+            }
+        }
+    }
+    found
+}
+
+fn runs(pid: u32, started: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|text| {
+        text.rsplit_once(") ").is_some_and(|(_, rest)| {
+            let fields: Vec<&str> = rest.split(' ').collect();
+            fields[19] == started && fields[0] != "Z" && fields[0] != "X"
+        })
+    })
+}
+
+/// The exit status of the runtime once it ended.
+async fn exit_code(worker: &Worker) -> Option<i32> {
+    wait_until("the runtime to end", || async {
+        let snapshot = worker.inspect().await.expect("inspect");
+        matches!(snapshot.phase, RuntimePhase::Exited).then_some(snapshot.exit)
+    })
+    .await
+    .and_then(|exit| exit.code)
+}
+
+/// The journal of the one worker of `session`, named after the worker's id.
+fn journal(root: &Path, session: &str) -> String {
+    let directory = root.join("state/pohunek/workers").join(session);
+    std::fs::read_dir(directory)
+        .expect("the session's journal directory")
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .map(|path| std::fs::read_to_string(path).expect("journal"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_runs_a_session_in_a_real_machine() {
+    let Some(host) = Host::set_up() else {
+        return;
+    };
+
+    let launch = host.prepare(SESSION_ID);
+    let (mut process, worker, _root) = host.worker(SESSION_ID).await;
+    let request = initialize(&worker, SESSION_ID, PROGRAM, launch).await;
+    worker
+        .initialize(request)
+        .await
+        .expect("the sandbox confirmed");
+
+    shows(&worker, "30 100").await;
+    shows(&worker, "reported True").await;
+    let identity = worker
+        .inspect()
+        .await
+        .expect("inspect")
+        .active_identity
+        .expect("the guest's report is admitted");
+    assert_eq!(identity.provider, "claude");
+    worker
+        .write(vec![InputFragment {
+            bytes: SecretBytes::new(b"hello\r".to_vec()),
+            delay_after_ms: 0,
+        }])
+        .await
+        .expect("write input");
+    shows(&worker, "got:hello").await;
+    worker
+        .resize(1, Dimensions::new(120, 40).expect("dimensions"))
+        .await
+        .expect("resize");
+    shows(&worker, "resized").await;
+    worker
+        .stop(TransactionId::new("stop-sandbox").expect("transaction id"))
+        .await
+        .expect("stop");
+    shows(&worker, "stopping").await;
+    assert_eq!(exit_code(&worker).await, Some(3));
+    process.kill().await.expect("end the worker");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_worker_leaves_no_process_and_a_refused_launch_no_session() {
+    let Some(host) = Host::set_up() else {
+        return;
+    };
+
+    // The worker dies without a word.
+    let session = "s-2929002";
+    let launch = host.prepare(session);
+    let (mut process, worker, root) = host.worker(session).await;
+    let request = initialize(&worker, session, "echo up; sleep 600", launch).await;
+    worker
+        .initialize(request)
+        .await
+        .expect("the sandbox confirmed");
+    shows(&worker, "up").await;
+    assert!(journal(&root, session).contains("\"sandbox\""));
+    let worker_pid = process.id().expect("worker pid");
+    let processes = descendants(worker_pid);
+    assert!(
+        processes.len() >= 3,
+        "supervisor, monitor and relay: {processes:?}"
+    );
+    process.kill().await.expect("kill the worker");
+    wait_until("every process of the session to end", || async {
+        processes
+            .iter()
+            .all(|(pid, started)| !runs(*pid, started))
+            .then_some(())
+    })
+    .await;
+    let id = InstanceId::new(session).expect("instance id");
+    assert_eq!(host.provider.reap(&id).expect("reap"), ReapOutcome::Gone);
+
+    // A template that does nothing on this processor: the launch is refused
+    // with its reason, and no program runs.
+    let record = host.provider.state_directory.join("setup.json");
+    let applied = std::fs::read_to_string(&record).expect("setup record");
+    let other = if applied.contains("\"vendor\":\"amd\"") {
+        applied.replace("\"vendor\":\"amd\"", "\"vendor\":\"intel\"")
+    } else {
+        applied.replace("\"vendor\":\"intel\"", "\"vendor\":\"amd\"")
+    };
+    let session = "s-2929003";
+    let launch = host.prepare(session);
+    std::fs::write(&record, other).expect("replace the template");
+    let (mut process, worker, _root) = host.worker(session).await;
+    let request = initialize(&worker, session, "echo ran", launch).await;
+    let refused = worker.initialize(request).await.expect_err("refused");
+    assert!(
+        matches!(
+            &refused,
+            WorkerError::Rejected {
+                code: ControlCode::SandboxNotApplied,
+                ..
+            }
+        ),
+        "{refused}"
+    );
+    assert_ne!(exit_code(&worker).await, Some(0));
+    process.kill().await.expect("end the worker");
+}

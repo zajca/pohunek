@@ -58,13 +58,13 @@ test-group = 'unreadable-holders'
 
 # One virtual machine at a time.
 [[profile.default.overrides]]
-filter = 'package(=pohunek-sandbox) and test(/^vm::/)'
+filter = '(package(=pohunek-sandbox) and test(/^vm::/)) or (package(=pohunek-daemon) and test(/^sandbox_worker::/))'
 test-group = 'sandbox-vm'
 
 # A sandbox scenario that cannot run on this host passes and says why it was
 # skipped; this keeps that line in the output.
 [[profile.default.overrides]]
-filter = 'package(=pohunek-sandbox)'
+filter = 'package(=pohunek-sandbox) or (package(=pohunek-daemon) and test(/^sandbox_worker::/))'
 success-output = 'immediate'
 
 [profile.default.archive]

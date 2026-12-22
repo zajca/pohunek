@@ -71,6 +71,7 @@ pub fn jail(supervisor: &Path, policy: &Policy) -> Result<Jail, SandboxError> {
         mounts,
         program: PROGRAM.into(),
         args: vec!["egress".into(), "--policy".into(), policy.into()],
+        keep_open: None,
         env: Vec::new(),
     })
 }

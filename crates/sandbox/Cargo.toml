@@ -9,10 +9,12 @@ description = "Sandbox provider contract, machine plan and host jail of sandboxe
 publish = false
 
 [dependencies]
+# What a supervisor tells the worker about its launch.
+pohunek-worker-protocol.workspace = true
 # Descriptor flags and the kill of a held jail.
 nix = { workspace = true, features = ["signal"] }
 # Terminal modes and sizes of the supervisor and the guest, without `unsafe`.
-rustix = { workspace = true, features = ["net", "pty", "termios"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "pty", "termios"] }
 serde.workspace = true
 serde_json.workspace = true
 # Digests of the files a launch uses.

@@ -61,6 +61,7 @@ mod hook_dispatch;
 mod hook_peer;
 mod launch_claim;
 mod retry_done;
+mod sandbox;
 mod sockets;
 use retry_done::RetryDoneGuard;
 use sockets::{set_socket_buffers, EndpointLease};
@@ -312,6 +313,8 @@ impl Server {
             },
             socket_path: args.socket_path,
             hook_socket_path: endpoints.hook_path,
+            sandboxed: std::sync::atomic::AtomicBool::new(false),
+            sandbox_outcome: OnceLock::new(),
             daemon_socket_path: args.daemon_socket_path,
             hook_trace_path: args.hook_trace_path,
             config: args.config,
@@ -637,6 +640,10 @@ struct Shared {
     socket_path: PathBuf,
     /// Socket the PTY child's hooks report to.
     hook_socket_path: PathBuf,
+    /// Whether this generation's child is a sandbox supervisor.
+    sandboxed: std::sync::atomic::AtomicBool,
+    /// Whether that supervisor confirmed its launch.
+    sandbox_outcome: OnceLock<Result<(), ControlError>>,
     daemon_socket_path: PathBuf,
     hook_trace_path: PathBuf,
     config: WorkerConfig,
@@ -1592,8 +1599,13 @@ async fn initialize_request(
         return Err(identity_mismatch());
     }
     connection.selected_version.ok_or_else(identity_mismatch)?;
+    sandbox::require_capability(
+        &initialize,
+        connection.capabilities.contains(&Capability::Sandbox),
+    )?;
     let hook_schema = resolve_hook_schema(&initialize)?;
     if let Some(initialized) = existing_initialization(shared, &initialize).await? {
+        sandbox::earlier_outcome(shared)?;
         return Ok(initialized);
     }
 
@@ -1609,6 +1621,12 @@ async fn initialize_request(
         state.initialize_transaction = Some(initialize.transaction_id.clone());
         state.worker_instance_id = Some(worker_instance_id.clone());
         state.journal.phase = JournalPhase::Starting;
+        // Journaled before anything is spawned, so a worker that dies leaves
+        // the instance to be ended by name.
+        state.journal.sandbox = sandbox::record(&initialize);
+        shared
+            .sandboxed
+            .store(initialize.sandbox.is_some(), Ordering::Release);
         state.journal.worker_instance_id = Some(worker_instance_id.to_string());
         state.journal.updated_at = timestamp();
         persist_control(shared.journal.clone(), state.journal.clone()).await?;
@@ -1618,6 +1636,7 @@ async fn initialize_request(
 
     freeze_launch_rule(shared, hook_schema, &initialize)?;
     let command = command_from_initialize(shared, &initialize, &worker_instance_id);
+    let (command, confirmations) = sandbox::prepare(shared, &initialize, command)?;
     write_handshake_file(shared, &initialize, &worker_instance_id).await;
     let history_bytes = usize::try_from(initialize.limits.output_history_bytes())
         .map_err(|error| control_error(ControlCode::InvalidRequest, error, false))?;
@@ -1667,7 +1686,10 @@ async fn initialize_request(
         worker_instance_id: worker_instance_id.clone(),
         child_process,
     });
-    spawn_runtime_monitors(Arc::clone(shared), pty, worker_instance_id.clone());
+    spawn_runtime_monitors(Arc::clone(shared), pty.clone(), worker_instance_id.clone());
+    if let Some(confirmations) = confirmations {
+        sandbox::confirm(shared, confirmations, &pty).await?;
+    }
     Ok(ResponseKind::Initialized {
         worker_instance_id,
         child_process,
@@ -7142,6 +7164,9 @@ fn capabilities(version: Version) -> Vec<Capability> {
     if version >= protocol::OUTPUT_SEARCH_VERSION {
         capabilities.push(Capability::OutputSearch);
     }
+    if version >= protocol::SANDBOX_VERSION {
+        capabilities.push(Capability::Sandbox);
+    }
     capabilities
 }
 
@@ -10954,6 +10979,7 @@ mod tests {
             placement_check_interval_ms: None,
             placement_owned_helpers: Vec::new(),
             handshake_file: None,
+            sandbox: None,
             input_policy: protocol::InputPolicy::new(500).expect("input policy"),
         }
     }

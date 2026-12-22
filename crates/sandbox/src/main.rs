@@ -13,12 +13,15 @@ use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use pohunek_sandbox::control::Program;
+use pohunek_sandbox::firecracker::Session;
 use pohunek_sandbox::InstanceId;
 
 const USAGE: &str =
-    "usage: pohunek-sandbox run --state <directory> --instance <id> --cwd <directory> -- <program>...";
+    "usage: pohunek-sandbox run --state <directory> --instance <id> --stop-grace-ms <ms> \
+     [--hook-socket <path>] [--confirm <path>] --cwd <directory> -- <program>...";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
@@ -31,10 +34,10 @@ fn main() -> ExitCode {
         Some(role) if role == "check" => return ExitCode::SUCCESS,
         _ => None,
     };
-    let Some((state, instance, program)) = parsed else {
+    let Some((state, instance, session)) = parsed else {
         return fail(USAGE);
     };
-    match pohunek_sandbox::firecracker::run(&state, &instance, program) {
+    match pohunek_sandbox::firecracker::run(&state, &instance, session) {
         Ok(status) => ExitCode::from(status),
         Err(error) => fail(&error.to_string()),
     }
@@ -70,9 +73,10 @@ fn egress(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
 
 fn parse_run(
     mut arguments: impl Iterator<Item = OsString>,
-) -> Option<(PathBuf, InstanceId, Program)> {
+) -> Option<(PathBuf, InstanceId, Session)> {
     let text = |value: OsString| value.into_string().ok();
     let (mut state, mut instance, mut cwd) = (None, None, None);
+    let (mut hook_socket, mut stop_grace, mut confirm) = (None, None, None);
     loop {
         let name = arguments.next()?;
         if name == "--" {
@@ -83,6 +87,12 @@ fn parse_run(
             state = Some(PathBuf::from(value));
         } else if name == "--instance" {
             instance = Some(InstanceId::new(text(value)?).ok()?);
+        } else if name == "--hook-socket" {
+            hook_socket = Some(PathBuf::from(value));
+        } else if name == "--confirm" {
+            confirm = Some(PathBuf::from(value));
+        } else if name == "--stop-grace-ms" {
+            stop_grace = Some(Duration::from_millis(text(value)?.parse().ok()?));
         } else if name == "--cwd" {
             cwd = Some(text(value)?);
         } else {
@@ -98,7 +108,13 @@ fn parse_run(
         env,
         cwd: cwd?,
     };
-    Some((state?, instance?, program))
+    let session = Session {
+        program,
+        hook_socket,
+        stop_grace: stop_grace?,
+        confirm,
+    };
+    Some((state?, instance?, session))
 }
 
 fn fail(message: &str) -> ExitCode {

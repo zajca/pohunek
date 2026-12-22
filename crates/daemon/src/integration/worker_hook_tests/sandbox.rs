@@ -1,0 +1,324 @@
+//! A sandboxed generation as the worker runs it: what the supervisor is given,
+//! when the launch counts as started, which hook reports are admitted and which
+//! connections are never sent one.
+//!
+//! A script stands in for the supervisor; `tests/sandbox_worker.rs` runs the
+//! real one in a real machine.
+
+use std::path::{Path, PathBuf};
+
+use pohunek_session_worker::{Server, ServerArgs, WorkerConfig};
+use pohunek_worker_protocol::{
+    ControlCode, Initialize, RuntimePhase, SandboxLaunch, SecretEnv, CURRENT_VERSION,
+    PREVIOUS_VERSION, SANDBOX_VERSION,
+};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+use super::{hook_trace_path, initialize, DaemonStub, NOTIFY_SCHEMA, SESSION_ID, WORKER_ID};
+use crate::runtime::{Worker, WorkerError};
+
+/// A value of the session's environment that must not reach any argument list.
+const SECRET: &str = "synthetic-sandbox-secret";
+
+/// The stand-in supervisor. It records what it was given, confirms or refuses
+/// as `MODE` says, and reports as a guest's hooks do, with a process of another
+/// kernel.
+const SUPERVISOR: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > "$RECORD/arguments"
+env > "$RECORD/environment"
+pwd > "$RECORD/cwd"
+exec python3 -I -c '
+import datetime, json, os, socket, sys, time
+record, mode = os.environ["RECORD"], os.environ["MODE"]
+arguments = sys.argv[1:]
+
+def send(path, message):
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(path)
+    s.sendall((json.dumps(message) + "\n").encode())
+    return s
+
+confirm = arguments[arguments.index("--confirm") + 1]
+if mode == "silent":
+    sys.exit(3)
+if mode == "refuses":
+    send(confirm, {"status": "not_applied", "reason": "the guest sees SVM"})
+    time.sleep(30)
+send(confirm, {"status": "ready"})
+
+def report(name, claim):
+    claim = dict(claim, runtime_id=os.environ["POHUNEK_WORKER_INSTANCE_ID"],
+                 provider="claude", pid=1, start_identity=1)
+    answer = send(os.environ["POHUNEK_WORKER_SOCKET_PATH"], claim).makefile().readline()
+    with open(record + "/" + name + ".part", "w") as out:
+        out.write(answer)
+    os.rename(record + "/" + name + ".part", record + "/" + name)
+
+until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30)
+report("identity", {"type": "identity_report", "sequence": 1,
+                    "expires_at": until.isoformat().replace("+00:00", "Z")})
+report("notification", {"type": "notification_create", "sequence": 2,
+                        "params": json.loads(os.environ["NOTIFICATION"])})
+time.sleep(30)
+' "$@"
+"#;
+
+/// A notification as a hook of the agent words it.
+fn notification() -> Value {
+    json!({
+        "source": {
+            "provider": "claude",
+            "provider_event": "Stop",
+            "host_local_source_id": "synthetic",
+        },
+        "kind": "turn_completed",
+        "severity": "info",
+        "title": "Turn completed",
+        "body": "synthetic",
+    })
+}
+
+async fn read_when_present(path: PathBuf) -> String {
+    pohunek_test_support::wait::wait_until("the supervisor's record", || async {
+        std::fs::read_to_string(&path).ok()
+    })
+    .await
+}
+
+/// A real worker with a controller, not yet initialized.
+async fn worker(
+    root: &Path,
+) -> (
+    Worker,
+    tokio::task::JoinHandle<Result<(), pohunek_session_worker::WorkerError>>,
+    PathBuf,
+) {
+    let socket = root.join("socket/worker.sock");
+    let server = Server::bind(ServerArgs {
+        session_id: SESSION_ID.to_owned(),
+        worker_id: WORKER_ID.to_owned(),
+        generation: "abcd2345".to_owned(),
+        socket_path: socket.clone(),
+        journal_path: root.join("journal/worker.json"),
+        daemon_socket_path: root.join("daemon.sock"),
+        hook_trace_path: hook_trace_path(root),
+        config: WorkerConfig::new(),
+    })
+    .await
+    .expect("bind a real worker");
+    let task = tokio::spawn(server.serve());
+    let worker = Worker::connect(&socket, SESSION_ID, "daemon-sandbox")
+        .await
+        .expect("control handshake");
+    (worker, task, socket)
+}
+
+/// An initialize of `/bin/sh` in the stand-in sandbox behaving as `mode`.
+fn sandboxed(root: &Path, mode: &str) -> Initialize {
+    let program = root.join("supervisor");
+    pohunek_test_support::fs::write_executable(&program, SUPERVISOR).expect("write the script");
+    let mut launch = initialize(
+        root,
+        "echo program",
+        protocol::PROTOCOL_VERSION.get(),
+        NOTIFY_SCHEMA,
+    );
+    launch.environment = SecretEnv::new(
+        [
+            ("RECORD".to_owned(), root.display().to_string()),
+            ("MODE".to_owned(), mode.to_owned()),
+            ("NOTIFICATION".to_owned(), notification().to_string()),
+            ("TOKEN".to_owned(), SECRET.to_owned()),
+        ]
+        .into(),
+    )
+    .expect("environment");
+    launch.sandbox = Some(SandboxLaunch {
+        instance: "s-sandboxed".to_owned(),
+        supervisor: program,
+        arguments: vec!["run".to_owned()],
+    });
+    launch
+}
+
+fn journal(root: &Path) -> Value {
+    serde_json::from_str(
+        &std::fs::read_to_string(root.join("journal/worker.json")).expect("journal"),
+    )
+    .expect("journal is JSON")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_launch_runs_the_supervisor_and_attests_the_channel() {
+    let root = crate::test_support::scoped_dir("ph-sandbox-launch-");
+    let notifications = crate::test_support::scoped_dir("ph-sandbox-launch-data-");
+    let daemon = DaemonStub::spawn(&root, &notifications);
+    let (worker, task, control) = worker(&root).await;
+    worker
+        .initialize(sandboxed(&root, "ready"))
+        .await
+        .expect("the supervisor confirmed");
+
+    let answer: Value =
+        serde_json::from_str(&read_when_present(root.join("identity")).await).expect("an answer");
+    assert_eq!(
+        answer["ok"],
+        json!(true),
+        "the channel is admitted: {answer}"
+    );
+    read_when_present(root.join("notification")).await;
+    assert_eq!(
+        daemon.request_lines().len(),
+        1,
+        "the notification is forwarded"
+    );
+
+    let arguments: Vec<String> = read_when_present(root.join("arguments"))
+        .await
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let hook = pohunek_platform::paths::worker_hook_socket(&control);
+    let confirm = control.with_file_name("sb.sock");
+    let expected = [
+        "run",
+        "--stop-grace-ms",
+        "375",
+        "--hook-socket",
+        hook.to_str().expect("UTF-8 path"),
+        "--confirm",
+        confirm.to_str().expect("UTF-8 path"),
+        "--cwd",
+        root.to_str().expect("UTF-8 path"),
+        "--",
+        "/bin/sh",
+        "-c",
+        "echo program",
+    ];
+    assert_eq!(arguments, expected);
+    assert!(!confirm.exists(), "the confirmation socket is removed");
+    let environment = read_when_present(root.join("environment")).await;
+    assert!(
+        environment.contains(&format!("TOKEN={SECRET}")),
+        "{environment}"
+    );
+    assert!(
+        !environment.contains("POHUNEK_SOCKET_PATH="),
+        "no guest learns of the daemon's socket: {environment}"
+    );
+    assert_eq!(read_when_present(root.join("cwd")).await.trim(), "/");
+    let journal = journal(&root);
+    assert_eq!(
+        journal["active_identity"]["provider"],
+        json!("claude"),
+        "{journal}"
+    );
+    assert_eq!(
+        journal["sandbox"],
+        json!({"instance": "s-sandboxed", "attestation": "channel"})
+    );
+
+    // The very report the channel was admitted with stays refused from a
+    // process outside the supervisor's tree.
+    let instance = worker
+        .worker_instance_id()
+        .await
+        .expect("worker instance")
+        .to_string();
+    let claim = json!({
+        "type": "notification_create",
+        "runtime_id": instance,
+        "provider": "claude",
+        "pid": std::process::id(),
+        "start_identity": 1,
+        "sequence": 3,
+        "params": notification(),
+    });
+    let mut stream = UnixStream::connect(&hook).await.expect("connect");
+    stream
+        .write_all(format!("{claim}\n").as_bytes())
+        .await
+        .expect("send");
+    let mut answer = String::new();
+    BufReader::new(stream)
+        .read_line(&mut answer)
+        .await
+        .expect("answer");
+    let answer: Value = serde_json::from_str(&answer).expect("answer is JSON");
+    assert_eq!(answer["ok"], json!(false), "{answer}");
+    assert_eq!(daemon.request_lines().len(), 1, "nothing more is forwarded");
+
+    drop(worker);
+    task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_the_sandbox_does_not_confirm_is_refused() {
+    for (mode, code, reason) in [
+        ("refuses", ControlCode::SandboxNotApplied, "SVM"),
+        (
+            "silent",
+            ControlCode::SandboxUnavailable,
+            "without confirming",
+        ),
+    ] {
+        let root = crate::test_support::scoped_dir("ph-sandbox-refused-");
+        let (worker, task, _control) = worker(&root).await;
+        let launch = sandboxed(&root, mode);
+        // The repeated request of the same transaction learns the same.
+        for attempt in [1, 2] {
+            let refused = worker
+                .initialize(launch.clone())
+                .await
+                .expect_err("the launch is not confirmed");
+            assert!(
+                matches!(&refused, WorkerError::Rejected { code: got, message, .. }
+                    if *got == code && message.contains(reason)),
+                "{mode}, attempt {attempt}: {refused}"
+            );
+        }
+        pohunek_test_support::wait::wait_until("the supervisor to be ended", || async {
+            let snapshot = worker.inspect().await.expect("inspect");
+            matches!(snapshot.phase, RuntimePhase::Exited).then_some(())
+        })
+        .await;
+        drop(worker);
+        task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_worker_connection_is_never_sent_a_sandboxed_launch() {
+    let root = crate::test_support::scoped_dir("ph-sandbox-old-");
+    let (current, task, socket) = worker(&root).await;
+    current.release_controller().await.expect("release");
+    drop(current);
+    // A connection negotiated below the version that knows the field, as with a
+    // worker of the previous release.
+    assert!(PREVIOUS_VERSION < SANDBOX_VERSION && SANDBOX_VERSION <= CURRENT_VERSION);
+    let previous = Worker::connect_with_range(
+        &socket,
+        SESSION_ID,
+        "daemon-old",
+        PREVIOUS_VERSION,
+        PREVIOUS_VERSION,
+    )
+    .await
+    .expect("handshake");
+
+    let refused = previous
+        .initialize(sandboxed(&root, "ready"))
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(refused, WorkerError::SandboxUnsupported { .. }),
+        "{refused}"
+    );
+    let snapshot = previous.inspect().await.expect("the worker is untouched");
+    assert_eq!(snapshot.phase, RuntimePhase::Uninitialized);
+    assert!(!root.join("arguments").exists(), "nothing was started");
+    drop(previous);
+    task.abort();
+}

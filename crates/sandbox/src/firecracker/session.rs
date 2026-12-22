@@ -23,8 +23,8 @@ use crate::relay::{hand_over, Connections, Status};
 
 /// Size the program's terminal gets when the supervisor has none.
 const DEFAULT_SIZE: Size = Size { rows: 24, cols: 80 };
-/// How long a stopped program has to exit before the guest kills it.
-const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How long a write to a guest that stopped reading may block.
+const WRITE_DEADLINE: Duration = Duration::from_secs(10);
 /// How long the guest then has to sync and report before the machine is
 /// killed.
 const STOP_MARGIN: Duration = Duration::from_secs(5);
@@ -150,6 +150,7 @@ pub(super) fn serve(
     terminal: impl FnOnce(&mut Child) -> Result<UnixStream, String>,
     machine: &mut Child,
     program: Program,
+    stop_grace: Duration,
 ) -> io::Result<u8> {
     let Guest {
         mut control,
@@ -159,7 +160,7 @@ pub(super) fn serve(
         keeper,
     } = guest;
     // A guest that stops reading must not keep a stop from its deadline.
-    control.set_write_timeout(Some(STOP_GRACE))?;
+    control.set_write_timeout(Some(WRITE_DEADLINE))?;
 
     // Started after the gate, and before the guest is told to use it.
     let network = egress.is_some();
@@ -204,7 +205,7 @@ pub(super) fn serve(
         let _ = events.send(Event::Guest(Status::read(&mut status)));
     });
 
-    let exit = follow(&mut control, &incoming, machine);
+    let exit = follow(&mut control, &incoming, machine, stop_grace);
     // Ends the guest's control connection for every holder, after which the
     // guest ends the machine.
     let _ = control.shutdown(std::net::Shutdown::Both);
@@ -248,6 +249,7 @@ fn follow(
     control: &mut UnixStream,
     incoming: &Receiver<Event>,
     machine: &mut Child,
+    stop_grace: Duration,
 ) -> io::Result<u8> {
     let mut kill_at: Option<Instant> = None;
     loop {
@@ -280,11 +282,11 @@ fn follow(
             }
             Ok(Event::Signal(_)) if kill_at.is_none() => {
                 let message = HostMessage::Stop {
-                    grace_ms: u64::try_from(STOP_GRACE.as_millis()).unwrap_or(u64::MAX),
+                    grace_ms: u64::try_from(stop_grace.as_millis()).unwrap_or(u64::MAX),
                 };
                 // A guest that no longer reads is killed at the deadline.
                 let _ = send(control, &message, MAX_HOST_MESSAGE_BYTES);
-                kill_at = Instant::now().checked_add(STOP_GRACE + STOP_MARGIN);
+                kill_at = Instant::now().checked_add(stop_grace + STOP_MARGIN);
             }
             Ok(Event::Signal(_)) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {

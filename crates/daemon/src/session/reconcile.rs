@@ -3325,6 +3325,10 @@ fn classify_connect_error(error: &WorkerError) -> (RuntimeState, &'static str) {
             (RuntimeState::Incompatible, "observation_unsupported")
         }
         WorkerError::SearchUnsupported { .. } => (RuntimeState::Incompatible, "search_unsupported"),
+        // Only an initialize produces this, never a connection.
+        WorkerError::SandboxUnsupported { .. } => {
+            (RuntimeState::Incompatible, "sandbox_unsupported")
+        }
         WorkerError::Socket { .. }
         | WorkerError::Protocol(_)
         | WorkerError::Rejected { .. }

@@ -1585,6 +1585,7 @@ dependencies = [
  "pohunek-package",
  "pohunek-platform",
  "pohunek-protocol",
+ "pohunek-sandbox",
  "pohunek-service-config",
  "pohunek-session-worker",
  "pohunek-shape-guard",
@@ -1821,6 +1822,7 @@ version = "0.48.0"
 dependencies = [
  "nix 0.29.0",
  "pohunek-test-support",
+ "pohunek-worker-protocol",
  "rustix",
  "seccompiler",
  "serde",

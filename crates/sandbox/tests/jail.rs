@@ -78,6 +78,7 @@ fn jail(role: &str, network: Network, work: &Path, env: &[(&str, &str)]) -> Jail
         mounts,
         program: PROBE.into(),
         args: child_arguments(role),
+        keep_open: None,
         env: env
             .iter()
             .map(|(name, value)| (name.into(), value.into()))
@@ -386,9 +387,11 @@ fn a_jail_outlives_the_thread_that_asked_for_it_and_ends_with_its_keeper() {
         return;
     };
     let keeper = JailKeeper::new().expect("keeper");
-    let mut command = jail("holder_child", Network::Isolated, work.path(), &[])
-        .command(&bwrap)
-        .expect("jail command");
+    let kept = Arc::new(File::create(work.path().join("kept")).expect("create a file"));
+    flock(&*kept, FlockOperation::LockExclusive).expect("lock it");
+    let mut holder = jail("holder_child", Network::Isolated, work.path(), &[]);
+    holder.keep_open = Some(Arc::clone(&kept));
+    let mut command = holder.command(&bwrap).expect("jail command");
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
     let mut child = std::thread::scope(|scope| {
         scope
@@ -403,9 +406,17 @@ fn a_jail_outlives_the_thread_that_asked_for_it_and_ends_with_its_keeper() {
     writeln!(input, "ping").expect("write to the jail");
     read_until(&mut output, "echo ping");
 
+    // The jail alone keeps the lock once the caller closed its file.
+    drop(kept);
+    drop(holder);
+    let observer = File::open(work.path().join("kept")).expect("open the file");
+    flock(&observer, FlockOperation::NonBlockingLockExclusive)
+        .expect_err("the running jail holds the lock");
+
     drop(keeper);
     wait_for_release(work.path());
     child.wait().expect("reap the jail");
+    flock(&observer, FlockOperation::LockExclusive).expect("free once the jail is gone");
 }
 
 #[test]

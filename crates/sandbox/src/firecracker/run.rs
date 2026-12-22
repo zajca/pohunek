@@ -4,11 +4,12 @@
 //! Of the guest it reads only the fixed-size processor report before the gate.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,26 +22,37 @@ use crate::artifact::{io_error, verify};
 use crate::control::Program;
 use crate::egress;
 use crate::gate::judge;
-use crate::jail::{Access, Bubblewrap, JailCommand, JailKeeper, OpenedFile};
+use crate::jail::{Access, Bubblewrap, Jail, JailCommand, JailKeeper, OpenedFile};
 use crate::relay;
 use crate::{InstanceId, Plan, SandboxError, VsockPort};
+use pohunek_worker_protocol::{SandboxConfirmation, MAX_SANDBOX_CONFIRMATION_BYTES};
 
 /// How long a guest may take from the start of its machine to its processor
 /// report. A guest boots in under a second; this ends one that hangs.
 const GATE_DEADLINE: Duration = Duration::from_secs(30);
 /// Pause between two looks for the guest's connection.
 const GATE_POLL: Duration = Duration::from_millis(2);
-/// Environment variable of the program that names the worker's hook socket.
-const HOOK_SOCKET_VARIABLE: &str = "POHUNEK_WORKER_SOCKET_PATH";
 /// Socket directory, in the instance directory.
 const SOCKETS: &str = "s";
 /// Name of the machine's vsock socket in the socket directory.
 const VSOCK: &str = "v";
 
+/// What the caller of the supervisor decides for one launch.
+#[derive(Debug, Clone)]
+pub struct Session {
+    /// What the guest runs; kept in memory only.
+    pub program: Program,
+    /// Where the host takes the guest's hook reports. Its directory is shown to
+    /// the relay.
+    pub hook_socket: Option<PathBuf>,
+    /// How long a stopped program has to exit.
+    pub stop_grace: Duration,
+    /// Socket on which the worker waits to hear whether the launch holds.
+    pub confirm: Option<PathBuf>,
+}
+
 /// Runs the prepared instance `instance` of the state directory `state` until
 /// its machine ends, and returns the exit status of its program.
-///
-/// `program` is what the guest runs; it is kept in memory only.
 ///
 /// The calling process's standard streams are the program's terminal, and it
 /// takes over `SIGWINCH`, `SIGTERM`, `SIGINT` and `SIGHUP`. Call it from the
@@ -52,7 +64,54 @@ const VSOCK: &str = "v";
 /// virtualization or reports nothing in time; the machine is then gone before
 /// it mounted a disk. Returns the other [`SandboxError`]s for a host that
 /// cannot run it.
-pub fn run(state: &Path, instance: &InstanceId, program: Program) -> Result<u8, SandboxError> {
+pub fn run(state: &Path, instance: &InstanceId, session: Session) -> Result<u8, SandboxError> {
+    let mut confirm = session.confirm.clone();
+    let ended = run_session(state, instance, session, &mut confirm);
+    if let (Err(error), Some(socket)) = (&ended, confirm) {
+        // The launch failed before it was confirmed. A worker that does not
+        // hear it sees the supervisor end instead.
+        let _ = tell(&socket, &refusal(error));
+    }
+    ended
+}
+
+/// The confirmation that says why a launch failed.
+fn refusal(error: &SandboxError) -> SandboxConfirmation {
+    match error {
+        SandboxError::NotApplied { reason } => SandboxConfirmation::NotApplied {
+            reason: reason.clone(),
+        },
+        SandboxError::Unavailable { what, remedy } => SandboxConfirmation::Unavailable {
+            what: what.clone(),
+            remedy: remedy.clone(),
+        },
+        other => SandboxConfirmation::Unavailable {
+            what: other.to_string(),
+            remedy: "Set the sandbox up again".to_owned(),
+        },
+    }
+}
+
+fn tell(socket: &Path, confirmation: &SandboxConfirmation) -> io::Result<()> {
+    let mut line = serde_json::to_vec(confirmation)?;
+    line.truncate(MAX_SANDBOX_CONFIRMATION_BYTES - 1);
+    line.push(b'\n');
+    UnixStream::connect(socket)?.write_all(&line)
+}
+
+/// [`run`], which clears `confirm` once the worker was told the launch holds.
+fn run_session(
+    state: &Path,
+    instance: &InstanceId,
+    session: Session,
+    confirm: &mut Option<PathBuf>,
+) -> Result<u8, SandboxError> {
+    let Session {
+        program,
+        hook_socket,
+        stop_grace,
+        ..
+    } = session;
     program.validate()?;
     block_signals().map_err(|source| io_error(state, source))?;
     // Before the machine boots, so that nothing typed meanwhile is echoed or
@@ -63,26 +122,11 @@ pub fn run(state: &Path, instance: &InstanceId, program: Program) -> Result<u8, 
     let record: SetupRecord = read_json(&state.join(SETUP_RECORD))?;
     let plan = &prepared.plan;
     plan.validate()?;
+    // Held until this process and every jail it starts are gone.
+    let claim =
+        super::instance::claim(&directory).map_err(|source| io_error(&directory, source))?;
 
-    let (monitor, _) = verify(&prepared.monitor, Some(&record.monitor))?;
-    let (kernel, _) = verify(&plan.kernel, Some(&record.kernel))?;
-    let (initrd, _) = verify(&plan.initrd, Some(&record.initrd))?;
-    let read_only_disks = plan
-        .read_only_disks
-        .iter()
-        .map(|disk| {
-            let stamp = (disk.sha256 == *record.root_disk.sha256()).then_some(&record.root_disk);
-            verify(disk, stamp).map(|(file, _)| file)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let session_disk = OpenedFile::open(&plan.session_disk)
-        .map_err(|source| io_error(&plan.session_disk, source))?;
-    let files = vmm::MachineFiles {
-        kernel,
-        initrd,
-        read_only_disks,
-        session_disk: Some(std::sync::Arc::new(session_disk)),
-    };
+    let (monitor, files) = checked_files(&prepared, &record)?;
 
     let sockets = directory.join(SOCKETS);
     let [control, terminal] = listen(&sockets, [VsockPort::Control, VsockPort::Terminal])?;
@@ -113,6 +157,10 @@ pub fn run(state: &Path, instance: &InstanceId, program: Program) -> Result<u8, 
         ],
         &["--no-api", "--config-file", vmm::CONFIG],
     );
+    let jail = Jail {
+        keep_open: Some(Arc::clone(&claim)),
+        ..jail
+    };
     let command = jail
         .command(&bubblewrap)
         .map_err(|error| jail_error(&error))?;
@@ -131,20 +179,27 @@ pub fn run(state: &Path, instance: &InstanceId, program: Program) -> Result<u8, 
             return Err(SandboxError::NotApplied { reason });
         }
     };
-    // The worker names its hook socket in the program's environment.
-    let hook_socket = program
-        .env
-        .iter()
-        .find(|(name, _)| name == HOOK_SOCKET_VARIABLE)
-        .map(|(_, path)| PathBuf::from(path))
-        .filter(|_| hooks.is_some());
+    // Files, jail and processor are confirmed: the session may count as started.
+    if let Some(socket) = confirm.take() {
+        if let Err(source) = tell(&socket, &SandboxConfirmation::Ready) {
+            let _ = machine.kill();
+            let _ = machine.wait();
+            return Err(io_error(&socket, source));
+        }
+    }
+    // A report has a way to the host only when the plan has the port.
+    let hook_socket = hook_socket.filter(|_| hooks.is_some());
     let relay = relay::jail(
         &std::env::current_exe().map_err(|source| io_error(state, source))?,
         hook_socket.as_deref(),
-    )?
+    )?;
+    let relay = Jail {
+        keep_open: Some(Arc::clone(&claim)),
+        ..relay
+    }
     .command(&bubblewrap)
     .map_err(|error| jail_error(&error))?;
-    let egress = egress_of(plan, &bubblewrap, &sockets)?;
+    let egress = egress_of(plan, &bubblewrap, &sockets, &claim)?;
     let guest = session::Guest {
         control: guest,
         egress,
@@ -154,8 +209,36 @@ pub fn run(state: &Path, instance: &InstanceId, program: Program) -> Result<u8, 
     };
     let connect_terminal =
         |machine: &mut Child| accept(&terminal, machine, Instant::now() + GATE_DEADLINE);
-    session::serve(guest, connect_terminal, &mut machine, program)
+    session::serve(guest, connect_terminal, &mut machine, program, stop_grace)
         .map_err(|source| io_error(&directory, source))
+}
+
+/// Opens and checks the monitor and every file of the instance's machine.
+fn checked_files(
+    prepared: &Instance,
+    record: &SetupRecord,
+) -> Result<(Arc<OpenedFile>, vmm::MachineFiles), SandboxError> {
+    let plan = &prepared.plan;
+    let (monitor, _) = verify(&prepared.monitor, Some(&record.monitor))?;
+    let (kernel, _) = verify(&plan.kernel, Some(&record.kernel))?;
+    let (initrd, _) = verify(&plan.initrd, Some(&record.initrd))?;
+    let read_only_disks = plan
+        .read_only_disks
+        .iter()
+        .map(|disk| {
+            let stamp = (disk.sha256 == *record.root_disk.sha256()).then_some(&record.root_disk);
+            verify(disk, stamp).map(|(file, _)| file)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let session_disk = OpenedFile::open(&plan.session_disk)
+        .map_err(|source| io_error(&plan.session_disk, source))?;
+    let files = vmm::MachineFiles {
+        kernel,
+        initrd,
+        read_only_disks,
+        session_disk: Some(Arc::new(session_disk)),
+    };
+    Ok((monitor, files))
 }
 
 /// The jail and guest port of the session's egress, when it has a network.
@@ -163,14 +246,19 @@ fn egress_of(
     plan: &Plan,
     bubblewrap: &Bubblewrap,
     sockets: &Path,
+    claim: &Arc<File>,
 ) -> Result<Option<(JailCommand, UnixListener)>, SandboxError> {
     let Some(policy) = &plan.network else {
         return Ok(None);
     };
     let program = std::env::current_exe().map_err(|source| io_error(sockets, source))?;
-    let command = egress::jail(&program, policy)?
-        .command(bubblewrap)
-        .map_err(|error| jail_error(&error))?;
+    let jail = egress::jail(&program, policy)?;
+    let command = Jail {
+        keep_open: Some(Arc::clone(claim)),
+        ..jail
+    }
+    .command(bubblewrap)
+    .map_err(|error| jail_error(&error))?;
     Ok(Some((command, listen_on(sockets, VsockPort::Net)?)))
 }
 

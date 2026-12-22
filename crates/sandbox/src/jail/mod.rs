@@ -63,7 +63,8 @@ const BASE_ARGUMENTS: [&str; 12] = [
 const UNSHARE_NETWORK: &str = "--unshare-net";
 
 /// Options every jail relies on; a bubblewrap without one cannot jail.
-const REQUIRED_OPTIONS: [&str; 5] = [
+const REQUIRED_OPTIONS: [&str; 6] = [
+    "--sync-fd",
     "--disable-userns",
     "--die-with-parent",
     "--new-session",
@@ -270,6 +271,9 @@ pub struct Jail {
     pub program: PathBuf,
     /// The program's arguments.
     pub args: Vec<OsString>,
+    /// A file that stays open in bubblewrap, not in the program, while the
+    /// jail runs; it keeps the locks of that file.
+    pub keep_open: Option<Arc<File>>,
     /// Its whole environment. The values stand in bubblewrap's argument list,
     /// which every process of the user can read, so never a credential.
     pub env: Vec<(OsString, OsString)>,
@@ -342,6 +346,9 @@ impl Jail {
             command.arg(&mount.inside);
         }
         check_path(&self.program)?;
+        if let Some(file) = &self.keep_open {
+            command.args(["--sync-fd", &file.as_raw_fd().to_string()]);
+        }
         let held = if expected.is_empty() {
             None
         } else {
@@ -367,6 +374,7 @@ impl Jail {
         Ok(JailCommand {
             command,
             passed,
+            kept: self.keep_open.clone(),
             held,
         })
     }

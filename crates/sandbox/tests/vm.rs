@@ -15,7 +15,7 @@ use std::fs::File;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -23,9 +23,10 @@ use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use pohunek_sandbox::control::Program;
 use pohunek_sandbox::egress::Policy;
-use pohunek_sandbox::firecracker::{run, Firecracker, Images};
+use pohunek_sandbox::firecracker::{run, Firecracker, Images, Session};
 use pohunek_sandbox::{
-    initrd, Artifact, InstanceId, Plan, Readiness, SandboxError, Vendor, VsockPort,
+    initrd, Artifact, InstanceId, Plan, Readiness, ReapOutcome, SandboxError, StopOutcome, Vendor,
+    VsockPort,
 };
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcsetwinsize, Winsize};
@@ -138,11 +139,19 @@ impl Host {
 
     /// The supervisor command that runs the shell `script` in the instance.
     fn command(&self, plan: &Plan, script: &str) -> Command {
+        self.command_with(plan, script, None)
+    }
+
+    /// Like [`Host::command`], with a hook socket for the guest's reports.
+    fn command_with(&self, plan: &Plan, script: &str, hook_socket: Option<&Path>) -> Command {
         self.provider.prepare(plan).expect("prepare");
         let launch = self.provider.launch(&plan.instance).expect("launch");
         let mut command = Command::new(launch.program);
+        command.args(launch.args).args(["--stop-grace-ms", "10000"]);
+        if let Some(socket) = hook_socket {
+            command.arg("--hook-socket").arg(socket);
+        }
         command
-            .args(launch.args)
             .args(["--cwd", "/", "--", "/bin/sh", "-c", script])
             .env_clear()
             .env("PATH", "/usr/bin:/bin");
@@ -322,8 +331,14 @@ fn a_machine_whose_guest_reports_nothing_ends_as_not_applied() {
         env: Vec::new(),
         cwd: "/".to_owned(),
     };
+    let session = Session {
+        program,
+        hook_socket: None,
+        stop_grace: Duration::from_secs(10),
+        confirm: None,
+    };
     let ended =
-        run(&host.provider.state_directory, &plan.instance, program).expect_err("no report");
+        run(&host.provider.state_directory, &plan.instance, session).expect_err("no report");
     // A panicking guest reboots, which ends the monitor with success; a monitor
     // that refuses its configuration ends with a failure.
     assert!(
@@ -384,7 +399,7 @@ s.connect(os.environ[\"POHUNEK_WORKER_SOCKET_PATH\"])\n\
 s.sendall(b\"{\\\"type\\\":\\\"identity_report\\\"}\\n\")\n\
 print(\"answer\", s.makefile().readline().strip())'; \
         printf 'a\\033]52;c;aGk=\\007b\\n'; echo \"token:${TOKEN:+set}\"; read line";
-    let mut command = host.command(&plan, script);
+    let mut command = host.command_with(&plan, script, Some(&hook_socket));
     command
         .env("TOKEN", &secret)
         .env("POHUNEK_WORKER_SOCKET_PATH", &hook_socket);
@@ -409,7 +424,7 @@ print(\"answer\", s.makefile().readline().strip())'; \
     );
 
     // Again on the same disk, where the first launch left its hook socket.
-    let mut command = host.command(&plan, script);
+    let mut command = host.command_with(&plan, script, Some(&hook_socket));
     command.env("POHUNEK_WORKER_SOCKET_PATH", &hook_socket);
     let mut session = Supervisor::on_a_terminal(command, 24, 80);
     session.expect("answer accepted");
@@ -424,7 +439,7 @@ print(\"answer\", s.makefile().readline().strip())'; \
         vsock: vec![VsockPort::Control, VsockPort::Terminal],
         ..host.plan("s-no-hooks")
     };
-    let mut command = host.command(&without, script);
+    let mut command = host.command_with(&without, script, Some(&hook_socket));
     command.env("POHUNEK_WORKER_SOCKET_PATH", &hook_socket);
     let mut session = Supervisor::on_a_terminal(command, 24, 80);
     // The read at the end of the script shows that the report was answered or
@@ -640,5 +655,182 @@ fn network_child() {
     assert!(
         output.contains("name-unknown") && output.contains("Could not resolve host"),
         "{output}"
+    );
+}
+
+/// Every process below `root`, each with its start time, which tells it apart
+/// from a later process with the same number.
+fn descendants(root: u32) -> Vec<(u32, String)> {
+    let stat = |pid: u32| {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields: Vec<&str> = text.rsplit_once(") ")?.1.split(' ').collect();
+        Some((fields[1].parse::<u32>().ok()?, fields[19].to_owned()))
+    };
+    let all: Vec<(u32, u32, String)> = std::fs::read_dir("/proc")
+        .expect("list processes")
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter_map(|pid| stat(pid).map(|(parent, started)| (pid, parent, started)))
+        .collect();
+    let mut found: Vec<(u32, String)> = Vec::new();
+    let mut parents = vec![root];
+    while let Some(parent) = parents.pop() {
+        for (pid, of, started) in &all {
+            if *of == parent {
+                parents.push(*pid);
+                found.push((*pid, started.clone()));
+            }
+        }
+    }
+    found
+}
+
+/// Whether the process that had this number and start time still runs.
+fn runs(pid: u32, started: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|text| {
+        text.rsplit_once(") ").is_some_and(|(_, rest)| {
+            let fields: Vec<&str> = rest.split(' ').collect();
+            fields[19] == started && fields[0] != "Z" && fields[0] != "X"
+        })
+    })
+}
+
+/// How long the processes of an instance have to be gone.
+const GONE_DEADLINE: Duration = Duration::from_secs(30);
+
+fn wait_until_gone(processes: &[(u32, String)]) {
+    let deadline = Instant::now() + GONE_DEADLINE;
+    while let Some((pid, _)) = processes.iter().find(|(pid, started)| runs(*pid, started)) {
+        assert!(Instant::now() < deadline, "process {pid} is left");
+        std::thread::yield_now();
+    }
+}
+
+/// A running session with a network, and the processes it is made of.
+fn running(host: &Host, instance: &str) -> (Plan, Supervisor, Vec<(u32, String)>) {
+    let plan = Plan {
+        network: Some(Policy::default()),
+        vsock: vec![VsockPort::Control, VsockPort::Terminal, VsockPort::Net],
+        ..host.plan(instance)
+    };
+    let mut session = host.start(&plan, "echo up; sleep 600", 24, 80);
+    session.expect("up");
+    let processes = descendants(session.child.id());
+    (plan, session, processes)
+}
+
+/// The process of `processes` whose command line has `argument`.
+fn named(processes: &[(u32, String)], argument: &str) -> u32 {
+    processes
+        .iter()
+        .find(|(pid, _)| {
+            std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| {
+                let mut parts = line.split(|&byte| byte == 0);
+                let program = parts.next().unwrap_or_default();
+                // The jailed process itself, not the bubblewrap around it.
+                !program.ends_with(b"bwrap") && parts.any(|part| part == argument.as_bytes())
+            })
+        })
+        .unwrap_or_else(|| panic!("no process with {argument}"))
+        .0
+}
+
+fn kill_now(pid: u32) {
+    let pid = i32::try_from(pid).expect("process id");
+    kill(Pid::from_raw(pid), Signal::SIGKILL).expect("kill");
+}
+
+#[test]
+fn nothing_is_left_after_any_part_of_a_session_dies() {
+    let Some(host) = Host::set_up() else {
+        return;
+    };
+
+    // The supervisor.
+    let (plan, session, processes) = running(&host, "s-kill-supervisor");
+    assert!(
+        processes.len() >= 3,
+        "monitor, relay and egress: {processes:?}"
+    );
+    session.signal(Signal::SIGKILL);
+    wait_until_gone(&processes);
+    assert_eq!(
+        host.provider.reap(&plan.instance).expect("reap"),
+        ReapOutcome::Gone
+    );
+
+    // The monitor, the relay and the egress. The supervisor ends the rest.
+    for (instance, part) in [("s-kill-monitor", "--no-api"), ("s-kill-relay", "relay")] {
+        let (_, mut session, processes) = running(&host, instance);
+        kill_now(named(&processes, part));
+        let (code, output) = session.exit_code();
+        assert_eq!(code, Some(1), "{part}: {output}");
+        wait_until_gone(&processes);
+    }
+    let (plan, session, processes) = running(&host, "s-kill-egress");
+    kill_now(named(&processes, "egress"));
+    // The session goes on without its network and still stops cleanly.
+    assert_eq!(
+        host.provider
+            .stop(&plan.instance, Duration::from_secs(10))
+            .expect("stop"),
+        StopOutcome::Stopped
+    );
+    wait_until_gone(&processes);
+    drop(session);
+
+    // The worker: its end closes the terminal, which hangs up the supervisor.
+    let (_, mut session, processes) = running(&host, "s-hang-up");
+    session.signal(Signal::SIGHUP);
+    let (_, output) = session.exit_code();
+    wait_until_gone(&processes);
+    drop(output);
+}
+
+#[test]
+fn an_instance_runs_once_and_is_stopped_or_reaped_from_outside() {
+    let Some(host) = Host::set_up() else {
+        return;
+    };
+    let (plan, mut session, processes) = running(&host, "s-once");
+
+    let second = host
+        .command(&plan, "echo ran")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run a second supervisor");
+    let error = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(second.status.code(), Some(1), "{error}");
+    assert!(error.contains("already runs"), "{error}");
+    assert!(second.stdout.is_empty(), "no second program ran");
+
+    assert_eq!(
+        host.provider
+            .stop(&plan.instance, Duration::from_secs(20))
+            .expect("stop"),
+        StopOutcome::Stopped
+    );
+    // The program's own end: `sleep` was asked to terminate.
+    let (code, output) = session.exit_code();
+    assert_eq!(code, Some(143), "{output}");
+    wait_until_gone(&processes);
+    // Stopping what does not run succeeds.
+    assert_eq!(
+        host.provider
+            .stop(&plan.instance, Duration::from_secs(1))
+            .expect("stop again"),
+        StopOutcome::Stopped
+    );
+
+    let (plan, session, processes) = running(&host, "s-reaped");
+    assert_eq!(
+        host.provider.reap(&plan.instance).expect("reap"),
+        ReapOutcome::Gone
+    );
+    wait_until_gone(&processes);
+    drop(session);
+    let never = InstanceId::new("s-never").expect("instance id");
+    assert_eq!(
+        host.provider.reap(&never).expect("reap the unknown"),
+        ReapOutcome::Gone
     );
 }

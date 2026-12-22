@@ -99,6 +99,12 @@ The assistant must:
   can bind one; otherwise by its path under directories only the owner can
   write, held until the file inside matches, which leaves the path open only to
   programs that already run as the owner.
+- A sandbox's guest is read by one jailed host process, which filters the
+  terminal output, so clipboard writes, notifications and unknown sequences of
+  the program never reach the owner's terminal.
+- A hook report of a sandboxed session is attested by its channel only: it came
+  through the sandbox the worker started, and any process in the guest may have
+  sent it.
 - Treat kernel peer identity as the only source of a caller's process identity
   on the private worker paths. It is read from the accepted socket on both
   Linux and macOS before a request is parsed, and re-read before each decision

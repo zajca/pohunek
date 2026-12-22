@@ -4,6 +4,7 @@
 //! Its state directory holds the record of the setup check and one directory
 //! per instance.
 
+mod instance;
 mod run;
 mod session;
 mod vmm;
@@ -13,18 +14,19 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub use run::run;
+pub use run::{run, Session};
 
 use crate::artifact::{io_error, verify, Stamp};
 use crate::host::{jail_refusal, kernel_release, Vendor};
 use crate::jail::{Access, Bubblewrap, Jail, JailError, JailKeeper};
 use crate::{
-    Artifact, InstanceId, LaunchCommand, Plan, Readiness, SandboxError, VmLimits, MAX_CPUS,
-    MAX_MEMORY_MIB,
+    Artifact, InstanceId, LaunchCommand, Plan, Provider, Readiness, ReapOutcome, SandboxError,
+    StopOutcome, VmLimits, MAX_CPUS, MAX_MEMORY_MIB,
 };
 
 /// Owner-only mode of the provider's directories.
@@ -191,6 +193,7 @@ impl Firecracker {
             }],
             program: "/firecracker".into(),
             args: vec!["--version".into()],
+            keep_open: None,
             env: Vec::new(),
         };
         let refused = |failure: String| {
@@ -372,8 +375,9 @@ impl Firecracker {
 
     /// Returns the supervisor command of a prepared instance.
     ///
-    /// The caller appends the program as `--cwd <directory> -- <arguments>`
-    /// and gives the supervisor the program's environment.
+    /// The caller appends `--stop-grace-ms <milliseconds>`, optionally
+    /// `--hook-socket <path>`, then `--cwd <directory> -- <program>`, and gives
+    /// the supervisor the program's environment.
     ///
     /// # Errors
     ///
@@ -397,6 +401,62 @@ impl Firecracker {
 
     fn instance_directory(&self, instance: &InstanceId) -> PathBuf {
         self.state_directory.join(INSTANCES).join(instance.as_str())
+    }
+
+    /// Ends a running instance, giving its program `grace` to exit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::Io`] when the instance cannot be addressed.
+    pub fn stop(
+        &self,
+        instance: &InstanceId,
+        grace: Duration,
+    ) -> Result<StopOutcome, SandboxError> {
+        let directory = self.instance_directory(instance);
+        let ended = instance::end(&directory, Some(grace))
+            .map_err(|source| io_error(&directory, source))?;
+        Ok(match ended {
+            instance::End::Gone => StopOutcome::Stopped,
+            instance::End::Uncertain(reason) => StopOutcome::Uncertain { reason },
+        })
+    }
+
+    /// Ends what a lost worker left of an instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::Io`] when the instance cannot be addressed.
+    pub fn reap(&self, instance: &InstanceId) -> Result<ReapOutcome, SandboxError> {
+        let directory = self.instance_directory(instance);
+        let ended =
+            instance::end(&directory, None).map_err(|source| io_error(&directory, source))?;
+        Ok(match ended {
+            instance::End::Gone => ReapOutcome::Gone,
+            instance::End::Uncertain(reason) => ReapOutcome::Uncertain { reason },
+        })
+    }
+}
+
+impl Provider for Firecracker {
+    fn probe(&self) -> Readiness {
+        Self::probe(self)
+    }
+
+    fn prepare(&self, plan: &Plan) -> Result<(), SandboxError> {
+        Self::prepare(self, plan)
+    }
+
+    fn launch(&self, instance: &InstanceId) -> Result<LaunchCommand, SandboxError> {
+        Self::launch(self, instance)
+    }
+
+    fn stop(&self, instance: &InstanceId, grace: Duration) -> Result<StopOutcome, SandboxError> {
+        Self::stop(self, instance, grace)
+    }
+
+    fn reap(&self, instance: &InstanceId) -> Result<ReapOutcome, SandboxError> {
+        Self::reap(self, instance)
     }
 }
 

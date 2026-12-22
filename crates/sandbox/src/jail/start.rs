@@ -2,7 +2,7 @@
 //! cannot bind an opened file, the check that it sees the files that were
 //! opened.
 
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
 use std::io::{self, PipeReader, PipeWriter, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::fs::MetadataExt as _;
@@ -41,6 +41,8 @@ pub struct JailCommand {
     /// Files bubblewrap inherits to bind them; it closes them before the
     /// jailed program runs.
     pub(super) passed: Vec<Arc<OpenedFile>>,
+    /// The file bubblewrap keeps open for as long as the jail runs.
+    pub(super) kept: Option<Arc<File>>,
     /// Set when bubblewrap must wait until the mounts are verified.
     pub(super) held: Option<Held>,
 }
@@ -87,12 +89,18 @@ impl JailCommand {
         if let Some(held) = &self.held {
             inherited.extend([held.info.1.as_raw_fd(), held.release.0.as_raw_fd()]);
         }
+        if let Some(file) = &self.kept {
+            inherited.push(file.as_raw_fd());
+        }
         for descriptor in &inherited {
             set_flags(*descriptor, FdFlag::empty())?;
         }
         let child = self.command.spawn();
         for file in &self.passed {
             set_flags(file.raw(), FdFlag::FD_CLOEXEC)?;
+        }
+        if let Some(file) = &self.kept {
+            set_flags(file.as_raw_fd(), FdFlag::FD_CLOEXEC)?;
         }
         let Some(held) = self.held else {
             return child;

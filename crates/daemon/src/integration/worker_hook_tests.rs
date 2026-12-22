@@ -268,6 +268,7 @@ fn initialize(
         placement_check_interval_ms: None,
         placement_owned_helpers: Vec::new(),
         handshake_file: None,
+        sandbox: None,
     }
 }
 
@@ -892,6 +893,7 @@ async fn a_report_of_a_newer_asset_set_is_refused_by_a_session_on_an_older_schem
 }
 
 mod hook_socket;
+mod sandbox;
 
 /// Subagent lifecycle scenarios: real state hooks run inside a real worker's
 /// PTY, report provider subagent events through the worker socket, and

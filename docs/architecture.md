@@ -611,7 +611,7 @@ screen state, and the daemon forwards both to `session.screen` as
 `screen_model`/`format_version` (issue #2538). The fields are optional on the
 wire: an older peer omits them and a newer peer ignores them, because no
 receiving type in either protocol window denies unknown fields, so they are
-additive without a version bump (worker protocol is 10, window 8..=10; public
+additive without a version bump (worker protocol is 11, window 8..=11; public
 protocol stays 5). Absent means `vt100` / `1`, i.e. an N-1 worker or the vt100
 fallback build. The tracker stamps both from `TerminalTracker::model()` and
 `CURRENT_FORMAT_VERSION`, which a pin or repaint change bumps; the committed
@@ -920,7 +920,7 @@ states the contract and then the current state.
 
 - **Live workers.** The private worker protocol negotiates the range
   `PREVIOUS_VERSION..=CURRENT_VERSION` (`crates/worker-protocol/src/version.rs`,
-  currently 8 through 10), so workers started by the previous shipped release keep
+  currently 8 through 11), so workers started by the previous shipped release keep
   serving through a daemon update. The window spans three versions because
   version 9 was current only on an unreleased main, and the previous shipped
   release (v0.46.x) already speaks version 10; version 8 stays in the window
@@ -2655,6 +2655,11 @@ control requests and data streams. `h/hook.sock`, alone in its directory,
 accepts one hook report per connection and nothing else, and the control socket
 accepts no hook report. `POHUNEK_WORKER_SOCKET_PATH` names the hook socket, so
 a program that is given the hook directory cannot reach the control socket.
+
+A sandboxed generation runs `pohunek-sandbox run` as the worker's child. It
+starts a Firecracker microVM in a bubblewrap jail with no network card and no
+shared folder, a jailed `relay` that alone reads the guest, and, for a session
+with a network, a jailed `egress`. Nothing starts such a generation yet.
 
 The resolver validates the complete encoded daemon and worker socket paths,
 including the native terminator, before mutating the filesystem. It rejects an

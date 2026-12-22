@@ -225,6 +225,8 @@ pub(super) async fn serve_identity_hook_with_probe<W>(
 where
     W: AsyncWrite + Unpin + Send,
 {
+    let mut value = value;
+    super::sandbox::attest_channel(&shared, &mut value).await;
     let request: HookRequest =
         serde_json::from_value(value).map_err(|error| WorkerError::Protocol(error.to_string()))?;
     let mut launch_identity_status = LaunchClaimStatus::NotApplicable;

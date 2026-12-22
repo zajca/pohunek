@@ -778,6 +778,7 @@ pub(crate) fn observation_worker_error(error: WorkerError) -> ProtocolError {
     match error {
         WorkerError::ObservationUnsupported { .. }
         | WorkerError::SearchUnsupported { .. }
+        | WorkerError::SandboxUnsupported { .. }
         | WorkerError::Rejected {
             code: pohunek_worker_protocol::ControlCode::WorkerFeatureUnavailable,
             ..
