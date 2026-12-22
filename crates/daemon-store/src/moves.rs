@@ -10,6 +10,7 @@
 // Rust guideline compliant 2026-06-26
 
 use std::io;
+use std::path::PathBuf;
 
 use protocol::{HostRef, MoveStep};
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,54 @@ pub enum MoveOutcome {
     Revoked,
 }
 
+/// When a move may stop the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveWhen {
+    /// Only while the agent is idle.
+    Idle,
+    /// After the running turn ends.
+    WaitTurn,
+    /// At once, interrupting the turn.
+    Now,
+}
+
+/// What a move does about work the agent left running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundPolicy {
+    /// The move does not start.
+    Refuse,
+    /// The work ends and the arrival note names it.
+    End,
+}
+
+/// What was asked of a move, on the source. Free text of the request is a file
+/// in the move directory, never part of the store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveRequest {
+    /// When the agent may be stopped.
+    pub when: MoveWhen,
+    /// What happens to work left running.
+    pub on_background: BackgroundPolicy,
+    /// The latest time the commit may be sent (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<String>,
+}
+
+/// What the source sent, kept for archiving the conversation and for a move
+/// back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentContent {
+    /// Digest of the worktree's content as it was sent.
+    pub tree_digest: String,
+    /// The conversation file in the runtime's store.
+    pub conversation: PathBuf,
+    /// The directory of its companion files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companions: Option<PathBuf>,
+}
+
 /// The persisted record of one move on one host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveRecord {
@@ -83,6 +132,16 @@ pub struct MoveRecord {
     /// Whether a rollback still has to resume the agent the move stopped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart_on_rollback: bool,
+    /// Whether the move interrupted a running turn, so the agent needs to hear
+    /// of it wherever it resumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
+    /// What was asked of the move; absent on the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<MoveRequest>,
+    /// What the source sent, once captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<SentContent>,
     /// The epoch a take-back gave this host, to tell the other host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_epoch: Option<u64>,

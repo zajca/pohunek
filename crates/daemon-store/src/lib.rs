@@ -95,7 +95,8 @@ pub use dry_run::{DryRun, DryRunState};
 pub use launch_pin::LaunchPin;
 pub use legacy_binding::RecoveryOutcome;
 pub use moves::{
-    CommitRefusal, CommitResult, MoveOutcome, MoveRecord, MoveRequester, MoveRole, ResolveResult,
+    BackgroundPolicy, CommitRefusal, CommitResult, MoveOutcome, MoveRecord, MoveRequest,
+    MoveRequester, MoveRole, MoveWhen, ResolveResult, SentContent,
 };
 pub use profile_revision::{ProfileRevision, PROFILE_REVISION_BYTES};
 pub use project_id::project_id;

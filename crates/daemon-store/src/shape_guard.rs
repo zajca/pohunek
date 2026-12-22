@@ -51,10 +51,11 @@ use serde_json::{json, Value};
 
 use super::schema::{MIGRATIONS, STORE_SCHEMA_VERSION};
 use super::{
-    ActiveAgentOrigin, CreateRequest, Custody, DesiredState, LaunchRights, MoveOutcome, MoveRecord,
-    MoveRequester, MoveRole, NativeIdentityOrdering, ProjectRecord, Record, ResumeBinding,
-    RuntimeRecord, SessionRecord, SessionTransaction, StoredInputRules, TransactionKind,
-    WorkerProcess, WorktreeBinding, WorktreeStatus,
+    ActiveAgentOrigin, BackgroundPolicy, CreateRequest, Custody, DesiredState, LaunchRights,
+    MoveOutcome, MoveRecord, MoveRequest, MoveRequester, MoveRole, MoveWhen,
+    NativeIdentityOrdering, ProjectRecord, Record, ResumeBinding, RuntimeRecord, SentContent,
+    SessionRecord, SessionTransaction, StoredInputRules, TransactionKind, WorkerProcess,
+    WorktreeBinding, WorktreeStatus,
 };
 use pohunek_native_session::{
     ExistenceCheckKind, NameMatch, NativeArg, NativeReferenceProvenance, SessionRefKind,
@@ -357,6 +358,17 @@ fn move_json() -> Value {
         "requested_by": "owner",
         "outcome": "committed",
         "restart_on_rollback": true,
+        "interrupted": true,
+        "request": {
+            "when": "wait_turn",
+            "on_background": "end",
+            "deadline_at": "2026-01-01T00:00:20Z"
+        },
+        "sent": {
+            "tree_digest": DIGEST,
+            "conversation": "/home/u/.agent/projects/p/r.jsonl",
+            "companions": "/home/u/.agent/projects/p/r"
+        },
         "notice_epoch": 4,
         "notice_owner": {
             "host_id": "host-a",
@@ -390,6 +402,9 @@ fn assert_every_move_field_is_reviewed(record: &MoveRecord) {
         requested_by,
         outcome,
         restart_on_rollback: _,
+        interrupted: _,
+        request,
+        sent,
         notice_epoch: _,
         notice_owner: _,
         created_at: _,
@@ -400,6 +415,20 @@ fn assert_every_move_field_is_reviewed(record: &MoveRecord) {
     let _: &MoveStep = step;
     let _: &MoveRequester = requested_by;
     let _: &Option<MoveOutcome> = outcome;
+    if let Some(MoveRequest {
+        when,
+        on_background,
+        deadline_at: _,
+    }) = request
+    {
+        let _: (&MoveWhen, &BackgroundPolicy) = (when, on_background);
+    }
+    if let Some(SentContent {
+        tree_digest: _,
+        conversation: _,
+        companions: _,
+    }) = sent
+    {}
     let HostRef {
         host_id: _,
         overlay: _,
@@ -926,6 +955,14 @@ fn persisted_enums() -> Vec<EnumEntry> {
         ),
     );
     add(
+        own("move.request.when"),
+        unit_values!(MoveWhen: Idle, WaitTurn, Now),
+    );
+    add(
+        own("move.request.on_background"),
+        unit_values!(BackgroundPolicy: Refuse, End),
+    );
+    add(
         own("move.requested_by"),
         unit_values!(MoveRequester: Owner, Session, Lid),
     );
@@ -1077,6 +1114,10 @@ const ABSOLUTE_FREE: &[&str] = &[
     "move.notice_owner.peer_id",
     "move.notice_owner.label",
     "move.manifest_digest",
+    "move.request.deadline_at",
+    "move.sent.tree_digest",
+    "move.sent.conversation",
+    "move.sent.companions",
     "move.reason",
     "move.created_at",
     "move.updated_at",

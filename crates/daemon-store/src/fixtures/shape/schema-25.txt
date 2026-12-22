@@ -2,6 +2,7 @@ move
 move.created_at
 move.epoch_from
 move.epoch_to
+move.interrupted
 move.manifest_digest
 move.move_id
 move.notice_epoch
@@ -20,6 +21,15 @@ move.peer.overlay
 move.peer.peer_id
 move.peer_acknowledged
 move.reason
+move.request
+move.request.deadline_at
+move.request.on_background
+move.request.on_background=end
+move.request.on_background=refuse
+move.request.when
+move.request.when=idle
+move.request.when=now
+move.request.when=wait_turn
 move.requested_by
 move.requested_by=lid
 move.requested_by=owner
@@ -29,6 +39,10 @@ move.role
 move.role=source
 move.role=target
 move.schema_version
+move.sent
+move.sent.companions
+move.sent.conversation
+move.sent.tree_digest
 move.session_id
 move.step
 move.step=away
