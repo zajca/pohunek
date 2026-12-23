@@ -443,6 +443,47 @@ async fn a_listed_project_is_a_repository_identity_without_credentials() {
 }
 
 #[tokio::test]
+async fn a_repository_is_prepared_for_one_host_at_a_time() {
+    let host = Host::new();
+    let target = |id: &str, prepare: &[&str]| {
+        json!({
+            "peer": {"host_id": id, "overlay": OVERLAY, "peer_id": format!("peer-{id}")},
+            "projects": ["github.com/acme/app", "github.com/acme/api"],
+            "prepare": prepare,
+        })
+    };
+    call(
+        &host.local,
+        method::MOVE_ALLOW_TARGET,
+        target("a", &["github.com/acme/app", "github.com/acme/api"]),
+    )
+    .await
+    .expect("prepare for the first host");
+    // A spelling of the same repository takes it from the first host.
+    let listed = call(
+        &host.local,
+        method::MOVE_ALLOW_TARGET,
+        target("b", &["git@github.com:acme/app.git"]),
+    )
+    .await
+    .expect("prepare for the second host");
+    assert_eq!(listed["send"][0]["prepare"], json!(["github.com/acme/api"]));
+    assert_eq!(listed["send"][1]["prepare"], json!(["github.com/acme/app"]));
+
+    let refused = call(
+        &host.local,
+        method::MOVE_ALLOW_TARGET,
+        target("c", &["github.com/acme/other"]),
+    )
+    .await;
+    assert!(refused.unwrap_err().starts_with("move_config_invalid"));
+    let kept = call(&host.local, method::MOVE_PEERS, Value::Null)
+        .await
+        .expect("read the list");
+    assert_eq!(kept, listed);
+}
+
+#[tokio::test]
 async fn the_allow_list_is_written_on_the_local_socket_only() {
     let host = Host::new();
     let target = json!({

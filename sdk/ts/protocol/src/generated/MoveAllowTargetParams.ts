@@ -23,4 +23,9 @@ export type MoveAllowTargetParams = {
    * Whether closing the lid moves sessions there.
    */
   on_lid_close?: boolean;
+  /**
+   * Repositories of `projects` whose sessions are sent there after each
+   * finished turn, ahead of a move. A repository is prepared for one host.
+   */
+  prepare?: Array<string>;
 };

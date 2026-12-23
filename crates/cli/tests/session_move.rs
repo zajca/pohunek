@@ -881,6 +881,55 @@ fn work_left_running_is_ended_only_after_a_yes() {
 }
 
 #[test]
+fn preparing_is_asked_for_and_says_what_is_sent_and_who_loses_it() {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let desk = json!({"host_id": "h-desk", "overlay": "netbird", "peer_id": "key-desk"});
+    let machines = Machines::new(
+        Script {
+            held_entry: json!({
+                "peer": desk,
+                "projects": ["github.com/acme/app"],
+                "prepare": ["github.com/acme/app"],
+            }),
+            written: Arc::clone(&written),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    let bin = machines.here.root().join("bin");
+    FakeNetbird::new(machines.here.root(), &bin).install(&NbStatus::new(
+        "127.0.0.1",
+        vec![
+            NbPeer::new(TARGET, "key-mac", "127.0.0.2"),
+            NbPeer::new("desk", "key-desk", "127.0.0.3"),
+        ],
+    ));
+    let output = machines
+        .here
+        .command(pohunek_test_support::bin_exe("pohunek"))
+        .args(["move", "allow-to", TARGET, "--prepare"])
+        .args(["--project", "github.com/acme/app"])
+        .env("PATH", &bin)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the CLI");
+    let (text, code) = screen(&output);
+    assert_eq!(
+        text,
+        "Sessions may move to mac-mini from: github.com/acme/app\n\
+         \x20 once, on mac-mini: pohunek move allow-from nb-self\n\
+         Sent ahead to mac-mini: github.com/acme/app\n\
+         \x20 after each finished turn of their sessions: the conversation and the work its \
+         repository does not hold there, uncommitted files included, so a move sends less\n\
+         \x20 stop it: pohunek move allow-to mac-mini --no-prepare\n\
+         No longer sent ahead to desk: github.com/acme/app\n"
+    );
+    assert_eq!(code, Some(0));
+    let written = written.lock().expect("written");
+    assert_eq!(written[0].1["prepare"], json!(["github.com/acme/app"]));
+}
+
+#[test]
 fn a_host_is_paired_by_the_name_the_host_list_shows() {
     let written = Arc::new(Mutex::new(Vec::new()));
     let peer = json!({"host_id": target_host_id(), "overlay": "netbird", "peer_id": "key-mac"});

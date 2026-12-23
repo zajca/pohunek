@@ -46,6 +46,13 @@ pub(crate) enum MoveAction {
         /// kept as it is when absent, `ask` for a new host.
         #[arg(long, value_enum, value_name = "POLICY")]
         session_may_move: Option<SessionMoveChoice>,
+        /// Send the work of these repositories' sessions there after each
+        /// finished turn, ahead of a move. Off unless asked for.
+        #[arg(long)]
+        prepare: bool,
+        /// Stop sending it ahead.
+        #[arg(long, conflicts_with = "prepare")]
+        no_prepare: bool,
     },
     /// Accept sessions a host moves here.
     AllowFrom {
@@ -76,12 +83,15 @@ impl MoveAction {
                 to,
                 projects,
                 session_may_move,
+                prepare,
+                no_prepare,
             } => {
+                let prepare = (prepare || no_prepare).then_some(prepare);
                 let policy = session_may_move.map(|choice| match choice {
                     SessionMoveChoice::Ask => SessionMovePolicy::Ask,
                     SessionMoveChoice::Allow => SessionMovePolicy::Allow,
                 });
-                run_allow_to(&to, paths, projects, policy).await
+                run_allow_to(&to, paths, projects, policy, prepare).await
             }
             Self::AllowFrom { from } => run_allow_from(&from, paths).await,
         }
@@ -190,6 +200,10 @@ pub(crate) struct Allowed {
     pub(crate) projects: Vec<String>,
     /// This machine's name on the overlay the target is reached over.
     pub(crate) own: String,
+    /// The repositories named or added whose sessions are now sent ahead.
+    prepared: Vec<String>,
+    /// The hosts that are no longer sent some of those, with which.
+    switched: Vec<(String, Vec<String>)>,
 }
 
 /// Adds `added` to the repositories whose sessions may move to `host`, keeping
@@ -204,6 +218,7 @@ pub(crate) async fn allow_to(
     paths: &Paths,
     added: Vec<String>,
     policy: Option<SessionMovePolicy>,
+    prepare: Option<bool>,
 ) -> Result<Result<Allowed, String>, CliError> {
     let peer = match pin(host, paths).await? {
         Ok(peer) => peer,
@@ -227,11 +242,18 @@ pub(crate) async fn allow_to(
         .call::<method::MovePeers>(())
         .await
         .map_err(map_client_error)?;
-    let held = listed.send.into_iter().find(|entry| entry.peer == peer);
+    let held = listed.send.iter().find(|entry| entry.peer == peer);
     let mut all = held
         .as_ref()
         .map_or_else(Vec::new, |entry| entry.projects.clone());
-    all.extend(added);
+    all.extend(added.iter().cloned());
+    let mut ahead = held.map_or_else(Vec::new, |entry| entry.prepare.clone());
+    // The daemon names repositories by identity, which an origin URL is not.
+    match prepare {
+        Some(true) => ahead.extend(added.iter().cloned()),
+        Some(false) => ahead.retain(|project| !added.contains(project)),
+        None => {}
+    }
     let written = client
         .call::<method::MoveAllowTarget>(MoveAllowTargetParams {
             peer: peer.clone(),
@@ -239,23 +261,57 @@ pub(crate) async fn allow_to(
             session_may_move: policy
                 .or_else(|| held.as_ref().map(|entry| entry.session_may_move))
                 .unwrap_or_default(),
-            on_lid_close: held.as_ref().is_some_and(|entry| entry.on_lid_close),
+            on_lid_close: held.is_some_and(|entry| entry.on_lid_close),
+            prepare: ahead,
         })
         .await
         .map_err(map_client_error)?;
-    let mut projects: Vec<String> = written
-        .send
-        .into_iter()
-        .filter(|entry| entry.peer == peer)
-        .flat_map(|entry| entry.projects)
-        .map(|project| sanitize(&project))
-        .collect();
-    projects.sort();
-    projects.dedup();
+    let entry = written.send.iter().find(|entry| entry.peer == peer);
+    let projects = readable(entry.map_or(&[], |entry| entry.projects.as_slice()));
+    let prepared = readable(entry.map_or(&[], |entry| entry.prepare.as_slice()));
+    let mut switched = Vec::new();
+    for other in listed.send.iter().filter(|other| other.peer != peer) {
+        let lost: Vec<String> = other
+            .prepare
+            .iter()
+            .filter(|project| entry.is_some_and(|entry| entry.prepare.contains(project)))
+            .cloned()
+            .collect();
+        if !lost.is_empty() {
+            switched.push((name_of(&other.peer).await, readable(&lost)));
+        }
+    }
     let own = own_name(Some(&peer.overlay))
         .await
         .unwrap_or_else(|| "<this host>".to_owned());
-    Ok(Ok(Allowed { projects, own }))
+    Ok(Ok(Allowed {
+        projects,
+        own,
+        prepared,
+        switched,
+    }))
+}
+
+/// The repository identities as they are shown.
+fn readable(projects: &[String]) -> Vec<String> {
+    let mut shown: Vec<String> = projects.iter().map(|project| sanitize(project)).collect();
+    shown.sort();
+    shown.dedup();
+    shown
+}
+
+/// The overlay's name of `peer`, when it still lists it.
+async fn name_of(peer: &MovePeer) -> String {
+    records(false)
+        .await
+        .ok()
+        .into_iter()
+        .flatten()
+        .find(|record| {
+            record.overlay == peer.overlay && record.peer_id.as_deref() == Some(&peer.peer_id)
+        })
+        .and_then(|record| record.name)
+        .map_or_else(|| "another host".to_owned(), |name| sanitize(&name))
 }
 
 /// Lets sessions of `projects`, or of the repository here, move to `host`.
@@ -264,14 +320,27 @@ async fn run_allow_to(
     paths: &Paths,
     projects: Vec<String>,
     policy: Option<SessionMovePolicy>,
+    prepare: Option<bool>,
 ) -> Result<ExitCode, CliError> {
-    match allow_to(host, paths, projects, policy).await? {
+    match allow_to(host, paths, projects, policy, prepare).await? {
         Ok(allowed) => {
             println!(
                 "Sessions may move to {host} from: {}\n  once, on {host}: pohunek move allow-from {}",
                 allowed.projects.join(", "),
                 allowed.own
             );
+            if !allowed.prepared.is_empty() {
+                println!(
+                    "Sent ahead to {host}: {}\n  after each finished turn of their sessions: \
+                     the conversation and the work its repository does not hold there, \
+                     uncommitted files included, so a move sends less\n  stop it: pohunek \
+                     move allow-to {host} --no-prepare",
+                    allowed.prepared.join(", ")
+                );
+            }
+            for (other, projects) in &allowed.switched {
+                println!("No longer sent ahead to {other}: {}", projects.join(", "));
+            }
             Ok(ExitCode::SUCCESS)
         }
         Err(refusal) => {

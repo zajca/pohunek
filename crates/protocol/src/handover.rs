@@ -53,6 +53,11 @@ pub struct MoveSendEntry {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub on_lid_close: bool,
+    /// Repositories of `projects` whose sessions are sent there after each
+    /// finished turn, ahead of a move. A repository is prepared for one host.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<String>>", optional))]
+    pub prepare: Vec<String>,
 }
 
 /// Parameters of `move.allow_target`: the entry the list gets for that peer.
@@ -73,6 +78,11 @@ pub struct MoveAllowTargetParams {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub on_lid_close: bool,
+    /// Repositories of `projects` whose sessions are sent there after each
+    /// finished turn, ahead of a move. A repository is prepared for one host.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<String>>", optional))]
+    pub prepare: Vec<String>,
 }
 
 /// Parameters of `move.allow_source`.

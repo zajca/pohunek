@@ -44,6 +44,7 @@ pub(super) async fn handle_move_allow_target(request: &Request, state: &DaemonSt
             projects: params.projects,
             session_may_move: params.session_may_move,
             on_lid_close: params.on_lid_close,
+            prepare: params.prepare,
         };
         blocking(dir, move |dir| allow_list::allow_target(dir, entry)).await
     };

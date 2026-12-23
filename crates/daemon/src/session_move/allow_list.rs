@@ -58,6 +58,8 @@ struct RawSend {
     session_may_move: SessionMovePolicy,
     #[serde(default)]
     on_lid_close: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prepare: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -98,7 +100,8 @@ pub fn load(config_dir: &Path) -> Result<MovePeersResult, AllowListError> {
     parse(&text)
 }
 
-/// Admits a move target, replacing the entry of the same peer.
+/// Admits a move target, replacing the entry of the same peer. A repository
+/// the entry prepares is no longer prepared for any other host.
 ///
 /// # Errors
 ///
@@ -110,6 +113,14 @@ pub fn allow_target(
 ) -> Result<MovePeersResult, AllowListError> {
     update(config_dir, |list| {
         list.send.retain(|current| current.peer != entry.peer);
+        let prepared: Vec<String> = entry
+            .prepare
+            .iter()
+            .filter_map(|project| repository::identity(project))
+            .collect();
+        for other in &mut list.send {
+            other.prepare.retain(|project| !prepared.contains(project));
+        }
         list.send.push(entry);
     })
 }
@@ -183,11 +194,33 @@ fn parse(text: &str) -> Result<MovePeersResult, AllowListError> {
             .map(|project| repository::identity(project))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| AllowListError::Invalid("a project names no repository".to_owned()))?;
+        let prepare = entry
+            .prepare
+            .iter()
+            .map(|project| repository::identity(project))
+            .collect::<Option<Vec<_>>>()
+            .filter(|prepare| prepare.iter().all(|project| projects.contains(project)))
+            .ok_or_else(|| {
+                AllowListError::Invalid(
+                    "a prepared repository is not among the entry's projects".to_owned(),
+                )
+            })?;
+        if list.send.iter().any(|other| {
+            other
+                .prepare
+                .iter()
+                .any(|project| prepare.contains(project))
+        }) {
+            return Err(AllowListError::Invalid(
+                "a repository is prepared for two hosts".to_owned(),
+            ));
+        }
         list.send.push(MoveSendEntry {
             peer,
             projects,
             session_may_move: entry.session_may_move,
             on_lid_close: entry.on_lid_close,
+            prepare,
         });
     }
     for entry in raw.receive {
@@ -233,6 +266,7 @@ fn render(list: &MovePeersResult) -> Result<String, AllowListError> {
                 projects: entry.projects.clone(),
                 session_may_move: entry.session_may_move,
                 on_lid_close: entry.on_lid_close,
+                prepare: entry.prepare.clone(),
             })
             .collect(),
         receive: list

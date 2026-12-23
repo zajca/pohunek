@@ -605,7 +605,7 @@ async fn questions(
                 format!("Nothing changed: {name} stays here."),
             )));
         }
-        if let Err(refusal) = move_hosts::allow_to(to, run.paths, vec![repository], None).await? {
+        if let Err(refusal) = move_hosts::allow_to(to, run.paths, vec![repository], None, None).await? {
             return Ok(Err(run.ending(Outcome::Refused, Some(id), refusal)));
         }
         plan = match ask(client, run, id, true, all).await? {
