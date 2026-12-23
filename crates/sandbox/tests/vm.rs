@@ -501,6 +501,15 @@ fn work_whose_path_lies_in_the_guests_memory_outlasts_a_stop() {
         session.expect("wrote");
         let (code, output) = session.exit_code();
         assert_eq!(code, Some(0), "{path}: {output}");
+        // Nothing is left for a mount to replay.
+        let header = Command::new("dumpe2fs")
+            .arg("-h")
+            .arg(host.session_disk(&format!("s-memory-{number}")))
+            .output()
+            .expect("run dumpe2fs");
+        let header = String::from_utf8_lossy(&header.stdout);
+        assert!(header.contains("has_journal"), "{header}");
+        assert!(!header.contains("needs_recovery"), "{path}: {header}");
 
         let mut session = host.start(
             &plan,

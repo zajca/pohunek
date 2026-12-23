@@ -56,6 +56,8 @@ const WAIT_POLL: Duration = Duration::from_millis(10);
 /// export. It comes out of the margin the host allows on top of the program's
 /// grace and the export's deadline.
 const END_GRACE: Duration = Duration::from_secs(2);
+/// Longest the session disk takes to become read-only.
+const SEAL_DEADLINE: Duration = Duration::from_secs(5);
 /// How long the rest of the terminal output may take after the program ended.
 /// A process the program left behind keeps the terminal open for ever.
 const DRAIN_DEADLINE: Duration = Duration::from_secs(1);
@@ -88,6 +90,32 @@ pub(crate) fn main() -> ExitCode {
     nix::unistd::sync();
     let _ = reboot(RebootMode::RB_AUTOBOOT);
     ExitCode::FAILURE
+}
+
+/// Makes the session disk read-only, which writes its journal out: after an
+/// orderly stop its image is complete as it is. A disk that stays writable is
+/// only synced, and its next mount replays the journal.
+fn seal_session_disk() {
+    let (done, sealed) = mpsc::channel();
+    thread::spawn(move || {
+        let flags = MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY;
+        let _ = done.send(mount(
+            None::<&str>,
+            crate::memory::INSIDE,
+            None::<&str>,
+            flags,
+            None::<&str>,
+        ));
+    });
+    match sealed.recv_timeout(SEAL_DEADLINE) {
+        Ok(Ok(())) => {}
+        failed => {
+            let _ = writeln!(
+                io::stderr(),
+                "pohunek-sandbox-guest: the session disk stays writable: {failed:?}"
+            );
+        }
+    }
 }
 
 fn run() -> io::Result<()> {
@@ -136,6 +164,7 @@ fn run() -> io::Result<()> {
     };
     // Synced before the host learns of the end, so it may stop the machine.
     nix::unistd::sync();
+    seal_session_disk();
     send(&mut control, &message, MAX_GUEST_MESSAGE_BYTES)?;
     // The host closes once it has read the message.
     let mut rest = [0];
