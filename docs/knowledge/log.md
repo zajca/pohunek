@@ -5,6 +5,177 @@ Each change records its entry as its own fragment under `log.d/`, named
 `## Unreleased` sections, and `scripts/release` files them under the release
 heading. Entries are newest first.
 
+## 0.49.0
+
+### 2026-12-23, repository scripts are asked about at the start, #2937
+
+- `session new` in a terminal shows new or changed `.pohunek/` scripts and
+  takes one key; `session resume` and `pohunek assistant` ask the same way.
+  Starts that cannot ask leave such scripts off and say so.
+- Scripts in use are allowed at the first start after the upgrade.
+- `pohunek project hooks <project>` replaces the `list`, `allow` and `revoke`
+  subcommands. See [worktrees](concepts/worktrees.md), the
+  [setup guide](guides/setup.md) and [repo `.pohunek/`](safety/repo-pohunek.md).
+
+### 2026-12-23, follow-ups of the repository script question, #2939
+
+- A start or resume that is refused because of a held branch or an
+  unresumable session asks no question; the rules for a removed directory at
+  the upgrade and for the refusal of a required `post-create` are spelled out.
+  See [worktrees](concepts/worktrees.md).
+
+### 2026-12-22, startup retirements share one budget, #2919
+
+- Startup reconciliation waits at most 15 s in total for worker jobs to retire,
+  so a generation whose process cannot be reaped no longer keeps the daemon
+  from reporting readiness within the start timeout. A retirement the budget
+  does not cover is a failed one: the session stays `reconnecting` with
+  `runtime_supervision_unavailable` and the background retry finishes it. See
+  [sessions](concepts/sessions.md) and the
+  [runtime runbook](runbooks/debug-session-runtime.md).
+
+### 2026-12-22, caller rules for every method, #2921
+
+- Every control method has a declared caller rule. A session whose profile sets
+  `[rights] spawn_profiles` is refused the methods that change the host
+  (`session_right_denied`, `reason=profile_limited`); a session without the
+  list, the owner and the owner's shells keep them.
+- A session launched from a bare runtime name has no profile and so no limit,
+  also while the package of its runtime is disabled.
+- `worktree.remove` and `project.remove` with pruning delete only worktrees of
+  the calling session's descendants; a refused prune removes nothing.
+- The rules are a guard rail within one operator's trust boundary, not a
+  sandbox. See [trust model](safety/trust-model.md),
+  [agent profiles](concepts/agent-profiles.md) and `docs/public-api.md`.
+
+### 2026-12-22, sandbox contract and jail, #2929
+
+New crate `crates/sandbox` (`pohunek-sandbox`): the provider contract
+(`probe`, `prepare`, `launch`, `stop`, `reap`), the machine plan of one
+instance, and the bubblewrap jail of the sandbox's host processes. Nothing
+starts a sandboxed session yet. The jail scenarios need unprivileged user
+namespaces; a host without them skips them with a message, and
+`POHUNEK_SANDBOX_E2E=1` makes the skip a failure.
+
+### 2026-12-22, sandbox network, #2929
+
+A plan with a network policy gives the session a network without a network card.
+The guest hands out stand-in addresses in its own DNS responder, sends every TCP
+connection to a local listener and passes name and port to
+`pohunek-sandbox egress` over vsock. There is no UDP and no ICMP.
+
+`egress` runs in a jail with the host's network and restricts its own sockets to
+IPv4, IPv6 and netlink routes before it serves, so it reaches no Unix socket of
+the host. It accepts only strictly written names and addresses on the ports of
+the policy, resolves names itself, and refuses an address by its class and by
+the route the kernel would use: only a default route is accepted, or two IPv4
+`/1` routes through one device and gateway. So this computer, home networks, a
+server on the same link and every VPN that takes only a part are refused. Names
+are asked with a final dot, so the hosts file is not consulted.
+
+The jail's `/etc` is a read-only directory that holds only a copy of the host's
+resolver file. The supervisor renews the copy by a rename while the session
+runs, so a change of network is followed.
+
+A process that takes over `egress` can still open TCP connections from the
+host, private networks included.
+
+### 2026-12-22, Firecracker provider and launch gate, #2929
+
+`pohunek-sandbox` has a Firecracker provider for Linux x86_64 and a binary with
+the supervisor role `run`. Setup checks the SHA-256 of every host file and that
+KVM applies the CPU template of the processor vendor; a launch compares each
+file's stamp. The supervisor lets the guest go on only after its report shows
+neither SVM nor VMX. Nothing starts a sandboxed session yet. The Intel template
+has not run on an Intel processor.
+
+A file the launch opened and checked reaches the jail bound by its descriptor
+(bubblewrap with `--ro-bind-fd`), and otherwise bound by its path under
+directories only the owner can write, with the jail held until the file seen
+inside has the same device and inode. The provider's readiness names which of
+the two it uses. Ubuntu 24.04 uses the descriptor since its security update of
+bubblewrap 0.9.0.
+
+The supervisor records the processor bits the guest reported in the instance's
+`gate.json`.
+
+Where bubblewrap cannot create a user namespace the provider reports the reason
+and a remedy; with `kernel.apparmor_restrict_unprivileged_userns=1` the remedy
+is an AppArmor profile that allows `userns` for `/usr/bin/bwrap`. The remedy
+has not run on an Ubuntu host.
+
+### 2026-12-22, sandbox guest helper and session, #2929
+
+`pohunek-sandbox-guest` is the guest's `/init`, linked statically for
+`x86_64-unknown-linux-musl` and packed into the initial ramdisk. It passes the
+launch gate before it mounts a disk, puts an overlay on the session disk over
+the read-only root image and runs the program on a terminal of its own. The
+supervisor puts its terminal into raw mode, carries input, output and resizes,
+turns `SIGTERM`, `SIGINT` and `SIGHUP` into a stop with a grace period, and
+exits with the program's status.
+
+Release builds do not ship the helper or the initial ramdisk yet.
+
+### 2026-12-22, sandbox relay and terminal filter, #2929
+
+`pohunek-sandbox relay` runs in a jail without network that holds only its own
+statically linked binary and the session's hook directory. It is the one host
+process that reads a running guest: the supervisor reads only the processor
+report before the launch gate and a two-byte status from the relay.
+
+The terminal output of a sandboxed program passes an allow list: text, colours,
+cursor and screen control, keyboard modes, the queries agents wait for, titles,
+web links, numeric progress and program state. The clipboard, notifications,
+the working directory, images, device control strings and unknown sequences are
+dropped.
+
+The guest listens at the program's `POHUNEK_WORKER_SOCKET_PATH`; the relay
+passes on one line holding a JSON object per connection, of at most 64 KiB and
+at a bounded rate, to the host's hook socket, where the worker admits it by
+the channel it came through.
+
+The provider reports `Missing` when a configured file is absent or the
+supervisor does not start on its own.
+
+### 2026-12-22, sandboxed launches, worker protocol 11, #2929
+
+Worker protocol 11 adds `Initialize::sandbox` and the `sandbox` capability. A
+daemon sends the field only to a connection that was granted it, so an older
+worker, which would ignore it and run the program on the host, is never asked.
+Workers of the previous releases are adopted as before. No released daemon sets
+the field yet: there is no option that starts a sandboxed session.
+
+For a sandboxed generation the worker's child is the supervisor, which gets the
+program behind `--` and the program's environment as its own. A hook report is
+admitted when the peer of its connection descends from the supervisor; the
+process the report names is replaced by the supervisor's, and the journal
+records the instance and `attestation = channel`.
+
+One supervisor at a time holds an instance, and every jail holds the same
+lock. A free lock shows that the jails' first processes are gone, not yet that
+the machine is, so the supervisor records the monitor's processes and the
+provider's `stop` and `reap` wait for them too. What has not ended is
+`Uncertain`, and no second machine starts for the instance meanwhile. The daemon does not call `reap` yet; a worker that ends
+closes the terminal, which stops the supervisor.
+
+### 2026-12-22, hook-only worker socket, #2929
+
+Each session worker listens for hook reports on a socket of its own,
+`workers/<session-id>/h/hook.sock`, and `POHUNEK_WORKER_SOCKET_PATH` names it.
+The control socket accepts no hook report. Workers already running keep their
+single socket. See [the trust model](safety/trust-model.md).
+
+### 2026-12-22, repository hooks run once allowed, #2930
+
+- A checkout's `.pohunek/` hook scripts run only when the owner allowed them
+  for the project (`pohunek project hooks`). The
+  permission names each script by event and content, so a changed script is
+  off until allowed again. Host hooks are unaffected. See
+  [worktrees](concepts/worktrees.md) and the
+  [setup guide](guides/setup.md).
+- `--no-repo-hooks` also covers submodules, and its session diff shows
+  submodules in the short form without a `-dirty` marker.
+
 ## 0.48.0
 
 ### 2026-12-21, forward-compatible runtime version probe launches untested, #2917

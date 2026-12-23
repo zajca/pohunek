@@ -2,6 +2,19 @@
 
 User-facing changes of pohunek.
 
+## 0.49.0 - 2026-12-23
+
+### Changed
+
+- **Breaking:** When a repository's `.pohunek/` scripts are new or have changed, `session new` shows them and asks once whether to run them. Scripts you already use keep running. A start without a terminal leaves unanswered scripts off and says so; `pohunek project hooks <project>` answers for it. Scripts in a folder without a git repository, or larger than 64 KiB, no longer run. `--no-repo-hooks` also covers submodules; the `session diff` of such a session shows a submodule in the short form, names moved submodule commits, and no longer marks uncommitted work inside a submodule with `-dirty`. ([#2937](https://github.com/zajca/pohunek/issues/2937))
+- A session whose agent profile sets `[rights] spawn_profiles` can no longer change the host: installing, linking, selecting, enabling or removing packages, applying a plugin index, installing or removing integrations, running package commands, adding, renaming or removing projects and materializing the assistant bundle are refused with `session_right_denied` (`reason=profile_limited`). Sessions whose profile sets no limit and the owner are unaffected. A session launched from a bare runtime name has no profile: it is not limited, and it can still spawn sessions while the package of its runtime is disabled. From inside any session, `worktree.remove` and `project rm --prune-worktrees` now remove only worktrees of that session's own descendants. ([#2921](https://github.com/zajca/pohunek/issues/2921))
+- Inside a session, `POHUNEK_WORKER_SOCKET_PATH` names a socket that takes hook reports and no control request. Sessions already running keep the socket they were started with. ([#2929](https://github.com/zajca/pohunek/issues/2929))
+- Cancelling the question about repository scripts starts nothing and says so. `session rm` names a repository script that did not run and what to do about it, and `session recover` prints the command that answers. A start on a branch another worktree holds, and a resume that would be refused, ask nothing. ([#2939](https://github.com/zajca/pohunek/issues/2939))
+
+### Fixed
+
+- A worker whose process cannot be reaped (stuck in uninterruptible sleep) no longer keeps the daemon from starting. Startup waits at most 15 seconds in total for worker jobs to retire; a session whose job did not retire in time stays `reconnecting` with `runtime_supervision_unavailable` until the background retry finishes it, which can also apply to other ended sessions reconciled after it. ([#2919](https://github.com/zajca/pohunek/issues/2919))
+
 ## 0.48.0 - 2026-12-21
 
 ### Fixed
