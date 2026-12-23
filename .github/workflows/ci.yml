@@ -2439,7 +2439,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo nextest run --locked --profile ci -p pohunek-sandbox -p pohunek-daemon \
-            -E 'package(=pohunek-sandbox) or (package(=pohunek-daemon) and test(/^sandbox_(worker|setup|restart|take)::/))'
+            -E 'package(=pohunek-sandbox) or (package(=pohunek-daemon) and test(/^sandbox_(worker|setup|restart|take|seed|tools)::/))'
       - name: Cancel the run (fail fast)
         if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
         uses: ./.github/actions/cancel-run
