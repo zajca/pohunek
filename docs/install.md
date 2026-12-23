@@ -18,7 +18,9 @@ Daemon archives contain `pohunekd`, `pohunek-sessiond`, `pohunek`, and the
 `packaging/install-daemon.sh` wrapper around `pohunek service install`, plus
 `runtime-catalog-anchor.json`, the runtime-catalog trust anchor that the daemon
 reads from the directory of its executable. The CLI archive does not
-contain it. A release daemon archive also carries a `runtime/` directory with
+contain it. x86_64 Linux daemon archives also contain `pohunek-sandbox` and
+`pohunek-sandbox-guest`, statically linked programs of sandboxed sessions, which
+no release starts yet. A release daemon archive also carries a `runtime/` directory with
 the signed `runtime-catalog.json` and, for every Linux target and the
 Apple Silicon target, `runtime/packages/<runtime>.tar.zst` and
 `runtime/attestations/<runtime>-<target>.json`. The `MANIFEST` covers these files.
@@ -103,7 +105,8 @@ For the daemon component, run the included `packaging/install-daemon.sh`. It
 calls `pohunek service install` (or `pohunek service upgrade` when a service is
 already installed and no interrupted install is pending), which:
 
-- copies `pohunek`, `pohunekd`, `pohunek-sessiond`, the archive's
+- copies `pohunek`, `pohunekd`, `pohunek-sessiond`, the sandbox programs the
+  archive has, the archive's
   `runtime-catalog-anchor.json` and its `plugin-index-channel.json` (both mode
   `0644`; a build without one installs without it, an anchor that is not valid
   is refused with `service_staged_anchor_invalid`, and a channel file that is

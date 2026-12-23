@@ -109,8 +109,9 @@ The following invariants span both domains:
 - Protecting a host from a compromised trusted relay within the union of its
   active `HostShare` ceilings.
 - Treating direct-host execution under the daemon owner's Unix account as a
-  hostile-workload sandbox. Container and VM execution profiles are tracked by
-  [#88](https://github.com/zajca/pohunek/issues/88).
+  hostile-workload sandbox. Isolating a hostile workload is the VM sandbox of
+  [#2920](https://github.com/zajca/pohunek/issues/2920), which no release runs
+  yet; see [Sandboxed sessions](#sandboxed-sessions).
 - SSH bridging as the remote transport (direct overlay transport replaces it).
 - A cryptographic owner mesh: signed manifests and replicated mesh state.
 - In-tree provider adapters in the core path (shell-out instead).
@@ -407,7 +408,10 @@ error rather than falling back to unsafe defaults.
   On Linux that is a systemd transient unit
   `pohunek-<ns>-worker-<session-id>-<generation>.service` started through
   `StartTransientUnit` (`Type=notify`, `KillMode=control-group`,
-  `SendSIGHUP=yes`, `Restart=no`) in `pohunek-<ns>-sessions.slice`. On macOS it
+  `SendSIGHUP=yes`, `Restart=no`) in `pohunek-<ns>-sessions.slice`. The unit of
+  a sandboxed worker uses `KillMode=mixed`: a stop of the unit signals the worker
+  alone, which ends the program and lets the supervisor stop the machine with its
+  disk synced before the unit's stop timeout. On macOS it
   is a launchd job `io.github.zajca.pohunek.<ns>.worker.<session-id>.<generation>`
   bootstrapped into `gui/<uid>` from a private definition directory, with no
   `KeepAlive`. `<ns>` is derived from the user ID and the canonical state and
@@ -922,8 +926,8 @@ states the contract and then the current state.
   `PREVIOUS_VERSION..=CURRENT_VERSION` (`crates/worker-protocol/src/version.rs`,
   currently 8 through 11), so workers started by the previous shipped release keep
   serving through a daemon update. The window spans four versions: version 9
-  was current only on an unreleased main, the previous shipped release (v0.46.x)
-  already speaks version 10, version 11 is current, and version 8 stays in the window
+  was current only on an unreleased main, the releases from v0.46 to v0.48
+  speak version 10, v0.49.0 speaks version 11, which is current, and version 8 stays in the window
   so a daemon update still adopts workers started by a v0.45-era release on
   hosts that skipped v0.46. A worker
   below the window is not adopted, and the upgrade preflight reports its
@@ -2235,7 +2239,8 @@ Trust boundary:
   process that is neither the process it names nor a descendant of it
   (`peer_outside_subject`). Authenticated agent
   identity is tracked in [#52](https://github.com/zajca/pohunek/issues/52) and
-  isolated runtime profiles in [#88](https://github.com/zajca/pohunek/issues/88).
+  isolation of hostile sessions in
+  [#2920](https://github.com/zajca/pohunek/issues/2920).
 - **No package code inside the daemon or the session worker.** The daemon
   reads package data into a definition. Integration handlers, hook schemas and
   the reporter scripts the handlers install are compiled core code selected by
@@ -2732,7 +2737,8 @@ a program that is given the hook directory cannot reach the control socket.
 A sandboxed generation runs `pohunek-sandbox run` as the worker's child. It
 starts a Firecracker microVM in a bubblewrap jail with no network card and no
 shared folder, a jailed `relay` that alone reads the guest, and, for a session
-with a network, a jailed `egress`. Nothing starts such a generation yet.
+with a network, a jailed `egress`. A sandboxed session runs such a generation;
+no release starts one.
 
 The resolver validates the complete encoded daemon and worker socket paths,
 including the native terminator, before mutating the filesystem. It rejects an
@@ -3006,9 +3012,8 @@ that remain are cheap, free-by-default, or inherited:
   | macOS | ancestry (parent pid and start identity) | none | a double fork, reparented to `launchd` |
 
   The guardrail trusts `spawned_by` records as they are stored, including
-  those written before it existed. Isolating a hostile session is the
-  container and VM track of
-  [#88](https://github.com/zajca/pohunek/issues/88).
+  those written before it existed. Isolating a hostile session is what a
+  [sandboxed session](#sandboxed-sessions) is for.
 - **Prompt-injection / confused-deputy risk is inherited from the agents.** An
   operator agent that reads attacker-influenced text (a malicious issue, PR, or
   repository content) and then acts is a risk you already accept by running Codex
@@ -3038,8 +3043,43 @@ to the control plane.
 Direct-host profiles execute under the daemon owner's Unix account. A malicious
 repository, command, agent, or collaborator inside such a session is not an
 isolated workload; same-UID access remains within the owner trust boundary.
-Profile-backed container and VM isolation is later work in
-[#88](https://github.com/zajca/pohunek/issues/88).
+A [sandboxed session](#sandboxed-sessions) is the isolated alternative.
+
+### Sandboxed sessions
+
+A sandboxed session is built to run code its owner does not trust. It relies on
+an up-to-date host kernel and processor firmware. No release runs one: the
+daemon has no sandbox configuration and advertises no capability.
+
+Everything inside the guest is untrusted, the guest kernel included. The host
+holds these rules, each decided by the session's sandbox record and never by
+whether a path of the guest happens to exist on the host:
+
+- There is no host worktree. The session's `cwd` is a path in the guest, which
+  the host never looks up, and terminal reports of a directory change nothing.
+- No repository hook runs for such a session. The owner's host hooks run in the
+  home.
+- The host never mounts or repairs a disk the guest wrote, and host git never
+  opens a git directory or configuration the guest wrote. Commits and files
+  leave the guest only through the jailed import, into a repository of the
+  session; `sandbox take` is the only step that writes into the owner's
+  repository, and it names the files that would run by themselves.
+- No Pohunek socket, session bus, runtime directory, display, SSH or GPG agent
+  or container engine socket enters the guest, and its environment is a fixed
+  list of variables.
+- The network reaches the public internet and neither this computer nor private
+  networks.
+- Setup, taking work out, discarding it and the project requirement are the
+  owner's: a session cannot call them.
+
+A project can require a sandbox. The requirement holds for every client, and a
+requirement that cannot be met refuses the start.
+
+Not stopped: an escape through KVM or a processor's isolation, processor side
+channels, what hostile code sends to the public internet (project content
+included), what it claims about itself (its activity or that it finished), and
+harmful code in the project that the owner later runs. Tool folders the sandbox
+is given are readable inside it.
 
 ### Accepted team-relay trust domain
 

@@ -119,6 +119,8 @@ OUT_OF_PACKAGE_RULES = (
     # receipt and provisioning inputs of xtask and session-worker tests.
     ("dir", "scripts", ("pohunek-cli", "xtask")),
     ("file", "scripts/gate-receipt", ("pohunek-session-worker",)),
+    # The pins the daemon's sandbox setup embeds.
+    ("file", "scripts/sandbox-vm.pin.toml", ("pohunek-daemon",)),
     # Fixtures another package's tests read although it is not a dependent.
     ("dir", "crates/daemon/src", ("pohunek-protocol",)),
     ("dir", "crates/netbird/tests/fixtures", ("pohunek-cli", "pohunek-client")),

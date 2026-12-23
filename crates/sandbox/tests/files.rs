@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+#[cfg(target_os = "linux")]
+use pohunek_sandbox::firecracker::{Firecracker, Images};
 use pohunek_sandbox::{jail_refusal, verify, Artifact, Digest, SandboxError};
 use sha2::{Digest as _, Sha256};
 
@@ -42,6 +44,56 @@ fn a_file_with_another_content_is_refused_with_or_without_its_stamp() {
     std::fs::remove_file(&path).expect("remove");
     std::os::unix::fs::symlink("/etc/hostname", &path).expect("link");
     verify(&artifact, Some(&stamp)).expect_err("a link is not followed");
+}
+
+/// A seed that has no room is refused before it is written, and one that
+/// cannot be written says why.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_seed_that_cannot_be_written_says_why() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let unused = Artifact {
+        path: directory.path().join("unused"),
+        sha256: digest(b""),
+    };
+    let provider = Firecracker {
+        state_directory: directory.path().join("state"),
+        supervisor: directory.path().join("unused"),
+        images: Images {
+            monitor: unused.clone(),
+            template_helper: unused.clone(),
+            kernel: unused.clone(),
+            initrd: unused.clone(),
+            root_disk: unused,
+        },
+    };
+    let disk = directory.path().join("seed.ext4");
+
+    let huge = directory.path().join("huge");
+    std::fs::create_dir(&huge).expect("create");
+    // Sparse: it counts as more than any disk here holds and takes no room.
+    std::fs::File::create(huge.join("pack"))
+        .and_then(|file| file.set_len(1 << 43))
+        .expect("make a large file");
+    let Err(SandboxError::Unavailable { what, remedy }) = provider.seed(&huge, &disk) else {
+        panic!("a seed without room is refused as unavailable");
+    };
+    assert!(what.contains("MiB free"), "{what}");
+    assert!(remedy.contains("free space"), "{remedy}");
+
+    let unreadable = directory.path().join("unreadable");
+    std::fs::create_dir(&unreadable).expect("create");
+    let file = unreadable.join("object");
+    std::fs::write(&file, "content").expect("write");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
+        .expect("make it unreadable");
+    let Err(SandboxError::Unavailable { what, .. }) = provider.seed(&unreadable, &disk) else {
+        panic!("a seed mke2fs cannot write is refused as unavailable");
+    };
+    assert!(what.contains("Permission denied"), "{what}");
+    assert!(!disk.exists(), "no half disk is left");
 }
 
 #[test]

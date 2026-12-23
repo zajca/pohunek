@@ -73,7 +73,7 @@ pub(crate) async fn report_with_memory(
     probe_clock: &ProbeClock,
     probe_budget: Duration,
     referenced: Option<&RetainedDigests>,
-    memory_checks: Vec<DoctorCheck>,
+    host_checks: Vec<DoctorCheck>,
 ) -> Result<DoctorReport, DoctorReportError> {
     let paths = paths.clone();
     let doctor_paths = paths.clone();
@@ -135,7 +135,7 @@ pub(crate) async fn report_with_memory(
     checks.push(rejected_lines_check(rejected_lines));
     checks.push(placement_check(placements));
     checks.push(session_rights_check(worker_units, root_findings));
-    checks.extend(memory_checks);
+    checks.extend(host_checks);
     Ok(bounded_report(checks))
 }
 

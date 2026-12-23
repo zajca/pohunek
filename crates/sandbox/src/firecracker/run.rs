@@ -7,26 +7,30 @@ use crate::deadline::Deadlined;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::refusals;
 use super::session::{self, block_signals, RawTerminal};
 use super::{
     create_private_directory, jail_error, read_json, vmm, write_file, write_json, Instance,
-    SetupRecord, INSTANCES, INSTANCE_RECORD, SETUP_RECORD,
+    SetupRecord, INSTANCES, INSTANCE_RECORD, REQUESTS, SETUP_RECORD,
 };
 use crate::artifact::{io_error, verify};
-use crate::control::Program;
+use crate::control::{GuestUser, Program};
 use crate::egress;
 use crate::egress::resolver::{self, Follower};
 use crate::gate::{judge, CpuReport};
 use crate::jail::{Access, Bubblewrap, Jail, JailCommand, JailKeeper, OpenedFile};
 use crate::relay;
-use crate::{InstanceId, Plan, SandboxError, VsockPort};
+use crate::tools::ToolFolders;
+use crate::Checkout;
+use crate::{InstanceId, Plan, PlanError, SandboxError, VsockPort};
 use pohunek_worker_protocol::{SandboxConfirmation, MAX_SANDBOX_CONFIRMATION_BYTES};
 
 /// How long a guest may take from the start of its machine to its processor
@@ -91,6 +95,10 @@ fn refusal(error: &SandboxError) -> SandboxConfirmation {
             what: what.clone(),
             remedy: remedy.clone(),
         },
+        SandboxError::Plan(error @ PlanError::ProgramSize(_)) => SandboxConfirmation::Unavailable {
+            what: error.to_string(),
+            remedy: "Start the session with a smaller environment or shorter arguments".to_owned(),
+        },
         other => SandboxConfirmation::Unavailable {
             what: other.to_string(),
             remedy: "Set the sandbox up again".to_owned(),
@@ -132,17 +140,12 @@ fn run_session(
     let claim =
         super::instance::claim(&directory).map_err(|source| io_error(&directory, source))?;
 
+    forget_reports(&directory)?;
+
     let (monitor, files) = checked_files(&prepared, &record)?;
 
     let sockets = directory.join(SOCKETS);
-    let [control, terminal] = listen(&sockets, [VsockPort::Control, VsockPort::Terminal])?;
-    // A port without a listener is reset, so a plan without one carries no
-    // report.
-    let hooks = plan
-        .vsock
-        .contains(&VsockPort::Hooks)
-        .then(|| listen_on(&sockets, VsockPort::Hooks))
-        .transpose()?;
+    let ports = Ports::listen(&sockets, plan)?;
     let config = directory.join("config.json");
     let template = directory.join("cpu.json");
     write_json(&config, &vmm::configuration(plan))?;
@@ -176,7 +179,7 @@ fn run_session(
         .map_err(|source| io_error(bubblewrap.path(), source))?;
 
     let mut report = None;
-    let passed = pass_gate(&directory, &control, &mut machine, &mut report);
+    let passed = pass_gate(&directory, &ports.control, &mut machine, &mut report);
     if let Err(error) = record_report(&directory, report) {
         let _ = machine.kill();
         let _ = machine.wait();
@@ -201,30 +204,112 @@ fn run_session(
         }
     }
     // A report has a way to the host only when the plan has the port.
-    let hook_socket = hook_socket.filter(|_| hooks.is_some());
-    let relay = relay::jail(
-        &std::env::current_exe().map_err(|source| io_error(state, source))?,
-        hook_socket.as_deref(),
-    )?;
-    let relay = Jail {
-        keep_open: Some(Arc::clone(&claim)),
-        ..relay
-    }
-    .command(&bubblewrap)
-    .map_err(|error| jail_error(&error))?;
+    let hook_socket = hook_socket.filter(|_| ports.hooks.is_some());
+    let relay = relay_command(state, hook_socket.as_deref(), &bubblewrap, &claim)?;
     // The follower of the resolver file lives as long as the session.
     let (egress, _resolver) = egress_of(plan, &bubblewrap, &directory, &claim)?.unzip();
+    let export = ports
+        .export
+        .map(|port| export_of(port, &directory))
+        .transpose()
+        .map_err(|source| io_error(&directory, source))?;
     let guest = session::Guest {
         control: guest,
+        export,
         egress,
-        hooks: hooks.filter(|_| hook_socket.is_some()),
+        hooks: ports.hooks.filter(|_| hook_socket.is_some()),
         relay,
         keeper: &keeper,
     };
     let connect_terminal =
-        |machine: &mut Child| accept(&terminal, machine, Instant::now() + GATE_DEADLINE);
-    session::serve(guest, connect_terminal, &mut machine, program, stop_grace)
-        .map_err(|source| io_error(&directory, source))
+        |machine: &mut Child| accept(&ports.terminal, machine, Instant::now() + GATE_DEADLINE);
+    session::serve(
+        guest,
+        connect_terminal,
+        &mut machine,
+        program,
+        work_of(plan),
+        stop_grace,
+    )
+    .map_err(|source| io_error(&directory, source))
+}
+
+/// What of `plan` the guest is told with its program.
+fn work_of(plan: &Plan) -> (Option<Checkout>, Option<GuestUser>, Vec<ToolFolders>) {
+    let tools = plan
+        .tool_disks
+        .iter()
+        .map(|disk| disk.mounts.clone())
+        .collect();
+    (plan.checkout.clone(), plan.user.clone(), tools)
+}
+
+/// What stores the guest's exports on `port` and where they are asked for.
+fn export_of(port: UnixListener, directory: &Path) -> io::Result<session::Export> {
+    let (waiting, published) = mpsc::channel();
+    let receiver = super::export::Receiver::start(port, directory, published)?;
+    Ok(session::Export {
+        receiver,
+        requests: listen_for_requests(directory)?,
+        waiting,
+    })
+}
+
+/// The guest ports a launch listens on. A port without a listener is reset,
+/// so a plan without one carries nothing there.
+struct Ports {
+    control: UnixListener,
+    terminal: UnixListener,
+    hooks: Option<UnixListener>,
+    export: Option<UnixListener>,
+}
+
+impl Ports {
+    fn listen(sockets: &Path, plan: &Plan) -> Result<Self, SandboxError> {
+        let [control, terminal] = listen(sockets, [VsockPort::Control, VsockPort::Terminal])?;
+        let asked = |port: VsockPort| {
+            plan.vsock
+                .contains(&port)
+                .then(|| listen_on(sockets, port))
+                .transpose()
+        };
+        Ok(Self {
+            control,
+            terminal,
+            hooks: asked(VsockPort::Hooks)?,
+            export: asked(VsockPort::Git)?,
+        })
+    }
+}
+
+/// The jail of the relay of the instance `claim` holds, ready to start.
+fn relay_command(
+    state: &Path,
+    hook_socket: Option<&Path>,
+    bubblewrap: &Bubblewrap,
+    claim: &Arc<File>,
+) -> Result<JailCommand, SandboxError> {
+    let supervisor = std::env::current_exe().map_err(|source| io_error(state, source))?;
+    Jail {
+        keep_open: Some(Arc::clone(claim)),
+        ..relay::jail(&supervisor, hook_socket)?
+    }
+    .command(bubblewrap)
+    .map_err(|error| jail_error(&error))
+}
+
+/// Removes what an earlier launch reported, so each report is of this launch or
+/// absent.
+fn forget_reports(directory: &Path) -> Result<(), SandboxError> {
+    for report in [GATE_RECORD, refusals::RECORD] {
+        match fs::remove_file(directory.join(report)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(io_error(directory, error))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Opens and checks the monitor and every file of the instance's machine.
@@ -233,17 +318,20 @@ fn checked_files(
     record: &SetupRecord,
 ) -> Result<(Arc<OpenedFile>, vmm::MachineFiles), SandboxError> {
     let plan = &prepared.plan;
-    let (monitor, _) = verify(&prepared.monitor, Some(&record.monitor))?;
-    let (kernel, _) = verify(&plan.kernel, Some(&record.kernel))?;
-    let (initrd, _) = verify(&plan.initrd, Some(&record.initrd))?;
+    let (monitor, _) = verify(&prepared.monitor, record.stamp(&prepared.monitor))?;
+    let (kernel, _) = verify(&plan.kernel, record.stamp(&plan.kernel))?;
+    let (initrd, _) = verify(&plan.initrd, record.stamp(&plan.initrd))?;
     let read_only_disks = plan
         .read_only_disks
         .iter()
-        .map(|disk| {
-            let stamp = (disk.sha256 == *record.root_disk.sha256()).then_some(&record.root_disk);
-            verify(disk, stamp).map(|(file, _)| file)
-        })
+        .map(|disk| verify(disk, record.stamp(disk)).map(|(file, _)| file))
         .collect::<Result<Vec<_>, _>>()?;
+    // Built on this host, so there is no digest to hold them against.
+    let mut read_only_disks = read_only_disks;
+    for disk in &plan.tool_disks {
+        let opened = OpenedFile::open(&disk.path).map_err(|source| io_error(&disk.path, source))?;
+        read_only_disks.push(Arc::new(opened));
+    }
     let session_disk = OpenedFile::open(&plan.session_disk)
         .map_err(|source| io_error(&plan.session_disk, source))?;
     let files = vmm::MachineFiles {
@@ -257,7 +345,7 @@ fn checked_files(
 
 /// An egress process to start with its guest port, and what renews its
 /// resolver file.
-type Egress = ((JailCommand, UnixListener), Follower);
+type Egress = ((JailCommand, UnixListener, PathBuf), Follower);
 
 /// The jail and guest port of the session's egress, when it has a network.
 fn egress_of(
@@ -282,7 +370,8 @@ fn egress_of(
     .command(bubblewrap)
     .map_err(|error| jail_error(&error))?;
     let listener = listen_on(&directory.join(SOCKETS), VsockPort::Net)?;
-    Ok(Some(((command, listener), follower)))
+    let refusals = directory.join(refusals::RECORD);
+    Ok(Some(((command, listener, refusals), follower)))
 }
 
 /// Replaces the socket directory and listens for the guest's `ports`.
@@ -304,6 +393,20 @@ fn listen<const PORTS: usize>(
     listeners
         .try_into()
         .map_err(|_listeners| io_error(sockets, io::Error::other("a port has no listener")))
+}
+
+/// Listens, in the instance's directory that no jail sees, for whoever asks
+/// for an export of the running machine.
+fn listen_for_requests(directory: &Path) -> io::Result<UnixListener> {
+    let held = File::open(directory)?;
+    let path = format!("/proc/self/fd/{}/{REQUESTS}", held.as_raw_fd());
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 /// Listens for the guest's `port` in the socket directory.

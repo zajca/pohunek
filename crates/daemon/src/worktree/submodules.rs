@@ -37,7 +37,7 @@ const GITLINK_MODE: &[u8] = b"160000 ";
 /// is then unknown.
 pub(super) fn changes(repo: &Path, git: &GitScope) -> Result<Option<String>, String> {
     for submodule in populated(repo, git)? {
-        let mut status = scoped_git_command(&submodule, git, true)?;
+        let mut status = scoped_git_command(&submodule, git, Some(".git"))?;
         status.args(["status", "--porcelain", "--untracked-files=normal"]);
         status.args(RepoHookLayer::Skip.status_options());
         let output = super::run_output_bounded(status, GIT_COMMAND_TIMEOUT)?;
@@ -58,7 +58,7 @@ pub(super) fn changes(repo: &Path, git: &GitScope) -> Result<Option<String>, Str
 /// The checked-out submodule directories of `repo`: the gitlinks of its index
 /// that hold a `.git`, which are the ones git itself looks into.
 fn populated(repo: &Path, git: &GitScope) -> Result<Vec<PathBuf>, String> {
-    let mut listing = scoped_git_command(repo, git, false)?;
+    let mut listing = scoped_git_command(repo, git, None)?;
     listing.args(["ls-files", "--stage", "-z"]);
     // Only gitlinks are kept while reading, so the size of the index does not
     // count against the output cap.

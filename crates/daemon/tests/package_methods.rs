@@ -101,7 +101,7 @@ pub(crate) struct Servers {
     pub(crate) store: Option<PathBuf>,
     pub(crate) plugins: PathBuf,
     /// Directory the daemon reads host profiles from.
-    agents: PathBuf,
+    pub(crate) agents: PathBuf,
     shutdown: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
     /// The path of the repository the checkout-trust predicate fetches the
@@ -1589,6 +1589,7 @@ where
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     };
     exchange(
         framed,
@@ -3174,6 +3175,7 @@ where
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     };
     let created: protocol::SessionNewResult = call(
         framed,
@@ -3424,7 +3426,7 @@ async fn a_removal_refused_for_an_unreadable_line_keeps_the_package() {
 }
 
 /// Connection tasks whose shutdown token nothing cancels.
-fn untracked(name: &'static str) -> pohunek_daemon::api::ConnectionTasks {
+pub(crate) fn untracked(name: &'static str) -> pohunek_daemon::api::ConnectionTasks {
     pohunek_daemon::api::ConnectionTasks::new(name, &tokio_util::sync::CancellationToken::new())
 }
 
@@ -6543,7 +6545,6 @@ async fn a_frozen_trusted_arg_is_withheld_from_an_untrusted_resume() {
         call(&mut local, method::SESSION_RESUME, json!(created)).await;
     let argv = printed_argv(&mut local, &resumed.session.id).await;
     assert!(!carries_trust_arg(&argv), "{argv:?}");
-
     let _: protocol::SessionStopResult =
         call(&mut local, method::SESSION_STOP, json!(resumed.session.id)).await;
     drop(local);
@@ -7018,7 +7019,6 @@ async fn a_runtime_without_trusted_args_records_the_launch_checkout_and_logs_not
         json!(dir)
     );
     assert_eq!(failure_lines(&log, &dir), 0);
-
     let _: protocol::SessionStopResult =
         call(&mut local, method::SESSION_STOP, json!(created)).await;
     drop(local);

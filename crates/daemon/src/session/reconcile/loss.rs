@@ -282,6 +282,14 @@ impl SessionRegistry {
             );
             return false;
         }
+        if let Err(error) = self.release_sandbox(id).await {
+            tracing::warn!(
+                session_id = %id.0,
+                error = %error,
+                "abandoned create keeps its record until its sandbox is removed"
+            );
+            return false;
+        }
         if let Err(error) = self.delete_session_record(id).await {
             tracing::warn!(
                 session_id = %id.0,

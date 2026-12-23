@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Policy, Request, MAX_REQUEST_BYTES};
+use super::{Policy, Refusal, Refused, Request, MAX_REQUEST_BYTES};
 use crate::deadline::Deadlined;
 
 /// Connections served at once; further ones are closed.
@@ -22,7 +22,8 @@ const ACCEPTED: &[u8] = b"+";
 const REFUSED: &[u8] = b"-";
 
 /// Takes the guest port's listener from standard input, restricts its sockets
-/// and serves until the process is ended.
+/// and serves until the process is ended. What it refuses is reported on
+/// standard output.
 ///
 /// # Errors
 ///
@@ -33,6 +34,8 @@ pub fn serve(policy: &Policy) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("no listener was handed over"))?;
     let listener = UnixListener::from(listener);
     listener.set_nonblocking(false)?;
+    // A reader that falls behind loses reports and never stalls a connection.
+    let _ = rustix::fs::fcntl_setfl(io::stdout(), rustix::fs::OFlags::NONBLOCK);
     // Before the first thread, so every thread has the filter.
     super::restrict_sockets()?;
     let policy = Arc::new(policy.clone());
@@ -56,16 +59,23 @@ fn handle(policy: &Policy, mut guest: UnixStream) -> io::Result<()> {
     let request = read_request(Deadlined::new(&guest, Instant::now() + REQUEST_DEADLINE))?;
     match request {
         Request::Resolve { name } => {
-            let answer = if super::resolve(policy, &name).is_ok() {
-                ACCEPTED
-            } else {
-                REFUSED
-            };
-            guest.write_all(answer)
+            let resolved = super::resolve(policy, &name);
+            // The guest never connects to a name it got no address for. One
+            // that has none is answered so inside and needs no report.
+            if let Err(refusal @ Refusal::NotListed) = &resolved {
+                report(&name, None, refusal);
+            }
+            guest.write_all(if resolved.is_ok() { ACCEPTED } else { REFUSED })
         }
         Request::Connect { host, port } => {
-            let Some(remote) = connect(policy, &host, port) else {
-                return guest.write_all(REFUSED);
+            let remote = match connect(policy, &host, port) {
+                Ok(remote) => remote,
+                Err(refusal) => {
+                    if let Some(refusal) = refusal {
+                        report(&host, Some(port), &refusal);
+                    }
+                    return guest.write_all(REFUSED);
+                }
             };
             guest.set_read_timeout(None)?;
             guest.write_all(ACCEPTED)?;
@@ -87,16 +97,30 @@ fn read_request(guest: impl Read) -> io::Result<Request> {
     serde_json::from_slice(&line).map_err(|_malformed| invalid())
 }
 
-/// A connection to an address the policy allows, or `None`.
-fn connect(policy: &Policy, host: &str, port: u16) -> Option<TcpStream> {
-    let addresses: Vec<SocketAddr> = super::decide(policy, host, port).ok()?;
-    addresses.iter().find_map(|address| {
-        let remote = TcpStream::connect_timeout(address, CONNECT_DEADLINE).ok()?;
+/// Tells the supervisor of a refusal, in one write.
+fn report(host: &str, port: Option<u16>, refusal: &Refusal) {
+    if let Some(line) = Refused::new(host, port, &refusal.to_string()).line() {
+        let _ = rustix::io::write(io::stdout(), &line);
+    }
+}
+
+/// A connection to an address the policy allows. The error is the policy's
+/// refusal, or `None` when an allowed address did not answer.
+fn connect(policy: &Policy, host: &str, port: u16) -> Result<TcpStream, Option<Refusal>> {
+    let addresses: Vec<SocketAddr> = super::decide(policy, host, port).map_err(Some)?;
+    let mut refused = None;
+    for address in &addresses {
+        let Ok(remote) = TcpStream::connect_timeout(address, CONNECT_DEADLINE) else {
+            continue;
+        };
         // Asked again before the first byte: the routes may have changed while
         // the connection was made.
-        super::check_route(address.ip()).ok()?;
-        Some(remote)
-    })
+        match super::check_route(address.ip()) {
+            Ok(()) => return Ok(remote),
+            Err(refusal) => refused = Some(refusal),
+        }
+    }
+    Err(refused)
 }
 
 /// Carries bytes both ways until both sides have ended.

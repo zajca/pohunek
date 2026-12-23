@@ -23,6 +23,7 @@ mod overlays;
 mod paths;
 mod process;
 mod project_action;
+use commands::host::{HostCommandAction, HostGovernanceAction};
 use project_action::ProjectAction;
 mod prompt;
 pub mod host_setup {
@@ -109,6 +110,11 @@ pub mod upgrade_assistant {
     }
 }
 mod target;
+mod usage;
+use usage::{
+    args_request_host, command_line_hosts, session_wait_usage_error, setup_dry_run_usage_error,
+    usage_conflict,
+};
 #[cfg(test)]
 mod test_daemon;
 
@@ -122,7 +128,7 @@ pub use crate::entry::run_cli;
 use crate::entry::run_synchronous;
 use crate::error::CliError;
 use crate::paths::Paths;
-use crate::target::{effective_host, target_host, Target, LOCAL_HOST};
+use crate::target::{effective_host, Target, LOCAL_HOST};
 
 /// pohunek: durable coding-agent sessions across your own machines.
 #[derive(Debug, Parser)]
@@ -221,6 +227,14 @@ enum Commands {
     Plugin {
         #[command(subcommand)]
         action: commands::plugin::Action,
+    },
+
+    /// Check and set up sandboxed sessions on this computer.
+    // Hidden while no release runs sandboxed sessions.
+    #[command(hide = true)]
+    Sandbox {
+        #[command(subcommand)]
+        action: commands::sandbox::Action,
     },
 
     /// Query daemon health over the control socket.
@@ -499,51 +513,6 @@ enum HostAction {
     Command {
         #[command(subcommand)]
         action: HostCommandAction,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum HostCommandAction {
-    /// Run one command a package declared, once, and print its stdout.
-    ///
-    /// The program and its arguments are fixed by the package descriptor the
-    /// owner consented to at install; the call carries no argument, environment
-    /// variable, working directory or input. Exit statuses: 0 success; 40
-    /// daemon without package commands; 41 package not installed; 42 no version
-    /// selected; 43 package disabled; 44 command not declared; 45 command not
-    /// callable over the overlay; 46 busy; 47 program failed; 48 timed out; 49
-    /// output too large; 50 output not UTF-8; 51 unavailable; 1 any other
-    /// failure.
-    Run {
-        /// Host name to run on (an overlay peer name, or `local`).
-        host: String,
-        /// Package that declares the command, e.g. `acme.fleet-state`.
-        package: protocol::PackageId,
-        /// Command name from the package descriptor.
-        command: protocol::CommandName,
-        /// Wall-clock limit in milliseconds; the daemon lowers a larger value
-        /// to its maximum (60000). Defaults to that maximum.
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-        timeout_ms: Option<u32>,
-        /// Largest stdout in bytes; the daemon lowers a larger value to its
-        /// maximum. Defaults to that maximum.
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-        max_output_bytes: Option<u32>,
-        /// Emit the full reply, or the typed error with its details, as JSON.
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum HostGovernanceAction {
-    /// Inspect safe governance state without changing enrollment or ownership.
-    Inspect {
-        /// Host name to inspect (an overlay peer name, or `local`).
-        host: String,
-        /// Emit machine-readable JSON instead of human text.
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -1089,6 +1058,10 @@ enum SessionAction {
         /// daemon that advertises `session_new_skip_repo_hooks_supported`.
         #[arg(long)]
         no_repo_hooks: bool,
+        /// Run the session in a sandbox on this computer.
+        // Hidden while no release runs sandboxed sessions.
+        #[arg(long, hide = true)]
+        sandbox: bool,
         /// Initial text to inject into the session after the PTY is spawned.
         #[arg(long, group = "initial_input")]
         input: Option<String>,
@@ -1219,6 +1192,10 @@ enum SessionAction {
         /// that advertises `session_remove_tree_supported`.
         #[arg(long)]
         with_children: bool,
+        /// Delete work of the session's sandbox that was not taken out.
+        // Hidden while no release runs sandboxed sessions.
+        #[arg(long, hide = true, conflicts_with = "with_children")]
+        discard_work: bool,
         /// Emit machine-readable JSON instead of human text.
         #[arg(long)]
         json: bool,
@@ -1553,6 +1530,7 @@ impl Commands {
             Commands::Integration { action } => action.wants_json(),
             Commands::Service { action } => action.wants_json(),
             Commands::Plugin { action } => action.wants_json(),
+            Commands::Sandbox { action } => action.wants_json(),
             Commands::Setup { action, json, .. } => {
                 action.as_ref().map_or(*json, SetupAction::wants_json)
             }
@@ -1593,6 +1571,7 @@ impl Commands {
             | Commands::Daemon { .. }
             | Commands::Service { .. }
             | Commands::Plugin { .. }
+            | Commands::Sandbox { .. }
             | Commands::Subscribe { .. }
             | Commands::Integration { .. }
             | Commands::Setup { .. }
@@ -1622,6 +1601,7 @@ impl Commands {
             | Commands::Daemon { .. }
             | Commands::Service { .. }
             | Commands::Plugin { .. }
+            | Commands::Sandbox { .. }
             | Commands::Health { .. }
             | Commands::Status { .. }
             | Commands::Subscribe { .. }
@@ -1831,6 +1811,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             // not ignored.
             commands::plugin::run(action, &global_host).await
         }
+        Commands::Sandbox { action } => {
+            let paths = Paths::resolve()?;
+            let host = effective_host(&global_host, action.target());
+            commands::sandbox::run(&host, &paths, action).await
+        }
         Commands::Health { json } | Commands::Status { json } => {
             let paths = Paths::resolve()?;
             let host = effective_host(&global_host, None);
@@ -1860,6 +1845,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     fetch_commit,
                     opt,
                     no_repo_hooks,
+                    sandbox,
                     input,
                     input_stdin,
                     input_ack_timeout_ms,
@@ -1899,6 +1885,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             // Checked before any connection is dialed.
                             agent_options: commands::session::agent_option_map(opt)?,
                             skip_repo_hooks: no_repo_hooks,
+                            sandbox,
                             input,
                             input_ack_timeout_ms,
                             request_timeout_ms,
@@ -1965,6 +1952,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     target,
                     accept_unconfirmed_cleanup,
                     with_children,
+                    discard_work,
                     json,
                 } => {
                     let host = effective_host(&global_host, Some(&target));
@@ -1979,6 +1967,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         &target,
                         accept_unconfirmed_cleanup,
                         with_children,
+                        discard_work,
                         json,
                     )
                     .await?
@@ -2666,6 +2655,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 } => {
                     commands::project::run_rename(&host, &paths, &reference, &name, json).await?;
                 }
+                ProjectAction::Set {
+                    reference,
+                    sandbox,
+                    json,
+                } => {
+                    let required = sandbox == "required";
+                    commands::project::run_set(&host, &paths, &reference, required, json).await?;
+                }
                 ProjectAction::Rm {
                     reference,
                     prune_worktrees,
@@ -2769,182 +2766,11 @@ fn resolve_assistant_options(
     })
 }
 
-/// Every host the parsed command will select: the effective host of each
-/// target, a positional host, or the global `--host` flag where the command
-/// reads it. A flag that the command ignores, or that each explicit target
-/// host overrides, contributes nothing.
-fn command_line_hosts(cli: &Cli) -> Vec<&str> {
-    let global = cli.host.as_str();
-    match &cli.command {
-        Commands::Bridge
-        | Commands::Completions { .. }
-        | Commands::AgentSkill { .. }
-        | Commands::Doctor { .. }
-        | Commands::Daemon { .. }
-        | Commands::Service { .. }
-        | Commands::Setup { .. }
-        | Commands::Prompt { .. }
-        | Commands::Integration {
-            action:
-                IntegrationAction::Install { .. }
-                | IntegrationAction::Update { .. }
-                | IntegrationAction::Uninstall { .. }
-                | IntegrationAction::Status {
-                    agent: Some(commands::integration::HookAgentArg::Hermes),
-                    ..
-                }
-                | IntegrationAction::Doctor {
-                    agent: Some(commands::integration::HookAgentArg::Hermes),
-                    ..
-                },
-        }
-        | Commands::Host {
-            action: HostAction::Discover { .. } | HostAction::List { .. },
-        } => Vec::new(),
-        Commands::Host {
-            action:
-                HostAction::Inspect { host, .. }
-                | HostAction::Governance {
-                    action: HostGovernanceAction::Inspect { host, .. },
-                }
-                | HostAction::Command {
-                    action: HostCommandAction::Run { host, .. },
-                },
-        } => vec![host.as_str()],
-        Commands::Attach { target, .. } => vec![target_host(target, global)],
-        Commands::Session { action } => session_action_hosts(action, global),
-        Commands::Plugin { .. }
-        | Commands::Health { .. }
-        | Commands::Status { .. }
-        | Commands::Subscribe { .. }
-        | Commands::Integration { .. }
-        | Commands::Notifications { .. }
-        | Commands::Project { .. }
-        | Commands::Assistant { .. }
-        | Commands::Move { .. } => vec![global],
-    }
-}
-
-/// The hosts one `session` subcommand selects: each target's effective host,
-/// or the global `--host` for a subcommand without targets.
-fn session_action_hosts<'a>(action: &'a SessionAction, global: &'a str) -> Vec<&'a str> {
-    match action {
-        SessionAction::Inspect { target, .. }
-        | SessionAction::Stop { target, .. }
-        | SessionAction::Rm { target, .. }
-        | SessionAction::Input { target, .. }
-        | SessionAction::Screen { target, .. }
-        | SessionAction::Detection { target, .. }
-        | SessionAction::Read { target, .. }
-        | SessionAction::Output { target, .. }
-        | SessionAction::Resume { target, .. }
-        | SessionAction::Resize { target, .. }
-        | SessionAction::Metadata { target, .. }
-        | SessionAction::Rename { target, .. }
-        | SessionAction::Adopt { target, .. }
-        | SessionAction::Diff { target, .. } => vec![target_host(target, global)],
-        SessionAction::Moving(action) => action.hosts(global),
-        SessionAction::Recovery(action) => action.hosts(global),
-        SessionAction::Wait { target, .. } if !target.is_empty() => target
-            .iter()
-            .map(|target| target_host(target, global))
-            .collect(),
-        SessionAction::Search { sessions, .. } if !sessions.is_empty() => sessions
-            .iter()
-            .map(|target| target_host(target, global))
-            .collect(),
-        _ => vec![global],
-    }
-}
-
 /// Usage message for a legacy `session wait` with several targets.
 const LEGACY_WAIT_SINGLE_TARGET: &str = "a legacy `session wait` (any of --state, --activity, \
      --after-updated-at, --after-terminal-watermark, --after-output-offset, \
      --worker-instance-id, --runtime-generation, --timeout-ms) takes exactly one target; \
      drop the legacy flags to wait for turn events of several sessions";
-
-/// Rejects the `session wait` target lists clap cannot express, before any
-/// request: several targets in legacy mode, and targets on different hosts.
-///
-/// A turn wait is one daemon request, so all of its targets must resolve to
-/// the same effective host; waiting across hosts is a client-side concern.
-fn session_wait_usage_error(cli: &Cli) -> Option<clap::Error> {
-    let Commands::Session {
-        action: SessionAction::Wait {
-            target, timeout_ms, ..
-        },
-    } = &cli.command
-    else {
-        return None;
-    };
-    if timeout_ms.is_some() && target.len() > 1 {
-        return Some(usage_conflict(LEGACY_WAIT_SINGLE_TARGET));
-    }
-    let host_of = |entry: &Target| {
-        let host = effective_host(&cli.host, Some(entry));
-        if crate::target::is_local_host(&host) {
-            LOCAL_HOST.to_owned()
-        } else {
-            host
-        }
-    };
-    let first = target.first().map(host_of)?;
-    let other = target.iter().map(host_of).find(|host| *host != first)?;
-    Some(usage_conflict(format!(
-        "`session wait` targets must all be on one host, got `{first}` and `{other}`; \
-         run one wait per host"
-    )))
-}
-
-/// `--dry-run` and a `--hooks` selection other than `all` apply to bare `pohunek setup` only. A subcommand
-/// writes its own files, so the flags never ride along unnoticed: the pair is
-/// refused.
-fn setup_dry_run_usage_error(cli: &Cli) -> Option<clap::Error> {
-    match &cli.command {
-        Commands::Setup {
-            action: Some(_),
-            dry_run: true,
-            ..
-        } => Some(usage_conflict(
-            "--dry-run previews bare `pohunek setup` only and cannot be used with a setup subcommand",
-        )),
-        Commands::Setup {
-            action: Some(_),
-            hooks,
-            ..
-        } if *hooks != commands::setup_hooks::HookSelection::All => Some(usage_conflict(
-            "--hooks selects the hooks of bare `pohunek setup` only and cannot be used with a setup subcommand",
-        )),
-        Commands::Setup {
-            action: Some(_),
-            index_url: Some(_),
-            ..
-        } => Some(usage_conflict(
-            "--index-url selects the index of bare `pohunek setup` only and cannot be used with a setup subcommand",
-        )),
-        _ => None,
-    }
-}
-
-/// A usage error for arguments that conflict, rendered like clap's own.
-///
-/// A raw clap message is printed verbatim, so the newline that ends clap's own
-/// messages is part of it; the JSON form trims it.
-fn usage_conflict(message: impl std::fmt::Display) -> clap::Error {
-    clap::Error::raw(
-        clap::error::ErrorKind::ArgumentConflict,
-        format!("{message}\n"),
-    )
-}
-
-fn args_request_host(args: &[std::ffi::OsString]) -> bool {
-    let host_flag = std::ffi::OsStr::new("--host");
-    let end_of_opts = std::ffi::OsStr::new("--");
-    args.iter()
-        .skip(1)
-        .take_while(|arg| arg.as_os_str() != end_of_opts)
-        .any(|arg| arg.as_os_str() == host_flag || arg.to_string_lossy().starts_with("--host="))
-}
 
 #[cfg(test)]
 mod tests {

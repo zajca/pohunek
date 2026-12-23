@@ -4,11 +4,14 @@
 //! or a host device, so a provider cannot be asked for one. Unknown fields are
 //! refused when a plan is read.
 
+use crate::control::GuestUser;
+use crate::tools::{ToolDisk, MAX_TOOL_DISKS};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::checkout::Checkout;
 use crate::egress::Policy;
 
 /// Most virtual processors a machine is given.
@@ -17,9 +20,9 @@ pub const MAX_CPUS: u8 = 32;
 pub const MIN_MEMORY_MIB: u32 = 256;
 /// Most memory in MiB a machine is given.
 pub const MAX_MEMORY_MIB: u32 = 64 * 1024;
-/// Most read-only disks a machine is given: the root image, which is all the
-/// guest mounts.
-const MAX_READ_ONLY_DISKS: usize = 1;
+/// Most read-only disks a machine is given: the root image and the seed of a
+/// checkout.
+const MAX_READ_ONLY_DISKS: usize = 2;
 /// Longest instance id, well inside a file name.
 const MAX_INSTANCE_ID_BYTES: usize = 64;
 /// Length of a SHA-256 digest written in hexadecimal.
@@ -181,12 +184,22 @@ pub struct Plan {
     pub kernel: Artifact,
     /// Guest helper, loaded as the initial ramdisk.
     pub initrd: Artifact,
-    /// Raw disks the guest reads: the root image first.
+    /// Raw disks the guest reads: the root image first, then the seed of the
+    /// checkout when there is one.
     pub read_only_disks: Vec<Artifact>,
     /// The one raw disk the guest writes. The host never mounts it.
     pub session_disk: PathBuf,
     /// Size in MiB with which the session disk is created.
     pub session_disk_mib: u32,
+    /// The repository the guest works in; without it there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<Checkout>,
+    /// Folders of the host the guest sees, after the read-only disks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_disks: Vec<ToolDisk>,
+    /// Who the program runs as; without it, the guest's root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<GuestUser>,
     /// What the guest reaches on the network; without it there is none.
     pub network: Option<Policy>,
     /// Ports the guest reaches.
@@ -216,6 +229,16 @@ impl Plan {
         if self.read_only_disks.is_empty() || self.read_only_disks.len() > MAX_READ_ONLY_DISKS {
             return Err(PlanError::DiskCount(self.read_only_disks.len()));
         }
+        // The guest takes the second read-only disk for the seed.
+        let seeded = self.read_only_disks.len() > 1;
+        if self.checkout.is_some() != seeded
+            || self
+                .checkout
+                .as_ref()
+                .is_some_and(|it| !it.is_well_formed())
+        {
+            return Err(PlanError::Checkout);
+        }
         let artifacts = [&self.kernel, &self.initrd]
             .into_iter()
             .chain(&self.read_only_disks);
@@ -226,6 +249,18 @@ impl Plan {
             }
         }
         check_path(&self.session_disk)?;
+        if self.tool_disks.len() > MAX_TOOL_DISKS {
+            return Err(PlanError::DiskCount(self.tool_disks.len()));
+        }
+        for disk in &self.tool_disks {
+            check_path(&disk.path)?;
+            if disk.path == self.session_disk {
+                return Err(PlanError::SharedDisk);
+            }
+            if !disk.mounts.is_well_formed() {
+                return Err(PlanError::Path(disk.path.clone()));
+            }
+        }
         if !self.vsock.contains(&VsockPort::Control) {
             return Err(PlanError::NoControlPort);
         }
@@ -275,6 +310,9 @@ pub enum PlanError {
     /// The memory size is out of range.
     #[error("{0} MiB of memory are outside {MIN_MEMORY_MIB} to {MAX_MEMORY_MIB}")]
     Memory(u32),
+    /// The checkout is malformed or lacks its seed, or a seed lacks it.
+    #[error("the plan needs a well-formed checkout and its seed disk, or neither")]
+    Checkout,
     /// The session disk would hold nothing.
     #[error("the session disk has no size")]
     DiskSize,

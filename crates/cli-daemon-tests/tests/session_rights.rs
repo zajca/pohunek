@@ -1310,6 +1310,10 @@ const OWNER_ONLY_METHODS: &[&str] = &[
     "move.allow_target",
     "move.allow_source",
     "project.hook_scripts",
+    "project.set_sandbox",
+    "sandbox.setup",
+    "sandbox.take",
+    "session.remove_discarding_work",
 ];
 
 /// Methods the caller's profile limits do not refuse: reads, methods bound to
@@ -1354,6 +1358,7 @@ const OTHER_METHODS: &[&str] = &[
     "session.rename",
     "session.diff",
     "session.retention.sweep",
+    "sandbox.status",
     "integration.status",
     "integration.doctor",
     "host.inspect",

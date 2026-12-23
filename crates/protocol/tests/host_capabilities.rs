@@ -132,6 +132,7 @@ fn host_capabilities_json_shape_roundtrips() {
         session_new_skip_repo_hooks_supported: false,
         session_claim_ownership_supported: true,
         attach_default_ownership: Some(AttachOwnership::Take),
+        session_new_sandbox_supported: false,
     };
 
     let value = serde_json::to_value(&caps).expect("serialize host capabilities");

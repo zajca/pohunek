@@ -8,6 +8,7 @@
 
 // Rust guideline compliant 2026-09-22
 
+use super::sandbox;
 use protocol::CustodyState;
 use std::{
     io,
@@ -203,6 +204,7 @@ impl SessionRegistry {
             }
         }
         self.apply_worktree_holds(&mut candidates).await;
+        self.apply_sandbox_holds(&mut candidates).await;
         let held = count(
             candidates
                 .iter()
@@ -270,6 +272,21 @@ impl SessionRegistry {
             failed,
             sessions: candidates,
         })
+    }
+
+    /// Marks every candidate whose sandbox holds work: an automatic sweep
+    /// never deletes it.
+    pub(super) async fn apply_sandbox_holds(&self, candidates: &mut [SessionRetentionCandidate]) {
+        let sessions = self.inner.sessions.read().await;
+        for candidate in candidates {
+            let held = sessions
+                .get(&candidate.session_id)
+                .and_then(|entry| entry.info.sandbox.as_deref())
+                .is_some_and(sandbox::holds_work);
+            if held {
+                candidate.hold = Some(SessionRetentionHold::SandboxWork);
+            }
+        }
     }
 
     /// Marks every candidate the sweep must not remove because its owned
@@ -803,6 +820,7 @@ mod tests {
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
             attach_ownership: None,
+            sandbox: None,
         }
     }
 

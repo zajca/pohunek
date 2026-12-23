@@ -65,7 +65,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pohunek_platform::filesystem::{AtomicReplaceError, FsError, TrustedDir};
-use protocol::{ProjectSource, RepoHookScript, RuntimeRef, RuntimeState, SessionInfo};
+use protocol::{
+    ProjectSource, RepoHookScript, RuntimeRef, RuntimeState, SessionInfo, SessionSandbox,
+};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -460,6 +462,17 @@ pub struct WorktreeBinding {
     pub updated_at: String,
 }
 
+/// The owner's setting on the sandbox of a project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSandbox {
+    /// Every session of the project runs in a sandbox.
+    Required,
+    /// No sandbox is required, and the repository's own policy file does not
+    /// apply either.
+    Off,
+}
+
 /// One known project: a git repository the daemon has seen on this host.
 ///
 /// Persisted shape, keyed (and upserted) by the canonical [`Self::git_common_dir`]
@@ -505,6 +518,9 @@ pub struct ProjectRecord {
     /// in use in this project.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hooks_takeover: bool,
+    /// What the owner set on the project's sandbox, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<ProjectSandbox>,
 }
 
 impl ProjectRecord {
@@ -1421,6 +1437,34 @@ impl Store {
         if let Some(recovery) = record.recovery.as_mut() {
             recovery.metadata.clone_from(metadata);
         }
+        Ok(self.write_entries(records, &snapshot)?.with_value(true))
+    }
+
+    /// Replaces what one session's current record says of its sandbox, and
+    /// leaves every other field as persisted. No record at all is a no-op
+    /// success.
+    pub fn replace_session_sandbox(
+        &self,
+        session_id: &str,
+        sandbox: &SessionSandbox,
+        updated_at: &str,
+    ) -> io::Result<StoreMutation<bool>> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = self.snapshot()?;
+        let mut records = snapshot.records.clone();
+        let Some(entry) = records
+            .sessions
+            .iter_mut()
+            .find(|entry| entry.record.session_id == session_id)
+        else {
+            return Ok(StoreMutation::Synced(false));
+        };
+        let record = entry.edit();
+        record.info.sandbox = Some(Box::new(sandbox.clone()));
+        updated_at.clone_into(&mut record.info.updated_at);
         Ok(self.write_entries(records, &snapshot)?.with_value(true))
     }
 

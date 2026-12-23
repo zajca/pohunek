@@ -9,6 +9,8 @@ mod assistant_listing;
 mod claim_ownership;
 #[path = "detection_explain.rs"]
 mod detection_explain;
+#[path = "fetch_ref_params.rs"]
+mod fetch_ref_params;
 #[path = "field_policy.rs"]
 mod field_policy;
 #[path = "host_capabilities.rs"]

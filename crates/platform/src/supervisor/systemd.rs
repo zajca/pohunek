@@ -24,7 +24,7 @@
 //! | `ExecStartEx` | `a(sasas)` | one command: the absolute executable, argv (`argv[0]` = executable), flags `["no-env-expand"]` | Exact versioned argv; no shell and no `$VAR` expansion. |
 //! | `Type` | `s` | `notify` | Activation completes on `READY=1`. |
 //! | `NotifyAccess` | `s` | `main` | Only the worker itself may report readiness. |
-//! | `KillMode` | `s` | `control-group` | Stopping kills every descendant, including detached ones. |
+//! | `KillMode` | `s` | `control-group`, or `mixed` for a job that stops main first | Stopping kills every descendant, including detached ones. A main-first stop (the worker of a sandbox) signals the worker only and kills the rest after it exits or the grace ends. |
 //! | `SendSIGHUP` | `b` | `true` | Shells and agents see a hangup as on terminal close. |
 //! | `Slice` | `s` | `pohunek-<ns>-sessions.slice` | Groups the installation's workers for accounting. |
 //! | `Restart` | `s` | `no` | A generation owns one PTY; recovery is an explicit new generation. |
@@ -1325,7 +1325,14 @@ fn worker_properties(
         ),
         ("Type", Variant::from("notify")),
         ("NotifyAccess", Variant::from("main")),
-        ("KillMode", Variant::from("control-group")),
+        (
+            "KillMode",
+            Variant::from(if definition.stops_main_first() {
+                "mixed"
+            } else {
+                "control-group"
+            }),
+        ),
         ("SendSIGHUP", Variant::from(true)),
         ("Slice", Variant::from(namespace.sessions_slice())),
         ("Restart", Variant::from("no")),
@@ -2199,6 +2206,22 @@ mod tests {
         assert_eq!(
             zbus::Signature::from(properties[1].1.value_signature()).to_string(),
             "a(sasas)"
+        );
+
+        // A job that stops its main process first differs in how it is
+        // stopped, and in nothing else.
+        let main_first = definition.stopping_main_first(Duration::from_secs(40));
+        let changed: Vec<_> = worker_properties(&namespace(), &key(), &main_first)
+            .expect("worker properties")
+            .into_iter()
+            .filter(|property| !expected.contains(property))
+            .collect();
+        assert_eq!(
+            changed,
+            [
+                ("KillMode", Variant::from("mixed")),
+                ("TimeoutStopUSec", Variant::from(40_000_000_u64)),
+            ]
         );
     }
 

@@ -172,6 +172,16 @@ export type SessionNewParams = {
    */
   agent_options?: { [key in string]: string };
   /**
+   * Run the session in a sandbox: a virtual machine with no network card
+   * and no shared folder, on a private copy of the repository. A daemon
+   * that does not advertise
+   * `HostCapabilities::session_new_sandbox_supported` would drop the field
+   * silently and start the agent on the host, so a client checks the flag
+   * before sending it. `false` is omitted on the wire and asks for what the
+   * project's policy says.
+   */
+  sandbox?: boolean;
+  /**
    * Skip the in-repo hook layer (`.pohunek/hooks/<event>` and the legacy
    * `.pohunek/setup`) for every lifecycle hook of the session, for its
    * whole life: create, session, agent-state and remove events. The

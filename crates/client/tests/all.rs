@@ -9,6 +9,8 @@ mod config_registry_reads;
 mod diagnose_overlays;
 #[path = "discovery_snapshot.rs"]
 mod discovery_snapshot;
+#[path = "export_deadline.rs"]
+mod export_deadline;
 #[path = "failed_overlays_remedy.rs"]
 mod failed_overlays_remedy;
 #[path = "lifecycle_budgets.rs"]
@@ -51,6 +53,8 @@ mod session_new_agent_options;
 mod session_new_fetch_ref;
 #[path = "session_new_request_id.rs"]
 mod session_new_request_id;
+#[path = "session_new_sandbox.rs"]
+mod session_new_sandbox;
 #[path = "session_new_secret_env.rs"]
 mod session_new_secret_env;
 #[path = "session_new_skip_repo_hooks.rs"]

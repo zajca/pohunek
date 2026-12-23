@@ -47,6 +47,8 @@ pohunek-package = { workspace = true }
 pohunek-service-config = { workspace = true }
 pohunek-terminal = { workspace = true, default-features = false }
 pohunek-client = { workspace = true }
+# The plan and the requests of `pohunek-sandbox`; jails run in that program.
+pohunek-sandbox = { path = "../sandbox" }
 pohunek-worker-protocol = { workspace = true }
 # Reads the liveness facts of a worker journal an older release wrote, so
 # journal collection decodes it with the worker's own reader.
@@ -86,8 +88,6 @@ tempfile = { workspace = true }
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 
 [dev-dependencies]
-# The machine scenario of a sandboxed worker prepares a real instance.
-pohunek-sandbox = { path = "../sandbox" }
 # The daemon's own `test-util` seams for integration tests: the
 # readiness-deadline hold travels in `SessionRegistryConfig` because tests
 # reach the registry only through the server. A self dev-dependency edge,
@@ -99,6 +99,9 @@ tokio = { workspace = true, features = ["test-util"] }
 pohunek-test-support = { workspace = true, features = ["catalog"] }
 # The in-process worker's terminal-commit hold (`InProcessWorkerLauncher`).
 pohunek-session-worker = { workspace = true, features = ["test-util"] }
+# The machine scenario of a mount that does not answer takes its device from
+# `fusermount3` over a socket.
+rustix = { workspace = true, features = ["net"] }
 # Persisted-shape guard helpers; a dev-dependency only, never linked into the daemon.
 pohunek-shape-guard = { workspace = true }
 wait-timeout = "0.2"

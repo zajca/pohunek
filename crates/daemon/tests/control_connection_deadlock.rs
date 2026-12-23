@@ -22,9 +22,9 @@ use pohunek_worker_protocol::{
     BaseEnv, Capability, ControlCode, ControlError, ControlMessage, ControlReader, ControlRequest,
     ControlResponse, ControlWriter, DaemonId, Dimensions, EventKind, Initialize, InitializeLimits,
     InputFragment, InputPolicy, LaunchIdentity, LeaseChallenge, LeaseId, ProcessIdentity,
-    RequestId, RequestKind, ResponseKind, RuntimePhase, SecretBytes, SecretEnv, SessionId,
-    StopPolicy, TransactionId, Version, WorkerId, WorkerInstanceId, CURRENT_VERSION,
-    SUPPORTED_RANGE,
+    RequestId, RequestKind, ResponseKind, RuntimePhase, SandboxLaunch, SecretBytes, SecretEnv,
+    SessionId, StopPolicy, TransactionId, Version, WorkerId, WorkerInstanceId, CURRENT_VERSION,
+    SANDBOX_CONFIRM_DEADLINE, SUPPORTED_RANGE,
 };
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
@@ -225,7 +225,7 @@ struct Scripted {
 
 impl Scripted {
     /// Accepts one controller and answers its handshake.
-    async fn accept(listener: &UnixListener) -> Self {
+    async fn accept(listener: &UnixListener, capabilities: Vec<Capability>) -> Self {
         let (stream, _) = listener.accept().await.expect("accept the controller");
         let (read_half, write_half) = stream.into_split();
         let mut peer = Self {
@@ -249,7 +249,7 @@ impl Scripted {
                     start_identity: 1,
                 },
                 phase: RuntimePhase::Running,
-                capabilities: vec![Capability::DeduplicatedInput],
+                capabilities: capabilities.clone(),
                 challenge: LeaseChallenge::new("challenge-control-deadlock").expect("challenge"),
             },
         )
@@ -263,7 +263,7 @@ impl Scripted {
             request.request_id,
             ResponseKind::ControllerAcquired {
                 lease_id: LeaseId::new("lease-control-deadlock").expect("lease id"),
-                capabilities: vec![Capability::DeduplicatedInput],
+                capabilities,
             },
         )
         .await;
@@ -317,12 +317,19 @@ fn rejection() -> ResponseKind {
 
 /// A listener under a scenario directory and a controller connected to it.
 async fn scripted_pair() -> (TestEnv, UnixListener, Worker, Scripted) {
+    scripted_pair_granting(vec![Capability::DeduplicatedInput]).await
+}
+
+/// [`scripted_pair`] with a worker that grants `capabilities`.
+async fn scripted_pair_granting(
+    capabilities: Vec<Capability>,
+) -> (TestEnv, UnixListener, Worker, Scripted) {
     let env = TestEnv::new().expect("create the fixture environment");
     let socket = env.root().join("scripted.sock");
     let listener = UnixListener::bind(&socket).expect("bind the scripted worker");
     let peer = tokio::spawn({
         let accept = async move {
-            let peer = Scripted::accept(&listener).await;
+            let peer = Scripted::accept(&listener, capabilities).await;
             (listener, peer)
         };
         accept
@@ -405,6 +412,41 @@ async fn a_worker_that_never_answers_ends_the_exchange_and_the_connection() {
         "{error:?}"
     );
     peer.until_closed().await;
+}
+
+/// A sandboxed launch is answered after the worker waited for its supervisor,
+/// so an answer long past the generic deadline is still heard.
+#[tokio::test(start_paused = true)]
+async fn a_sandboxed_initialize_is_answered_after_the_workers_own_wait() {
+    let (env, _listener, worker, mut peer) =
+        scripted_pair_granting(vec![Capability::DeduplicatedInput, Capability::Sandbox]).await;
+    let mut sandboxed = initialize(env.root(), Vec::new());
+    sandboxed.sandbox = Some(SandboxLaunch {
+        instance: SESSION_ID.to_owned(),
+        supervisor: env.root().join("pohunek-sandbox"),
+        arguments: Vec::new(),
+    });
+
+    // The worker's own wait is measured from the send: the paused clock may
+    // move before the peer has read the request.
+    let sent = tokio::time::Instant::now();
+    let initializing = tokio::spawn({
+        let worker = worker.clone();
+        async move { worker.initialize(sandboxed).await }
+    });
+    let request = peer.request().await;
+    assert!(matches!(request.kind, RequestKind::Initialize { .. }));
+
+    // A worker that gives up on its supervisor answers only then.
+    tokio::time::sleep_until(sent + SANDBOX_CONFIRM_DEADLINE).await;
+    assert!(!initializing.is_finished(), "the daemon still waits");
+
+    peer.respond(request.request_id, rejection()).await;
+    let error = initializing
+        .await
+        .expect("the initialize task joins")
+        .expect_err("the scripted worker refuses the launch");
+    assert!(matches!(error, WorkerError::Rejected { .. }), "{error:?}");
 }
 
 /// A stop on a connection an earlier exchange's deadline closed is refused as

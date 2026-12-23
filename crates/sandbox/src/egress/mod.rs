@@ -5,6 +5,7 @@
 //! judges the resolved address by its class and by the route the kernel would
 //! use, and connects to exactly that address.
 
+mod refused;
 pub(crate) mod resolver;
 #[cfg(target_os = "linux")]
 mod route;
@@ -20,6 +21,8 @@ use std::net::SocketAddr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs as _};
 
 use serde::{Deserialize, Serialize};
+
+pub(crate) use refused::{Refused, MAX_REFUSED_LINE_BYTES};
 
 #[cfg(target_os = "linux")]
 pub use route::check_route;

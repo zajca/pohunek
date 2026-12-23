@@ -702,6 +702,7 @@ impl SessionRegistry {
         let repo = project.repo_root.clone();
         let branch = imported.branch.clone();
         let info = SessionInfo {
+            sandbox: None,
             id: id.clone(),
             external: Some(false),
             capabilities: SessionCapabilities {

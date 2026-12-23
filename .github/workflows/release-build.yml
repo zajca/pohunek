@@ -318,7 +318,7 @@ jobs:
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }},x86_64-unknown-linux-musl
 
       # The pinned static library of the matrix target (cached, built with the
       # pinned Zig on a miss); it exports LIBGHOSTTY_VT_DIR for the builds below.
@@ -392,6 +392,23 @@ jobs:
                   --bin pohunek \
                   --bin pohunekd \
                   --bin pohunek-sessiond
+                # The programs of sandboxed sessions are static whatever the
+                # archive's target: one runs alone in a jail, one is the
+                # guest's /init.
+                RUSTFLAGS='-D warnings' cargo build --release --locked \
+                  --target x86_64-unknown-linux-musl -p pohunek-sandbox \
+                  --bin pohunek-sandbox --bin pohunek-sandbox-guest
+                for program in pohunek-sandbox pohunek-sandbox-guest; do
+                  built="target/x86_64-unknown-linux-musl/release/$program"
+                  headers="$(readelf --program-headers --wide "$built")"
+                  if grep -q ' INTERP ' <<<"$headers"; then
+                    echo "::error::$program is not statically linked"
+                    exit 1
+                  fi
+                  if [ "$TARGET" != x86_64-unknown-linux-musl ]; then
+                    install -m 0755 "$built" "target/$TARGET/release/$program"
+                  fi
+                done
                 ;;
               *)
                 echo "::error::unsupported release component: $component"

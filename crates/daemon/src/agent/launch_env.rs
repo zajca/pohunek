@@ -128,6 +128,7 @@ mod tests {
             rows: 24,
             runtime_version: None,
             worker_file: None,
+            sandbox: None,
         };
         assert_redacted(&format!("{command:?}"));
         assert_redacted(&format!("{command:#?}"));

@@ -4,15 +4,20 @@
 //! Its state directory holds the record of the setup check and one directory
 //! per instance.
 
+mod export;
 mod instance;
 mod processes;
+mod refusals;
 mod run;
 mod session;
 mod vmm;
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -24,6 +29,7 @@ pub use run::{run, Session};
 
 use crate::artifact::{io_error, verify, Stamp};
 use crate::host::{jail_refusal, kernel_release, Vendor};
+use crate::import::{self, Answer, GitProgram};
 use crate::jail::{Access, Bubblewrap, Jail, JailError, JailKeeper};
 use crate::{
     Artifact, InstanceId, LaunchCommand, Plan, Provider, Readiness, ReapOutcome, SandboxError,
@@ -40,6 +46,11 @@ const SETUP_RECORD: &str = "setup.json";
 const INSTANCES: &str = "instances";
 /// Description of one instance, in its directory.
 const INSTANCE_RECORD: &str = "instance.json";
+/// Socket of the instance directory on which its running supervisor takes
+/// requests for an export.
+const REQUESTS: &str = "request.sock";
+/// What a requested export may take beyond the guest's own deadline.
+const REQUEST_MARGIN: Duration = Duration::from_secs(5);
 /// Where distributions install the ext4 formatter.
 const MKE2FS_LOCATIONS: [&str; 4] = [
     "/usr/sbin/mke2fs",
@@ -47,11 +58,25 @@ const MKE2FS_LOCATIONS: [&str; 4] = [
     "/usr/bin/mke2fs",
     "/run/current-system/sw/bin/mke2fs",
 ];
+/// Where distributions install Git, which imports what a guest committed.
+const GIT_LOCATIONS: [&str; 3] = ["/usr/bin/git", "/bin/git", "/run/current-system/sw/bin/git"];
+const MIB: u64 = 1024 * 1024;
+/// Inodes an image with content gets beyond one for each of its files.
+const SPARE_INODES: u64 = 4096;
+/// Smallest seed image, which also holds the file system's tables.
+const MIN_SEED_MIB: u64 = 32;
+/// Block size of the images.
+const BLOCK_BYTES: u64 = 4096;
 /// Processors and memory of the machine the setup check boots a template for.
 const CHECK_CPUS: u8 = 1;
 const CHECK_MEMORY_MIB: u32 = 512;
+/// What a running instance needs in its directory, with its description. The
+/// record of what the guest reported at the gate is kept, and so is the lock
+/// file: another file under its name would be another lock.
+const RUN_DIRECTORIES: [&str; 2] = ["s", "resolver"];
+const RUN_FILES: [&str; 4] = ["config.json", "cpu.json", "monitor.json", INSTANCE_RECORD];
 /// The host's file system root.
-const HOST_ROOT: &str = "/";
+pub(crate) const HOST_ROOT: &str = "/";
 
 /// The host files the provider runs a sandbox with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,10 +111,15 @@ pub struct Firecracker {
 struct SetupRecord {
     vendor: Vendor,
     kernel_release: String,
-    monitor: Stamp,
-    kernel: Stamp,
-    initrd: Stamp,
-    root_disk: Stamp,
+    /// One stamp per digest setup has checked, so a session prepared with
+    /// earlier files still launches without hashing them again.
+    stamps: BTreeMap<String, Stamp>,
+}
+
+impl SetupRecord {
+    fn stamp(&self, artifact: &Artifact) -> Option<&Stamp> {
+        self.stamps.get(artifact.sha256.as_str())
+    }
 }
 
 /// What the supervisor needs to run one instance.
@@ -116,7 +146,7 @@ impl Firecracker {
             Err(SandboxError::Unavailable { what, remedy }) => Readiness::Missing { what, remedy },
             Err(error) => Readiness::Missing {
                 what: error.to_string(),
-                remedy: "Set the sandbox up again".to_owned(),
+                remedy: "run `pohunek sandbox setup` again".to_owned(),
             },
         }
     }
@@ -124,6 +154,42 @@ impl Firecracker {
     /// The host without the setup record: platform, processor, KVM and a jail
     /// that runs the monitor.
     fn check_machine(&self) -> Result<(Vendor, Bubblewrap, String), SandboxError> {
+        let (vendor, bubblewrap) = Self::check_processor()?;
+        let version = self.monitor_version(&bubblewrap)?;
+        self.check_supervisor(&bubblewrap)?;
+        Ok((vendor, bubblewrap, version))
+    }
+
+    /// What can be told of the host before any file is installed, with
+    /// `needed_bytes` of room for the files under the state directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::Unavailable`] with what is missing.
+    pub fn preflight(&self, needed_bytes: u64) -> Result<(), SandboxError> {
+        let (_vendor, bubblewrap) = Self::check_processor()?;
+        self.check_supervisor(&bubblewrap)?;
+        installed(&MKE2FS_LOCATIONS, "mke2fs", "Install e2fsprogs")?;
+        installed(&GIT_LOCATIONS, "git", "Install git")?;
+        let free = free_bytes(&self.state_directory)
+            .map_err(|source| io_error(&self.state_directory, source))?;
+        if free < needed_bytes {
+            const MIB: u64 = 1024 * 1024;
+            return Err(SandboxError::Unavailable {
+                what: format!(
+                    "{} has {} MiB free and the sandbox files take {} MiB",
+                    self.state_directory.display(),
+                    free / MIB,
+                    needed_bytes.div_ceil(MIB)
+                ),
+                remedy: "Free the space and run the setup again".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Platform, processor, KVM and bubblewrap.
+    fn check_processor() -> Result<(Vendor, Bubblewrap), SandboxError> {
         let unavailable = |what: &str, remedy: &str| SandboxError::Unavailable {
             what: what.to_owned(),
             remedy: remedy.to_owned(),
@@ -154,9 +220,10 @@ impl Firecracker {
             JailError::Missing => unavailable("bubblewrap is not installed", "Install bubblewrap"),
             other => unavailable(&other.to_string(), "Install bubblewrap 0.9 or newer"),
         })?;
-        let version = self.monitor_version(&bubblewrap)?;
-        self.check_supervisor(&bubblewrap)?;
-        Ok((vendor, bubblewrap, version))
+        // Known now, and otherwise only when work is taken out of a session.
+        GitProgram::find(std::env::var_os("PATH").as_deref())?
+            .check(Path::new(HOST_ROOT), &bubblewrap)?;
+        Ok((vendor, bubblewrap))
     }
 
     /// Runs the supervisor alone in a jail, as the relay runs.
@@ -175,9 +242,15 @@ impl Firecracker {
             .map(drop)
             .map_err(|error| match error {
                 RunError::Jail(error) => jail_error(&error),
-                RunError::Run(error) => unavailable(format!(
-                    "{shown} does not start on its own, as a static program does: {error}"
-                )),
+                // Only the start of the program inside the jail says that it
+                // needs files the jail lacks.
+                RunError::Run(error) if error.to_string().contains("execvp") => unavailable(
+                    format!("{shown} does not start on its own, as a static program does: {error}"),
+                ),
+                RunError::Run(error) => {
+                    let (what, remedy) = jail_refusal(Path::new(HOST_ROOT), &error.to_string());
+                    SandboxError::Unavailable { what, remedy }
+                }
             })
     }
 
@@ -216,7 +289,7 @@ impl Firecracker {
         let (vendor, bubblewrap, version) = self.check_machine()?;
         let not_set_up = |what: &str| SandboxError::Unavailable {
             what: what.to_owned(),
-            remedy: "Run the sandbox setup".to_owned(),
+            remedy: "run `pohunek sandbox setup`".to_owned(),
         };
         let record: SetupRecord = read_json(&self.state_directory.join(SETUP_RECORD))
             .map_err(|_unread| not_set_up("the sandbox is not set up"))?;
@@ -227,11 +300,16 @@ impl Firecracker {
                 "the host kernel or processor changed since the setup",
             ));
         }
-        for (artifact, stamp) in [
-            (&self.images.kernel, &record.kernel),
-            (&self.images.initrd, &record.initrd),
-            (&self.images.root_disk, &record.root_disk),
+        for artifact in [
+            &self.images.monitor,
+            &self.images.kernel,
+            &self.images.initrd,
+            &self.images.root_disk,
         ] {
+            // The template check of the setup holds for the files it ran with.
+            let stamp = record
+                .stamp(artifact)
+                .ok_or_else(|| not_set_up("the sandbox files changed since the setup"))?;
             verify(artifact, Some(stamp))?;
         }
         Ok((bubblewrap, version))
@@ -267,15 +345,20 @@ impl Firecracker {
         )?;
         let release = kernel_release(Path::new(HOST_ROOT))
             .map_err(|error| io_error(Path::new(HOST_ROOT), error))?;
+        let record = self.state_directory.join(SETUP_RECORD);
+        // An unreadable record only costs hashing the earlier files again.
+        let mut stamps = read_json::<SetupRecord>(&record)
+            .map(|earlier| earlier.stamps)
+            .unwrap_or_default();
+        for stamp in [monitor, kernel, initrd, root_disk] {
+            stamps.insert(stamp.sha256().as_str().to_owned(), stamp);
+        }
         write_json(
-            &self.state_directory.join(SETUP_RECORD),
+            &record,
             &SetupRecord {
                 vendor,
                 kernel_release: release,
-                monitor,
-                kernel,
-                initrd,
-                root_disk,
+                stamps,
             },
         )
     }
@@ -294,6 +377,9 @@ impl Firecracker {
             read_only_disks: Vec::new(),
             session_disk: self.images.root_disk.path.clone(),
             session_disk_mib: 1,
+            checkout: None,
+            user: None,
+            tool_disks: Vec::new(),
             network: None,
             vsock: vec![crate::VsockPort::Control, crate::VsockPort::Terminal],
             cpus: CHECK_CPUS,
@@ -341,7 +427,9 @@ impl Firecracker {
 
     /// Creates the instance directory and the session disk of `plan`.
     ///
-    /// Repeating the call with the same plan changes nothing.
+    /// Repeating the call with the same plan changes nothing. A stopped
+    /// instance also takes another monitor, kernel and guest helper, as they
+    /// change with the programs installed on the host; its disks stay.
     ///
     /// # Errors
     ///
@@ -358,9 +446,16 @@ impl Firecracker {
             monitor: self.images.monitor.clone(),
         };
         let record = directory.join(INSTANCE_RECORD);
+        // Held while the description of a stopped instance is replaced.
+        let mut claim = None;
         if record.exists() {
             let existing: Instance = read_json(&record)?;
-            if existing.plan != instance.plan {
+            let with_new_programs = Plan {
+                kernel: plan.kernel.clone(),
+                initrd: plan.initrd.clone(),
+                ..existing.plan.clone()
+            };
+            if with_new_programs != instance.plan {
                 return Err(io_error(
                     &record,
                     io::Error::new(
@@ -369,9 +464,135 @@ impl Firecracker {
                     ),
                 ));
             }
+            if existing != instance {
+                claim = Some(
+                    instance::claim(&directory).map_err(|source| io_error(&directory, source))?,
+                );
+            }
         }
         create_session_disk(&plan.session_disk, plan.session_disk_mib)?;
-        write_json(&record, &instance)
+        write_json(&record, &instance)?;
+        drop(claim);
+        Ok(())
+    }
+
+    /// Readies a stopped instance to run again on its session disk, with the
+    /// monitor, kernel and guest helper of this core.
+    ///
+    /// Nothing is created: a session disk or a disk of the plan that is gone
+    /// refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::Unavailable`] for what is gone, and the errors
+    /// of [`Self::prepare`].
+    pub fn resume(&self, instance: &InstanceId) -> Result<(), SandboxError> {
+        let record = self.instance_directory(instance).join(INSTANCE_RECORD);
+        let gone = |what: &str, remedy: &str| SandboxError::Unavailable {
+            what: what.to_owned(),
+            remedy: remedy.to_owned(),
+        };
+        if !record.is_file() {
+            return Err(gone(
+                "nothing of the session's sandbox is left",
+                "remove the session with `pohunek session rm`",
+            ));
+        }
+        let existing: Instance = read_json(&record)?;
+        if !existing.plan.session_disk.is_file() {
+            return Err(gone(
+                "the session disk is missing",
+                "remove the session with `pohunek session rm`",
+            ));
+        }
+        if !existing
+            .plan
+            .read_only_disks
+            .iter()
+            .all(|disk| disk.path.is_file())
+            || !existing
+                .plan
+                .tool_disks
+                .iter()
+                .all(|disk| disk.path.is_file())
+        {
+            return Err(gone(
+                "the image the session was created with is gone",
+                "start a new session",
+            ));
+        }
+        self.prepare(&Plan {
+            kernel: self.images.kernel.clone(),
+            initrd: self.images.initrd.clone(),
+            ..existing.plan
+        })
+    }
+
+    /// Ends an instance and removes its directory with the session disk. Disks
+    /// that instances share stay.
+    ///
+    /// Nothing is removed while some process of the instance may be left.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::Io`] when the instance cannot be addressed or
+    /// one of its files cannot be removed.
+    pub fn remove(&self, instance: &InstanceId) -> Result<ReapOutcome, SandboxError> {
+        let directory = self.instance_directory(instance);
+        let ended =
+            instance::end(&directory, None).map_err(|source| io_error(&directory, source))?;
+        if let instance::End::Uncertain(reason) = ended {
+            return Ok(ReapOutcome::Uncertain { reason });
+        }
+        if !directory.exists() {
+            return Ok(ReapOutcome::Gone);
+        }
+        let Some(_held) =
+            instance::hold(&directory).map_err(|source| io_error(&directory, source))?
+        else {
+            return Ok(ReapOutcome::Uncertain {
+                reason: "the instance was started again".to_owned(),
+            });
+        };
+        fs::remove_dir_all(&directory).map_err(|source| io_error(&directory, source))?;
+        Ok(ReapOutcome::Gone)
+    }
+
+    /// Writes the ext4 image at `disk` that holds the files of `repository`,
+    /// unless it is already there.
+    ///
+    /// The repository is one the host made; the guest only reads the image.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError`] when the files cannot be read or the image
+    /// cannot be written.
+    pub fn seed(&self, repository: &Path, disk: &Path) -> Result<(), SandboxError> {
+        if disk.exists() {
+            return Ok(());
+        }
+        let size = tree_bytes(repository).map_err(|source| io_error(repository, source))?;
+        // Room for the file system's own tables beside the files.
+        let mib = (size.saturating_mul(2) / MIB).saturating_add(MIN_SEED_MIB);
+        let mib = u32::try_from(mib).map_err(|_overflow| {
+            io_error(repository, io::Error::other("the repository is too large"))
+        })?;
+        let free = free_bytes(disk).map_err(|source| io_error(disk, source))?;
+        // The image is sparse: what it takes is about what it holds.
+        if free < size.saturating_add(MIN_SEED_MIB * MIB) {
+            let directory = disk.parent().unwrap_or(disk).display();
+            return Err(SandboxError::Unavailable {
+                what: format!(
+                    "{directory} has {} MiB free and the seed takes {} MiB",
+                    free / MIB,
+                    size.div_ceil(MIB).saturating_add(MIN_SEED_MIB)
+                ),
+                remedy: format!(
+                    "free space on the file system of {directory}, then start the session again"
+                ),
+            });
+        }
+        format_disk(disk, mib, Some(repository))
     }
 
     /// Returns the supervisor command of a prepared instance.
@@ -423,7 +644,109 @@ impl Firecracker {
         })
     }
 
-    /// Ends what a lost worker left of an instance.
+    /// The instances of which a process runs, or may: one that cannot be
+    /// looked at counts. Nothing is signalled or changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::Io`] when the instances cannot be listed.
+    pub fn running(&self) -> Result<Vec<InstanceId>, SandboxError> {
+        let instances = self.state_directory.join(INSTANCES);
+        let entries = match fs::read_dir(&instances) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => return Err(io_error(&instances, source)),
+        };
+        let mut running = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| io_error(&instances, source))?;
+            let Some(instance) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| InstanceId::new(name).ok())
+            else {
+                continue;
+            };
+            if instance::runs(&entry.path()).unwrap_or(true) {
+                running.push(instance);
+            }
+        }
+        running.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        Ok(running)
+    }
+
+    /// Imports the newest export of `instance` against the repository
+    /// `seed` of its seed, and moves the accepted packs into `packs`. `None`
+    /// when there is no export; the flag says that nothing on the disk is
+    /// newer than the one imported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError`] for an instance without a checkout, a host
+    /// whose git the jail cannot run, and an import that cannot run.
+    pub fn import(
+        &self,
+        instance: &InstanceId,
+        seed: &Path,
+        packs: &Path,
+    ) -> Result<Option<(Answer, bool)>, SandboxError> {
+        let directory = self.instance_directory(instance);
+        let record: Instance = read_json(&directory.join(INSTANCE_RECORD))?;
+        let checkout = record.plan.checkout.ok_or_else(|| {
+            io_error(&directory, io::Error::other("the instance has no checkout"))
+        })?;
+        let failed = |source| io_error(&directory, source);
+        let Some((spool, complete)) =
+            export::claim(&directory.join(export::SPOOL)).map_err(failed)?
+        else {
+            return Ok(None);
+        };
+        let known: Vec<String> = checkout
+            .extra_ref
+            .map(|extra| extra.commit)
+            .into_iter()
+            .collect();
+        let answer = import::import(&import::Request {
+            program: &self.supervisor,
+            spool: &spool,
+            output: &directory.join("import"),
+            seed,
+            packs,
+            base: &checkout.commit,
+            known: &known,
+            git: &GitProgram::find(std::env::var_os("PATH").as_deref())?,
+            limits: import::LIMITS,
+        })?;
+        Ok(Some((answer, complete)))
+    }
+
+    /// Asks the running machine of `instance` to export what it has now, and
+    /// waits until that is stored. `false` when no machine of it takes the
+    /// request or the export does not arrive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::Io`] when the instance cannot be addressed.
+    pub fn request_export(&self, instance: &InstanceId) -> Result<bool, SandboxError> {
+        let directory = self.instance_directory(instance);
+        let failed = |source| io_error(&directory, source);
+        let held = match File::open(&directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            held => held.map_err(failed)?,
+        };
+        let path = format!("/proc/self/fd/{}/{REQUESTS}", held.as_raw_fd());
+        let Ok(mut supervisor) = UnixStream::connect(path) else {
+            return Ok(false);
+        };
+        supervisor
+            .set_read_timeout(Some(import::EXPORT_DEADLINE + REQUEST_MARGIN))
+            .map_err(failed)?;
+        let mut answer = [0];
+        Ok(supervisor.read_exact(&mut answer).is_ok() && answer == [export::PUBLISHED])
+    }
+
+    /// Ends what a lost worker left of an instance, and removes its run
+    /// directory once nothing of it is left. The session disk stays.
     ///
     /// # Errors
     ///
@@ -433,7 +756,19 @@ impl Firecracker {
         let ended =
             instance::end(&directory, None).map_err(|source| io_error(&directory, source))?;
         Ok(match ended {
-            instance::End::Gone => ReapOutcome::Gone,
+            // An instance that was never prepared has nothing to remove.
+            instance::End::Gone if !directory.exists() => ReapOutcome::Gone,
+            instance::End::Gone => match instance::hold(&directory)
+                .map_err(|source| io_error(&directory, source))?
+            {
+                Some(_held) => {
+                    remove_run_files(&directory).map_err(|source| io_error(&directory, source))?;
+                    ReapOutcome::Gone
+                }
+                None => ReapOutcome::Uncertain {
+                    reason: "the instance was started again".to_owned(),
+                },
+            },
             instance::End::Uncertain(reason) => ReapOutcome::Uncertain { reason },
         })
     }
@@ -458,6 +793,36 @@ impl Provider for Firecracker {
 
     fn reap(&self, instance: &InstanceId) -> Result<ReapOutcome, SandboxError> {
         Self::reap(self, instance)
+    }
+}
+
+/// Removes what runs of an instance left in its directory, by name, so a
+/// session disk kept there stays, with the record it is run again from. An
+/// emptied directory goes with them.
+fn remove_run_files(directory: &Path) -> io::Result<()> {
+    let gone = |result: io::Result<()>| match result {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    let record = directory.join(INSTANCE_RECORD);
+    // A record that cannot be read stays: its disk cannot be judged.
+    let runs_again = record.exists()
+        && read_json::<Instance>(&record).map_or(true, |instance| {
+            let disk = instance.plan.session_disk;
+            disk.starts_with(directory) && disk.is_file()
+        });
+    for name in RUN_DIRECTORIES {
+        gone(fs::remove_dir_all(directory.join(name)))?;
+    }
+    for name in RUN_FILES {
+        if runs_again && name == INSTANCE_RECORD {
+            continue;
+        }
+        gone(fs::remove_file(directory.join(name)))?;
+    }
+    match fs::remove_dir(directory) {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+        other => gone(other),
     }
 }
 
@@ -490,14 +855,18 @@ fn run_jail(bubblewrap: &Bubblewrap, jail: &Jail) -> Result<String, RunError> {
 }
 
 /// What the owner is told when a jail cannot be built.
-fn jail_error(error: &JailError) -> SandboxError {
+pub(crate) fn jail_error(error: &JailError) -> SandboxError {
     let remedy = match error {
         JailError::Writable(path) => format!(
             "This bubblewrap binds files by path, so only you may write their directories: \
              run chmod go-w {}",
             path.display()
         ),
-        _ => "Run the sandbox setup".to_owned(),
+        JailError::Foreign(_) => "This bubblewrap binds files by path, which is refused below \
+             another user's directory: install bubblewrap 0.11 or newer, which binds \
+             opened files"
+            .to_owned(),
+        _ => "run `pohunek sandbox setup`".to_owned(),
     };
     SandboxError::Unavailable {
         what: error.to_string(),
@@ -505,19 +874,74 @@ fn jail_error(error: &JailError) -> SandboxError {
     }
 }
 
+/// Requires one of the places a distribution installs `program` to hold it.
+fn installed(locations: &[&str], program: &str, remedy: &str) -> Result<PathBuf, SandboxError> {
+    locations
+        .iter()
+        .map(PathBuf::from)
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| SandboxError::Unavailable {
+            what: format!("{program} is not installed"),
+            remedy: remedy.to_owned(),
+        })
+}
+
+/// Bytes this user can still write where `path` is or would be created.
+fn free_bytes(path: &Path) -> io::Result<u64> {
+    let existing = path
+        .ancestors()
+        .find(|ancestor| ancestor.exists())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    let stat = rustix::fs::statvfs(existing)?;
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
 /// Creates a blank ext4 disk of `mib` MiB unless the path already holds one.
 fn create_session_disk(path: &Path, mib: u32) -> Result<(), SandboxError> {
     if path.exists() {
         return Ok(());
     }
-    let formatter = MKE2FS_LOCATIONS
-        .iter()
-        .map(Path::new)
-        .find(|candidate| candidate.is_file())
-        .ok_or_else(|| SandboxError::Unavailable {
-            what: "mke2fs is not installed".to_owned(),
-            remedy: "Install e2fsprogs".to_owned(),
-        })?;
+    format_disk(path, mib, None)
+}
+
+/// Bytes of the files and directories of `root`, links not followed.
+fn tree_bytes(root: &Path) -> io::Result<u64> {
+    let mut total = 0_u64;
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            // A file takes at least one block.
+            total = total.saturating_add(metadata.len().max(BLOCK_BYTES));
+            if metadata.is_dir() {
+                directories.push(entry.path());
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// The files, directories and links below `root`.
+fn tree_entries(root: &Path) -> io::Result<u64> {
+    let mut total = 0_u64;
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            total = total.saturating_add(1);
+            if entry.file_type()?.is_dir() {
+                directories.push(entry.path());
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Creates the ext4 disk of `mib` MiB at `path`, holding the files of `content`
+/// when given.
+fn format_disk(path: &Path, mib: u32, content: Option<&Path>) -> Result<(), SandboxError> {
+    let formatter = installed(&MKE2FS_LOCATIONS, "mke2fs", "Install e2fsprogs")?;
     // Formatted under another name, so a disk at `path` is always complete.
     let staged = path.with_extension("new");
     let failed = |source| io_error(&staged, source);
@@ -529,15 +953,36 @@ fn create_session_disk(path: &Path, mib: u32) -> Result<(), SandboxError> {
         .open(&staged)
         .map_err(failed)?;
     file.set_len(u64::from(mib) * 1024 * 1024).map_err(failed)?;
-    let status = Command::new(formatter)
-        .args(["-q", "-F", "-t", "ext4"])
+    let mut command = Command::new(formatter);
+    command.args(["-q", "-F", "-t", "ext4"]);
+    if let Some(content) = content {
+        // By size alone a tree of small files runs out of inodes.
+        let entries = tree_entries(content).map_err(|source| io_error(content, source))?;
+        let inodes = entries.saturating_add(SPARE_INODES);
+        command.arg("-N").arg(inodes.to_string());
+        command.arg("-d").arg(content);
+    }
+    let output = command
         .arg(&staged)
         .env_clear()
         .stdin(Stdio::null())
-        .status()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
         .map_err(failed)?;
-    if !status.success() {
-        return Err(failed(io::Error::other(format!("mke2fs ended: {status}"))));
+    if !output.status.success() {
+        // Its last words say which it was, as a full disk.
+        let said = String::from_utf8_lossy(&output.stderr);
+        let shown = path.parent().unwrap_or(path).display();
+        return Err(SandboxError::Unavailable {
+            what: format!(
+                "mke2fs cannot write {}: {} ({})",
+                path.display(),
+                said.trim(),
+                output.status
+            ),
+            remedy: format!("see that {shown} has free space, then try again"),
+        });
     }
     fs::rename(&staged, path).map_err(failed)
 }

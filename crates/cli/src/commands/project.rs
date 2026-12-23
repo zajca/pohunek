@@ -15,8 +15,9 @@ use protocol::{
     method, ActionSummary, CandidateLimit, CandidateSource, ProjectActionParams,
     ProjectActionsParams, ProjectAddParams, ProjectCandidatesParams, ProjectCandidatesResult,
     ProjectInfo, ProjectListFilter, ProjectListParams, ProjectPromptParams, ProjectRemoveParams,
-    ProjectRenameParams, ProjectShowParams, ProjectShowResult, ProjectSource, ProjectWorktree,
-    PromptLayer, ProtocolError, ProviderKind, MAX_PROJECT_NAME_BYTES,
+    ProjectRenameParams, ProjectSetSandboxParams, ProjectShowParams, ProjectShowResult,
+    ProjectSource, ProjectWorktree, PromptLayer, ProtocolError, ProviderKind,
+    MAX_PROJECT_NAME_BYTES,
 };
 
 use crate::client::Client;
@@ -397,6 +398,31 @@ pub(crate) async fn run_rename(
     Ok(())
 }
 
+/// Run `project set <reference> --sandbox required|off` against the daemon for
+/// `host`.
+pub(crate) async fn run_set(
+    host: &str,
+    paths: &Paths,
+    reference: &str,
+    required: bool,
+    json: bool,
+) -> Result<(), CliError> {
+    let params = ProjectSetSandboxParams {
+        reference: reference.to_owned(),
+        required,
+    };
+    let mut client = Client::connect(host, paths).await?;
+    let project = client.call::<method::ProjectSetSandbox>(params).await?;
+    if json {
+        print!("{}", crate::commands::render_json(&project)?);
+    } else if required {
+        println!("project {} requires a sandbox", project.id);
+    } else {
+        println!("project {} requires no sandbox", project.id);
+    }
+    Ok(())
+}
+
 /// Run `project rm <reference> [--prune-worktrees]` against the daemon for `host`.
 pub(crate) async fn run_rm(
     host: &str,
@@ -509,7 +535,7 @@ fn render_show_human(result: &ProjectShowResult) -> String {
     let p = &result.project;
     let none = || "<none>".to_owned();
     let mut output = String::new();
-    let rows: Vec<(&str, String)> = vec![
+    let mut rows: Vec<(&str, String)> = vec![
         ("id", p.id.clone()),
         ("label", p.label.clone()),
         ("source", source_label(p.source).to_owned()),
@@ -531,6 +557,11 @@ fn render_show_human(result: &ProjectShowResult) -> String {
         ("added_at", p.added_at.clone()),
         ("last_used_at", p.last_used_at.clone()),
     ];
+    if p.sandbox_required {
+        rows.push(("sandbox", "required".to_owned()));
+    } else if p.sandbox_waived {
+        rows.push(("sandbox", "off".to_owned()));
+    }
     let width = rows
         .iter()
         .map(|(field, _)| field.len())
@@ -596,6 +627,8 @@ mod tests {
             is_bare: false,
             added_at: "2026-06-23T10:00:00Z".to_owned(),
             last_used_at: "2026-06-23T11:00:00Z".to_owned(),
+            sandbox_required: false,
+            sandbox_waived: false,
         }
     }
 

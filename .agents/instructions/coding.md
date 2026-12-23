@@ -89,7 +89,6 @@
 The first complete team-relay release (separate repository) intentionally trusts collaborators at the
 host Unix-account boundary. Relay API ACLs are authorization controls, not
 command or hostile-workload isolation: direct-host profiles run under the
-daemon owner's account. Real profile-backed container and VM isolation is a
-post-release track owned by
-[#88](https://github.com/zajca/pohunek/issues/88); do not call the relay track a
+daemon owner's account. Workload isolation is the sandbox of
+[#2920](https://github.com/zajca/pohunek/issues/2920); do not call the relay track a
 PoC or imply that current direct-host execution is a hostile-workload sandbox.

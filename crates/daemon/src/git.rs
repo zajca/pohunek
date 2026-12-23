@@ -170,11 +170,16 @@ pub(crate) fn executable(
 /// Returns the not-found-or-untrusted message of `trusted_program`, prefixed
 /// like a failed spawn.
 pub(crate) fn command(search_path: &crate::runtime::SearchPath) -> Result<Command, String> {
-    let mut command = Command::new(executable(search_path)?);
+    Ok(command_of(&executable(search_path)?))
+}
+
+/// [`command`] of a `git` that [`executable`] already resolved.
+pub(crate) fn command_of(executable: &std::path::Path) -> Command {
+    let mut command = Command::new(executable);
     for name in dropped_git_vars(std::env::vars_os().map(|(name, _)| name)) {
         command.env_remove(name);
     }
-    Ok(command)
+    command
 }
 
 #[cfg(test)]

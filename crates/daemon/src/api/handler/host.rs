@@ -66,6 +66,7 @@ pub(super) async fn handle_host_inspect(
         let mut capabilities =
             crate::capabilities::host_capability_flags(&daemon_version, search_path.as_os_str());
         capabilities.protocol_version = protocol_version;
+        capabilities.session_new_sandbox_supported = sessions.sandbox_host().is_some();
         capabilities.package_install_index_supported =
             sessions.package_authority().index_install_supported();
         capabilities.package_install_index_context_supported =
@@ -89,6 +90,7 @@ pub(super) async fn handle_host_inspect(
                 sessions.probe_cache(),
             );
             capabilities.protocol_version = protocol_version;
+            capabilities.session_new_sandbox_supported = sessions.sandbox_host().is_some();
             capabilities.package_install_index_supported =
                 sessions.package_authority().index_install_supported();
             capabilities.package_install_index_context_supported =

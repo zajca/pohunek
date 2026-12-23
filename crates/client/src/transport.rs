@@ -29,7 +29,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 use tokio_util::codec::{Decoder, Encoder, Framed, LinesCodec, LinesCodecError};
 
-use crate::ClientError;
+use crate::export_calls::lifecycle_request_timeout;
+use crate::{session_new_gate, ClientError};
 
 /// Reserved host name that routes to this machine's Unix socket.
 pub const LOCAL_HOST: &str = "local";
@@ -190,7 +191,7 @@ pub fn remote_host_with_port(host: &str, port: u16) -> Result<String, ClientErro
 pub struct Client {
     inner: ClientInner,
     endpoint: Endpoint,
-    options: ClientOptions,
+    pub(crate) options: ClientOptions,
     selected_version: Option<ProtocolVersion>,
     origin: Option<RequestOrigin>,
 }
@@ -336,7 +337,7 @@ pub struct ClientOptions {
     pub connect_timeout: Duration,
     /// Where the request origin is taken from.
     pub origin_source: OriginSource,
-    request_timeout_explicit: bool,
+    pub(crate) request_timeout_explicit: bool,
 }
 
 impl Default for ClientOptions {
@@ -520,7 +521,7 @@ impl crate::paging::PageSource<protocol::ProjectInfo> for ProjectPages<'_> {
 
 /// The outcome of routing one generic `call` through the gated typed helpers:
 /// either the helper already answered, or the params come back unclaimed.
-enum CallGate<Params> {
+pub(crate) enum CallGate<Params> {
     Routed(serde_json::Value),
     Unclaimed(Params),
 }
@@ -994,7 +995,7 @@ impl Client {
     where
         M: Method,
     {
-        match self.call_gated::<M>(M::NAME, params).await? {
+        match self.route::<M>(params).await? {
             CallGate::Routed(value) => Ok(protocol::tolerant::from_value(value)?),
             CallGate::Unclaimed(params) => self.call_direct::<M>(params).await,
         }
@@ -1002,7 +1003,7 @@ impl Client {
 
     /// Routes one generic `call` through the gated typed helper when the
     /// method name matches, handing the params back for an unclaimed method.
-    async fn call_gated<M>(
+    pub(crate) async fn call_gated<M>(
         &mut self,
         name: &'static str,
         params: M::Params,
@@ -1041,6 +1042,11 @@ impl Client {
         if name == protocol::method::SESSION_REMOVE {
             let session_id = serde_json::from_value::<SessionId>(serde_json::to_value(params)?)?;
             let result = self.session_remove(session_id).await?;
+            return Ok(CallGate::Routed(serde_json::to_value(result)?));
+        }
+        if name == protocol::method::SESSION_REMOVE_DISCARDING_WORK {
+            let params = serde_json::from_value(serde_json::to_value(params)?)?;
+            let result = self.session_remove_discarding_work(params).await?;
             return Ok(CallGate::Routed(serde_json::to_value(result)?));
         }
         if name == protocol::method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED {
@@ -1133,72 +1139,7 @@ impl Client {
         let mut client = self
             .connect_dedicated(self.options.with_request_timeout(timeout))
             .await?;
-        // A daemon that predates `secret_env` drops the field and would start the
-        // agent without its credential, one that predates `client_request_id`
-        // would create a second session on a retry, one that predates
-        // `context_package_digest` would leave the context files unpinned, one
-        // that predates `fetch_ref` would silently drop the extra fetch, one
-        // that predates `agent_options` would launch every option with its
-        // default, one that predates `skip_repo_hooks` would run the
-        // repository's hooks, and one that predates attention isolation would
-        // store the reserved flag without honoring it, so the flags are
-        // checked on the same connection before any of them leaves the
-        // process.
-        if !params.secret_env.is_empty()
-            || params.client_request_id.is_some()
-            || params.context_package_digest.is_some()
-            || params.fetch_ref.is_some()
-            || !params.agent_options.is_empty()
-            || params.skip_repo_hooks
-            || new_params_set_attention_flag(&params)
-        {
-            let capabilities = client
-                .host_inspect_with(protocol::HostInspectParams {
-                    skip_runtime_probes: Some(true),
-                })
-                .await?;
-            if !params.secret_env.is_empty() && !capabilities.session_new_secret_env_supported {
-                return Err(ClientError::Protocol(
-                    ProtocolError::session_new_secret_env_unsupported(self.remote_host()),
-                ));
-            }
-            if params.client_request_id.is_some() && !capabilities.session_new_request_id_supported
-            {
-                return Err(ClientError::Protocol(
-                    ProtocolError::session_new_request_id_unsupported(self.remote_host()),
-                ));
-            }
-            if params.context_package_digest.is_some()
-                && !capabilities.session_new_context_pin_supported
-            {
-                return Err(ClientError::Protocol(
-                    ProtocolError::session_new_context_pin_unsupported(self.remote_host()),
-                ));
-            }
-            if params.fetch_ref.is_some() && !capabilities.session_new_fetch_ref_supported {
-                return Err(ClientError::Protocol(
-                    ProtocolError::session_new_fetch_ref_unsupported(self.remote_host()),
-                ));
-            }
-            if !params.agent_options.is_empty() && !capabilities.session_new_agent_options_supported
-            {
-                return Err(ClientError::Protocol(
-                    ProtocolError::session_new_agent_options_unsupported(self.remote_host()),
-                ));
-            }
-            if params.skip_repo_hooks && !capabilities.session_new_skip_repo_hooks_supported {
-                return Err(ClientError::Protocol(
-                    ProtocolError::session_new_skip_repo_hooks_unsupported(self.remote_host()),
-                ));
-            }
-            if new_params_set_attention_flag(&params)
-                && !capabilities.session_attention_isolation_supported
-            {
-                return Err(ClientError::Protocol(
-                    ProtocolError::session_attention_isolation_unsupported(self.remote_host()),
-                ));
-            }
-        }
+        session_new_gate::admit(&mut client, &params, self.remote_host()).await?;
         if !ask_repo_hooks {
             return client
                 .call_direct::<protocol::method::SessionNew>(params)
@@ -1220,7 +1161,10 @@ impl Client {
         Ok(protocol::tolerant::from_value(value)?)
     }
 
-    async fn call_direct<M>(&mut self, params: M::Params) -> Result<M::Output, ClientError>
+    pub(crate) async fn call_direct<M>(
+        &mut self,
+        params: M::Params,
+    ) -> Result<M::Output, ClientError>
     where
         M: Method,
     {
@@ -1681,24 +1625,6 @@ impl Client {
         .await
     }
 
-    /// Remove one session, consenting for this call only to accept processes
-    /// whose runtime membership cannot be proven.
-    ///
-    /// The budget is the stop's plus the worktree hooks a removal runs; the
-    /// call returns [`ClientError::SessionRemoveOutcomeUnknown`] when the
-    /// deadline elapses.
-    pub async fn session_remove_accepting_unconfirmed(
-        &mut self,
-        session_id: SessionId,
-    ) -> Result<SessionRemoveResult, ClientError> {
-        self.call_lifecycle::<protocol::method::SessionRemoveAcceptingUnconfirmed>(
-            session_id,
-            SESSION_REMOVE_REQUEST_BUDGET_MS,
-            |host, timeout| ClientError::SessionRemoveOutcomeUnknown { host, timeout },
-        )
-        .await
-    }
-
     /// Remove a session together with its descendants, deepest first.
     ///
     /// The daemon must advertise
@@ -1825,7 +1751,10 @@ impl Client {
         }
     }
 
-    async fn connect_dedicated(&self, options: ClientOptions) -> Result<Self, ClientError> {
+    pub(crate) async fn connect_dedicated(
+        &self,
+        options: ClientOptions,
+    ) -> Result<Self, ClientError> {
         match &self.endpoint {
             Endpoint::Local(socket_path) => {
                 let stream = connect_unix(socket_path, options.connect_timeout).await?;
@@ -2108,16 +2037,6 @@ fn run_token() -> &'static str {
             .map_or(0, |duration| duration.as_nanos());
         format!("{:x}{:x}", std::process::id(), nanos)
     })
-}
-
-/// Whether `session.new` params set the reserved attention flag.
-///
-/// Only the reserved metadata value sets the flag; `session.new` carries
-/// plain `String` values with no clearing form.
-fn new_params_set_attention_flag(params: &SessionNewParams) -> bool {
-    params
-        .metadata
-        .contains_key(ATTENTION_CHILDREN_METADATA_KEY)
 }
 
 /// Whether a metadata patch sets the reserved attention flag to a value.
@@ -2441,7 +2360,7 @@ fn map_version_validation_error(remote_host: Option<&str>, error: &ClientError) 
     map_daemon_error(remote_host, error.to_protocol_error())
 }
 
-fn dedicated_request_timeout(configured: Duration, wire_timeout_ms: u32) -> Duration {
+pub(crate) fn dedicated_request_timeout(configured: Duration, wire_timeout_ms: u32) -> Duration {
     Duration::from_millis(u64::from(wire_timeout_ms))
         .checked_add(DEDICATED_WAIT_TRANSPORT_HEADROOM)
         .unwrap_or(Duration::MAX)
@@ -2505,16 +2424,6 @@ pub fn session_new_request_deadline(
     explicit.unwrap_or_else(|| {
         dedicated_request_timeout(DEFAULT_REQUEST_TIMEOUT, session_new_budget_ms(params))
     })
-}
-
-/// Response timeout of a lifecycle request whose daemon work is bounded by
-/// `budget_ms`; an explicit or nondefault `request_timeout` wins.
-fn lifecycle_request_timeout(options: ClientOptions, budget_ms: u32) -> Duration {
-    if options.request_timeout_explicit || options.request_timeout != DEFAULT_REQUEST_TIMEOUT {
-        options.request_timeout
-    } else {
-        dedicated_request_timeout(options.request_timeout, budget_ms)
-    }
 }
 
 /// Open a raw, unframed control connection, selecting local or remote transport
@@ -3175,6 +3084,8 @@ fn response_id_mismatch_error(
         )),
     }
 }
+
+mod consented_removal;
 
 #[cfg(test)]
 mod tests {

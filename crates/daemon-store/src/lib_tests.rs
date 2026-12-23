@@ -286,6 +286,7 @@ fn project(common_dir: &str, repo_root: &str, custom_name: Option<&str>) -> Proj
         allowed_hooks: Vec::new(),
         declined_hooks: Vec::new(),
         hooks_takeover: false,
+        sandbox: None,
     }
 }
 

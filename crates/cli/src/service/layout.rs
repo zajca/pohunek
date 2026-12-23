@@ -80,6 +80,12 @@ const RUNTIME_ATTESTATIONS_DIR: &str = "attestations";
 /// Every binary a version directory holds.
 pub const BINARIES: [&str; 3] = [CLI_NAME, DAEMON_EXECUTABLE_NAME, WORKER_EXECUTABLE_NAME];
 
+/// Of sandboxed sessions, in `x86_64` Linux releases; a version may lack them.
+pub(super) const SANDBOX_HELPERS: [&str; 2] = ["pohunek-sandbox", "pohunek-sandbox-guest"];
+
+/// Whether this platform's installation holds [`SANDBOX_HELPERS`].
+const SHIPS_HELPERS: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+
 /// Mode of installed binaries and of the directories holding them.
 ///
 /// Binaries are not secret; they only must not be writable by other users.
@@ -398,14 +404,46 @@ async fn fill(staging: &TrustedDir, from: &Path, version: &str) -> Result<(), Er
         copy_binary(&from.join(binary), &staging.path().join(binary))?;
     }
     copy_runtime(from, staging.path())?;
+    let mut helpers = Vec::new();
+    // Elsewhere nothing runs them, and a build directory still holds some.
+    for helper in SANDBOX_HELPERS.into_iter().filter(|_| SHIPS_HELPERS) {
+        let source = from.join(helper);
+        if source.symlink_metadata().is_ok() {
+            copy_binary(&source, &staging.path().join(helper))?;
+            helpers.push(helper);
+        }
+    }
     for binary in BINARIES {
         probe(&staging.path().join(binary), binary, version).await?;
+    }
+    for helper in helpers {
+        probe(&staging.path().join(helper), helper, version)
+            .await
+            .map_err(|error| about_source(error, from.join(helper)))?;
     }
     std::fs::set_permissions(staging.path(), Permissions::from_mode(PUBLIC_MODE))
         .map_err(io_error("set the mode of", staging.path()))?;
     staging
         .sync()
         .map_err(|source| fs_error("synchronize staging directory", source))
+}
+
+/// Names the source file of a failed probe: the staged copy is gone by then.
+fn about_source(error: Error, source: PathBuf) -> Error {
+    match error {
+        Error::VersionProbe { detail, .. } => Error::VersionProbe {
+            binary: source,
+            detail,
+        },
+        Error::VersionMismatch {
+            expected, found, ..
+        } => Error::VersionMismatch {
+            binary: source,
+            expected,
+            found,
+        },
+        other => other,
+    }
 }
 
 /// Publishes a staged directory as `version` without replacing anything.
@@ -808,6 +846,9 @@ pub fn verify_installed(layout: &InstallLayout, dir: &Path) -> Result<VerifiedVe
                 detail: "it is missing".to_owned(),
             });
         }
+    }
+    for helper in SANDBOX_HELPERS {
+        open_binary(&directory, helper)?;
     }
     open_anchor(&directory)?;
     open_channel(&directory)?;
@@ -1594,6 +1635,22 @@ fn same_binaries(versions: &TrustedDir, staged: &str, version: &str) -> Result<b
         let (left_path, right_path) = (staged.path().join(binary), existing.path().join(binary));
         if !same_contents((&mut left, &left_path), (&mut right, &right_path))? {
             return Ok(false);
+        }
+    }
+    for helper in SANDBOX_HELPERS {
+        match (
+            open_binary(&staged, helper)?,
+            open_binary(&existing, helper)?,
+        ) {
+            (None, None) => {}
+            (Some(mut left), Some(mut right)) => {
+                let (left_path, right_path) =
+                    (staged.path().join(helper), existing.path().join(helper));
+                if !same_contents((&mut left, &left_path), (&mut right, &right_path))? {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
         }
     }
     let anchors_match = same_optional_file(&staged, &existing, ANCHOR_FILE_NAME, open_anchor)?

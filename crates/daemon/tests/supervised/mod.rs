@@ -498,6 +498,7 @@ impl Installation {
             fetch_ref: None,
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
+            sandbox: false,
         }
     }
 
@@ -880,6 +881,7 @@ impl Installation {
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
             attach_ownership: None,
+            sandbox: None,
         };
         self.store()
             .record_session(&SessionRecord {

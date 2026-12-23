@@ -1349,6 +1349,7 @@ impl Fixture {
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
             attach_ownership: None,
+            sandbox: None,
         };
         let store = Store::new(self.data_home.join("pohunek/metadata.jsonl"));
         store

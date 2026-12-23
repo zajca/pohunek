@@ -44,6 +44,8 @@ pub mod discovery;
 pub mod doctor;
 
 pub mod runtime;
+pub mod sandbox_host;
+pub(crate) mod sandbox_policy;
 pub mod session;
 pub mod session_move;
 pub mod shutdown;

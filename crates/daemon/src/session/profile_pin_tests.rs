@@ -333,3 +333,38 @@ async fn every_profile_a_launch_can_load_retains_its_package() {
         PackageUninstallError::Registry(RegistryError::StillReferenced)
     ));
 }
+
+#[tokio::test]
+async fn a_resume_in_a_directory_that_now_requires_a_sandbox_is_refused() {
+    let dir = temp_dir("pin-now-required");
+    let marker = dir.join("argv.txt");
+    let (script, mut gate) = assigned_agent_script(&dir, &marker);
+    let pinned = Pinned::new("pin-now-required", &script, &dir);
+    let registry = pinned.registry();
+    let created = registry
+        .create(pinned.new_params())
+        .await
+        .expect("create a session");
+    gate.write_all(b"go\n").expect("release the exit gate");
+    registry
+        .wait_for_exit(&created.id, HANG_GUARD)
+        .await
+        .expect("session exits");
+
+    std::fs::create_dir(dir.join(".pohunek")).expect("create .pohunek");
+    std::fs::write(dir.join(".pohunek/sandbox.toml"), "required = true\n").expect("write policy");
+    let refused = registry
+        .resume(&created.id)
+        .await
+        .expect_err("no program starts on the host");
+    assert_eq!(refused.code, "sandbox_required");
+
+    // The refusal leaves the session as it was, to resume once it may.
+    let kept = registry.inspect(&created.id).await.expect("still listed");
+    std::fs::remove_dir_all(dir.join(".pohunek")).expect("lift the requirement");
+    registry
+        .resume(&created.id)
+        .await
+        .unwrap_or_else(|error| panic!("resume after {kept:?}: {error}"));
+    registry.stop(&created.id).await.expect("stop the session");
+}

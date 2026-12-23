@@ -382,6 +382,12 @@ fn migrate_v24_to_v25(record: &mut Map<String, Value>) {
     }
 }
 
+/// Schema 25 to 26: a session may record the sandbox it runs in, and a project
+/// may require one (#2933).
+///
+/// A record written under schema 25 holds neither: its session runs on the
+/// host and its project requires nothing. The step changes nothing.
+///
 /// Schema 25 to 26: a session record may carry `custody`, and the store may hold
 /// `move` records (#1563).
 ///

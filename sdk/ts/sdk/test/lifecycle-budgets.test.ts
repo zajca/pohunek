@@ -9,6 +9,7 @@ import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   LIFECYCLE_STEP_BOUND_MS,
   RESUME_SWEEP_PASSES,
+  SANDBOX_TAKE_REQUEST_BUDGET_MS,
   SESSION_NEW_REQUEST_BUDGET_MS,
   SESSION_REMOVE_REQUEST_BUDGET_MS,
   SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
@@ -46,6 +47,7 @@ interface LifecycleCase {
     | "session.stop"
     | "session.remove"
     | "session.remove_accepting_unconfirmed"
+    | "session.remove_discarding_work"
     | "session.remove_tree";
   readonly params: unknown;
   readonly result: unknown;
@@ -78,6 +80,13 @@ const LIFECYCLE_CASES: readonly LifecycleCase[] = [
   {
     method: "session.remove_accepting_unconfirmed",
     params: "s-target",
+    result: { removed: true, stopped: true, worktrees_removed: 0, worktrees_failed: 0 },
+    kind: "sessionRemoveOutcomeUnknown",
+    code: "session_remove_outcome_unknown",
+  },
+  {
+    method: "session.remove_discarding_work",
+    params: { session_id: "s-target" },
     result: { removed: true, stopped: true, worktrees_removed: 0, worktrees_failed: 0 },
     kind: "sessionRemoveOutcomeUnknown",
     code: "session_remove_outcome_unknown",
@@ -177,6 +186,7 @@ describe("lifecycle response budgets", () => {
     expect({
       lifecycle_step_bound_ms: LIFECYCLE_STEP_BOUND_MS,
       resume_sweep_passes: RESUME_SWEEP_PASSES,
+      sandbox_take_request_budget_ms: SANDBOX_TAKE_REQUEST_BUDGET_MS,
       session_new_request_budget_ms: SESSION_NEW_REQUEST_BUDGET_MS,
       session_resume_request_budget_ms: SESSION_RESUME_REQUEST_BUDGET_MS,
       session_stop_request_budget_ms: SESSION_STOP_REQUEST_BUDGET_MS,
@@ -337,4 +347,72 @@ describe("lifecycle response budgets", () => {
       await daemon.close();
     }
   });
+});
+
+describe("the deadline of what may wait for an export", () => {
+  const CHOSEN_MS = 200;
+  const diff = { diff: "", base: "abc", truncated: false };
+  const inspectAnswer = (sandboxed: boolean): ScriptStep => ({
+    kind: "gate",
+    ready: Promise.resolve(),
+    line: (line) =>
+      okResponseLine(requestIdFromLine(line), {
+        ...minimalSessionInfo(),
+        ...(sandboxed ? { sandbox: { provider: "firecracker" } } : {}),
+      }),
+  });
+
+  for (const sandboxed of [true, false]) {
+    test(`a diff of a ${sandboxed ? "sandboxed" : "plain"} session waits as its export needs`, async () => {
+      let releaseReply: () => void = () => undefined;
+      const ready = new Promise<void>((resolve) => {
+        releaseReply = resolve;
+      });
+      const daemon = startMemoryDaemon([
+        inspectAnswer(sandboxed),
+        { kind: "gate", ready, line: (line) => okResponseLine(requestIdFromLine(line), diff) },
+      ]);
+      if (daemon.endpoint.kind !== "memory") {
+        throw new Error("memory daemon returned a different transport");
+      }
+      jest.useFakeTimers();
+      try {
+        const client = await Client.connectTransport(daemon.endpoint.transport);
+        const call = client.call("session.diff", { session_id: "s-target" });
+        const settled = call.then(
+          () => "answered",
+          (error: unknown) => (error instanceof ClientError ? error.code : "other"),
+        );
+        expect(parseRequestLine(await daemon.nextRequest())["method"]).toBe("session.inspect");
+        expect(parseRequestLine(await daemon.nextRequest())["method"]).toBe("session.diff");
+        jest.advanceTimersByTime(DEFAULT_REQUEST_TIMEOUT_MS + 1_000);
+        releaseReply();
+
+        expect(await settled).toBe(sandboxed ? "answered" : "request_timeout");
+        await client.close();
+      } finally {
+        jest.useRealTimers();
+        await daemon.close();
+      }
+    });
+  }
+
+  test("a chosen deadline holds for a diff and asks nothing first", async () => {
+    const daemon = await startUnixDaemon([
+      {
+        kind: "delay",
+        ms: LIFECYCLE_REPLY_DELAY_MS,
+        line: (line: string) => okResponseLine(requestIdFromLine(line), diff),
+      },
+    ]);
+    try {
+      const client = await connect(daemon, { requestTimeoutMs: CHOSEN_MS });
+      const error = await expectClientError(client.call("session.diff", { session_id: "s-target" }));
+      expect(error.code).toBe("request_timeout");
+      expect(parseRequestLine(await daemon.nextRequest())["method"]).toBe("session.diff");
+      await client.close();
+    } finally {
+      await daemon.close();
+    }
+  }, SCENARIO_TIMEOUT_MS);
 });

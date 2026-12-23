@@ -81,6 +81,40 @@ pub(super) fn claim(directory: &Path) -> io::Result<Arc<File>> {
     Ok(Arc::new(file))
 }
 
+/// Takes an ended instance, so that none starts while the caller holds the
+/// returned file. `None` when it runs.
+///
+/// # Errors
+///
+/// Returns the error of the lock file.
+pub(super) fn hold(directory: &Path) -> io::Result<Option<File>> {
+    let file = open(directory)?;
+    Ok(free(&file)?.then_some(file))
+}
+
+/// Whether a process of the instance in `directory` runs. Looks only: nothing
+/// is locked, created or signalled, so a start under way is not disturbed.
+///
+/// # Errors
+///
+/// Returns the error of a record or a process status that cannot be read.
+pub(super) fn runs(directory: &Path) -> io::Result<bool> {
+    let text = match std::fs::read_to_string(directory.join(LOCK)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let mut words = text.split_whitespace();
+    let pid = words.next().and_then(|word| word.parse().ok());
+    let start = words.next().and_then(|word| word.parse().ok());
+    if let (Some(pid), Some(start)) = (pid, start) {
+        if (Identity { pid, start }).runs()? {
+            return Ok(true);
+        }
+    }
+    Ok(!processes::wait(directory, Duration::ZERO)?)
+}
+
 /// Ends the instance in `directory`: asks its supervisor to stop when a `grace`
 /// is given, and kills it otherwise or after the grace.
 ///

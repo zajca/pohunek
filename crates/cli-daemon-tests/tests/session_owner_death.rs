@@ -107,6 +107,7 @@ async fn start_session(client: &mut Client, cwd: PathBuf, name: &str) -> String 
             fetch_ref: None,
             agent_options: BTreeMap::new(),
             skip_repo_hooks: false,
+            sandbox: false,
         })
         .await
         .expect("start a session");

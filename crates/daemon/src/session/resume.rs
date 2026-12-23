@@ -308,6 +308,13 @@ impl SessionRegistry {
                 lookup_inputs.push(None);
                 continue;
             };
+            // A sandboxed session resumes on its disk: it has no native
+            // reference, and needs none.
+            if info.sandbox.is_some() {
+                clear_refused_sandbox_capabilities(info, self.sandbox_host().is_some());
+                lookup_inputs.push(None);
+                continue;
+            }
             let definition =
                 recovery_definition_memo(&self.inner.profiles, &binding, &mut resolutions);
             clear_refused_capabilities(info, &binding, definition.as_ref());
@@ -600,6 +607,11 @@ impl SessionRegistry {
         hooks_off: Option<SessionWarning>,
     ) -> Result<SessionInfo, ProtocolError> {
         self.ensure_not_external(id).await?;
+        // A sandboxed session has a resume of its own: nothing of it runs on
+        // the host.
+        if self.registered_with_sandbox(id).await == Some(true) {
+            return Box::pin(self.resume_sandboxed(id)).await;
+        }
         // A moved session whose worktree still owes its `post-create` runs it
         // before its agent starts.
         let prepared = self.run_moved_post_create(id).await?;
@@ -1353,6 +1365,7 @@ impl SessionRegistry {
                     prompt_in_argv: false,
                     package_authority,
                     search_path,
+                    sandbox: None,
                 },
                 guard,
             )
@@ -1551,6 +1564,17 @@ fn clear_refused_capabilities(
         resume: resume.and_then(Result::err),
     };
     info.capability_refusals = (!refusals.is_empty()).then_some(refusals);
+}
+
+/// [`clear_refused_capabilities`] of a sandboxed session, which a daemon
+/// without a sandbox cannot resume.
+fn clear_refused_sandbox_capabilities(info: &mut SessionInfo, sandboxes: bool) {
+    let refused = info.capabilities.resume && !sandboxes;
+    info.capabilities.resume &= sandboxes;
+    info.capabilities.fork = false;
+    info.capability_refusals = refused.then(|| protocol::SessionCapabilityRefusals {
+        resume: Some(protocol::SANDBOX_UNAVAILABLE_CODE.to_owned()),
+    });
 }
 
 /// Whether a profile whose revision was frozen over a pin the definition now

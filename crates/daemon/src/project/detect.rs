@@ -100,12 +100,57 @@ pub(crate) fn confirmed_outside_repository(cwd: &Path, search_path: &SearchPath)
     })
 }
 
+/// What git's refusal says when `cwd` is in no repository.
+const NO_REPOSITORY: &str = "not a git repository";
+
 /// Whether `git` answered for `cwd` that it is not inside any repository: a
 /// failed exit with git's "not a git repository" message, in the C locale. A
 /// missing executable, a timeout or any other failure answers `false`.
 fn git_reports_no_repository(cwd: &Path, search_path: &SearchPath) -> bool {
+    git_complaint(cwd, search_path).is_some_and(|message| message.contains(NO_REPOSITORY))
+}
+
+/// Git's refusal to open a directory.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NotOpened {
+    /// The first line of what git says.
+    pub(crate) reason: String,
+    /// The command git names to allow the directory, for another user's one.
+    pub(crate) allow: Option<String>,
+}
+
+/// The start of the command git prints for a directory of another user.
+const ALLOW_COMMAND: &str = "git config --global --add safe.directory ";
+
+/// Why git does not open `cwd` although something is there, such as
+/// `safe.bareRepository` or the ownership of the directory. `None` when git
+/// opens it, sees no repository or cannot be asked.
+pub(crate) fn why_git_does_not_open(cwd: &Path, search_path: &SearchPath) -> Option<NotOpened> {
+    let message = git_complaint(cwd, search_path)?;
+    if message.contains(NO_REPOSITORY) {
+        return None;
+    }
+    let shown = |line: &str| -> String {
+        line.trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .collect()
+    };
+    let first = message.lines().find(|line| !line.trim().is_empty())?;
+    Some(NotOpened {
+        reason: shown(first),
+        allow: message
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with(ALLOW_COMMAND))
+            .map(shown),
+    })
+}
+
+/// What git wrote, in the C locale, when its first question about `cwd` failed.
+fn git_complaint(cwd: &Path, search_path: &SearchPath) -> Option<String> {
     let Ok(mut command) = crate::git::command(search_path) else {
-        return false;
+        return None;
     };
     command
         .env("LC_ALL", "C")
@@ -117,12 +162,12 @@ fn git_reports_no_repository(cwd: &Path, search_path: &SearchPath) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let Ok(mut child) = command.spawn() else {
-        return false;
+        return None;
     };
     let Some(mut stderr) = child.stderr.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return false;
+        return None;
     };
     let reader = thread::spawn(move || {
         let mut out = String::new();
@@ -138,12 +183,12 @@ fn git_reports_no_repository(cwd: &Path, search_path: &SearchPath) -> bool {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = reader.join();
-                return false;
+                return None;
             }
         }
     };
     let message = reader.join().unwrap_or_default();
-    !status.success() && message.contains("not a git repository")
+    (!status.success()).then_some(message)
 }
 
 /// Detect the project (if any) rooted at `cwd`.

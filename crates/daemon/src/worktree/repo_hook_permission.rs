@@ -18,7 +18,7 @@ use protocol::{
 use tracing::{debug, info, warn};
 
 use super::hook_gate::held_by_branch;
-use super::{error, HookContext, HookEvent, RepoHookLayer};
+use super::{error, HookContext, HookEvent, HookLayer, RepoHookLayer};
 
 /// The in-repo layer of one hook firing.
 #[derive(Debug)]
@@ -283,4 +283,55 @@ pub(crate) fn shell_word(text: &str) -> String {
     }
     word.push('\'');
     word
+}
+
+/// Why a required hook did not succeed.
+#[derive(Debug)]
+pub(crate) enum RequiredHookFailure {
+    /// A script ran, or could not be started, and did not succeed.
+    Failed {
+        layer: HookLayer,
+        /// The failing script's warning detail: its path and how it ended. It
+        /// never carries the hook's output.
+        detail: String,
+        /// Scripts of the later layer that did not run because of the failure.
+        not_run: Vec<PathBuf>,
+    },
+    /// The checkout has a script that may not run; no script of the event ran.
+    NotAllowed { script: PathBuf, reason: Off },
+}
+
+/// `hook`, or none where the repository requires a sandbox: its script would
+/// run on the host, also for a session that started before the requirement. The
+/// owner's own hooks run either way.
+pub(super) fn without_host_hooks(
+    event: HookEvent,
+    hook: RepoHook,
+    directory: &Path,
+    ctx: &HookContext,
+    warnings: &mut Vec<SessionWarning>,
+) -> RepoHook {
+    let (RepoHook::Allowed { .. }, Some(store)) = (&hook, &ctx.permissions) else {
+        return hook;
+    };
+    if !crate::sandbox_policy::sets_hooks_aside(
+        store,
+        ctx.project_id.as_deref(),
+        directory,
+        &ctx.search_path,
+    ) {
+        return hook;
+    }
+    // An activity change fires often, and the session's other hooks say it.
+    if event != HookEvent::AgentState {
+        let message = "the repository requires a sandbox, so its own hooks do not run on the host";
+        if !warnings.iter().any(|warning| warning.message == message) {
+            warnings.push(SessionWarning {
+                kind: SessionWarningKind::Hook,
+                message: message.to_owned(),
+                detail: None,
+            });
+        }
+    }
+    RepoHook::Skipped
 }

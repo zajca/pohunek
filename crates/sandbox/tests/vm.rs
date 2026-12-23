@@ -21,12 +21,15 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
-use pohunek_sandbox::control::Program;
+use pohunek_sandbox::control::{GuestUser, Program};
 use pohunek_sandbox::egress::Policy;
 use pohunek_sandbox::firecracker::{run, Firecracker, Images, Session};
+use pohunek_sandbox::host_command::{Action, Reply, Request};
+use pohunek_sandbox::import::{import, GitProgram, Request as ImportRequest, Verdict, LIMITS};
+use pohunek_sandbox::ExtraRef;
 use pohunek_sandbox::{
-    initrd, Artifact, InstanceId, Plan, Readiness, ReapOutcome, SandboxError, StopOutcome, Vendor,
-    VsockPort,
+    initrd, Artifact, Checkout, InstanceId, Plan, Readiness, ReapOutcome, SandboxError,
+    StopOutcome, Vendor, VsockPort,
 };
 use rustix::fs::{flock, FlockOperation};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
@@ -137,6 +140,9 @@ impl Host {
             read_only_disks: vec![self.provider.images.root_disk.clone()],
             session_disk: self.session_disk(instance),
             session_disk_mib: 256,
+            checkout: None,
+            user: None,
+            tool_disks: Vec::new(),
             network: None,
             vsock: vec![VsockPort::Control, VsockPort::Terminal, VsockPort::Hooks],
             cpus: 1,
@@ -268,13 +274,21 @@ fn a_program_in_the_machine_gets_a_terminal_input_resizes_and_a_stop() {
     let plan = host.plan("s-terminal");
     let mut session = host.start(
         &plan,
-        "stty size; echo kept > /kept; echo ready; read line; echo \"got:$line\"; \
+        "stty size; echo cache:$(tr ' ' - < /sys/block/vdb/queue/write_cache); \
+         echo kept > /kept; echo ready; read line; echo \"got:$line\"; \
          while [ \"$(stty size)\" != '40 120' ]; do sleep 0.05; done; echo resized; exit 7",
         30,
         100,
     );
     session.expect("30 100");
     session.expect("ready");
+    // The session disk takes flushes, so what the guest syncs reaches the
+    // host's disk. The program prints this before it says it is ready.
+    assert!(
+        session.seen.contains("cache:write-back"),
+        "{:?}",
+        session.seen
+    );
     session.terminal.write_all(b"hello\r").expect("type");
     session.expect("got:hello");
     resize(&session.terminal, 40, 120);
@@ -313,6 +327,289 @@ fn a_program_in_the_machine_gets_a_terminal_input_resizes_and_a_stop() {
             .all(|(index, line)| *line == (index + 1).to_string()),
         "a line is missing or damaged"
     );
+}
+
+/// Runs the host's git over `repository`, without the owner's configuration.
+fn host_git(repository: &Path, arguments: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(arguments)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "{arguments:?}: {output:?}");
+    String::from_utf8(output.stdout)
+        .expect("text")
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn a_checkout_from_the_seed_disk_takes_commits_that_survive_a_launch() {
+    let Some(host) = Host::set_up() else {
+        return;
+    };
+    let seed = host.directory.path().join("seed.git");
+    let source = host.directory.path().join("source");
+    std::fs::create_dir(&source).expect("create the repository");
+    host_git(&source, &["init", "-q", "-b", "main"]);
+    std::fs::write(source.join("tracked"), "from the host\n").expect("write a file");
+    host_git(&source, &["add", "tracked"]);
+    host_git(
+        &source,
+        &[
+            "-c",
+            "user.name=Host",
+            "-c",
+            "user.email=host@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    let commit = host_git(&source, &["rev-parse", "HEAD"]);
+    host_git(
+        &source,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            ".",
+            seed.to_str().expect("UTF-8 path"),
+        ],
+    );
+    let image = host.directory.path().join("seed.ext4");
+    host.provider
+        .seed(&seed, &image)
+        .expect("write the seed disk");
+
+    let mut plan = host.plan("s-checkout");
+    plan.read_only_disks.push(artifact(image));
+    plan.vsock.push(VsockPort::Git);
+    plan.checkout = Some(Checkout {
+        path: "/home/owner/work/project".to_owned(),
+        commit: commit.clone(),
+        branch: "sandbox/scenario".to_owned(),
+        author_name: "Inside".to_owned(),
+        author_email: "inside@example.invalid".to_owned(),
+        started: 0,
+        extra_ref: None,
+    });
+    a_checkout_that_fails_is_made_again(&host, &mut plan);
+    let mut session = host.start(
+        &plan,
+        "cd /home/owner/work/project && test -z \"$(git remote)\" && echo alone \
+         && cat tracked && git rev-parse --abbrev-ref HEAD \
+         && echo change >> tracked && git commit -qam inside && echo made:$(git rev-list --count HEAD):$(git log -1 --format=%an) \
+         && echo loose > untracked && git init -q dep \
+         && git clone -q . mirror && git init -q vendor \
+         && git -C vendor -c user.name=v -c user.email=v@example.invalid \
+         commit -q --allow-empty -m only-here && git add mirror vendor && git commit -qm pointers \
+         && { setsid sh -c 'trap \"echo late > on-term; exit 0\" TERM; : > /home/owner/trapped; sleep 60 & wait' \
+         </dev/null >/dev/null 2>&1 & } && while [ ! -e /home/owner/trapped ]; do sleep 0.01; done",
+        24,
+        100,
+    );
+    session.expect("alone");
+    session.expect("from the host");
+    session.expect("sandbox/scenario");
+    session.expect("made:2:Inside");
+    let (code, output) = session.exit_code();
+    assert_eq!(code, Some(0), "{output}");
+
+    taken_in(&host, "s-checkout", &seed, &commit);
+
+    // The next launch leaves the work as it was.
+    let mut session = host.start(
+        &plan,
+        "cd /home/owner/work/project && echo kept:$(git rev-list --count HEAD):$(tail -1 tracked)",
+        24,
+        100,
+    );
+    session.expect("kept:3:change");
+    let (code, output) = session.exit_code();
+    assert_eq!(code, Some(0), "{output}");
+}
+
+/// The guest's `/tmp`, `/run` and `/dev/shm` are memory. A checkout or a home
+/// whose host path lies below one of them is kept on the session disk all the
+/// same: everything in it is there after a stop and the next launch.
+#[test]
+fn work_whose_path_lies_in_the_guests_memory_outlasts_a_stop() {
+    let Some(host) = Host::set_up() else {
+        return;
+    };
+    let source = host.directory.path().join("source");
+    std::fs::create_dir(&source).expect("create the repository");
+    host_git(&source, &["init", "-q", "-b", "main"]);
+    std::fs::write(source.join("tracked"), "from the host\n").expect("write a file");
+    host_git(&source, &["add", "tracked"]);
+    host_git(
+        &source,
+        &[
+            "-c",
+            "user.name=Host",
+            "-c",
+            "user.email=host@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    let commit = host_git(&source, &["rev-parse", "HEAD"]);
+    let seed = host.directory.path().join("seed.git");
+    let bare = seed.to_str().expect("UTF-8 path");
+    host_git(&source, &["clone", "-q", "--bare", ".", bare]);
+    let image = host.directory.path().join("seed.ext4");
+    host.provider
+        .seed(&seed, &image)
+        .expect("write the seed disk");
+
+    // Below a memory mount; directly in one; inside a home that is in one.
+    for (number, (path, home)) in [
+        ("/dev/shm/owner/work/project", "/home/owner"),
+        // hermetic-allowed: #2933 the guest's own /tmp is the subject
+        ("/tmp/project", "/home/owner"),
+        ("/run/owner/work/project", "/run/owner"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut plan = host.plan(&format!("s-memory-{number}"));
+        plan.read_only_disks.push(artifact(image.clone()));
+        plan.vsock.push(VsockPort::Git);
+        plan.user = GuestUser::of("owner", 1000, 1000, home);
+        plan.checkout = Some(Checkout {
+            path: path.to_owned(),
+            commit: commit.clone(),
+            branch: "sandbox/scenario".to_owned(),
+            author_name: "Inside".to_owned(),
+            author_email: "inside@example.invalid".to_owned(),
+            started: 0,
+            extra_ref: None,
+        });
+        // An ignored file, a stash, a second branch and a file written last.
+        let mut session = host.start(
+            &plan,
+            &format!(
+                "cd {path} && echo '*.ignored' >> .git/info/exclude && echo kept > a.ignored \
+                 && echo more >> tracked && git stash -q && git branch second \
+                 && echo in-home > $HOME/note && echo last-words > last && echo wr\"\"ote"
+            ),
+            24,
+            100,
+        );
+        session.expect("wrote");
+        let (code, output) = session.exit_code();
+        assert_eq!(code, Some(0), "{path}: {output}");
+        // Nothing is left for a mount to replay.
+        let header = Command::new("dumpe2fs")
+            .arg("-h")
+            .arg(host.session_disk(&format!("s-memory-{number}")))
+            .output()
+            .expect("run dumpe2fs");
+        let header = String::from_utf8_lossy(&header.stdout);
+        assert!(header.contains("has_journal"), "{header}");
+        assert!(!header.contains("needs_recovery"), "{path}: {header}");
+
+        let mut session = host.start(
+            &plan,
+            &format!(
+                "cd {path} && echo all:$(cat a.ignored):$(git stash list | wc -l):$(git rev-parse \
+                 --abbrev-ref second):$(cat $HOME/note):$(cat last)"
+            ),
+            24,
+            100,
+        );
+        session.expect("all:kept:1:second:in-home:last-words");
+        let (code, output) = session.exit_code();
+        assert_eq!(code, Some(0), "{path}: {output}");
+    }
+}
+
+/// A first launch that cannot finish its checkout, which the next one must
+/// not take for a finished one.
+fn a_checkout_that_fails_is_made_again(host: &Host, plan: &mut Plan) {
+    let checkout = plan.checkout.as_mut().expect("a checkout");
+    checkout.extra_ref = Some(ExtraRef {
+        name: "refs/pohunek/extra".to_owned(),
+        // No object of the seed: the checkout ends at this step.
+        commit: "1".repeat(40),
+    });
+    let mut session = host.start(plan, "echo ran", 24, 100);
+    let (code, output) = session.exit_code();
+    assert_eq!(code, Some(1), "{output}");
+    assert!(output.contains("the guest failed"), "{output}");
+    plan.checkout.as_mut().expect("a checkout").extra_ref = None;
+    // The instance is described again for the plan that works; its session
+    // disk, with what the launch left, stays.
+    let record = host
+        .provider
+        .state_directory
+        .join("instances/s-checkout/instance.json");
+    std::fs::remove_file(record).expect("forget the plan");
+}
+
+/// What the guest sent as it ended passes the import jail: its commit, the
+/// uncommitted file on top of it, and the folder with its own repository named
+/// as left out.
+fn taken_in(host: &Host, instance: &str, seed: &Path, base: &str) {
+    let spool = host
+        .provider
+        .state_directory
+        .join("instances")
+        .join(instance)
+        .join("export/final");
+    let packs = host.directory.path().join("packs");
+    std::fs::create_dir(&packs).expect("create the pack directory");
+    let git = GitProgram::find(std::env::var_os("PATH").as_deref()).expect("a git");
+    let answer = import(&ImportRequest {
+        program: &host.provider.supervisor,
+        spool: &spool,
+        output: &host.directory.path().join("import"),
+        seed,
+        packs: &packs,
+        base,
+        known: &[],
+        git: &git,
+        limits: LIMITS,
+    })
+    .expect("import");
+    let (Verdict::Accepted { tip: head, .. }, Verdict::Accepted { tip: snapshot, .. }) =
+        (&answer.commits, &answer.snapshot)
+    else {
+        panic!("not accepted: {answer:?}");
+    };
+    assert_ne!(head, snapshot);
+    // "dep" and "vendor", in hex. "mirror" points at a commit the export
+    // carries; the commit "vendor" points at is nowhere else.
+    assert_eq!(answer.left_out, ["646570", "76656e646f72"], "{answer:?}");
+    assert!(!answer.unexported_refs, "{answer:?}");
+
+    // The accepted packs beside the seed hold exactly what was made.
+    let taken = host.directory.path().join("taken.git");
+    host_git(
+        host.directory.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--shared",
+            seed.to_str().expect("UTF-8 path"),
+            "taken.git",
+        ],
+    );
+    for entry in std::fs::read_dir(&packs).expect("read the packs") {
+        let path = entry.expect("a pack").path();
+        let name = path.file_name().expect("a name");
+        std::fs::copy(&path, taken.join("objects/pack").join(name)).expect("copy a pack");
+    }
+    let files = host_git(&taken, &["ls-tree", "--name-only", snapshot]);
+    // "on-term" is what a process left behind wrote as it was ended.
+    assert_eq!(files, "mirror\non-term\ntracked\nuntracked\nvendor");
+    assert_eq!(host_git(&taken, &["rev-parse", &format!("{head}~2")]), base);
 }
 
 #[test]
@@ -859,7 +1156,7 @@ fn an_instance_runs_once_and_is_stopped_or_reaped_from_outside() {
     let recorded: serde_json::Value =
         serde_json::from_slice(&std::fs::read(record).expect("monitor record")).expect("JSON");
     assert!(
-        recorded
+        recorded["processes"]
             .as_array()
             .expect("a list")
             .iter()
@@ -962,11 +1259,25 @@ fn what_cannot_be_ended_is_uncertain(host: &Host) {
         .rsplit_once(')')
         .and_then(|(_, fields)| fields.split_whitespace().nth(19))
         .expect("start time");
-    std::fs::write(
-        directory.join("monitor.json"),
-        format!("[{{\"pid\":{},\"start\":{start}}}]", other.id()),
-    )
-    .expect("record the process");
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot id");
+    let record = |boot: &str| {
+        std::fs::write(
+            directory.join("monitor.json"),
+            format!(
+                "{{\"boot\":\"{boot}\",\"processes\":[{{\"pid\":{},\"start\":{start}}}]}}",
+                other.id()
+            ),
+        )
+        .expect("record the process");
+    };
+    // The same number and start time of another boot name another process.
+    record("an-earlier-boot");
+    assert_eq!(
+        host.provider.reap(&plan.instance).expect("reap"),
+        ReapOutcome::Gone
+    );
+    host.provider.prepare(&plan).expect("prepare again");
+    record(boot.trim());
     let outcome = host.provider.reap(&plan.instance).expect("reap");
     assert!(
         matches!(outcome, ReapOutcome::Uncertain { .. }),
@@ -987,6 +1298,194 @@ fn what_cannot_be_ended_is_uncertain(host: &Host) {
         host.provider.reap(&plan.instance).expect("reap"),
         ReapOutcome::Gone
     );
+    let mut left: Vec<_> = std::fs::read_dir(&directory)
+        .expect("the directory of the session disk")
+        .map(|entry| directory.join(entry.expect("an entry").file_name()))
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            directory.join("instance.json"),
+            directory.join("lock"),
+            plan.session_disk
+        ],
+        "the disk, its lock and the record it runs again from stay"
+    );
+}
+
+/// A host without KVM or without bubblewrap is told apart before anything is
+/// installed or started, each with the one step that helps. The views are made
+/// by bubblewrap itself, so nothing of the real host changes.
+#[test]
+fn a_host_without_kvm_or_bubblewrap_says_which() {
+    let Some((_directory, provider)) = Host::unprepared(None) else {
+        return;
+    };
+    let request = Request {
+        state_directory: provider.state_directory.clone(),
+        images: provider.images.clone(),
+        action: Action::Preflight { needed_bytes: 1 },
+    };
+    let input = serde_json::to_vec(&request).expect("encode the request");
+    let ask = |view: &[&str]| -> (String, String) {
+        let mut child = Command::new("/usr/bin/bwrap")
+            .args(["--ro-bind", "/", "/", "--proc", "/proc"])
+            .args(view)
+            .arg("--")
+            .arg(&provider.supervisor)
+            .arg("host")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the host command in the view");
+        child
+            .stdin
+            .take()
+            .expect("its input")
+            .write_all(&input)
+            .expect("send the request");
+        let output = child.wait_with_output().expect("the host command ends");
+        assert!(output.status.success(), "{}", output.status);
+        match serde_json::from_slice(&output.stdout).expect("decode the reply") {
+            Reply::Unavailable { what, remedy } => (what, remedy),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // A `/dev` of its own has no KVM.
+    let (what, remedy) = ask(&["--dev", "/dev"]);
+    assert!(what.contains("/dev/kvm cannot be opened"), "{what}");
+    assert!(remedy.contains("join the group of /dev/kvm"), "{remedy}");
+
+    // Empty program folders have no bubblewrap.
+    let (what, remedy) = ask(&["--dev-bind", "/dev", "/dev", "--tmpfs", "/usr/bin"]);
+    assert_eq!(what, "bubblewrap is not installed", "{remedy}");
+    assert_eq!(remedy, "Install bubblewrap");
+}
+
+/// What the daemon asks `pohunek-sandbox host`, from a host without files to a
+/// reaped instance.
+#[test]
+fn the_host_command_checks_sets_up_prepares_and_reaps() {
+    let Some((directory, provider)) = Host::unprepared(None) else {
+        return;
+    };
+    let ask = |images: &Images, action: Action| -> Reply {
+        let request = Request {
+            state_directory: provider.state_directory.clone(),
+            images: images.clone(),
+            action,
+        };
+        let mut child = Command::new(&provider.supervisor)
+            .arg("host")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the host command");
+        let input = serde_json::to_vec(&request).expect("encode the request");
+        child
+            .stdin
+            .take()
+            .expect("its input")
+            .write_all(&input)
+            .expect("send the request");
+        let output = child.wait_with_output().expect("the host command ends");
+        assert!(output.status.success(), "{}", output.status);
+        serde_json::from_slice(&output.stdout).expect("decode the reply")
+    };
+    let images = &provider.images;
+    let unavailable = |reply: Reply, expected: &str| {
+        let Reply::Unavailable { what, .. } = &reply else {
+            panic!("{reply:?}");
+        };
+        assert!(what.contains(expected), "{what}");
+    };
+
+    let preflight = |needed_bytes| ask(images, Action::Preflight { needed_bytes });
+    assert_eq!(preflight(1), Reply::Done);
+    unavailable(preflight(u64::MAX), "MiB free");
+    unavailable(ask(images, Action::Probe), "not set up");
+    assert_eq!(ask(images, Action::Setup), Reply::Done);
+    let ready = ask(images, Action::Probe);
+    assert!(matches!(ready, Reply::Ready { .. }), "{ready:?}");
+
+    let host = Host {
+        directory,
+        provider: provider.clone(),
+    };
+    let plan = host.plan("s-01HOSTCOMMAND");
+    let prepare = |images: &Images, plan: &Plan| {
+        let plan = Box::new(plan.clone());
+        ask(images, Action::Prepare { plan })
+    };
+    let prepared = prepare(images, &plan);
+    assert!(
+        matches!(&prepared, Reply::Prepared { arguments } if arguments.first().is_some_and(|first| first == "run")),
+        "{prepared:?}"
+    );
+    assert!(plan.session_disk.is_file(), "the session disk is created");
+
+    // A newer guest helper, as an upgrade of the programs installs one.
+    let mut newer = images.clone();
+    let mut ramdisk = std::fs::read(&images.initrd.path).expect("read the initrd");
+    ramdisk.extend_from_slice(&[0; 4]);
+    let path = host.directory.path().join("initrd-newer");
+    std::fs::write(&path, ramdisk).expect("write the newer initrd");
+    newer.initrd = artifact(path);
+    unavailable(ask(&newer, Action::Probe), "changed since the setup");
+    assert_eq!(ask(&newer, Action::Setup), Reply::Done);
+    let moved = Plan {
+        initrd: newer.initrd.clone(),
+        ..plan.clone()
+    };
+    let again = prepare(&newer, &moved);
+    assert!(matches!(again, Reply::Prepared { .. }), "{again:?}");
+    let resized = Plan { cpus: 2, ..moved };
+    let refused = prepare(&newer, &resized);
+    assert!(
+        matches!(&refused, Reply::Failed { message } if message.contains("another plan")),
+        "{refused:?}"
+    );
+
+    stopped_instance_runs_again_and_goes(|action| ask(&newer, action), &plan);
+}
+
+/// A stopped instance is reaped, runs again on its disk without ever taking a
+/// blank one, and goes with it when removed.
+fn stopped_instance_runs_again_and_goes(ask: impl Fn(Action) -> Reply, plan: &Plan) {
+    let instance = || plan.instance.clone();
+    let resume = || {
+        ask(Action::Resume {
+            instance: instance(),
+        })
+    };
+    let missing = |reply: Reply, expected: &str| {
+        let Reply::Unavailable { what, .. } = &reply else {
+            panic!("{reply:?}");
+        };
+        assert!(what.contains(expected), "{what}");
+    };
+    let reaped = ask(Action::Reap {
+        instance: instance(),
+    });
+    assert_eq!(reaped, Reply::Gone);
+    assert!(plan.session_disk.is_file(), "the session disk stays");
+
+    let resumed = resume();
+    assert!(matches!(resumed, Reply::Prepared { .. }), "{resumed:?}");
+    let disk = std::fs::read(&plan.session_disk).expect("read the session disk");
+    std::fs::remove_file(&plan.session_disk).expect("lose the session disk");
+    missing(resume(), "session disk is missing");
+    assert!(!plan.session_disk.exists(), "no blank disk takes its place");
+    std::fs::write(&plan.session_disk, disk).expect("restore the session disk");
+
+    let removed = ask(Action::Remove {
+        instance: instance(),
+    });
+    assert_eq!(removed, Reply::Gone);
+    assert!(!plan.session_disk.exists(), "the session disk goes");
+    missing(resume(), "nothing of the session's sandbox is left");
 }
 
 /// Run on its own by the CI job of an `AppArmor` host, before the profile the

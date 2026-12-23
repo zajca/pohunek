@@ -827,6 +827,7 @@ fn session_minimal() -> SessionInfo {
         initial_input: None,
         recovery_note: None,
         attach_ownership: None,
+        sandbox: None,
     }
 }
 
@@ -966,6 +967,7 @@ fn session_full() -> SessionInfo {
         initial_input: None,
         recovery_note: None,
         attach_ownership: None,
+        sandbox: None,
     }
 }
 

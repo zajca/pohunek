@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -34,14 +34,21 @@ use protocol::{
 
 use serde::Serialize;
 
+mod launch_dir;
+mod remove;
+
+pub(super) use launch_dir::{connect_for_new, prepare_new_args};
+pub(crate) use remove::run_remove;
+
 use super::hooks_question;
-use super::host_fanout;
 use super::plugin::sanitize;
 pub(crate) use super::session_detection::run_detection;
 use super::session_labels::{attach_ownership_label, custody_label};
+use super::{host_fanout, sandbox};
 use crate::client::{Client, PinnedHost};
 #[cfg(test)]
 use crate::commands::request_with_params;
+use crate::commands::session_warning::warning_kind_label;
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::target::{is_local_host, Target};
@@ -429,6 +436,7 @@ async fn cancellable<T>(
 /// Arguments for `session new`, grouped to keep the call site readable as the
 /// optional worktree flags accumulate.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "one field per command flag")]
 pub(crate) struct NewArgs {
     /// Agent NAME to start: an installed runtime (the built-in `shell`, or a package runtime such as `codex`, `claude` or `hermes`) or a host
     /// profile, resolved daemon-side on the target host (Part C, free string).
@@ -461,6 +469,8 @@ pub(crate) struct NewArgs {
     pub agent_options: BTreeMap<String, String>,
     /// `--no-repo-hooks`: skip the in-repo hook layer for the session.
     pub skip_repo_hooks: bool,
+    /// `--sandbox`: run the session in a sandbox.
+    pub sandbox: bool,
     /// Initial text to inject into the spawned PTY.
     pub input: Option<String>,
     /// Acknowledgement window for the initial input; the result then reports
@@ -790,6 +800,7 @@ async fn check_new_capabilities(
     args: &NewArgs,
 ) -> Result<(), CliError> {
     if !(cwd_requested
+        || args.sandbox
         || args.from_remote
         || args.input_ack_timeout_ms.is_some()
         || args
@@ -809,6 +820,11 @@ async fn check_new_capabilities(
             host: host.to_owned(),
             daemon_version: capabilities.daemon_version,
         });
+    }
+    if args.sandbox && !capabilities.session_new_sandbox_supported {
+        return Err(CliError::Protocol(
+            protocol::ProtocolError::session_new_sandbox_unsupported(Some(host)),
+        ));
     }
     if args.from_remote && !capabilities.session_new_branch_source_supported {
         return Err(CliError::SessionNewBranchSourceUnsupported {
@@ -861,13 +877,14 @@ fn requested_fetched_ref(
 
 /// Sends `session.new`, asking about repository scripts where the terminal
 /// allows it and repeating the same request once the question is answered.
-async fn start_answering(
+pub(super) async fn start_answering(
     client: &mut Client,
     host: &str,
     args: &NewArgs,
     json: bool,
 ) -> Result<protocol::SessionNewResult, CliError> {
-    let mut ask = !args.skip_repo_hooks && hooks_question::can_ask(host, json);
+    // A sandboxed session runs no repository hook, so it has no question.
+    let mut ask = !args.skip_repo_hooks && !args.sandbox && hooks_question::can_ask(host, json);
     loop {
         match client.session_new_asking(new_params(args)?, ask).await {
             Ok(result) => return Ok(result),
@@ -923,19 +940,21 @@ pub(crate) async fn run_new(
         }
     }
 
-    let mut client = match args.request_timeout_ms {
-        Some(timeout_ms) => {
-            Client::connect_with_request_timeout(
-                host,
-                paths,
-                Duration::from_millis(u64::from(timeout_ms)),
-            )
-            .await?
-        }
-        None => Client::connect(host, paths).await?,
-    };
+    let mut client = connect_for_new(host, paths, &args).await?;
     check_new_capabilities(&mut client, host, cwd_requested, &args).await?;
-    let result = start_answering(&mut client, host, &args, json).await?;
+    // A setup takes as long as its download, so the create gets a connection of
+    // its own after one.
+    if args.sandbox
+        && sandbox::ready_for_create(
+            host,
+            paths,
+            sandbox::may_ask(json).then_some(sandbox::confirm_on_terminal),
+        )
+        .await?
+    {
+        client = connect_for_new(host, paths, &args).await?;
+    }
+    let result = sandbox::start_setting_up(&mut client, host, paths, &args, json).await?;
     let info = &result.session;
 
     // We asked the daemon to inject an initial prompt but it did not confirm
@@ -1319,63 +1338,6 @@ pub(crate) async fn run_stop(
         print!("{}", render_stop_human(&target.session_id, &stop));
     }
     Ok(())
-}
-
-/// Run `session rm` against the daemon for `host`.
-///
-/// Removal evicts the session from the daemon's registry, stopping it first if
-/// it is still live. Unlike `stop`, the session no longer appears in `list`.
-///
-/// `accept_unconfirmed_cleanup` is the operator's consent, for this call only,
-/// to remove a session whose runtime processes could not be proven gone solely
-/// because same-user processes with unreadable environments may belong to it.
-/// It selects the `session.remove_accepting_unconfirmed` method; without it
-/// the refusing `session.remove` is called. `with_children` removes the named
-/// session together with its descendants through `session.remove_tree`, which
-/// needs a daemon that advertises `session_remove_tree_supported`.
-///
-/// # Errors
-///
-/// Returns [`CliError`] if the daemon is unreachable, the host cannot be
-/// resolved, the daemon rejects the request, or the payload does not match the
-/// contract.
-pub(crate) async fn run_remove(
-    host: &PinnedHost,
-    paths: &Paths,
-    target: &Target,
-    accept_unconfirmed_cleanup: bool,
-    with_children: bool,
-    json: bool,
-) -> Result<bool, CliError> {
-    if with_children {
-        return run_remove_tree(host, paths, target, accept_unconfirmed_cleanup, json).await;
-    }
-    let mut sdk = Client::connect_pinned(host, paths).await?.into_sdk();
-    let session_id = SessionId(target.session_id.clone());
-    let notice = || {
-        format!(
-            "waiting for the daemon to remove {}: it stops the session's processes first",
-            target.session_id
-        )
-    };
-    let removed = if accept_unconfirmed_cleanup {
-        with_wait_notice(
-            sdk.session_remove_accepting_unconfirmed(session_id),
-            json,
-            notice,
-        )
-        .await
-        .map_err(missing_consent_method_hint)?
-    } else {
-        with_wait_notice(sdk.session_remove(session_id), json, notice).await?
-    };
-
-    if json {
-        print!("{}", crate::commands::render_json(&removed)?);
-    } else {
-        print!("{}", render_remove_human(&target.session_id, &removed));
-    }
-    Ok(true)
 }
 
 /// Returns whether the cascade reached its goal: the named root removed.
@@ -2333,13 +2295,7 @@ pub(crate) async fn run_diff(
     if json {
         print!("{}", crate::commands::render_json(&result)?);
     } else {
-        if result.truncated {
-            eprintln!(
-                "warning: diff for session {} was truncated to fit the size cap",
-                target.session_id
-            );
-        }
-        print!("{}", result.diff);
+        super::sandbox::print_diff(&result, &target.session_id, host.label());
     }
     Ok(())
 }
@@ -2479,6 +2435,7 @@ fn new_params(args: &NewArgs) -> Result<SessionNewParams, CliError> {
         fetch_ref: args.fetch_ref.clone(),
         agent_options: args.agent_options.clone(),
         skip_repo_hooks: args.skip_repo_hooks,
+        sandbox: args.sandbox,
     })
 }
 
@@ -2486,132 +2443,6 @@ fn new_params(args: &NewArgs) -> Result<SessionNewParams, CliError> {
 fn build_new_request(args: &NewArgs) -> Result<Request, CliError> {
     request_with_params(method::SESSION_NEW, &new_params(args)?)
 }
-
-/// Prepare the `session new` args for the target host (design Decision 1).
-///
-/// A requested `--cwd` is checked before any connection: it conflicts with
-/// `--branch` (the session runs in its worktree), a remote one must be absolute
-/// (the path is read on that host), and a local relative one is made absolute
-/// against the CLI's own directory. Without `--cwd`, a local start that names
-/// neither `--project` nor `--repo` sends the root of the git work tree around the
-/// CLI's directory (the directory itself outside a work tree) so the daemon
-/// auto-detects the project we are standing in. A remote start sends
-/// no default path and requires a `--project` reference (or `--repo` for
-/// first-introduction), failing fast before any connection is dialed.
-fn prepare_new_args(host: &str, args: NewArgs) -> Result<NewArgs, CliError> {
-    let remote = !is_local_host(host);
-    if remote && args.project.is_none() && args.repo.is_none() {
-        return Err(CliError::RemoteTargetRequired);
-    }
-    let cwd = match args.cwd {
-        Some(_) if args.branch.is_some() => return Err(CliError::CwdWithWorktree),
-        Some(cwd) if cwd.is_absolute() => Some(cwd),
-        Some(cwd) if remote => return Err(CliError::RemoteCwdNotAbsolute { cwd }),
-        Some(cwd) => Some(std::env::current_dir()?.join(cwd)),
-        None if !remote && args.project.is_none() && args.repo.is_none() => {
-            Some(implicit_launch_dir(&std::env::current_dir()?))
-        }
-        None => None,
-    };
-    Ok(NewArgs { cwd, ..args })
-}
-
-/// Longest the work-tree root lookup of [`implicit_launch_dir`] may take: an
-/// unresponsive git must not stall a session start that does not need it.
-const IMPLICIT_ROOT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Poll interval while waiting for the work-tree root lookup to finish.
-const IMPLICIT_ROOT_LOOKUP_POLL: Duration = Duration::from_millis(10);
-
-/// The directory a local start without `--cwd` runs in: the root of the git
-/// work tree around `dir`, so standing in a subdirectory still starts the
-/// session at the checkout root, or `dir` itself outside any work tree.
-///
-/// A lookup that fails for any other reason (git missing, too slow, refusing
-/// the directory) warns on stderr and starts the session in `dir`.
-fn implicit_launch_dir(dir: &Path) -> PathBuf {
-    match work_tree_root(dir) {
-        Ok(Some(root)) => root,
-        Ok(None) => dir.to_path_buf(),
-        Err(reason) => {
-            eprintln!(
-                "pohunek: warning: could not find the git work tree root of {} ({reason}); \
-                 the session starts in that directory",
-                dir.display()
-            );
-            dir.to_path_buf()
-        }
-    }
-}
-
-/// `git rev-parse --show-toplevel` in `dir`, canonicalized.
-///
-/// `Ok(None)` when `dir` is outside a work tree; `Err` with the reason when git
-/// cannot be run, exceeds [`IMPLICIT_ROOT_LOOKUP_TIMEOUT`], or fails otherwise.
-fn work_tree_root(dir: &Path) -> Result<Option<PathBuf>, String> {
-    let mut command = std::process::Command::new("git");
-    // `GIT_*` variables (`GIT_DIR`, `GIT_WORK_TREE`, ...) redirect git away from
-    // the directory it is asked about; only the ceiling, which limits where it
-    // looks, is kept. The C locale makes its messages stable.
-    for (name, _) in std::env::vars_os() {
-        let name_text = name.to_string_lossy();
-        if name_text.starts_with("GIT_") && name_text != GIT_CEILING_VARIABLE {
-            command.env_remove(&name);
-        }
-    }
-    let mut child = command
-        .env("LC_ALL", "C")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--show-toplevel"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("cannot run git: {error}"))?;
-    let deadline = std::time::Instant::now() + IMPLICIT_ROOT_LOOKUP_TIMEOUT;
-    let status = loop {
-        match child.try_wait().map_err(|error| format!("git: {error}"))? {
-            Some(status) => break status,
-            None if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("git did not answer in time".to_owned());
-            }
-            None => std::thread::sleep(IMPLICIT_ROOT_LOOKUP_POLL),
-        }
-    };
-    let mut output = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        std::io::Read::read_to_string(&mut stdout, &mut output)
-            .map_err(|error| format!("git output: {error}"))?;
-    }
-    let mut diagnostics = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut stderr, &mut diagnostics);
-    }
-    if !status.success() {
-        if NOT_A_WORK_TREE_MESSAGES
-            .iter()
-            .any(|message| diagnostics.contains(message))
-        {
-            return Ok(None);
-        }
-        return Err(format!("git: {}", diagnostics.trim()));
-    }
-    let root = PathBuf::from(output.trim());
-    if root.as_os_str().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(root.canonicalize().unwrap_or(root)))
-}
-
-/// Git variable that bounds the upward search for a repository.
-const GIT_CEILING_VARIABLE: &str = "GIT_CEILING_DIRECTORIES";
-
-/// What git prints (in the C locale) for a directory outside any work tree: no
-/// repository at all, or a bare repository.
-const NOT_A_WORK_TREE_MESSAGES: [&str; 2] = ["not a git repository", "must be run in a work tree"];
 
 fn list_params(filters: &[ListFilter]) -> SessionListParams {
     SessionListParams {
@@ -2770,6 +2601,9 @@ fn render_new_human(
     if info.skip_repo_hooks {
         let _ = writeln!(output, "  repo hooks: skipped");
     }
+    if let Some(sandbox) = &info.sandbox {
+        let _ = writeln!(output, "  sandbox: {}", sandbox::summary(sandbox));
+    }
     if let Some(delivered) = prompt_delivered {
         let _ = writeln!(
             output,
@@ -2871,7 +2705,6 @@ fn render_list_table(sessions: &[(&SessionInfo, u32)]) -> String {
         .max()
         .unwrap_or(0)
         .max("ACTIVITY".len());
-
     let mut output = String::new();
     let _ = writeln!(
         output,
@@ -3291,7 +3124,6 @@ fn render_inspect_human(info: &SessionInfo) -> String {
         .max()
         .unwrap_or(0)
         .max("FIELD".len());
-
     let mut output = String::new();
     let _ = writeln!(output, "{:<width$}  VALUE", "FIELD");
     for (field, value) in &rows {
@@ -3310,6 +3142,9 @@ fn insert_marker_rows(rows: &mut Vec<(&'static str, String)>, info: &SessionInfo
     }
     if info.skip_repo_hooks {
         rows.push(("repo_hooks", "skipped".to_owned()));
+    }
+    if let Some(sandbox) = &info.sandbox {
+        rows.push(("sandbox", sandbox::summary(sandbox)));
     }
     if let Some(initial) = &info.initial_input {
         rows.push(("initial_input", initial_input_label(*initial)));
@@ -3757,19 +3592,6 @@ fn placement_label(placement: &protocol::SessionPlacement) -> String {
     format!("placement_escape: {processes}")
 }
 
-fn warning_kind_label(kind: SessionWarningKind) -> &'static str {
-    match kind {
-        SessionWarningKind::Fetch => "fetch",
-        SessionWarningKind::BaseBranchFallback => "base_branch_fallback",
-        SessionWarningKind::SetupScript => "setup_script",
-        SessionWarningKind::Hook => "hook",
-        SessionWarningKind::NativeRecovery => "native_recovery",
-        SessionWarningKind::BranchAheadOfRemote => "branch_ahead_of_remote",
-        SessionWarningKind::RuntimeVersionUntested => "runtime_version_untested",
-        SessionWarningKind::Unknown => "unknown",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use protocol::SessionWarning;
@@ -3834,6 +3656,7 @@ mod tests {
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
             attach_ownership: None,
+            sandbox: None,
         }
     }
 
@@ -3853,6 +3676,7 @@ mod tests {
             fetch_ref: None,
             agent_options: BTreeMap::new(),
             skip_repo_hooks: false,
+            sandbox: false,
             input: None,
             input_ack_timeout_ms: None,
             request_timeout_ms: None,
@@ -3953,6 +3777,7 @@ mod tests {
             fetch_ref: None,
             agent_options: BTreeMap::new(),
             skip_repo_hooks: false,
+            sandbox: false,
             input: Some("Fix #1234".to_owned()),
             input_ack_timeout_ms: None,
             request_timeout_ms: None,
@@ -4728,6 +4553,7 @@ mod tests {
                     &target,
                     accept_unconfirmed_cleanup,
                     false,
+                    false,
                     true,
                 )
                 .await
@@ -4789,7 +4615,16 @@ mod tests {
                 "session_remove_outcome_unknown",
                 |paths, target, json| {
                     Box::pin(async move {
-                        run_remove(&PinnedHost::local(), paths, target, false, false, json).await
+                        run_remove(
+                            &PinnedHost::local(),
+                            paths,
+                            target,
+                            false,
+                            false,
+                            false,
+                            json,
+                        )
+                        .await
                     })
                 },
             ),

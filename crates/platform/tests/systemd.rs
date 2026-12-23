@@ -35,6 +35,14 @@ use tempfile::TempDir;
 mod support;
 
 const E2E_VARIABLE: &str = "POHUNEK_SYSTEMD_E2E";
+/// A shell that records a stop signal in the file it is named after, in its
+/// working directory, and exits. `$0.up` appears once it listens.
+const WITNESS_SCRIPT: &str = "trap 'echo > \"$0.signalled\"; exit 0' TERM HUP; \
+     /usr/bin/sleep 300 & echo > \"$0.up\"; wait";
+/// The witness that is the unit's main process.
+const MAIN_WITNESS: &str = "main";
+/// The witness the main process starts, as a worker starts its supervisor.
+const CHILD_WITNESS: &str = "child";
 /// Command-line prefix that turns `fixture_entry` into a unit main process.
 const FIXTURE_MARKER: &str = "pohunek-systemd-fixture=";
 /// Bound on every D-Bus call made by the backend under test.
@@ -92,7 +100,8 @@ fn require_e2e() {
 /// notifies and sleeps; `exec-other` replaces itself with another program
 /// before ever notifying; `pressure` notifies, then keeps touching one byte
 /// per 4 KiB page of its buffer after its trigger until the fixture lifetime
-/// ends, creating its pass marker after the first complete pass.
+/// ends, creating its pass marker after the first complete pass;
+/// `signal-witness` starts a witness and becomes one itself.
 #[test]
 #[ignore = "fixture entry point; does work only inside a unit started by these tests"]
 fn fixture_entry() {
@@ -160,6 +169,27 @@ fn fixture_entry() {
                     first_pass = false;
                 }
             }
+        }
+        "signal-witness" => {
+            use std::os::unix::process::CommandExt as _;
+
+            #[expect(
+                clippy::zombie_processes,
+                reason = "the witness outlives this program, which execs; the manager ends it"
+            )]
+            let _child = Command::new("/bin/sh")
+                .args(["-c", WITNESS_SCRIPT, CHILD_WITNESS])
+                .spawn()
+                .expect("spawn the witness below");
+            while !Path::new(&format!("{CHILD_WITNESS}.up")).exists() {
+                // timing-allowed: #2933 the fixture waits for its own child to listen before it reports ready
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            notify_ready();
+            let error = Command::new("/bin/sh")
+                .args(["-c", WITNESS_SCRIPT, MAIN_WITNESS])
+                .exec();
+            panic!("exec the main witness: {error}");
         }
         "stubborn-descendants" => {
             let mut descendants = Command::new("/bin/sh")
@@ -873,6 +903,41 @@ async fn retire_kills_hangup_ignoring_descendants_after_the_stop_timeout() {
         supervisor.inspect(&id).await,
         Err(Error::NotFound(_))
     ));
+}
+
+/// The unit of a sandboxed worker stops it alone, so that it ends the machine
+/// in order; every other unit signals all of its processes, which also shows
+/// that the witnesses see a signal when one arrives.
+#[tokio::test]
+#[ignore = "requires POHUNEK_SYSTEMD_E2E=1 and a systemd user manager"]
+async fn a_stop_signals_only_the_main_process_of_a_main_first_unit() {
+    require_e2e();
+    for (generation, main_first) in [("mainfrst", true), ("allprocs", false)] {
+        let installation = Installation::new();
+        let supervisor = installation.supervisor().await;
+        let id = worker_id(generation);
+        let root = installation.root.path();
+        let mut definition = fixture(root, "signal-witness");
+        if main_first {
+            definition = definition.stopping_main_first(Duration::from_secs(5));
+        }
+
+        supervisor
+            .start(&id, &definition)
+            .await
+            .expect("start transient worker");
+        wait_until("the main witness to listen", || async {
+            root.join(format!("{MAIN_WITNESS}.up"))
+                .exists()
+                .then_some(())
+        })
+        .await;
+        supervisor.retire(&id).await.expect("retire worker");
+
+        let signalled = |witness: &str| root.join(format!("{witness}.signalled")).exists();
+        assert!(signalled(MAIN_WITNESS), "{generation}");
+        assert_eq!(signalled(CHILD_WITNESS), !main_first, "{generation}");
+    }
 }
 
 #[tokio::test]

@@ -592,6 +592,9 @@ impl EvaluationRun {
 /// other git subprocesses. The pinned `GIT_CONFIG_COUNT` pairs are appended
 /// behind the pairs the agent would otherwise get, keeping them.
 ///
+/// Not for a sandboxed session: it runs no repository hook either way, and
+/// its directory is in the guest, where the host cannot list any.
+///
 /// # Errors
 ///
 /// `configuration/git_hooks_env_conflict` when the environment sets

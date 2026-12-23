@@ -8,18 +8,24 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
 use std::process::{Child, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver as Events, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigSet, Signal};
 use rustix::termios::{tcgetattr, tcgetwinsize, tcsetattr, OptionalActions, Termios};
 
-use crate::control::{send, HostMessage, Program, Size, MAX_HOST_MESSAGE_BYTES};
+use super::export::Receiver;
+use super::refusals;
+use crate::control::{send, GuestUser, HostMessage, Program, Size, MAX_HOST_MESSAGE_BYTES};
 use crate::egress;
+use crate::import::EXPORT_DEADLINE;
 use crate::jail::{JailCommand, JailKeeper};
 use crate::relay::{hand_over, Connections, Status};
+use crate::tools::ToolFolders;
+use crate::Checkout;
 
 /// Size the program's terminal gets when the supervisor has none.
 const DEFAULT_SIZE: Size = Size { rows: 24, cols: 80 };
@@ -65,6 +71,8 @@ pub(super) fn block_signals() -> io::Result<()> {
 
 enum Event {
     Signal(Signal),
+    /// Someone asks for an export and waits to be told it is published.
+    Export(UnixStream),
     Guest(io::Result<Status>),
 }
 
@@ -122,15 +130,27 @@ fn copy(from: &mut impl Read, to: &mut impl Write) {
     }
 }
 
+/// What exporting needs.
+pub(super) struct Export {
+    /// Stores what the guest sends.
+    pub(super) receiver: Receiver,
+    /// Where an export of the running machine is asked for.
+    pub(super) requests: UnixListener,
+    /// Hands the receiver whoever waits for the next export.
+    pub(super) waiting: Sender<(u32, UnixStream)>,
+}
+
 /// What a session needs beside the machine.
 pub(super) struct Guest<'a> {
     /// The control connection that passed the gate.
     pub(super) control: UnixStream,
+    /// The guest's export, when it makes one.
+    pub(super) export: Option<Export>,
     /// Listener of the guest's hook reports, when the session takes them.
     pub(super) hooks: Option<UnixListener>,
     /// The jailed egress and the guest port it serves, when the session has a
     /// network.
-    pub(super) egress: Option<(JailCommand, UnixListener)>,
+    pub(super) egress: Option<(JailCommand, UnixListener, PathBuf)>,
     /// The jailed relay, ready to start.
     pub(super) relay: JailCommand,
     /// Starts the relay's jail.
@@ -150,10 +170,13 @@ pub(super) fn serve(
     terminal: impl FnOnce(&mut Child) -> Result<UnixStream, String>,
     machine: &mut Child,
     program: Program,
+    work: (Option<Checkout>, Option<GuestUser>, Vec<ToolFolders>),
     stop_grace: Duration,
 ) -> io::Result<u8> {
+    let (checkout, user, tools) = work;
     let Guest {
         mut control,
+        export,
         hooks,
         egress,
         mut relay,
@@ -165,7 +188,7 @@ pub(super) fn serve(
     // Started after the gate, and before the guest is told to use it.
     let network = egress.is_some();
     let egress = egress
-        .map(|(command, listener)| start_egress(keeper, command, &listener))
+        .map(|(command, listener, refusals)| start_egress(keeper, command, &listener, refusals))
         .transpose()?;
     send(
         &mut control,
@@ -173,6 +196,9 @@ pub(super) fn serve(
             program,
             size: size(),
             network,
+            checkout,
+            user,
+            tools,
         },
         MAX_HOST_MESSAGE_BYTES,
     )?;
@@ -201,20 +227,38 @@ pub(super) fn serve(
 
     let (events, incoming) = mpsc::channel();
     watch_signals(events.clone());
+    let export = export.map(|export| {
+        watch_requests(export.requests, events.clone());
+        (export.receiver, export.waiting)
+    });
     thread::spawn(move || {
         let _ = events.send(Event::Guest(Status::read(&mut status)));
     });
 
-    let exit = follow(&mut control, &incoming, machine, stop_grace);
+    // A stop leaves the guest the time of its export after the program's.
+    let exporting = export.as_ref().map_or(Duration::ZERO, |_| EXPORT_DEADLINE);
+    let waiting = export.as_ref().map(|(_, waiting)| waiting);
+    let exit = follow(
+        &mut control,
+        &incoming,
+        machine,
+        stop_grace,
+        exporting,
+        waiting,
+    );
     // Ends the guest's control connection for every holder, after which the
     // guest ends the machine.
     let _ = control.shutdown(std::net::Shutdown::Both);
     end(machine, POWER_OFF_DEADLINE)?;
+    if let Some((receiver, _)) = export {
+        receiver.finish();
+    }
     // The machine is gone, so the relay reaches the end of the output.
     end(&mut relay, RELAY_DEADLINE)?;
-    if let Some(mut egress) = egress {
+    if let Some((mut egress, refusals)) = egress {
         egress.kill()?;
         egress.wait()?;
+        refusals.finish();
     }
     exit
 }
@@ -224,12 +268,33 @@ fn start_egress(
     keeper: &JailKeeper,
     mut command: JailCommand,
     listener: &UnixListener,
-) -> io::Result<Child> {
+    record: PathBuf,
+) -> io::Result<(Child, refusals::Keeper)> {
     let (handover, stdin) = UnixStream::pair()?;
-    command.stdin(Stdio::from(OwnedFd::from(stdin)));
-    let egress = keeper.spawn(command)?;
+    command
+        .stdin(Stdio::from(OwnedFd::from(stdin)))
+        .stdout(Stdio::piped());
+    let mut egress = keeper.spawn(command)?;
+    let reports = egress
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("egress has no standard output"))?;
+    let refusals = refusals::keep(reports, record);
     egress::hand_over(&handover, listener)?;
-    Ok(egress)
+    Ok((egress, refusals))
+}
+
+fn watch_requests(requests: UnixListener, events: Sender<Event>) {
+    thread::spawn(move || {
+        for client in requests.incoming() {
+            let Ok(client) = client else {
+                break;
+            };
+            if events.send(Event::Export(client)).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 fn watch_signals(events: Sender<Event>) {
@@ -247,11 +312,14 @@ fn watch_signals(events: Sender<Event>) {
 /// returns its exit status.
 fn follow(
     control: &mut UnixStream,
-    incoming: &Receiver<Event>,
+    incoming: &Events<Event>,
     machine: &mut Child,
     stop_grace: Duration,
+    exporting: Duration,
+    waiting: Option<&Sender<(u32, UnixStream)>>,
 ) -> io::Result<u8> {
     let mut kill_at: Option<Instant> = None;
+    let mut requests: u32 = 0;
     loop {
         // Without a stop under way there is no deadline to wake for.
         let event = match kill_at {
@@ -276,6 +344,19 @@ fn follow(
             Ok(Event::Guest(Err(error))) => {
                 return Err(io::Error::other(format!("the relay ended: {error}")))
             }
+            Ok(Event::Export(client)) => {
+                // A client that is dropped learns that no export comes.
+                if let Some(waiting) = waiting.filter(|_| kill_at.is_none()) {
+                    requests = requests.saturating_add(1);
+                    // The receiver has the client before the guest can answer.
+                    if waiting.send((requests, client)).is_ok() {
+                        let message = HostMessage::Export { request: requests };
+                        // A guest that no longer reads leaves the client to
+                        // its own deadline.
+                        let _ = send(control, &message, MAX_HOST_MESSAGE_BYTES);
+                    }
+                }
+            }
             Ok(Event::Signal(Signal::SIGWINCH)) => {
                 let message = HostMessage::Resize { size: size() };
                 send(control, &message, MAX_HOST_MESSAGE_BYTES)?;
@@ -286,7 +367,7 @@ fn follow(
                 };
                 // A guest that no longer reads is killed at the deadline.
                 let _ = send(control, &message, MAX_HOST_MESSAGE_BYTES);
-                kill_at = Instant::now().checked_add(stop_grace + STOP_MARGIN);
+                kill_at = Instant::now().checked_add(stop_grace + exporting + STOP_MARGIN);
             }
             Ok(Event::Signal(_)) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {

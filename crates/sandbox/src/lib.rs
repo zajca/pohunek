@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod artifact;
+mod checkout;
 mod contract;
 pub mod control;
 mod deadline;
@@ -19,12 +20,16 @@ pub mod firecracker;
 pub mod gate;
 mod handoff;
 mod host;
+pub mod host_command;
+pub mod import;
 pub mod initrd;
 pub mod jail;
 mod plan;
 pub mod relay;
+pub mod tools;
 
 pub use artifact::{verify, Stamp};
+pub use checkout::{Checkout, ExtraRef};
 pub use contract::{
     LaunchCommand, Provider, Readiness, ReapOutcome, SandboxError, StopOutcome, VmLimits,
 };

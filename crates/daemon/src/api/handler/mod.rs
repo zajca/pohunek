@@ -30,6 +30,7 @@ mod notification;
 mod package;
 mod project;
 mod project_hooks;
+mod sandbox;
 mod session;
 #[cfg(test)]
 mod spawn_origin_tests;
@@ -646,6 +647,7 @@ async fn handle_negotiated(
         method::SESSION_STOP
             | method::SESSION_REMOVE
             | method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED
+            | method::SESSION_REMOVE_DISCARDING_WORK
             | method::SESSION_REMOVE_TREE
     );
     if let Some(target) = mutation_target(request).filter(|_| !releases_only) {
@@ -686,6 +688,9 @@ async fn handle_negotiated(
         method::SESSION_REMOVE => session::handle_session_remove(request, &state.sessions).await,
         method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED => {
             session::handle_session_remove_accepting_unconfirmed(request, &state.sessions).await
+        }
+        method::SESSION_REMOVE_DISCARDING_WORK => {
+            session::handle_session_remove_discarding_work(request, &state.sessions).await
         }
         method::SESSION_REMOVE_TREE => {
             session::handle_session_remove_tree(request, &state.sessions).await
@@ -779,6 +784,9 @@ async fn handle_negotiated(
         }
         method::PLUGIN_INDEX_APPLY => package::handle_plugin_index_apply(request, state).await,
         method::COMMAND_RUN => command::handle_command_run(request, state).await,
+        method::SANDBOX_STATUS => sandbox::handle_status(request, &state.sessions).await,
+        method::SANDBOX_SETUP => sandbox::handle_setup(request, state).await,
+        method::SANDBOX_TAKE => sandbox::handle_take(request, state).await,
         method::HOST_INSPECT => {
             host::handle_host_inspect(request, &state.health, &state.sessions).await
         }
@@ -805,6 +813,9 @@ async fn handle_negotiated(
         method::PROJECT_ADD => project::handle_project_add(request, &state.sessions).await,
         method::PROJECT_SHOW => project::handle_project_show(request, &state.sessions).await,
         method::PROJECT_RENAME => project::handle_project_rename(request, &state.sessions).await,
+        method::PROJECT_SET_SANDBOX => {
+            project::handle_project_set_sandbox(request, &state.sessions).await
+        }
         method::PROJECT_HOOK_SCRIPTS => {
             let answerable = may_answer_hooks(state).await;
             project_hooks::handle_project_hook_scripts(request, &state.sessions, answerable).await
@@ -1041,6 +1052,7 @@ fn mutation_target(request: &Request) -> Option<&str> {
         request.method(),
         method::SESSION_REMOVE_TREE
             | method::SESSION_TAKE_BACK
+            | method::SESSION_REMOVE_DISCARDING_WORK
             | method::SESSION_RESIZE
             | method::SESSION_SET_METADATA
             | method::SESSION_RENAME
@@ -1159,6 +1171,7 @@ mod tests {
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
             attach_ownership: None,
+            sandbox: None,
         }
     }
 
@@ -1371,6 +1384,7 @@ mod tests {
                 fetch_ref: None,
                 agent_options: std::collections::BTreeMap::new(),
                 skip_repo_hooks: false,
+                sandbox: false,
             })
             .await
             .expect("create session");
@@ -1468,6 +1482,7 @@ mod tests {
                 fetch_ref: None,
                 agent_options: std::collections::BTreeMap::new(),
                 skip_repo_hooks: false,
+                sandbox: false,
             })
             .await
             .expect("create session");
@@ -1536,6 +1551,7 @@ mod tests {
                 fetch_ref: None,
                 agent_options: std::collections::BTreeMap::new(),
                 skip_repo_hooks: false,
+                sandbox: false,
             })
             .await
             .expect("create shell session");
@@ -1766,6 +1782,7 @@ mod tests {
                         fetch_ref: None,
                         agent_options: std::collections::BTreeMap::new(),
                         skip_repo_hooks: false,
+                        sandbox: false,
                     })
                     .await
             }

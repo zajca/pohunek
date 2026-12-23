@@ -139,8 +139,8 @@ use crate::store::{
 };
 use crate::time::now_rfc3339;
 use crate::worktree::{
-    canonical_or_original, note_backup, run_hook, HookContext, HookEvent, HookStderrCapture,
-    HookStderrTail, WorktreeCleanup, WorktreeManager, WorktreeRequest,
+    canonical_or_original, run_hook, HookContext, HookEvent, HookStderrCapture, WorktreeCleanup,
+    WorktreeManager, WorktreeRequest,
 };
 use native_attestation::{attest_report_caller, unattested, NativeReportRefusal};
 use reconcile::LossClassification;
@@ -207,10 +207,17 @@ pub(crate) use native_attestation::PeerStanding;
 pub use reconcile::upgrade_preflight;
 pub(crate) use rejected_lines::RejectedLinesState;
 pub(crate) mod adopt;
+mod messages;
 pub(crate) mod remove_tree;
 mod resume;
 mod retention;
 pub(crate) mod rights;
+use messages::{
+    note_kept_backup, unfinished_compensation_message, untested_version_warning,
+    with_hook_stderr_tails,
+};
+mod sandbox;
+mod sandbox_create;
 mod settle;
 mod supervision;
 mod target;
@@ -854,25 +861,6 @@ impl PartialEq for ReadinessDeadlineHold {
 #[cfg(feature = "test-util")]
 impl Eq for ReadinessDeadlineHold {}
 
-impl SessionRegistryConfig {
-    /// Longest the daemon waits for a worker to answer a stop.
-    ///
-    /// A worker's stop waits one grace for the process group after `SIGTERM`
-    /// and, up to the kill reap deadline, for the root after `SIGKILL`. Its
-    /// marker sweep then waits a grace after `SIGTERM`, a grace after
-    /// `SIGKILL` and up to a grace re-reading unreadable markers, before the
-    /// terminal-commit wait. A worker silent past all of them and the headroom
-    /// is frozen; the bound is deliberately generous because only a frozen
-    /// worker ever reaches it.
-    pub(crate) fn worker_stop_bound(&self) -> Duration {
-        self.stop_grace
-            .saturating_mul(4)
-            .saturating_add(self.kill_reap_deadline)
-            .saturating_add(self.terminal_commit_wait)
-            .saturating_add(self.worker_stop_headroom)
-    }
-}
-
 impl Default for SessionRegistryConfig {
     fn default() -> Self {
         Self {
@@ -993,15 +981,9 @@ struct SessionRegistryInner {
     /// The verdict read from the failed job of a session's worker whose `Lost`
     /// classification is not committed yet. Retiring the job destroys the
     /// service manager's copy, so a repeated classification takes it from here.
-    unrecorded_exits: std::sync::Mutex<
-        HashMap<
-            String,
-            (
-                pohunek_platform::supervisor::ServiceId,
-                protocol::RuntimeExit,
-            ),
-        >,
-    >,
+    unrecorded_exits: loss_group::UnrecordedExits,
+    /// Filled only by a test build: no release runs sandboxed sessions.
+    sandbox: sandbox::Slot,
     pending_attaches: Mutex<HashMap<String, PendingAttach>>,
     active_attaches: Mutex<HashMap<String, ActiveAttach>>,
     recent_attach_failures: Mutex<VecDeque<attach::RecentAttachFailure>>,
@@ -3264,6 +3246,7 @@ impl SessionRegistry {
                 sessions: RwLock::new(HashMap::new()),
                 runtime_inventory: Mutex::new(Vec::new()),
                 create_claims: std::sync::Mutex::new(HashMap::new()),
+                sandbox: sandbox::Slot::new(),
                 unpersisted_classifications: std::sync::Mutex::new(HashMap::new()),
                 loss_groups: loss_group::LossGroups::new(config.loss_group_window),
                 approval_notice_sink: std::sync::OnceLock::new(),
@@ -3973,6 +3956,7 @@ impl SessionRegistry {
         // only in the launch carrier and never reach a record, hook or event.
         let secret_env = std::mem::take(&mut params.secret_env);
         validate_new_params(&params)?;
+        sandbox::admit(&params, self.sandbox_host().is_some())?;
         let id = Self::allocate_session_id();
         // Claimed before agent resolution and the executable probe, so an exact
         // replay never fails because a profile changed or a binary went missing.
@@ -3986,18 +3970,21 @@ impl SessionRegistry {
                 return Ok(CreateOutcome::replay(*session));
             }
         };
-        // Resolve and validate the runtime before resolving a target: target
-        // resolution may bind a git worktree.
+        // Resolve the runtime before the repository is read or a worktree bound:
+        // a request launches what was selected when it arrived.
         let resolved = host::LaunchSource::OwnerLocal {
             name: params.agent.clone(),
             options: params.agent_options.clone(),
         }
         .resolve(&self.inner.profiles)?;
-        // Frozen into the session so a later resume can tell whether the
-        // profile still is the one the session launched under. A host that
-        // cannot key revisions launches no profile-backed session.
+        let moved = self.require_policy(&mut params, &search_path).await?;
+        // Frozen into the session, so a resume can tell a changed profile. A
+        // host that cannot key revisions launches no profile-backed session.
         let profile_revision = self.inner.profiles.revision_of(&resolved)?;
         let secret_env = LaunchEnv::new(resolved.bind_secret_env(secret_env)?);
+        if params.sandbox {
+            sandbox_create::check_agent_of(&resolved, !secret_env.is_empty())?;
+        }
         let profile_env = resolved
             .profile
             .as_ref()
@@ -4045,8 +4032,7 @@ impl SessionRegistry {
         // daemon shutdown drains it.
         let registry = self.clone();
         self.spawn_create(async move {
-            // Released when the create has committed its session or compensated
-            // what it made.
+            // Released once the create has committed or compensated.
             let _claim = claim;
             let extended_input_ready_wait = params.extended_input_ready_wait.unwrap_or(false);
             let branch = params.branch.clone();
@@ -4066,7 +4052,7 @@ impl SessionRegistry {
                     ask_repo_hooks,
                 ))
                 .await?;
-            let (session, prompt_delivered) = registry
+            let (mut session, prompt_delivered) = registry
                 .complete_create(
                     info,
                     pending_initial_input,
@@ -4076,6 +4062,7 @@ impl SessionRegistry {
                 )
                 .await
                 .map_err(|err| note_kept_backup(err, branch.as_deref(), source.as_ref()))?;
+            session.warnings.extend(moved);
             Ok(CreateOutcome {
                 session,
                 worktree_source: source,
@@ -4939,6 +4926,7 @@ impl SessionRegistry {
         if let Some(digest) = params.context_package_digest.as_ref() {
             self.verify_context_pin(digest).await?;
         }
+        self.require_ready_sandbox(&params).await?;
         let guard = self.lock_lifecycle(&id).await;
         let intent = create_intent_record(
             &id,
@@ -4953,7 +4941,7 @@ impl SessionRegistry {
         let mut worktree_source = None;
         let mut fetched_ref = None;
         let prepared = match self
-            .resolve_target(&id, &params, fallback_cwd, search_path, ask_repo_hooks)
+            .target_of(&id, &params, fallback_cwd, search_path, ask_repo_hooks)
             .await
         {
             Ok(mut target) => {
@@ -5485,6 +5473,7 @@ impl SessionRegistry {
             project_id,
             is_linked_worktree,
             warnings,
+            sandbox,
             ..
         } = target;
         let base = RuntimeRef::from(resolved.base.clone());
@@ -5562,7 +5551,7 @@ impl SessionRegistry {
         }
         let mut env_extra = inputs.env;
         env_extra.append(secret_env);
-        if params.skip_repo_hooks {
+        if params.skip_repo_hooks && !params.sandbox {
             let base = self.launch_base_environment(search_path)?;
             launch_input::pin_git_hooks_off(&base, &mut env_extra, &launch_cwd, search_path)
                 .await?;
@@ -5625,6 +5614,7 @@ impl SessionRegistry {
             prompt_in_argv: plan.prompt_in_argv,
             package_authority: None,
             search_path: search_path.clone(),
+            sandbox,
         };
         Ok((spec, plan.pending_initial_input))
     }
@@ -7043,6 +7033,11 @@ impl SessionRegistry {
         path: String,
         expected: Option<&RuntimeWatchIdentity>,
     ) {
+        // A sandboxed program's directory is in its guest: nothing of it is
+        // looked for on the host.
+        if self.registered_with_sandbox(id).await == Some(true) {
+            return;
+        }
         let observed_at = crate::time::now();
         let cwd = PathBuf::from(path);
         if !cwd.is_absolute() {
@@ -7123,13 +7118,6 @@ impl SessionRegistry {
         if let Some(info) = updated {
             self.emit(event::SESSION_UPDATED, &info);
         }
-    }
-
-    async fn cwd_update_needed(&self, id: &SessionId, cwd: &Path, observed_at: Instant) -> bool {
-        let sessions = self.inner.sessions.write().await;
-        sessions
-            .get(id)
-            .is_some_and(|entry| cwd_evidence_moves(entry, cwd, observed_at))
     }
 
     /// The association an observed `cwd` resolves to and whether `cwd` provably
@@ -7495,7 +7483,11 @@ impl SessionRegistry {
             TransactionKind::Recover => "recover",
         };
         let transaction_id = format!("{operation}-{sequence}");
-        let (runtime, runtime_watch_cancel, previous_desired_state, stop_runtime, durable_intent) = {
+        let (runtime, runtime_watch_cancel, durable_intent);
+        let previous_desired_state;
+        let stop_runtime: Option<RuntimeWatchIdentity>;
+        let sandboxed;
+        {
             let mut sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get_mut(id)
@@ -7510,30 +7502,27 @@ impl SessionRegistry {
                 return Ok(SessionStopResult { stopped: false });
             }
 
-            let previous_desired_state = entry.desired_state;
-            let stop_runtime = RuntimeWatchIdentity::from_info(&entry.info);
+            previous_desired_state = entry.desired_state;
+            stop_runtime = RuntimeWatchIdentity::from_info(&entry.info);
             entry.stopping = true;
             entry.stop_transaction_id = Some(transaction_id.clone());
             entry.desired_state = desired_state;
-            (
-                entry.runtime.clone(),
-                entry.runtime_watch_cancel.clone(),
-                previous_desired_state,
-                stop_runtime,
-                Self::session_record(
-                    id,
-                    entry,
-                    desired_state,
-                    Some(SessionTransaction {
-                        id: transaction_id.clone(),
-                        kind: transaction_kind,
-                        phase: "requested".to_owned(),
-                        previous_worker_id: None,
-                        previous_worker_instance_id: None,
-                        daemon_instance_id: None,
-                    }),
-                ),
-            )
+            sandboxed = entry.info.sandbox.is_some();
+            runtime = entry.runtime.clone();
+            runtime_watch_cancel = entry.runtime_watch_cancel.clone();
+            durable_intent = Self::session_record(
+                id,
+                entry,
+                desired_state,
+                Some(SessionTransaction {
+                    id: transaction_id.clone(),
+                    kind: transaction_kind,
+                    phase: "requested".to_owned(),
+                    previous_worker_id: None,
+                    previous_worker_instance_id: None,
+                    daemon_instance_id: None,
+                }),
+            );
         };
         #[cfg(test)]
         self.hold_stop_intent(id).await;
@@ -7580,7 +7569,7 @@ impl SessionRegistry {
                 let transaction =
                     pohunek_worker_protocol::TransactionId::new(transaction_id.clone())
                         .map_err(|error| runtime_error("worker_stop_invalid", error.to_string()))?;
-                let bound = self.inner.config.worker_stop_bound();
+                let bound = self.inner.config.worker_stop_bound(sandboxed);
                 let waits = StopWaits {
                     exchange: self.inner.config.worker_exchange_wait,
                     input: self.inner.config.worker_input_stop_wait,
@@ -7816,81 +7805,6 @@ impl SessionRegistry {
         ))
     }
 
-    /// Evict a session from the registry, stopping it first if still live.
-    ///
-    /// `stop` only flips a live session to a terminal state; the entry stays in
-    /// the registry so `list`/`inspect` keep showing it, which is why a stopped
-    /// session otherwise lingers forever. `remove` is the eviction step. A
-    /// still-live worker-backed session is stopped first (so removal never
-    /// orphans a live PTY), then the entry is dropped and its resume binding
-    /// cleared so a daemon restart cannot resurrect it. An ambiguous
-    /// conflict, a reconnecting, or an incompatible runtime cannot be stopped
-    /// through its worker yet may still own a live PTY, so its exact recorded
-    /// generation is retired through the supervisor and its journaled worker
-    /// proven gone before the record is deleted. Such a runtime whose record
-    /// names no generation, a conflict over a job or worker that is not the
-    /// recorded generation's, and a worker still running after retirement are
-    /// refused instead. Every removal then sweeps the marked processes of the
-    /// session's runtimes, since a descendant that left the worker's process
-    /// group outlives both the stop and the retirement. A `session_removed`
-    /// event is emitted with the final snapshot so subscribed clients drop
-    /// their view of the session.
-    ///
-    /// Worktree cleanup is best-effort: a checkout that could not be deleted is
-    /// counted in [`SessionRemoveResult::worktrees_failed`] instead of failing
-    /// the removal, so a caller reporting cleaned worktrees can tell the two
-    /// apart.
-    ///
-    /// # Errors
-    ///
-    /// Returns `session_not_found` when no session has the given id, and
-    /// surfaces any PTY shutdown error from the implied stop of a live session.
-    /// An unreachable runtime without a recorded generation fails with its
-    /// runtime-state code (`session_runtime_conflict`, `session_runtime_reconnecting`, or
-    /// `worker_protocol_incompatible`). A conflict whose recorded identity
-    /// cannot be proven fails with `runtime_identity_mismatch` or
-    /// `runtime_supervision_ambiguous` before anything is written; the
-    /// record is kept byte-identical and no foreign job is retired. A
-    /// conflict that is proven keeps the removal intent durable from before
-    /// its generation's retirement, so a retired-but-unproven generation
-    /// (`runtime_supervision_unavailable`) leaves a retryable session listed
-    /// with its intent, which daemon startup reconciliation also finishes. A
-    /// marker sweep that cannot confirm every marked process exited fails
-    /// with `runtime_supervision_ambiguous` after the removal intent was
-    /// recorded; like any cleanup that fails then, it keeps the session
-    /// listed with its intent, so the removal can be retried (daemon startup
-    /// reconciliation also finishes it). An explicit retry of a durable
-    /// proven-conflict intent whose classification no longer shows its
-    /// `conflict` (a failed reconciliation reproof or retirement) re-proves
-    /// the recorded identity with the errors of
-    /// [`Self::remove_conflicted_runtime`] and never retires a foreign job.
-    pub async fn remove(&self, id: &SessionId) -> Result<SessionRemoveResult, ProtocolError> {
-        self.remove_with(id, UnconfirmedCleanup::Refuse).await
-    }
-
-    /// [`Self::remove`] with an explicit decision on unconfirmed cleanup.
-    ///
-    /// With [`UnconfirmedCleanup::Accept`], a runtime whose marker sweep is
-    /// unconfirmed solely because of unreadable-marker processes does not
-    /// refuse the removal on every removal path, a proven conflicted runtime
-    /// included: those processes are never signalled and are returned in
-    /// [`SessionRemoveResult::accepted_unconfirmed_processes`] and logged at
-    /// `warn` before any cleanup step. Every other unconfirmed outcome (a signalled
-    /// process still running, a sweep error, a missing supervision
-    /// configuration) refuses exactly as under [`UnconfirmedCleanup::Refuse`].
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Self::remove`].
-    pub async fn remove_with(
-        &self,
-        id: &SessionId,
-        cleanup: UnconfirmedCleanup,
-    ) -> Result<SessionRemoveResult, ProtocolError> {
-        self.remove_with_unanswered(id, cleanup, UnansweredStop::Refuse)
-            .await
-    }
-
     /// [`Self::remove_with`] whose implied stop escalates an unanswered worker
     /// through its supervisor when `unanswered` says so.
     async fn remove_with_unanswered(
@@ -8091,6 +8005,8 @@ impl SessionRegistry {
                 "removal proceeds past an unreadable-marker process that may belong to the removed runtime"
             );
         }
+        // Its disk goes only once no process of the sandbox is left.
+        self.release_sandbox(id).await?;
         let (cleanup_warnings, worktrees) = self.cleanup_owned_worktrees_for_removal(id).await?;
         if !cleanup_warnings.is_empty() {
             let mut sessions = self.inner.sessions.write().await;
@@ -9685,6 +9601,9 @@ fn apply_cwd_change(
     source: CwdSource,
     association: Option<CwdAssociation>,
 ) -> SessionInfo {
+    if entry.info.sandbox.is_some() {
+        return entry.info.clone();
+    }
     entry.info.cwd = cwd;
     entry.info.cwd_source = Some(source);
     if let Some(association) = association {
@@ -9769,6 +9688,7 @@ fn external_session_info(
         ended_at: None,
         exit_code: None,
         agent_options: std::collections::BTreeMap::new(),
+        sandbox: None,
     }
 }
 
@@ -10032,6 +9952,7 @@ fn create_intent_record(
         updated_at: created_at,
         ended_at: None,
         exit_code: None,
+        sandbox: params.sandbox.then(|| Box::new(sandbox_create::pending())),
     };
     Ok(SessionRecord {
         schema_version: SESSION_RECORD_SCHEMA_VERSION,
@@ -10063,71 +9984,6 @@ fn create_intent_record(
             reason: None,
         },
     })
-}
-
-/// `err` plus the backup ref of a `branch_source: remote` reset, when the request
-/// made one: the failed create leaves the branch at the remote head, so the old
-/// head is reachable only through that ref.
-fn note_kept_backup(
-    err: ProtocolError,
-    branch: Option<&str>,
-    source: Option<&protocol::WorktreeSource>,
-) -> ProtocolError {
-    match (
-        branch,
-        source.and_then(|source| source.backup_ref.as_deref()),
-    ) {
-        (Some(branch), Some(backup)) => note_backup(err, branch, backup),
-        _ => err,
-    }
-}
-
-/// Extends a failed create's error `msg` with the compensation it left
-/// pending for the supervision retry.
-fn unfinished_compensation_message(msg: &str, id: &SessionId) -> String {
-    format!(
-        "{msg}; session {} keeps its create record until its worktree is removed, \
-         and stays listed as create_compensation_pending while the daemon retries the removal",
-        id.0
-    )
-}
-
-/// The one warning a launch on a forward-compatible untested release
-/// carries (#2917): the probed release is newer than the declared range, so
-/// it launches untested. `None` for an in-range release or no probe.
-fn untested_version_warning(
-    program: Option<&crate::agent::ValidatedLaunchProgram>,
-) -> Option<SessionWarning> {
-    let program = program?;
-    let (min, below) = program.untested_range()?;
-    let version = program.version()?;
-    Some(SessionWarning {
-        kind: protocol::SessionWarningKind::RuntimeVersionUntested,
-        message: format!(
-            "runtime version {version} is newer than the declared range [{min}, {below}) and launches untested"
-        ),
-        detail: None,
-    })
-}
-
-/// Appends each failing create hook's stderr tail to its `hook` warning in the
-/// `session.new` result.
-///
-/// `info` is the caller's copy: the stored session, `session.list`, and the logs
-/// keep the warning without the tail, which bounds what every listing carries.
-fn with_hook_stderr_tails(mut info: SessionInfo, tails: Vec<HookStderrTail>) -> SessionInfo {
-    for tail in tails {
-        let Some(warning) = info.warnings.get_mut(tail.warning) else {
-            continue;
-        };
-        if warning.kind != protocol::SessionWarningKind::Hook {
-            continue;
-        }
-        let detail = warning.detail.get_or_insert_with(String::new);
-        detail.push_str("; stderr tail:\n");
-        detail.push_str(&tail.text);
-    }
-    info
 }
 
 /// Normalize and validate an owner-set session name.
@@ -11100,31 +10956,6 @@ pub(super) fn session_external_read_only(id: &SessionId) -> ProtocolError {
         Some(
             "start the agent through pohunek to attach, send input, resize, or stop it".to_owned(),
         ),
-    )
-}
-
-/// The refusal of a launch whose working directory does not exist. The hint
-/// names the directory; the assistant working directory also names the
-/// command that creates it.
-fn launch_cwd_missing_error(cwd: &Path, assistant_workdir: Option<&Path>) -> ProtocolError {
-    let mut hint = format!(
-        "the working directory {} does not exist; nothing was started",
-        cwd.display()
-    );
-    // `Path` equality compares components, so a `.` or a repeated or trailing
-    // separator in the requested path still names the assistant directory. A
-    // `..` is not folded: after a missing or symlinked component it is not the
-    // lexical parent.
-    if assistant_workdir == Some(cwd) {
-        hint.push_str(
-            "; `pohunek assistant` creates it (run `pohunek assistant setup` first if the assistant is not installed)",
-        );
-    }
-    ProtocolError::new(
-        ErrorClass::Runtime,
-        "session_cwd_missing",
-        format!("working directory does not exist: {}", cwd.display()),
-        Some(hint),
     )
 }
 

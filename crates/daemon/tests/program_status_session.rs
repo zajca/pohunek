@@ -518,6 +518,7 @@ impl Fixture {
                 fetch_ref: None,
                 agent_options: std::collections::BTreeMap::new(),
                 skip_repo_hooks: false,
+                sandbox: false,
             })
             .await
             .expect("create the stand-in agent session")
@@ -3226,7 +3227,6 @@ async fn a_fresh_record_after_the_fallback_takes_over_at_once() {
     fixture
         .wait_activity(&created.id, (AgentActivity::Idle, StateSource::Screen))
         .await;
-
     let mut events = fixture.registry.subscribe();
     command(&fixture, b'g');
     fixture
