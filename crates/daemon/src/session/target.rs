@@ -885,7 +885,8 @@ impl SessionRegistry {
             PtyRegistration::Recover { created_at, .. } => created_at.clone(),
         };
         let capabilities = protocol::SessionCapabilities {
-            resume: snapshot.native.is_some(),
+            // A sandboxed program starts again on its session disk.
+            resume: snapshot.native.is_some() || sandbox.is_some(),
             ..protocol::SessionCapabilities::default()
         };
         let carried_native_report = match &registration {

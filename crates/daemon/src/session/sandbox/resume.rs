@@ -1,0 +1,125 @@
+//! Resuming a sandboxed session: its program starts again on the session disk.
+//!
+//! Nothing is created: the disk, the clone on it and the record of the sandbox
+//! carry over, and no part of the session ever runs on the host.
+
+// Rust guideline compliant 2026-12-23
+
+use std::sync::atomic::Ordering;
+
+use protocol::{ProtocolError, SessionId, SessionInfo, SessionNewParams, SessionSandbox};
+
+use super::super::sandbox_create::{self, SandboxStart};
+use super::super::target::TargetResolution;
+use super::super::{session_not_found, SessionRegistry};
+use super::not_startable;
+use crate::agent::{host, LaunchEnv};
+
+impl SessionRegistry {
+    /// Starts the program of the sandboxed session `id` again in its sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns `session_runtime_not_recoverable` unless the runtime is terminal
+    /// or lost, `sandbox_unavailable` for a sandbox that cannot run again, and
+    /// the errors of a launch.
+    pub(in crate::session) async fn resume_sandboxed(
+        &self,
+        id: &SessionId,
+    ) -> Result<SessionInfo, ProtocolError> {
+        let sandbox_host = self.sandbox_host().ok_or_else(not_startable)?;
+        let search_path = self.refreshed_search_path().await;
+        let guard = self.lock_lifecycle(id).await;
+        let (info, binding, seed) = {
+            let sessions = self.inner.sessions.read().await;
+            let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
+            (
+                entry.info.clone(),
+                Self::resume_binding_from_entry(id, entry),
+                Self::recovery_seed(id, entry)?,
+            )
+        };
+        let sandbox = info.sandbox.ok_or_else(not_startable)?;
+        let resolved = host::LaunchSource::OwnerLocal {
+            name: binding.agent.clone(),
+            options: binding.agent_options.clone(),
+        }
+        .resolve(&self.inner.profiles)?;
+        sandbox_create::check_agent_of(&resolved, false)?;
+        // Whatever a lost worker left must be gone before the disk is used.
+        sandbox_host.reap(&id.0).await?;
+        let launch = sandbox_host.resume(&id.0).await?;
+        let params = SessionNewParams {
+            client_request_id: None,
+            agent: binding.agent.clone(),
+            name: binding.name.clone(),
+            cwd: None,
+            cols: binding.cols,
+            rows: binding.rows,
+            project: None,
+            repo: None,
+            branch: None,
+            base_branch: None,
+            input: None,
+            extended_input_ready_wait: None,
+            branch_source: None,
+            on_diverged: None,
+            input_ack_timeout_ms: None,
+            metadata: binding.metadata.clone(),
+            secret_env: protocol::SessionSecretEnv::default(),
+            context_package_digest: None,
+            fetch_ref: None,
+            agent_options: binding.agent_options.clone(),
+            skip_repo_hooks: binding.skip_repo_hooks,
+            sandbox: true,
+        };
+        let target = TargetResolution {
+            launch_cwd: binding.cwd.clone(),
+            repo: info.repo,
+            branch: info.branch,
+            worktree_path: None,
+            project_id: binding.project_id.clone(),
+            is_linked_worktree: binding.is_linked_worktree,
+            warnings: info.warnings,
+            reference_outside_repository: false,
+            hook_stderr_tails: Vec::new(),
+            worktree_source: None,
+            fetched_ref: None,
+            sandbox: Some(Box::new(SandboxStart {
+                // New work can follow, so what was exported is not all of it.
+                info: SessionSandbox {
+                    fully_exported: false,
+                    ..*sandbox
+                },
+                launch,
+            })),
+        };
+        let revision = self.inner.profiles.revision_of(&resolved)?;
+        let (mut spec, _no_initial_input) = self
+            .create_spec(
+                id,
+                &params,
+                &resolved,
+                revision,
+                None,
+                LaunchEnv::default(),
+                target,
+                binding.spawned_by.clone(),
+                None,
+                &[],
+                &search_path,
+            )
+            .await?;
+        spec.registration = seed.into_registration(format!(
+            "recover-{}",
+            self.inner.next_write_id.fetch_add(1, Ordering::Relaxed)
+        ));
+        match Box::pin(self.register_pty_session(spec, guard)).await {
+            Ok(info) => Ok(info),
+            Err(error) => {
+                self.persist_failed_recovery_rollback(id).await;
+                Err(error)
+            }
+        }
+    }
+}

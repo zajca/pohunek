@@ -18,6 +18,8 @@ use protocol::{
 use super::{SessionRegistry, SessionRegistryConfig};
 use crate::sandbox_host::SandboxHost;
 
+mod resume;
+
 /// The sandbox of this daemon's host, when it runs sandboxed sessions.
 pub(super) type Slot = OnceLock<Arc<SandboxHost>>;
 
@@ -52,34 +54,6 @@ impl SessionRegistryConfig {
 }
 
 impl SessionRegistry {
-    /// Refuses to resume a session that has a sandbox: a resume cannot put it
-    /// there, and a sandboxed session never runs on the host.
-    ///
-    /// # Errors
-    ///
-    /// Returns `sandbox_unavailable` for such a session, and when the record
-    /// of an unregistered one cannot be read.
-    pub(super) async fn refuse_sandboxed_resume(
-        &self,
-        id: &SessionId,
-    ) -> Result<(), ProtocolError> {
-        let sandboxed = match (self.registered_with_sandbox(id).await, &self.inner.store) {
-            (Some(sandboxed), _) => sandboxed,
-            (None, None) => false,
-            (None, Some(store)) => store
-                .load_sessions()
-                .map_err(|error| {
-                    unavailable(format!("the record of the session cannot be read: {error}"))
-                })?
-                .iter()
-                .any(|record| record.session_id == id.0 && record.info.sandbox.is_some()),
-        };
-        if sandboxed {
-            return Err(not_startable());
-        }
-        Ok(())
-    }
-
     /// Refuses a launch on the host of a registered session that has a sandbox.
     ///
     /// The launch of a new session asks this before the session is registered,
@@ -96,7 +70,7 @@ impl SessionRegistry {
     }
 
     /// Whether the registered session `id` has a sandbox.
-    async fn registered_with_sandbox(&self, id: &SessionId) -> Option<bool> {
+    pub(super) async fn registered_with_sandbox(&self, id: &SessionId) -> Option<bool> {
         let sessions = self.inner.sessions.read().await;
         sessions.get(id).map(|entry| entry.info.sandbox.is_some())
     }
@@ -135,7 +109,7 @@ pub(super) fn admit(params: &SessionNewParams, sandboxes: bool) -> Result<(), Pr
     Ok(())
 }
 
-fn not_startable() -> ProtocolError {
+pub(super) fn not_startable() -> ProtocolError {
     unavailable("this daemon cannot start a session in its sandbox".to_owned())
 }
 

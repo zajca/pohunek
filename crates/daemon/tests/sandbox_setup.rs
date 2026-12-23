@@ -341,6 +341,7 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     );
 
     stop_keeps_the_last_writes(&mut local, &servers.socket, directory.path(), &session).await;
+    resume_runs_on_the_same_disk(&mut local, &servers.socket, &session).await;
 
     starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
 }
@@ -364,6 +365,34 @@ async fn refuses_a_host_profile(
     )
     .await;
     assert_eq!(refusal.code, "sandbox_agent_unsupported", "{refusal:?}");
+}
+
+/// A resumed session is the same guest directory on the same disk, with the
+/// record of its sandbox carried over.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn resume_runs_on_the_same_disk(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    before: &protocol::SessionInfo,
+) {
+    assert!(before.capabilities.resume, "a sandboxed shell can resume");
+    let answer: protocol::SessionResumeResult =
+        call(local, method::SESSION_RESUME, json!(before.id)).await;
+    let resumed = answer.session;
+    assert_eq!(resumed.id, before.id);
+    assert_eq!(resumed.cwd, before.cwd);
+    assert_eq!(resumed.sandbox, before.sandbox);
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": resumed.id, "text": "echo back:$(cat kept):$(git log -1 --format=%s | tr ' ' _)"}),
+    )
+    .await;
+    pohunek_test_support::wait::wait_until("the file of before the stop", || {
+        read_screen(socket, &resumed.id, &["back:last-words:from_the_host"])
+    })
+    .await;
+    let _: serde_json::Value = call(local, method::SESSION_STOP, json!(resumed.id)).await;
 }
 
 /// What the program wrote just before a stop is on the session disk after it:
