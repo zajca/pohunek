@@ -280,7 +280,7 @@ fn host_inspect_carries_the_runtime_report() {
 /// Row 5 of #1659 D3: an old client decodes the new daemon's `host.inspect`
 /// unchanged. The answer adds only optional keys to what an N-1 answer can
 /// hold: the runtime contract pair, the two capability flags of the
-/// package setup entries and `plugin profile create --program`, the
+/// package setup entries and `plugin profile create --program`, the move flag, the
 /// `subscribe_heartbeat` bounds, the attach claim flag and the recommended
 /// first-attach role. The old client
 /// ignores keys it does not know (`HostCapabilities` has no `deny_unknown_fields`).
@@ -314,6 +314,7 @@ fn host_inspect_adds_only_the_two_optional_keys() {
             "runtime_features",
             "session_claim_ownership_supported",
             "session_loss_groups_supported",
+            "session_move_supported",
             "session_screen_links_supported",
             "session_search_supported",
             "subscribe_heartbeat",
