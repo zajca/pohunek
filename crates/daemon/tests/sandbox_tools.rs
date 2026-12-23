@@ -286,8 +286,10 @@ async fn a_secret_folder_an_xdg_variable_moved_is_not_read() {
     {
         let secret = directory.path().join(secret);
         write(&secret.join("token"), WITHHELD);
-        let fixture = directory.path().join(number.to_string());
-        std::fs::create_dir(&fixture).expect("create a folder");
+        // Each variant installs its own copy of the root image, so its files
+        // are removed before the next variant writes another.
+        let own = pohunek_test_support::tempdir().expect("variant directory");
+        let fixture = own.path().to_path_buf();
         let worktrees = fixture.join("worktrees");
         let servers = spawn_servers_configured(&format!("moved-{number}"), Some(""), |config| {
             config.worktree_root = Some(worktrees);
