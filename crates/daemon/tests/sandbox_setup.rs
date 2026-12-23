@@ -535,10 +535,17 @@ async fn the_guest_answers(
         "\nuvx:absent",
         "\nbeside:absent",
     ];
+    // The script's last words: everything before them is on the screen then.
     let shown = pohunek_test_support::wait::wait_until("the guest's answers", || {
-        read_screen(socket, &session.id, &wanted)
+        read_screen(socket, &session.id, &[":end"])
     })
     .await;
+    for seen in wanted {
+        assert!(
+            shown.contains(seen),
+            "the guest does not show {seen:?}: {shown}"
+        );
+    }
     assert!(
         shown.contains(&format!("where:{}", session.cwd.display())),
         "{shown}"

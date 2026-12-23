@@ -100,8 +100,9 @@ async fn session_reading(
         json!({"session_id": session.id, "text": script}),
     )
     .await;
-    pohunek_test_support::wait::wait_until("what the guest sees", || {
-        read_screen(&servers.socket, &session.id, wanted)
+    // The script's last line: everything it has to say is on the screen then.
+    let screen = pohunek_test_support::wait::wait_until("the end of the script", || {
+        read_screen(&servers.socket, &session.id, &["\nlooked"])
     })
     .await;
     let _: serde_json::Value = call(
@@ -110,6 +111,12 @@ async fn session_reading(
         json!({"session_id": session.id}),
     )
     .await;
+    for seen in wanted {
+        assert!(
+            screen.contains(seen),
+            "the guest does not show {seen:?}: {screen}"
+        );
+    }
     session
         .warnings
         .iter()
@@ -171,7 +178,7 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
         read,
         &files,
         &script,
-        &["withheld:0\n", "\nlooked"],
+        &["withheld:0\n"],
     )
     .await;
 }
@@ -220,12 +227,7 @@ async fn each_folder_the_owner_adds_arrives_or_is_named_alone() {
         read,
         &files,
         &script,
-        &[
-            "\ntool-arrived",
-            "\nregistry-arrived",
-            "\ngood-arrived",
-            "\nlooked",
-        ],
+        &["\ntool-arrived", "\nregistry-arrived", "\ngood-arrived"],
     )
     .await;
     for (folder, file) in [("big", "big/huge"), ("locked", "locked/file")] {
