@@ -96,7 +96,7 @@ impl Session {
         let at = self.directory.path();
         let git = GitProgram::find(std::env::var_os("PATH").as_deref()).expect("a git");
         import(&Request {
-            program: Path::new(env!("CARGO_BIN_EXE_pohunek-sandbox")),
+            program: &pohunek_test_support::bin_exe("pohunek-sandbox"),
             spool: &self.spool_directory(),
             output: &at.join("out"),
             seed: &at.join("seed"),

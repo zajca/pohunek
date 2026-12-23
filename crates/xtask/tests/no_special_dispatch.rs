@@ -418,6 +418,19 @@ const ALLOW_LIST: &[Entry] = &[
         "compiled Claude and Codex handler implementations: they own their provider ids, paths and asset code",
     ),
     (
+        "crates/daemon/src/sandbox_host/tools.rs",
+        Approved::Lines(&[
+    "\".claude\",",
+    "\".claude.json\",",
+    "\".codex\",",
+    "\".hermes\",",
+    "std::env::var_os(\"CLAUDE_CONFIG_DIR\"),",
+    "std::env::var_os(\"CODEX_HOME\"),",
+]),
+        Owner::Data,
+        "agent homes a sandbox never reads, wherever the environment puts them",
+    ),
+    (
         "crates/daemon/src/session/reconcile/upgrade_preflight.rs",
         Approved::Lines(&[
     "RuntimeId::CLAUDE,",
@@ -447,6 +460,17 @@ const ALLOW_LIST: &[Entry] = &[
 ]),
         Owner::Data,
         "launch specs v0.33 compiled in, frozen for the store migration of v0.33 records",
+    ),
+    (
+        "crates/daemon/src/session/sandbox/take.rs",
+        Approved::Lines(&[
+    "\".claude\",",
+    "\".codex\",",
+    "\"claude.local.md\",",
+    "\"claude.md\",",
+]),
+        Owner::Data,
+        "files tools run or obey by themselves, which `sandbox take` asks about",
     ),
 ];
 
