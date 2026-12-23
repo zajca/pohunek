@@ -75,7 +75,7 @@ fn a_seed_that_cannot_be_written_says_why() {
     std::fs::create_dir(&huge).expect("create");
     // Sparse: it counts as more than any disk here holds and takes no room.
     std::fs::File::create(huge.join("pack"))
-        .and_then(|file| file.set_len(1 << 45))
+        .and_then(|file| file.set_len(1 << 43))
         .expect("make a large file");
     let Err(SandboxError::Unavailable { what, remedy }) = provider.seed(&huge, &disk) else {
         panic!("a seed without room is refused as unavailable");
