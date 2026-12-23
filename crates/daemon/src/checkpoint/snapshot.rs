@@ -194,11 +194,13 @@ pub fn snapshot(
         .map(str::to_owned);
     let mut parents = vec![index_commit.as_str()];
     parents.extend(linked.as_deref());
+    // The id in the message gives every capture its own commit, and so its own
+    // pack when it is kept: two sessions with the same content share none.
     let worktree_commit = commit(
         &git,
         &state.worktree_tree,
         &parents,
-        "pohunek move: work tree",
+        &format!("pohunek move: work tree {}", request.move_id),
     )?;
     let reference = move_ref(request.move_id);
 
@@ -333,6 +335,8 @@ pub(super) fn present_commits(
 pub(super) struct BundleHeader {
     pub(super) prerequisites: Vec<String>,
     pub(super) refs: Vec<(String, String)>,
+    /// Where the pack starts.
+    pub(super) pack_offset: u64,
 }
 
 /// Longest bundle header read.
@@ -346,6 +350,7 @@ pub(super) fn read_bundle_header(path: &Path) -> Result<BundleHeader, ContentErr
     let mut header = BundleHeader {
         prerequisites: Vec::new(),
         refs: Vec::new(),
+        pack_offset: 0,
     };
     let mut line = Vec::new();
     let mut first = true;
@@ -354,6 +359,7 @@ pub(super) fn read_bundle_header(path: &Path) -> Result<BundleHeader, ContentErr
         reader
             .read_until(b'\n', &mut line)
             .map_err(ContentError::io("read the bundle"))?;
+        header.pack_offset += line.len() as u64;
         let Some(text) = line.strip_suffix(b"\n") else {
             return Err(broken());
         };

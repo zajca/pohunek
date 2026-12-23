@@ -21,6 +21,10 @@
 //! 5. [`release_refs`] drops `refs/pohunek/move/<move_id>/` once the move is
 //!    settled.
 //!
+//! A preparation, sent ahead of any move, is the same capture held on both
+//! hosts without a ref: [`keep_captured`] on the source, [`keep_bundle`] on
+//! the target and [`release_kept`] to drop it.
+//!
 //! Target host:
 //!
 //! 1. [`Manifest::decode`] checks the bytes and the expected digest.
@@ -49,6 +53,7 @@ mod beneath;
 mod conversation;
 mod git;
 mod import;
+mod keep;
 mod manifest;
 mod snapshot;
 mod staging;
@@ -63,6 +68,8 @@ pub use import::{
     import_code, import_code_journaled, planned_branch, CodeImport, CodePlan, Destination,
     ImportRequest, Imported, KeptWorktree,
 };
+#[doc(inline)]
+pub use keep::{keep_bundle, keep_captured, release_kept, Preparation};
 #[doc(inline)]
 pub use manifest::{
     BundlePart, CodeSection, ConversationPart, ConversationSection, HostRef, LeftBehind, Manifest,

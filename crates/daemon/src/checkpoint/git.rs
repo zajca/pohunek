@@ -60,8 +60,8 @@ const ENVIRONMENT: [(&str, &str); 4] = [
     ("GIT_TERMINAL_PROMPT", "0"),
 ];
 
-/// The fixed identity of the two move commits; with a fixed date the same
-/// content always gives the same commit id.
+/// The fixed identity of the two move commits; with a fixed date the content
+/// and the message alone decide the commit id.
 const COMMIT_IDENTITY: [(&str, &str); 6] = [
     ("GIT_AUTHOR_NAME", "pohunek"),
     ("GIT_AUTHOR_EMAIL", "pohunek@localhost"),

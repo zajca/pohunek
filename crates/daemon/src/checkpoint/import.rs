@@ -453,7 +453,7 @@ pub fn import_code_journaled(
     let git = Git::new(context, request.repo, scratch.path());
     let code = request.code;
     check_branch_name(&git, &code.branch)?;
-    let bundle = check_bundle(&git, request)?;
+    let bundle = check_bundle(&git, code, request.area, request.move_id)?;
     fetch_bundle(&git, &bundle, request.move_id)?;
 
     let planned = plan(&git, request).and_then(|(plan, imported)| {
@@ -498,14 +498,16 @@ fn check_branch_name(git: &Git<'_>, branch: &str) -> Result<(), ContentError> {
 }
 
 /// Checks the bundle part against the manifest and the repository.
-fn check_bundle(git: &Git<'_>, request: &ImportRequest<'_>) -> Result<PathBuf, ContentError> {
-    let part = &request.code.bundle;
-    let bundle = request.area.part(BUNDLE_PART, part.size, &part.sha256)?;
+pub(super) fn check_bundle(
+    git: &Git<'_>,
+    code: &CodeSection,
+    area: &Area,
+    move_id: &str,
+) -> Result<PathBuf, ContentError> {
+    let part = &code.bundle;
+    let bundle = area.part(BUNDLE_PART, part.size, &part.sha256)?;
     let header = read_bundle_header(&bundle)?;
-    let expected = [(
-        request.code.worktree_commit.clone(),
-        move_ref(request.move_id),
-    )];
+    let expected = [(code.worktree_commit.clone(), move_ref(move_id))];
     if header.refs != expected || header.prerequisites != part.prerequisites {
         return Err(ContentError::refused(
             "broken_bundle",
@@ -604,7 +606,19 @@ fn read_tree_entries(git: &Git<'_>, commit: &str) -> Result<Tree, ContentError> 
     Ok(tree)
 }
 
-fn check_chain(git: &Git<'_>, code: &CodeSection) -> Result<(), ContentError> {
+/// Refuses a manifest that links anything but `prepared`. The name in the
+/// manifest is compared, never trusted.
+pub(super) fn check_link(code: &CodeSection, prepared: Option<&str>) -> Result<(), ContentError> {
+    if code.linked.is_some() && code.linked.as_deref() != prepared {
+        return Err(ContentError::refused(
+            "unexpected_link",
+            "the manifest links a commit this host has not prepared",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_chain(git: &Git<'_>, code: &CodeSection) -> Result<(), ContentError> {
     let mut of_worktree = vec![code.index_commit.as_str()];
     of_worktree.extend(code.linked.as_deref());
     for (commit, expected) in [
@@ -817,13 +831,7 @@ fn holds_what_it_replaces(
 /// Chooses where the content goes and names every change, making none.
 fn plan(git: &Git<'_>, request: &ImportRequest<'_>) -> Result<(CodePlan, Imported), ContentError> {
     let code = request.code;
-    // The name in the manifest is compared, never trusted.
-    if code.linked.is_some() && code.linked.as_deref() != request.prepared {
-        return Err(ContentError::refused(
-            "unexpected_link",
-            "the manifest links a commit this host has not prepared",
-        ));
-    }
+    check_link(code, request.prepared)?;
     check_chain(git, code)?;
     let index = read_tree_entries(git, &code.index_commit)?;
     let worktree = read_tree_entries(git, &code.worktree_commit)?;

@@ -14,10 +14,11 @@ use package::directory::build_directory_archive;
 use package::{read_archive, Limits};
 use pohunek_daemon::agent::host::{definition_from_archive, Transfer};
 use pohunek_daemon::checkpoint::{
-    export_conversation, import_code, inspect, install_conversation, release_refs, snapshot,
-    target_haves, Area, CodeSection, ContentError, Context, ConversationSection, Destination,
-    HostRef, ImportRequest, Imported, KeptWorktree, Manifest, ManifestParts, PartRole,
-    RuntimeSection, Snapshot, SnapshotRequest, Staging, BUNDLE_PART,
+    export_conversation, import_code, inspect, install_conversation, keep_bundle, keep_captured,
+    release_kept, release_refs, snapshot, target_haves, Area, CodeSection, ContentError, Context,
+    ConversationSection, Destination, HostRef, ImportRequest, Imported, KeptWorktree, Manifest,
+    ManifestParts, PartRole, Preparation, RuntimeSection, Snapshot, SnapshotRequest, Staging,
+    BUNDLE_PART,
 };
 use pohunek_service_config::{MoveLimits, DEFAULT_MOVE_LIMITS};
 use pohunek_test_support::{tempdir, workspace_root};
@@ -461,17 +462,7 @@ fn a_capture_linked_to_the_prepared_one_sends_only_what_changed() {
     let out = hosts.staging("source");
     let into = hosts.staging("target");
     let prepared = capture_linked(&context, &hosts, &out, MOVE, None);
-    send_bundle(&out, &into, &prepared.code);
-    // The preparation: the target holds the objects under a private ref.
-    git(
-        &hosts.target,
-        &[
-            "fetch",
-            "--quiet",
-            into.path().join(BUNDLE_PART).to_str().expect("utf-8"),
-            &format!("refs/pohunek/move/{MOVE}/worktree:refs/pohunek/prepared/s-1"),
-        ],
-    );
+    keep_on_both(&context, &hosts, &prepared.code, &into, &out, MOVE);
     let kept = prepared.code.worktree_commit.clone();
     write(
         &hosts.worktree,
@@ -528,6 +519,228 @@ fn a_capture_linked_to_the_prepared_one_sends_only_what_changed() {
     );
     let history = git(&arrived, &["log", "--format=%H"]);
     assert!(!history.contains(&kept), "the log shows the preparation");
+}
+
+const SESSION: &str = "s-01SESSION000000000000001";
+
+fn preparation(checkpoint_id: &str) -> Preparation<'_> {
+    Preparation {
+        session_id: SESSION,
+        checkpoint_id,
+    }
+}
+
+/// Sends `code` ahead: the source keeps what it captured in `out`, the target
+/// what arrives in `into`.
+fn keep_on_both(
+    context: &Context,
+    hosts: &Hosts,
+    code: &CodeSection,
+    into: &Area,
+    out: &Area,
+    checkpoint_id: &str,
+) {
+    keep_captured(
+        context,
+        &hosts.worktree,
+        out.path(),
+        preparation(checkpoint_id),
+        code,
+    )
+    .expect("keep at the source");
+    send_bundle(out, into, code);
+    keep_bundle(
+        context,
+        &hosts.target,
+        preparation(checkpoint_id),
+        code,
+        into,
+        code.linked.as_deref(),
+    )
+    .expect("keep at the target");
+}
+
+/// What git does on its own to a repository, as eagerly as it can be asked.
+fn housekeeping(repo: &Path) {
+    git(
+        repo,
+        &[
+            "reflog",
+            "expire",
+            "--expire=now",
+            "--expire-unreachable=now",
+            "--all",
+        ],
+    );
+    for args in [
+        &["gc", "--prune=now", "--quiet"][..],
+        &["repack", "-a", "-d", "-q"],
+        &["repack", "-A", "-d", "-q"],
+        &["multi-pack-index", "write"],
+        &["maintenance", "run", "--task=incremental-repack"],
+        &["gc", "--prune=now", "--aggressive", "--quiet"],
+    ] {
+        git(repo, args);
+    }
+}
+
+/// Whether `repo` holds `commit` with everything it reaches.
+fn holds(repo: &Path, commit: &str) -> bool {
+    pohunek_test_support::git::command()
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-list", "--objects", "--quiet", commit])
+        .output()
+        .expect("git runs")
+        .status
+        .success()
+}
+
+/// Nothing lists or sends `commit`.
+fn assert_private(repo: &Path, commit: &str, bare: &Path) {
+    let listed = git(repo, &["log", "--all", "--format=%H"]);
+    assert!(!listed.contains(commit), "log --all shows the preparation");
+    assert_eq!(git(repo, &["for-each-ref", "refs/pohunek"]), "");
+    git(
+        repo.parent().expect("a parent"),
+        &["init", "-q", "--bare", bare.to_str().expect("utf-8")],
+    );
+    git(
+        repo,
+        &["push", "-q", "--mirror", bare.to_str().expect("utf-8")],
+    );
+    assert!(!holds(bare, commit), "push --mirror sends the preparation");
+}
+
+#[test]
+fn a_kept_preparation_survives_git_housekeeping_and_is_neither_listed_nor_sent() {
+    let hosts = Hosts::new();
+    hosts.work();
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let first = capture_linked(&context, &hosts, &out, MOVE, None);
+    keep_on_both(&context, &hosts, &first.code, &into, &out, MOVE);
+    write(&hosts.worktree, "later.txt", "a second turn\n");
+    let later = hosts.staging("source-later");
+    let arriving = hosts.staging("target-later");
+    let second = capture_linked(
+        &context,
+        &hosts,
+        &later,
+        "move-later",
+        Some(&first.code.worktree_commit),
+    );
+    keep_on_both(
+        &context,
+        &hosts,
+        &second.code,
+        &arriving,
+        &later,
+        "move-later",
+    );
+
+    for (repo, name) in [
+        (&hosts.worktree, "bare-source"),
+        (&hosts.target, "bare-target"),
+    ] {
+        housekeeping(repo);
+        for commit in [&first.code.worktree_commit, &second.code.worktree_commit] {
+            assert!(holds(repo, commit), "{name} lost a preparation");
+            assert_private(repo, commit, &hosts.root.join(format!("{name}-{commit}")));
+        }
+        git(repo, &["fsck", "--full"]);
+    }
+
+    // Releasing every checkpoint of the session gives the objects back to git.
+    for repo in [&hosts.worktree, &hosts.target] {
+        release_kept(&context, repo, out.path(), SESSION, |_| true).expect("release");
+        housekeeping(repo);
+        assert!(!holds(repo, &second.code.worktree_commit));
+    }
+}
+
+/// Two sessions with the same content, and a crash between keeping and
+/// recording the preparation as complete: the release names what it drops and
+/// touches nothing else.
+#[test]
+fn releasing_a_checkpoint_drops_only_its_own_pack() {
+    let hosts = Hosts::new();
+    let context = context();
+    let out = hosts.staging("source");
+    let first = capture_linked(&context, &hosts, &out, MOVE, None);
+    let other_out = hosts.staging("source-other");
+    let second = capture_linked(&context, &hosts, &other_out, "move-other", None);
+    for (checkpoint_id, code) in [(MOVE, &first.code), ("move-other", &second.code)] {
+        keep_captured(
+            &context,
+            &hosts.worktree,
+            out.path(),
+            preparation(checkpoint_id),
+            code,
+        )
+        .expect("keep");
+    }
+    // The same checkpoint kept again is the same pack.
+    keep_captured(
+        &context,
+        &hosts.worktree,
+        out.path(),
+        preparation(MOVE),
+        &first.code,
+    )
+    .expect("keep again");
+    let foreign = hosts.source.join(".git/objects/pack/pack-person.keep");
+    std::fs::write(&foreign, "kept by the person\n").expect("write");
+
+    release_kept(&context, &hosts.worktree, out.path(), SESSION, |id| {
+        id == MOVE
+    })
+    .expect("release");
+    housekeeping(&hosts.worktree);
+
+    assert!(!holds(&hosts.worktree, &first.code.worktree_commit));
+    assert!(holds(&hosts.worktree, &second.code.worktree_commit));
+    assert!(foreign.exists(), "another holder's file is gone");
+}
+
+#[test]
+fn a_preparation_that_is_refused_keeps_nothing() {
+    let hosts = Hosts::new();
+    hosts.work();
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let taken = capture_linked(&context, &hosts, &out, MOVE, None);
+    send_bundle(&out, &into, &taken.code);
+    // A manifest that names another index commit than the pack holds.
+    let mut altered = taken.code;
+    altered.index_commit.clone_from(&altered.head);
+
+    let error = keep_bundle(
+        &context,
+        &hosts.target,
+        preparation(MOVE),
+        &altered,
+        &into,
+        None,
+    )
+    .expect_err("refused");
+
+    assert_eq!(error.refusal_code(), Some("broken_bundle"), "{error}");
+    let packs = hosts.target.join(".git/objects/pack");
+    let kept = std::fs::read_dir(&packs)
+        .expect("packs")
+        .filter_map(|entry| {
+            entry
+                .expect("entry")
+                .path()
+                .extension()
+                .map(ToOwned::to_owned)
+        })
+        .filter(|extension| extension == "keep")
+        .count();
+    assert_eq!(kept, 0);
 }
 
 #[test]
