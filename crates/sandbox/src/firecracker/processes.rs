@@ -19,6 +19,16 @@ const RECORD: &str = "monitor.json";
 /// Pause between two looks at the processes.
 const POLL: Duration = Duration::from_millis(5);
 
+/// Names the running boot; process numbers and start times repeat across boots.
+const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+
+/// The processes of a monitor and the boot they belong to.
+#[derive(Debug, Serialize, Deserialize)]
+struct Record {
+    boot: String,
+    processes: Vec<Identity>,
+}
+
 /// One process, named so that another one with its number is not it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Identity {
@@ -130,22 +140,29 @@ pub(super) fn record(directory: &Path, jail: u32) -> io::Result<()> {
     if !processes.iter().any(|process| process.pid == jail) {
         return Err(io::Error::other("the monitor's jail is not running"));
     }
-    let processes = serde_json::to_vec(&processes)?;
-    super::write_private(&directory.join(RECORD), &processes)
+    let record = serde_json::to_vec(&Record {
+        boot: fs::read_to_string(BOOT_ID)?.trim().to_owned(),
+        processes,
+    })?;
+    super::write_private(&directory.join(RECORD), &record)
 }
 
 /// Waits for the recorded processes to end, and returns whether they did.
 pub(super) fn wait(directory: &Path, patience: Duration) -> io::Result<bool> {
-    let recorded: Vec<Identity> = match fs::read(directory.join(RECORD)) {
+    let recorded: Record = match fs::read(directory.join(RECORD)) {
         Ok(text) => serde_json::from_slice(&text)?,
         // No guest of this instance was let on.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(error) => return Err(error),
     };
+    // Nothing of an earlier boot runs.
+    if recorded.boot != fs::read_to_string(BOOT_ID)?.trim() {
+        return Ok(true);
+    }
     let deadline = Instant::now() + patience;
     loop {
         let mut running = false;
-        for process in &recorded {
+        for process in &recorded.processes {
             running |= process.runs()?;
         }
         if !running {

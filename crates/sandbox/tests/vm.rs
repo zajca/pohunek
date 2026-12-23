@@ -1017,7 +1017,7 @@ fn an_instance_runs_once_and_is_stopped_or_reaped_from_outside() {
     let recorded: serde_json::Value =
         serde_json::from_slice(&std::fs::read(record).expect("monitor record")).expect("JSON");
     assert!(
-        recorded
+        recorded["processes"]
             .as_array()
             .expect("a list")
             .iter()
@@ -1120,11 +1120,25 @@ fn what_cannot_be_ended_is_uncertain(host: &Host) {
         .rsplit_once(')')
         .and_then(|(_, fields)| fields.split_whitespace().nth(19))
         .expect("start time");
-    std::fs::write(
-        directory.join("monitor.json"),
-        format!("[{{\"pid\":{},\"start\":{start}}}]", other.id()),
-    )
-    .expect("record the process");
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot id");
+    let record = |boot: &str| {
+        std::fs::write(
+            directory.join("monitor.json"),
+            format!(
+                "{{\"boot\":\"{boot}\",\"processes\":[{{\"pid\":{},\"start\":{start}}}]}}",
+                other.id()
+            ),
+        )
+        .expect("record the process");
+    };
+    // The same number and start time of another boot name another process.
+    record("an-earlier-boot");
+    assert_eq!(
+        host.provider.reap(&plan.instance).expect("reap"),
+        ReapOutcome::Gone
+    );
+    host.provider.prepare(&plan).expect("prepare again");
+    record(boot.trim());
     let outcome = host.provider.reap(&plan.instance).expect("reap");
     assert!(
         matches!(outcome, ReapOutcome::Uncertain { .. }),

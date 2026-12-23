@@ -282,11 +282,26 @@ fn forward_hook(guest: &UnixStream, socket: &Path) -> io::Result<()> {
     if !object || !report.starts_with(b"{") {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "no hook report"));
     }
-    let worker = UnixStream::connect(socket)?;
+    let worker = connect_at_once(socket)?;
     let mut worker = Deadlined::new(&worker, until);
     worker.write_all(&report)?;
     let answer = bounded_line(&mut worker)?;
     guest.write_all(&answer)
+}
+
+/// Connects without waiting: a connect of a listener whose queue is full
+/// blocks without a limit, so such a report is refused instead.
+fn connect_at_once(socket: &Path) -> io::Result<UnixStream> {
+    let descriptor = rustix::net::socket_with(
+        rustix::net::AddressFamily::UNIX,
+        rustix::net::SocketType::STREAM,
+        rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
+        None,
+    )?;
+    rustix::net::connect(&descriptor, &rustix::net::SocketAddrUnix::new(socket)?)?;
+    let stream = UnixStream::from(descriptor);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 /// Reads one line with its newline, of at most [`MAX_HOOK_BYTES`].

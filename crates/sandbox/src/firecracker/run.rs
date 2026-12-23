@@ -29,7 +29,7 @@ use crate::jail::{Access, Bubblewrap, Jail, JailCommand, JailKeeper, OpenedFile}
 use crate::relay;
 use crate::tools::ToolFolders;
 use crate::Checkout;
-use crate::{InstanceId, Plan, SandboxError, VsockPort};
+use crate::{InstanceId, Plan, PlanError, SandboxError, VsockPort};
 use pohunek_worker_protocol::{SandboxConfirmation, MAX_SANDBOX_CONFIRMATION_BYTES};
 
 /// How long a guest may take from the start of its machine to its processor
@@ -93,6 +93,10 @@ fn refusal(error: &SandboxError) -> SandboxConfirmation {
         SandboxError::Unavailable { what, remedy } => SandboxConfirmation::Unavailable {
             what: what.clone(),
             remedy: remedy.clone(),
+        },
+        SandboxError::Plan(error @ PlanError::ProgramSize(_)) => SandboxConfirmation::Unavailable {
+            what: error.to_string(),
+            remedy: "Start the session with a smaller environment or shorter arguments".to_owned(),
         },
         other => SandboxConfirmation::Unavailable {
             what: other.to_string(),

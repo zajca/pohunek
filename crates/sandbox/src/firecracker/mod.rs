@@ -845,6 +845,10 @@ fn jail_error(error: &JailError) -> SandboxError {
              run chmod go-w {}",
             path.display()
         ),
+        JailError::Foreign(_) => "This bubblewrap binds files by path, which is refused below \
+             another user's directory: install bubblewrap 0.11 or newer, which binds \
+             opened files"
+            .to_owned(),
         _ => "Run the sandbox setup".to_owned(),
     };
     SandboxError::Unavailable {

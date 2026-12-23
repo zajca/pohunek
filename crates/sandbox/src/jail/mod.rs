@@ -290,7 +290,8 @@ impl Jail {
     /// or walks upwards, [`JailError::Repeated`] for two mounts at one place,
     /// [`JailError::OpenedDevice`] for an opened file given as a device and
     /// [`JailError::Writable`] for an opened file that someone else could
-    /// replace where bubblewrap binds paths.
+    /// replace where bubblewrap binds paths, and [`JailError::Foreign`] for one
+    /// below another user's directory there.
     pub fn command(&self, bwrap: &Bubblewrap) -> Result<JailCommand, JailError> {
         let mut command = Command::new(bwrap.path());
         let mut passed = Vec::new();
@@ -399,7 +400,8 @@ fn check_only_owner_writes(path: &Path) -> Result<(), JailError> {
         } else if metadata.uid() == 0 {
             !open_to_others || (metadata.is_dir() && metadata.mode() & STICKY != 0)
         } else {
-            false
+            // As a user namespace shows the directories of the real root.
+            return Err(JailError::Foreign(component.to_path_buf()));
         };
         if !safe {
             return Err(refused(component));
@@ -507,6 +509,9 @@ pub enum JailError {
     /// Someone else could replace a file bubblewrap binds by its path.
     #[error("{} is a link or writable by another user", .0.display())]
     Writable(PathBuf),
+    /// Another user than the owner or root owns part of a path bubblewrap binds.
+    #[error("{} belongs to another user", .0.display())]
+    Foreign(PathBuf),
     /// Two mounts name one place.
     #[error("jail path {} is mounted twice", .0.display())]
     Repeated(PathBuf),
