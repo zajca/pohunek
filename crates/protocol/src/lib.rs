@@ -49,6 +49,7 @@ mod sandbox_setup;
 mod secret_env;
 mod session;
 mod session_diff;
+mod session_retention_hold;
 mod session_tree;
 mod session_warning;
 mod setup;
@@ -257,11 +258,11 @@ pub use session::{
     SessionRenameResult, SessionReportAgentParams, SessionReportAgentResult,
     SessionReportNativeIdParams, SessionReportNativeIdResult, SessionResizeParams,
     SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionCandidate,
-    SessionRetentionHold, SessionRetentionParams, SessionRetentionPolicy, SessionRetentionReason,
-    SessionRetentionResult, SessionRuntime, SessionRuntimeIdentity, SessionScreenParams,
-    SessionScreenResult, SessionSearchHit, SessionSearchParams, SessionSearchResult,
-    SessionSearchSkip, SessionSearchSkipReason, SessionSetMetadataParams, SessionSetMetadataResult,
-    SessionState, SessionStopResult, SessionTreeKeepReason, SessionTreeOutcome, SessionTreeRemoval,
+    SessionRetentionParams, SessionRetentionPolicy, SessionRetentionReason, SessionRetentionResult,
+    SessionRuntime, SessionRuntimeIdentity, SessionScreenParams, SessionScreenResult,
+    SessionSearchHit, SessionSearchParams, SessionSearchResult, SessionSearchSkip,
+    SessionSearchSkipReason, SessionSetMetadataParams, SessionSetMetadataResult, SessionState,
+    SessionStopResult, SessionTreeKeepReason, SessionTreeOutcome, SessionTreeRemoval,
     SessionWaitParams, SessionWaitReason, SessionWaitResult, SpawnedBy, SubagentInfo,
     SubagentLifecycle, SubagentStateEvent, TerminalCursor, TerminalDimensions,
     TerminalDimensionsError, UnconfirmedProcess, WorktreeSource, ATTENTION_CHILDREN_ISOLATE,
@@ -385,3 +386,9 @@ pub mod event {
         }
     }
 }
+#[doc(inline)]
+pub use error::SANDBOX_WORK_NOT_TAKEN_CODE;
+#[doc(inline)]
+pub use sandbox::SessionRemoveDiscardingWorkParams;
+#[doc(inline)]
+pub use session_retention_hold::SessionRetentionHold;

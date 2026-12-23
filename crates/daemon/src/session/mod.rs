@@ -7747,81 +7747,6 @@ impl SessionRegistry {
         ))
     }
 
-    /// Evict a session from the registry, stopping it first if still live.
-    ///
-    /// `stop` only flips a live session to a terminal state; the entry stays in
-    /// the registry so `list`/`inspect` keep showing it, which is why a stopped
-    /// session otherwise lingers forever. `remove` is the eviction step. A
-    /// still-live worker-backed session is stopped first (so removal never
-    /// orphans a live PTY), then the entry is dropped and its resume binding
-    /// cleared so a daemon restart cannot resurrect it. An ambiguous
-    /// conflict, a reconnecting, or an incompatible runtime cannot be stopped
-    /// through its worker yet may still own a live PTY, so its exact recorded
-    /// generation is retired through the supervisor and its journaled worker
-    /// proven gone before the record is deleted. Such a runtime whose record
-    /// names no generation, a conflict over a job or worker that is not the
-    /// recorded generation's, and a worker still running after retirement are
-    /// refused instead. Every removal then sweeps the marked processes of the
-    /// session's runtimes, since a descendant that left the worker's process
-    /// group outlives both the stop and the retirement. A `session_removed`
-    /// event is emitted with the final snapshot so subscribed clients drop
-    /// their view of the session.
-    ///
-    /// Worktree cleanup is best-effort: a checkout that could not be deleted is
-    /// counted in [`SessionRemoveResult::worktrees_failed`] instead of failing
-    /// the removal, so a caller reporting cleaned worktrees can tell the two
-    /// apart.
-    ///
-    /// # Errors
-    ///
-    /// Returns `session_not_found` when no session has the given id, and
-    /// surfaces any PTY shutdown error from the implied stop of a live session.
-    /// An unreachable runtime without a recorded generation fails with its
-    /// runtime-state code (`session_runtime_conflict`, `session_runtime_reconnecting`, or
-    /// `worker_protocol_incompatible`). A conflict whose recorded identity
-    /// cannot be proven fails with `runtime_identity_mismatch` or
-    /// `runtime_supervision_ambiguous` before anything is written; the
-    /// record is kept byte-identical and no foreign job is retired. A
-    /// conflict that is proven keeps the removal intent durable from before
-    /// its generation's retirement, so a retired-but-unproven generation
-    /// (`runtime_supervision_unavailable`) leaves a retryable session listed
-    /// with its intent, which daemon startup reconciliation also finishes. A
-    /// marker sweep that cannot confirm every marked process exited fails
-    /// with `runtime_supervision_ambiguous` after the removal intent was
-    /// recorded; like any cleanup that fails then, it keeps the session
-    /// listed with its intent, so the removal can be retried (daemon startup
-    /// reconciliation also finishes it). An explicit retry of a durable
-    /// proven-conflict intent whose classification no longer shows its
-    /// `conflict` (a failed reconciliation reproof or retirement) re-proves
-    /// the recorded identity with the errors of
-    /// [`Self::remove_conflicted_runtime`] and never retires a foreign job.
-    pub async fn remove(&self, id: &SessionId) -> Result<SessionRemoveResult, ProtocolError> {
-        self.remove_with(id, UnconfirmedCleanup::Refuse).await
-    }
-
-    /// [`Self::remove`] with an explicit decision on unconfirmed cleanup.
-    ///
-    /// With [`UnconfirmedCleanup::Accept`], a runtime whose marker sweep is
-    /// unconfirmed solely because of unreadable-marker processes does not
-    /// refuse the removal on every removal path, a proven conflicted runtime
-    /// included: those processes are never signalled and are returned in
-    /// [`SessionRemoveResult::accepted_unconfirmed_processes`] and logged at
-    /// `warn` before any cleanup step. Every other unconfirmed outcome (a signalled
-    /// process still running, a sweep error, a missing supervision
-    /// configuration) refuses exactly as under [`UnconfirmedCleanup::Refuse`].
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Self::remove`].
-    pub async fn remove_with(
-        &self,
-        id: &SessionId,
-        cleanup: UnconfirmedCleanup,
-    ) -> Result<SessionRemoveResult, ProtocolError> {
-        self.remove_with_unanswered(id, cleanup, UnansweredStop::Refuse)
-            .await
-    }
-
     /// [`Self::remove_with`] whose implied stop escalates an unanswered worker
     /// through its supervisor when `unanswered` says so.
     async fn remove_with_unanswered(
@@ -8021,6 +7946,8 @@ impl SessionRegistry {
                 "removal proceeds past an unreadable-marker process that may belong to the removed runtime"
             );
         }
+        // Its disk goes only once no process of the sandbox is left.
+        self.release_sandbox(id).await?;
         let (cleanup_warnings, worktrees) = self.cleanup_owned_worktrees_for_removal(id).await?;
         if !cleanup_warnings.is_empty() {
             let mut sessions = self.inner.sessions.write().await;

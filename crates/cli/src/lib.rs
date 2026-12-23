@@ -112,7 +112,8 @@ pub mod upgrade_assistant {
 mod target;
 mod usage;
 use usage::{
-    args_request_host, session_wait_usage_error, setup_dry_run_usage_error, usage_conflict,
+    args_request_host, command_line_hosts, session_wait_usage_error, setup_dry_run_usage_error,
+    usage_conflict,
 };
 #[cfg(test)]
 mod test_daemon;
@@ -127,7 +128,7 @@ pub use crate::entry::run_cli;
 use crate::entry::run_synchronous;
 use crate::error::CliError;
 use crate::paths::Paths;
-use crate::target::{effective_host, target_host, Target, LOCAL_HOST};
+use crate::target::{effective_host, Target, LOCAL_HOST};
 
 /// pohunek: durable coding-agent sessions across your own machines.
 #[derive(Debug, Parser)]
@@ -1250,6 +1251,10 @@ enum SessionAction {
         /// that advertises `session_remove_tree_supported`.
         #[arg(long)]
         with_children: bool,
+        /// Delete work of the session's sandbox that was not taken out.
+        // Hidden while no release runs sandboxed sessions.
+        #[arg(long, hide = true, conflicts_with = "with_children")]
+        discard_work: bool,
         /// Emit machine-readable JSON instead of human text.
         #[arg(long)]
         json: bool,
@@ -2022,6 +2027,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     target,
                     accept_unconfirmed_cleanup,
                     with_children,
+                    discard_work,
                     json,
                 } => {
                     let host = effective_host(&global_host, Some(&target));
@@ -2036,6 +2042,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         &target,
                         accept_unconfirmed_cleanup,
                         with_children,
+                        discard_work,
                         json,
                     )
                     .await?
@@ -2821,93 +2828,6 @@ fn resolve_assistant_options(
         no_snapshot: args.no_snapshot,
         no_start_daemon: args.no_start_daemon,
     })
-}
-
-/// Every host the parsed command will select: the effective host of each
-/// target, a positional host, or the global `--host` flag where the command
-/// reads it. A flag that the command ignores, or that each explicit target
-/// host overrides, contributes nothing.
-fn command_line_hosts(cli: &Cli) -> Vec<&str> {
-    let global = cli.host.as_str();
-    match &cli.command {
-        Commands::Bridge
-        | Commands::Completions { .. }
-        | Commands::AgentSkill { .. }
-        | Commands::Doctor { .. }
-        | Commands::Daemon { .. }
-        | Commands::Service { .. }
-        | Commands::Setup { .. }
-        | Commands::Prompt { .. }
-        | Commands::Integration {
-            action:
-                IntegrationAction::Install { .. }
-                | IntegrationAction::Update { .. }
-                | IntegrationAction::Uninstall { .. }
-                | IntegrationAction::Status {
-                    agent: Some(commands::integration::HookAgentArg::Hermes),
-                    ..
-                }
-                | IntegrationAction::Doctor {
-                    agent: Some(commands::integration::HookAgentArg::Hermes),
-                    ..
-                },
-        }
-        | Commands::Host {
-            action: HostAction::Discover { .. } | HostAction::List { .. },
-        } => Vec::new(),
-        Commands::Host {
-            action:
-                HostAction::Inspect { host, .. }
-                | HostAction::Governance {
-                    action: HostGovernanceAction::Inspect { host, .. },
-                }
-                | HostAction::Command {
-                    action: HostCommandAction::Run { host, .. },
-                },
-        } => vec![host.as_str()],
-        Commands::Attach { target, .. } => vec![target_host(target, global)],
-        Commands::Session { action } => session_action_hosts(action, global),
-        Commands::Plugin { .. }
-        | Commands::Sandbox { .. }
-        | Commands::Health { .. }
-        | Commands::Status { .. }
-        | Commands::Subscribe { .. }
-        | Commands::Integration { .. }
-        | Commands::Notifications { .. }
-        | Commands::Project { .. }
-        | Commands::Assistant { .. } => vec![global],
-    }
-}
-
-/// The hosts one `session` subcommand selects: each target's effective host,
-/// or the global `--host` for a subcommand without targets.
-fn session_action_hosts<'a>(action: &'a SessionAction, global: &'a str) -> Vec<&'a str> {
-    match action {
-        SessionAction::Inspect { target, .. }
-        | SessionAction::Stop { target, .. }
-        | SessionAction::Rm { target, .. }
-        | SessionAction::Input { target, .. }
-        | SessionAction::Screen { target, .. }
-        | SessionAction::Detection { target, .. }
-        | SessionAction::Read { target, .. }
-        | SessionAction::Output { target, .. }
-        | SessionAction::Resume { target, .. }
-        | SessionAction::Resize { target, .. }
-        | SessionAction::Metadata { target, .. }
-        | SessionAction::Rename { target, .. }
-        | SessionAction::Adopt { target, .. }
-        | SessionAction::Diff { target, .. } => vec![target_host(target, global)],
-        SessionAction::Recovery(action) => action.hosts(global),
-        SessionAction::Wait { target, .. } if !target.is_empty() => target
-            .iter()
-            .map(|target| target_host(target, global))
-            .collect(),
-        SessionAction::Search { sessions, .. } if !sessions.is_empty() => sessions
-            .iter()
-            .map(|target| target_host(target, global))
-            .collect(),
-        _ => vec![global],
-    }
 }
 
 /// Usage message for a legacy `session wait` with several targets.

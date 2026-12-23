@@ -18,7 +18,10 @@ use protocol::{
 use super::{SessionRegistry, SessionRegistryConfig};
 use crate::sandbox_host::SandboxHost;
 
+mod remove;
 mod resume;
+
+pub(super) use remove::holds_work;
 
 /// The sandbox of this daemon's host, when it runs sandboxed sessions.
 pub(super) type Slot = OnceLock<Arc<SandboxHost>>;
@@ -113,7 +116,7 @@ pub(super) fn not_startable() -> ProtocolError {
     unavailable("this daemon cannot start a session in its sandbox".to_owned())
 }
 
-fn unavailable(message: String) -> ProtocolError {
+pub(super) fn unavailable(message: String) -> ProtocolError {
     ProtocolError::new(
         ErrorClass::Daemon,
         SANDBOX_UNAVAILABLE_CODE,

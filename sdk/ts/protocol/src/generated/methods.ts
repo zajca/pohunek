@@ -96,6 +96,7 @@ import type {
   SessionReadResult,
   SessionReleaseAgentParams,
   SessionReleaseAgentResult,
+  SessionRemoveDiscardingWorkParams,
   SessionRemoveResult,
   SessionRemoveTreeParams,
   SessionRemoveTreeResult,
@@ -186,6 +187,7 @@ export interface Methods {
   "session.release_agent": { params: SessionReleaseAgentParams; output: SessionReleaseAgentResult };
   "session.remove": { params: SessionId; output: SessionRemoveResult };
   "session.remove_accepting_unconfirmed": { params: SessionId; output: SessionRemoveResult };
+  "session.remove_discarding_work": { params: SessionRemoveDiscardingWorkParams; output: SessionRemoveResult };
   "session.remove_tree": { params: SessionRemoveTreeParams; output: SessionRemoveTreeResult };
   "session.rename": { params: SessionRenameParams; output: SessionRenameResult };
   "session.report_agent": { params: SessionReportAgentParams; output: SessionReportAgentResult };
@@ -262,6 +264,7 @@ export const METHOD_NAMES = [
   "session.release_agent",
   "session.remove",
   "session.remove_accepting_unconfirmed",
+  "session.remove_discarding_work",
   "session.remove_tree",
   "session.rename",
   "session.report_agent",

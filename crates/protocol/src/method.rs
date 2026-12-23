@@ -33,15 +33,15 @@ use crate::{
     SessionInputParams, SessionInputResult, SessionListParams, SessionLossGroupsParams,
     SessionLossGroupsResult, SessionNewParams, SessionNewResult, SessionOutputParams,
     SessionOutputResult, SessionReadParams, SessionReadResult, SessionReleaseAgentParams,
-    SessionReleaseAgentResult, SessionRemoveResult, SessionRemoveTreeParams,
-    SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult, SessionReportAgentParams,
-    SessionReportAgentResult, SessionReportNativeIdParams, SessionReportNativeIdResult,
-    SessionResizeParams, SessionResizeResult, SessionResumeParams, SessionResumeResult,
-    SessionRetentionParams, SessionRetentionResult, SessionScreenParams, SessionScreenResult,
-    SessionSearchParams, SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult,
-    SessionStopResult, SessionWaitParams, SessionWaitResult, SessionWaitTurnParams,
-    SessionWaitTurnResult, SetupResolveParams, SetupResolveResult, WorktreeRemoveParams,
-    WorktreeRemoveResult,
+    SessionReleaseAgentResult, SessionRemoveDiscardingWorkParams, SessionRemoveResult,
+    SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult,
+    SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
+    SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
+    SessionResumeResult, SessionRetentionParams, SessionRetentionResult, SessionScreenParams,
+    SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams,
+    SessionSetMetadataResult, SessionStopResult, SessionWaitParams, SessionWaitResult,
+    SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams, SetupResolveResult,
+    WorktreeRemoveParams, WorktreeRemoveResult,
 };
 
 /// A typed control-protocol method contract.
@@ -217,6 +217,16 @@ method_table!(
     SessionId,
     SessionRemoveResult,
     "SessionId",
+    "SessionRemoveResult";
+
+    /// [`SessionRemove`] that also deletes work of the session's sandbox that
+    /// was not taken out. Owner only.
+    SessionRemoveDiscardingWork,
+    SESSION_REMOVE_DISCARDING_WORK,
+    "session.remove_discarding_work",
+    SessionRemoveDiscardingWorkParams,
+    SessionRemoveResult,
+    "SessionRemoveDiscardingWorkParams",
     "SessionRemoveResult";
 
     /// Remove a session together with its descendants, deepest first.

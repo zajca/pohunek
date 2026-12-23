@@ -603,6 +603,7 @@ async fn handle_negotiated(
         method::SESSION_STOP
             | method::SESSION_REMOVE
             | method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED
+            | method::SESSION_REMOVE_DISCARDING_WORK
             | method::SESSION_REMOVE_TREE
     );
     if let Some(target) = mutation_target(request).filter(|_| !releases_only) {
@@ -631,6 +632,9 @@ async fn handle_negotiated(
         method::SESSION_REMOVE => session::handle_session_remove(request, &state.sessions).await,
         method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED => {
             session::handle_session_remove_accepting_unconfirmed(request, &state.sessions).await
+        }
+        method::SESSION_REMOVE_DISCARDING_WORK => {
+            session::handle_session_remove_discarding_work(request, &state.sessions).await
         }
         method::SESSION_REMOVE_TREE => {
             session::handle_session_remove_tree(request, &state.sessions).await
@@ -979,6 +983,7 @@ fn mutation_target(request: &Request) -> Option<&str> {
     let nested = matches!(
         request.method(),
         method::SESSION_REMOVE_TREE
+            | method::SESSION_REMOVE_DISCARDING_WORK
             | method::SESSION_RESIZE
             | method::SESSION_SET_METADATA
             | method::SESSION_RENAME

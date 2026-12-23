@@ -35,8 +35,10 @@ use protocol::{
 use serde::Serialize;
 
 mod launch_dir;
+mod remove;
 
 use launch_dir::{connect_for_new, prepare_new_args};
+pub(crate) use remove::run_remove;
 
 use super::plugin::sanitize;
 pub(crate) use super::session_detection::run_detection;
@@ -1314,63 +1316,6 @@ pub(crate) async fn run_stop(
         print!("{}", render_stop_human(&target.session_id, &stop));
     }
     Ok(())
-}
-
-/// Run `session rm` against the daemon for `host`.
-///
-/// Removal evicts the session from the daemon's registry, stopping it first if
-/// it is still live. Unlike `stop`, the session no longer appears in `list`.
-///
-/// `accept_unconfirmed_cleanup` is the operator's consent, for this call only,
-/// to remove a session whose runtime processes could not be proven gone solely
-/// because same-user processes with unreadable environments may belong to it.
-/// It selects the `session.remove_accepting_unconfirmed` method; without it
-/// the refusing `session.remove` is called. `with_children` removes the named
-/// session together with its descendants through `session.remove_tree`, which
-/// needs a daemon that advertises `session_remove_tree_supported`.
-///
-/// # Errors
-///
-/// Returns [`CliError`] if the daemon is unreachable, the host cannot be
-/// resolved, the daemon rejects the request, or the payload does not match the
-/// contract.
-pub(crate) async fn run_remove(
-    host: &PinnedHost,
-    paths: &Paths,
-    target: &Target,
-    accept_unconfirmed_cleanup: bool,
-    with_children: bool,
-    json: bool,
-) -> Result<bool, CliError> {
-    if with_children {
-        return run_remove_tree(host, paths, target, accept_unconfirmed_cleanup, json).await;
-    }
-    let mut sdk = Client::connect_pinned(host, paths).await?.into_sdk();
-    let session_id = SessionId(target.session_id.clone());
-    let notice = || {
-        format!(
-            "waiting for the daemon to remove {}: it stops the session's processes first",
-            target.session_id
-        )
-    };
-    let removed = if accept_unconfirmed_cleanup {
-        with_wait_notice(
-            sdk.session_remove_accepting_unconfirmed(session_id),
-            json,
-            notice,
-        )
-        .await
-        .map_err(missing_consent_method_hint)?
-    } else {
-        with_wait_notice(sdk.session_remove(session_id), json, notice).await?
-    };
-
-    if json {
-        print!("{}", crate::commands::render_json(&removed)?);
-    } else {
-        print!("{}", render_remove_human(&target.session_id, &removed));
-    }
-    Ok(true)
 }
 
 /// Returns whether the cascade reached its goal: the named root removed.
@@ -4591,6 +4536,7 @@ mod tests {
                     &target,
                     accept_unconfirmed_cleanup,
                     false,
+                    false,
                     true,
                 )
                 .await
@@ -4652,7 +4598,16 @@ mod tests {
                 "session_remove_outcome_unknown",
                 |paths, target, json| {
                     Box::pin(async move {
-                        run_remove(&PinnedHost::local(), paths, target, false, false, json).await
+                        run_remove(
+                            &PinnedHost::local(),
+                            paths,
+                            target,
+                            false,
+                            false,
+                            false,
+                            json,
+                        )
+                        .await
                     })
                 },
             ),

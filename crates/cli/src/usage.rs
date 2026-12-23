@@ -2,8 +2,11 @@
 
 // Rust guideline compliant 2026-12-23
 
-use crate::target::{effective_host, Target, LOCAL_HOST};
-use crate::{commands, Cli, Commands, SessionAction, LEGACY_WAIT_SINGLE_TARGET};
+use crate::target::{effective_host, target_host, Target, LOCAL_HOST};
+use crate::{
+    commands, Cli, Commands, HostAction, HostCommandAction, HostGovernanceAction,
+    IntegrationAction, SessionAction, LEGACY_WAIT_SINGLE_TARGET,
+};
 
 /// Rejects the `session wait` target lists clap cannot express, before any
 /// request: several targets in legacy mode, and targets on different hosts.
@@ -86,4 +89,91 @@ pub(crate) fn args_request_host(args: &[std::ffi::OsString]) -> bool {
         .skip(1)
         .take_while(|arg| arg.as_os_str() != end_of_opts)
         .any(|arg| arg.as_os_str() == host_flag || arg.to_string_lossy().starts_with("--host="))
+}
+
+/// Every host the parsed command will select: the effective host of each
+/// target, a positional host, or the global `--host` flag where the command
+/// reads it. A flag that the command ignores, or that each explicit target
+/// host overrides, contributes nothing.
+pub(crate) fn command_line_hosts(cli: &Cli) -> Vec<&str> {
+    let global = cli.host.as_str();
+    match &cli.command {
+        Commands::Bridge
+        | Commands::Completions { .. }
+        | Commands::AgentSkill { .. }
+        | Commands::Doctor { .. }
+        | Commands::Daemon { .. }
+        | Commands::Service { .. }
+        | Commands::Setup { .. }
+        | Commands::Prompt { .. }
+        | Commands::Integration {
+            action:
+                IntegrationAction::Install { .. }
+                | IntegrationAction::Update { .. }
+                | IntegrationAction::Uninstall { .. }
+                | IntegrationAction::Status {
+                    agent: Some(commands::integration::HookAgentArg::Hermes),
+                    ..
+                }
+                | IntegrationAction::Doctor {
+                    agent: Some(commands::integration::HookAgentArg::Hermes),
+                    ..
+                },
+        }
+        | Commands::Host {
+            action: HostAction::Discover { .. } | HostAction::List { .. },
+        } => Vec::new(),
+        Commands::Host {
+            action:
+                HostAction::Inspect { host, .. }
+                | HostAction::Governance {
+                    action: HostGovernanceAction::Inspect { host, .. },
+                }
+                | HostAction::Command {
+                    action: HostCommandAction::Run { host, .. },
+                },
+        } => vec![host.as_str()],
+        Commands::Attach { target, .. } => vec![target_host(target, global)],
+        Commands::Session { action } => session_action_hosts(action, global),
+        Commands::Plugin { .. }
+        | Commands::Sandbox { .. }
+        | Commands::Health { .. }
+        | Commands::Status { .. }
+        | Commands::Subscribe { .. }
+        | Commands::Integration { .. }
+        | Commands::Notifications { .. }
+        | Commands::Project { .. }
+        | Commands::Assistant { .. } => vec![global],
+    }
+}
+
+/// The hosts one `session` subcommand selects: each target's effective host,
+/// or the global `--host` for a subcommand without targets.
+fn session_action_hosts<'a>(action: &'a SessionAction, global: &'a str) -> Vec<&'a str> {
+    match action {
+        SessionAction::Inspect { target, .. }
+        | SessionAction::Stop { target, .. }
+        | SessionAction::Rm { target, .. }
+        | SessionAction::Input { target, .. }
+        | SessionAction::Screen { target, .. }
+        | SessionAction::Detection { target, .. }
+        | SessionAction::Read { target, .. }
+        | SessionAction::Output { target, .. }
+        | SessionAction::Resume { target, .. }
+        | SessionAction::Resize { target, .. }
+        | SessionAction::Metadata { target, .. }
+        | SessionAction::Rename { target, .. }
+        | SessionAction::Adopt { target, .. }
+        | SessionAction::Diff { target, .. } => vec![target_host(target, global)],
+        SessionAction::Recovery(action) => action.hosts(global),
+        SessionAction::Wait { target, .. } if !target.is_empty() => target
+            .iter()
+            .map(|target| target_host(target, global))
+            .collect(),
+        SessionAction::Search { sessions, .. } if !sessions.is_empty() => sessions
+            .iter()
+            .map(|target| target_host(target, global))
+            .collect(),
+        _ => vec![global],
+    }
 }

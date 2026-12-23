@@ -77,6 +77,7 @@ fn changes_session(method: &str) -> bool {
             | method::SESSION_REMOVE
             | method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED
             | method::SESSION_REMOVE_TREE
+            | method::SESSION_REMOVE_DISCARDING_WORK
             | method::SESSION_INPUT
             | method::SESSION_DETACH
             | method::SESSION_SET_METADATA

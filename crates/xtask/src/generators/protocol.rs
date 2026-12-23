@@ -65,6 +65,10 @@ static METHODS: &[MethodDescriptor] = &[
         description: "Diagnose Codex and Claude hook installations, runtime, and socket path without mutation.",
     },
     MethodDescriptor {
+        wire_name: protocol::method::SESSION_REMOVE_DISCARDING_WORK,
+        description: "Remove a session and delete work of its sandbox that was not taken out.",
+    },
+    MethodDescriptor {
         wire_name: protocol::method::SANDBOX_SETUP,
         description: "Check and install the files of sandboxed sessions on the daemon's host.",
     },

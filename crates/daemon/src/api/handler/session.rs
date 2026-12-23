@@ -10,10 +10,11 @@ use protocol::{
     SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams,
     SessionDetectionParams, SessionDiffParams, SessionId, SessionInputParams, SessionListParams,
     SessionLossGroupsParams, SessionNewParams, SessionNewResult, SessionOutputParams,
-    SessionReadParams, SessionReleaseAgentParams, SessionRemoveTreeParams, SessionRenameParams,
-    SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams,
-    SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams,
-    SessionSearchParams, SessionSetMetadataParams, SessionWaitParams, SessionWaitTurnParams,
+    SessionReadParams, SessionReleaseAgentParams, SessionRemoveDiscardingWorkParams,
+    SessionRemoveTreeParams, SessionRenameParams, SessionReportAgentParams,
+    SessionReportNativeIdParams, SessionResizeParams, SessionResumeParams, SessionResumeResult,
+    SessionRetentionParams, SessionScreenParams, SessionSearchParams, SessionSetMetadataParams,
+    SessionWaitParams, SessionWaitTurnParams,
 };
 
 use super::caller_rule::tree_of;
@@ -253,6 +254,30 @@ async fn remove_session(
         Err(err) => return error_value(request, err),
     };
     match sessions.remove_with(&id, cleanup).await {
+        Ok(result) => ok_value(request, &result),
+        Err(err) => error_value(request, err),
+    }
+}
+
+/// `session.remove_discarding_work`: `session.remove` that also deletes work
+/// of the session's sandbox that was not taken out.
+pub(super) async fn handle_session_remove_discarding_work(
+    request: &Request,
+    sessions: &SessionRegistry,
+) -> Response {
+    let params = match parse_params::<SessionRemoveDiscardingWorkParams>(request) {
+        Ok(params) => params,
+        Err(err) => return error_value(request, err),
+    };
+    let cleanup = if params.accept_unconfirmed_cleanup {
+        UnconfirmedCleanup::Accept
+    } else {
+        UnconfirmedCleanup::Refuse
+    };
+    match sessions
+        .remove_discarding_work(&params.session_id, cleanup)
+        .await
+    {
         Ok(result) => ok_value(request, &result),
         Err(err) => error_value(request, err),
     }

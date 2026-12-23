@@ -280,6 +280,7 @@ export type { SessionReadResult } from "./SessionReadResult";
 export type { SessionReadSource } from "./SessionReadSource";
 export type { SessionReleaseAgentParams } from "./SessionReleaseAgentParams";
 export type { SessionReleaseAgentResult } from "./SessionReleaseAgentResult";
+export type { SessionRemoveDiscardingWorkParams } from "./SessionRemoveDiscardingWorkParams";
 export type { SessionRemoveResult } from "./SessionRemoveResult";
 export type { SessionRemoveTreeParams } from "./SessionRemoveTreeParams";
 export type { SessionRemoveTreeResult } from "./SessionRemoveTreeResult";

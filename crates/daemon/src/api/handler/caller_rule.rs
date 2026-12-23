@@ -99,7 +99,8 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         | method::PACKAGE_CREATE_PRESET
         | method::PACKAGE_REMOVE_PROFILE
         | method::PACKAGE_SETUP_RESOLVE
-        | method::SANDBOX_SETUP => CallerRule::OwnerOnly,
+        | method::SANDBOX_SETUP
+        | method::SESSION_REMOVE_DISCARDING_WORK => CallerRule::OwnerOnly,
         method::PROJECT_ALLOW_HOOKS | method::PROJECT_REVOKE_HOOKS => CallerRule::OwnerTerminal,
         method::PACKAGE_INSTALL
         | method::PACKAGE_LINK

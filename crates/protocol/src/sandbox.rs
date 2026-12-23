@@ -6,6 +6,7 @@
 
 // Rust guideline compliant 2026-12-22
 
+use crate::SessionId;
 use serde::{Deserialize, Serialize};
 
 /// Most folders a [`SandboxResult`] names as left out; the guest decides how
@@ -193,4 +194,22 @@ pub struct SessionSandbox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub taken: Option<SandboxTaken>,
+}
+
+/// Parameters of `session.remove_discarding_work`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(
+    feature = "ts",
+    ts(export, export_to = "SessionRemoveDiscardingWorkParams.ts")
+)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRemoveDiscardingWorkParams {
+    /// The session to remove.
+    pub session_id: SessionId,
+    /// Accept unreadable processes as `session.remove_accepting_unconfirmed`
+    /// does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub accept_unconfirmed_cleanup: bool,
 }

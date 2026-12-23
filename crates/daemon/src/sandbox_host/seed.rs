@@ -3,6 +3,7 @@
 
 // Rust guideline compliant 2026-12-22
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -76,6 +77,56 @@ pub(super) async fn repository(
     .await?;
     fs::rename(&staged, &finished)?;
     Ok(finished)
+}
+
+/// Deletes the seeds under `seeds` that no instance record under `instances`
+/// names. Nothing goes while a record cannot be read.
+///
+/// The caller keeps any instance from being prepared meanwhile.
+pub(super) fn prune(seeds: &Path, instances: &Path) -> io::Result<()> {
+    let mut named = HashSet::new();
+    for instance in entries(instances)? {
+        let record = match fs::read(instance.join("instance.json")) {
+            Ok(record) => record,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let record: serde_json::Value = serde_json::from_slice(&record)?;
+        let disks = record["plan"]["read_only_disks"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("an instance record names no disks"))?;
+        named.extend(
+            disks
+                .iter()
+                .filter_map(|disk| disk["path"].as_str())
+                .filter_map(|path| seed_of(Path::new(path))),
+        );
+    }
+    for path in entries(seeds)? {
+        if seed_of(&path).is_some_and(|seed| named.contains(&seed)) {
+            continue;
+        }
+        if path.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// The commit a seed file or repository is of: its name up to the first dot.
+fn seed_of(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    name.split('.').next().map(str::to_owned)
+}
+
+fn entries(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    match fs::read_dir(directory) {
+        Ok(entries) => entries.map(|entry| Ok(entry?.path())).collect(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 /// The host's git, without the variables that would point it elsewhere.

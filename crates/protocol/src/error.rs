@@ -43,6 +43,8 @@ pub const SESSION_NEW_SKIP_REPO_HOOKS_UNSUPPORTED_CODE: &str =
 pub const SESSION_NEW_SANDBOX_UNSUPPORTED_CODE: &str = "session_new_sandbox_unsupported";
 /// Error code of a host that cannot run a sandbox.
 pub const SANDBOX_UNAVAILABLE_CODE: &str = "sandbox_unavailable";
+/// The session's sandbox holds work that was not taken out of it.
+pub const SANDBOX_WORK_NOT_TAKEN_CODE: &str = "sandbox_work_not_taken";
 /// Error code of a machine that started without a required protection and was
 /// stopped.
 pub const SANDBOX_NOT_APPLIED_CODE: &str = "sandbox_not_applied";

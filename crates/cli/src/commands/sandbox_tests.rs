@@ -11,8 +11,10 @@ use protocol::{
 use serde_json::{json, Value};
 
 use super::ready_for_create;
-use crate::commands::session::{run_new, NewArgs};
+use crate::client::PinnedHost;
+use crate::commands::session::{run_new, run_remove, NewArgs};
 use crate::error::CliError;
+use crate::target::Target;
 use crate::test_daemon::ScriptedDaemon;
 
 fn status(state: SandboxSetupState, downloads: Vec<SandboxDownload>) -> Value {
@@ -197,4 +199,30 @@ async fn a_setup_runs_unasked_without_a_download_and_asked_with_one() {
         methods(&seen),
         [method::SANDBOX_STATUS, method::SANDBOX_STATUS]
     );
+}
+
+/// Only `--discard-work` asks the daemon to delete work of a sandbox.
+#[tokio::test]
+async fn only_the_flag_calls_the_removal_that_discards_work() {
+    for (discard, expected) in [
+        (false, method::SESSION_REMOVE),
+        (true, method::SESSION_REMOVE_DISCARDING_WORK),
+    ] {
+        let (daemon, seen) = daemon(true, status(SandboxSetupState::Ready, Vec::new()));
+        let target: Target = "s-1".parse().expect("a target");
+
+        // The scripted answer is no removal result; only the request matters.
+        let _ = run_remove(
+            &PinnedHost::local(),
+            &daemon.paths,
+            &target,
+            false,
+            false,
+            discard,
+            true,
+        )
+        .await;
+
+        assert_eq!(methods(&seen), [expected]);
+    }
 }

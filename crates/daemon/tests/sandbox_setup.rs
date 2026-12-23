@@ -342,6 +342,7 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
 
     stop_keeps_the_last_writes(&mut local, &servers.socket, directory.path(), &session).await;
     resume_runs_on_the_same_disk(&mut local, &servers.socket, &session).await;
+    removal_deletes_the_disk_on_request(&mut local, directory.path(), &session).await;
 
     starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
 }
@@ -393,6 +394,38 @@ async fn resume_runs_on_the_same_disk(
     })
     .await;
     let _: serde_json::Value = call(local, method::SESSION_STOP, json!(resumed.id)).await;
+}
+
+/// The disk holds work nothing else has, so it goes only when the removal
+/// says so, with the seed no other session is using.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn removal_deletes_the_disk_on_request(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    directory: &Path,
+    session: &protocol::SessionInfo,
+) {
+    let instance = directory
+        .join("sandbox/state/instances")
+        .join(&session.id.0);
+    let base = &session.sandbox.as_deref().expect("sandboxed").base_commit;
+    let seed = directory.join("sandbox/seeds").join(format!("{base}.ext4"));
+    assert!(seed.is_file(), "the seed of the base commit");
+
+    let refusal = refused(local, method::SESSION_REMOVE, json!(session.id)).await;
+    assert_eq!(refusal.code, "sandbox_work_not_taken", "{refusal:?}");
+    assert!(
+        instance.join("session.ext4").is_file(),
+        "nothing is deleted"
+    );
+
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session.id}),
+    )
+    .await;
+    assert!(!instance.exists(), "the disk goes with the session");
+    assert!(!seed.exists(), "no session uses the seed");
 }
 
 /// What the program wrote just before a stop is on the session disk after it:

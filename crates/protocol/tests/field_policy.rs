@@ -478,6 +478,7 @@ const ROWS: &[Row] = &[
     row!(IntegrationUninstallParams, Strict, PARAMS_STRICT),
     row!(IntegrationDoctorParams, Strict, PARAMS_STRICT),
     row!(SandboxSetupParams, Strict, PARAMS_STRICT),
+    row!(SessionRemoveDiscardingWorkParams, Strict, PARAMS_STRICT),
     row!(PackageInstallParams, Strict, PARAMS_STRICT),
     row!(PackageLinkParams, Strict, PARAMS_STRICT),
     row!(PackageSetEnabledParams, Strict, PARAMS_STRICT),

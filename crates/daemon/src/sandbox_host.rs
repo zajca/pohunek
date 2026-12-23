@@ -291,7 +291,16 @@ impl SandboxHost {
     pub async fn remove(&self, id: &str) -> Result<(), ProtocolError> {
         let _turn = self.turn.lock().await;
         let (files, instance) = self.addressed(id).await?;
-        self.end(&files.images, Action::Remove { instance }).await
+        self.end(&files.images, Action::Remove { instance }).await?;
+        let seeds = self.config.directory.join(SEEDS);
+        let instances = self.state_directory().join("instances");
+        // A seed left behind costs room only; the removal is done.
+        match tokio::task::spawn_blocking(move || seed::prune(&seeds, &instances)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(error = %error, "unused sandbox seeds are kept"),
+            Err(error) => tracing::warn!(error = %error, "unused sandbox seeds are kept"),
+        }
+        Ok(())
     }
 
     async fn addressed(&self, id: &str) -> Result<(Files, InstanceId), ProtocolError> {

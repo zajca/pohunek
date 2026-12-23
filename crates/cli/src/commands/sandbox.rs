@@ -158,6 +158,17 @@ pub(crate) fn confirm_on_terminal(question: &str) -> bool {
     answered_yes(&mut io::stdin().lock())
 }
 
+/// Asks `question` on the terminal before something is deleted: only a typed
+/// yes is one.
+pub(crate) fn confirm_loss(question: &str) -> bool {
+    eprint!("{question}");
+    // A prompt that cannot be flushed still takes its answer.
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).is_ok()
+        && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
 /// The answer read from `input`: an empty line is yes, the end of input no.
 fn answered_yes(input: &mut impl io::BufRead) -> bool {
     let mut line = String::new();

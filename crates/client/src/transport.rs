@@ -1043,6 +1043,11 @@ impl Client {
             let result = self.session_remove(session_id).await?;
             return Ok(CallGate::Routed(serde_json::to_value(result)?));
         }
+        if name == protocol::method::SESSION_REMOVE_DISCARDING_WORK {
+            let params = serde_json::from_value(serde_json::to_value(params)?)?;
+            let result = self.session_remove_discarding_work(params).await?;
+            return Ok(CallGate::Routed(serde_json::to_value(result)?));
+        }
         if name == protocol::method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED {
             let session_id = serde_json::from_value::<SessionId>(serde_json::to_value(params)?)?;
             let result = self
@@ -1577,24 +1582,6 @@ impl Client {
         session_id: SessionId,
     ) -> Result<SessionRemoveResult, ClientError> {
         self.call_lifecycle::<protocol::method::SessionRemove>(
-            session_id,
-            SESSION_REMOVE_REQUEST_BUDGET_MS,
-            |host, timeout| ClientError::SessionRemoveOutcomeUnknown { host, timeout },
-        )
-        .await
-    }
-
-    /// Remove one session, consenting for this call only to accept processes
-    /// whose runtime membership cannot be proven.
-    ///
-    /// The budget is the stop's plus the worktree hooks a removal runs; the
-    /// call returns [`ClientError::SessionRemoveOutcomeUnknown`] when the
-    /// deadline elapses.
-    pub async fn session_remove_accepting_unconfirmed(
-        &mut self,
-        session_id: SessionId,
-    ) -> Result<SessionRemoveResult, ClientError> {
-        self.call_lifecycle::<protocol::method::SessionRemoveAcceptingUnconfirmed>(
             session_id,
             SESSION_REMOVE_REQUEST_BUDGET_MS,
             |host, timeout| ClientError::SessionRemoveOutcomeUnknown { host, timeout },
@@ -3068,6 +3055,8 @@ fn response_id_mismatch_error(
         )),
     }
 }
+
+mod consented_removal;
 
 #[cfg(test)]
 mod tests {
