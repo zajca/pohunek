@@ -1307,6 +1307,7 @@ const OWNER_ONLY_METHODS: &[&str] = &[
     "package.remove_profile",
     "package.setup_resolve",
     "session.take_back",
+    "session.take_over",
     "move.allow_target",
     "move.allow_source",
     "project.hook_scripts",
