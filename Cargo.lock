@@ -1822,6 +1822,7 @@ dependencies = [
 name = "pohunek-sandbox"
 version = "0.48.0"
 dependencies = [
+ "flate2",
  "nix 0.29.0",
  "pohunek-test-support",
  "pohunek-worker-protocol",

@@ -30,6 +30,8 @@ fn main() -> ExitCode {
         Some(role) if role == "run" => parse_run(arguments),
         Some(role) if role == "relay" => return relay(arguments),
         Some(role) if role == "host" => return host(),
+        // The inside of the import jail.
+        Some(role) if role == "import" => return import(arguments),
         // The installer checks each program it copies by this answer.
         Some(role) if role == "--version" => return version(),
         Some(role) if role == "egress" => return egress(arguments),
@@ -43,6 +45,29 @@ fn main() -> ExitCode {
     };
     match pohunek_sandbox::firecracker::run(&state, &instance, session) {
         Ok(status) => ExitCode::from(status),
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+fn import(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
+    let (mut base, mut known) = (None, Vec::new());
+    while let Some(name) = arguments.next() {
+        let Some(value) = arguments.next().and_then(|value| value.into_string().ok()) else {
+            return fail(USAGE);
+        };
+        if name == "--base" {
+            base = Some(value);
+        } else if name == "--known" {
+            known.push(value);
+        } else {
+            return fail(USAGE);
+        }
+    }
+    let Some(base) = base else {
+        return fail(USAGE);
+    };
+    match pohunek_sandbox::import::worker::run(&base, &known) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&error.to_string()),
     }
 }

@@ -21,6 +21,7 @@ pub mod gate;
 mod handoff;
 mod host;
 pub mod host_command;
+pub mod import;
 pub mod initrd;
 pub mod jail;
 mod plan;

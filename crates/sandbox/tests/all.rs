@@ -6,6 +6,8 @@ mod files;
 mod filter;
 mod gate;
 #[cfg(target_os = "linux")]
+mod import;
+#[cfg(target_os = "linux")]
 mod jail;
 #[cfg(target_os = "linux")]
 mod netns;
