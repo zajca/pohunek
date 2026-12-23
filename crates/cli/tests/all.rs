@@ -101,6 +101,8 @@ mod prompt_link;
 mod prompt_render;
 #[path = "sandbox_setup.rs"]
 mod sandbox_setup;
+#[path = "sandbox_take.rs"]
+mod sandbox_take;
 #[path = "service_config_migration.rs"]
 mod service_config_migration;
 #[path = "service_launchd.rs"]

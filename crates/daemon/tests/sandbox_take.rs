@@ -17,15 +17,38 @@ use crate::sandbox_setup::{git, read_screen};
 
 /// Leaves one commit and uncommitted files in the guest, each with something
 /// that a tool on the host would run by itself and something it would not.
-const WORK: &str = "echo one > made; echo 'export A=1' > .envrc; mkdir sub; \
-    ln -s ../../../etc/hosts sub/out; ln -s ../made sub/in; git add -A; git commit -qm work; \
-    echo loose > loose; mkdir .vscode; echo '{}' > .vscode/tasks.json; printf do-%s ne";
+const WORK: &str = "echo one > made; echo 'export A=1' > .envrc; mkdir sub .husky .pohunek; \
+    mkdir -p .github/workflows .claude; ln -s ../../../etc/hosts sub/out; ln -s ../made sub/in; \
+    git mv tool .husky/pre-commit; echo x > .pohunek/hooks; echo x > Claude.md; \
+    echo x > .github/workflows/ci.yml; echo '* text=auto' > .gitattributes; \
+    printf '[submodule \"v\"]\\n\\tpath = vendor\\n\\turl = https://example.invalid/v\\n' \
+    > .gitmodules; printf x > .claude/$(printf 'a\\033b'); git add -A; mkdir vendor; \
+    git update-index --add --cacheinfo 160000,$(git rev-parse HEAD),vendor; \
+    git commit -qm work; echo loose > loose; mkdir .vscode; echo '{}' > .vscode/tasks.json; \
+    printf do-%s ne";
+
+/// The files of the commit that a tool would run or follow by itself.
+const RUNS_BY_ITSELF: &[&str] = &[
+    ".claude/a\\u{1b}b",
+    ".envrc",
+    ".gitattributes",
+    ".github/workflows/ci.yml",
+    ".gitmodules",
+    ".husky/pre-commit",
+    ".pohunek/hooks",
+    "Claude.md",
+    "sub/out",
+    "vendor",
+];
 
 pub(crate) async fn takes_work_out(
     local: &mut Framed<UnixStream, LinesCodec>,
     socket: &Path,
     repository: &Path,
 ) {
+    std::fs::write(repository.join("tool"), "#!/bin/sh\n").expect("write a file");
+    git(repository, &["add", "tool"]);
+    git(repository, &["commit", "-q", "-m", "a tool"]);
     let created: protocol::SessionNewResult = call(
         local,
         method::SESSION_NEW,
@@ -73,11 +96,11 @@ pub(crate) async fn takes_work_out(
         listed(&preview.uncommitted),
         [".vscode/tasks.json", "loose"]
     );
-    assert_eq!(listed(&preview.auto_run), [".envrc", "sub/out"]);
-    assert_eq!(
-        listed(&preview.auto_run_uncommitted),
-        [".envrc", ".vscode/tasks.json", "sub/out"]
-    );
+    assert_eq!(sorted(&preview.auto_run), RUNS_BY_ITSELF);
+    let mut all = RUNS_BY_ITSELF.to_vec();
+    all.push(".vscode/tasks.json");
+    all.sort_unstable();
+    assert_eq!(sorted(&preview.auto_run_uncommitted), all);
     assert_eq!(branch_at(repository, "sandbox/taker"), None);
 
     let unaccepted = refused(local, method::SANDBOX_TAKE, request(json!({}))).await;
@@ -165,6 +188,12 @@ async fn takes_in_two_steps(
 
 fn listed(names: &SandboxNames) -> Vec<&str> {
     names.names.iter().map(|name| name.name.as_str()).collect()
+}
+
+fn sorted(names: &SandboxNames) -> Vec<&str> {
+    let mut names = listed(names);
+    names.sort_unstable();
+    names
 }
 
 fn write_hook(hook: &Path, mark: &Path) {

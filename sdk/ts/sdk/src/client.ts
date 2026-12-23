@@ -50,6 +50,7 @@ import {
   resolveConnectOptions,
   SESSION_LOSS_GROUPS_REQUEST_BUDGET_MS,
   SESSION_NEW_REQUEST_BUDGET_MS,
+  SANDBOX_TAKE_REQUEST_BUDGET_MS,
   SESSION_REMOVE_REQUEST_BUDGET_MS,
   SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
   SESSION_RESUME_REQUEST_BUDGET_MS,
@@ -193,6 +194,13 @@ export class Client {
         method,
         params as Methods["session.remove"]["params"],
         SESSION_REMOVE_REQUEST_BUDGET_MS,
+      );
+    }
+    if (method === "sandbox.take") {
+      return this.callDedicated(
+        "sandbox.take",
+        params as Methods["sandbox.take"]["params"],
+        SANDBOX_TAKE_REQUEST_BUDGET_MS,
       );
     }
     if (method === "session.remove_tree") {
@@ -893,6 +901,7 @@ export class Client {
       | "session.remove_accepting_unconfirmed"
       | "session.remove_discarding_work"
       | "session.remove_tree"
+      | "sandbox.take"
       | "session.input"
       | "session.output"
       | "session.search"

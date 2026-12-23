@@ -83,8 +83,18 @@ impl SessionRegistry {
         id: &SessionId,
         taken: SandboxTaken,
     ) -> Result<(), ProtocolError> {
-        self.update_sandbox(id, |sandbox| sandbox.taken = Some(taken))
-            .await
+        self.update_sandbox(id, |sandbox| {
+            // Taking the commits alone, to another branch, takes nothing back.
+            let holds_more = sandbox.taken.as_ref().is_some_and(|earlier| {
+                taken.snapshot.is_none()
+                    && earlier.commit == taken.commit
+                    && earlier.snapshot.is_some()
+            });
+            if !holds_more {
+                sandbox.taken = Some(taken);
+            }
+        })
+        .await
     }
 
     /// Changes the sandbox of session `id`, stored before it is published.

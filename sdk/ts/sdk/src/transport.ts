@@ -79,6 +79,9 @@ const SESSION_REMOVE_HOOK_RUNS = 2 * 2;
  * `session.remove_discarding_work`: the stop the removal performs first plus every hook run at its timeout. */
 export const SESSION_REMOVE_REQUEST_BUDGET_MS =
   SESSION_STOP_REQUEST_BUDGET_MS + SESSION_REMOVE_HOOK_RUNS * WORKTREE_HOOK_TIMEOUT_MS;
+/** Budget for `sandbox.take`, which takes in and fetches an export of up to
+ * hundreds of megabytes. */
+export const SANDBOX_TAKE_REQUEST_BUDGET_MS = 15 * 60 * 1_000;
 /** Budget for `session.remove_tree`: the per-remove budget times the tree
  * cap (`MAX_SESSION_REMOVE_TREE_SESSIONS`). */
 export const SESSION_REMOVE_TREE_REQUEST_BUDGET_MS =

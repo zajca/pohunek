@@ -10,6 +10,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Output;
+use std::time::Duration;
 
 use protocol::{
     quoted_guest_name, ErrorClass, ProtocolError, SandboxName, SandboxNames, SandboxResult,
@@ -24,7 +25,8 @@ use super::super::{runtime_error, session_not_found, SessionRegistry};
 use super::not_startable;
 use crate::sandbox_host::{RESULT_REF, SNAPSHOT_REF};
 use crate::worktree::{
-    run_output_bounded, validate_git_ref_arg, GitScope, RepoHookLayer, GIT_COMMAND_TIMEOUT,
+    git_command, run_output_bounded, validate_git_ref_arg, GitScope, RepoHookLayer,
+    GIT_COMMAND_TIMEOUT,
 };
 
 /// Directories and files that a tool reads or runs by itself, matched against
@@ -40,6 +42,8 @@ const AUTO_RUN_NAMES: &[&str] = &[
     ".gemini",
     ".cursor",
     ".windsurf",
+    ".muse",
+    ".cline",
     ".mcp.json",
     ".cursorrules",
     ".windsurfrules",
@@ -54,33 +58,51 @@ const AUTO_RUN_NAMES: &[&str] = &[
     ".envrc",
     ".vscode",
     ".idea",
+    ".zed",
     ".devcontainer",
     ".devcontainer.json",
     // Hook managers.
     ".husky",
     ".githooks",
     ".pre-commit-config.yaml",
+    ".pre-commit-config.yml",
     "lefthook.yml",
     "lefthook.yaml",
     "lefthook.toml",
     "lefthook-local.yml",
     ".lefthook.yml",
+    ".lefthook.yaml",
+    ".lefthook.toml",
+    "lefthook-local.yaml",
     // CI.
     ".github",
     ".gitlab",
+    ".gitea",
+    ".forgejo",
+    ".travis.yml",
     ".gitlab-ci.yml",
     ".circleci",
     ".woodpecker",
     ".woodpecker.yml",
+    ".woodpecker.yaml",
     ".drone.yml",
+    ".drone.yaml",
     ".buildkite",
     "jenkinsfile",
     "azure-pipelines.yml",
+    "azure-pipelines.yaml",
     "bitbucket-pipelines.yml",
     // What git itself acts on.
     ".gitattributes",
     ".gitmodules",
 ];
+
+/// Longest the fetch into the owner's repository takes: an export may carry
+/// hundreds of megabytes.
+const FETCH_TIMEOUT: Duration = Duration::from_mins(10);
+/// Most changed symlinks whose targets are read; further ones are listed
+/// unread.
+const MAX_LINKS_READ: usize = 256;
 
 const COMMIT_POINTER_MODE: &str = "160000";
 const SYMLINK_MODE: &str = "120000";
@@ -224,7 +246,8 @@ impl Take {
                 && taken.snapshot.is_some()
                 && taken.snapshot == branch_at
         });
-        if branch_at.as_deref() == Some(tip.as_str()) || earlier.is_some() {
+        let offers_more = params.preview && earlier.is_none() && self.untaken(result);
+        if (branch_at.as_deref() == Some(tip.as_str()) && !offers_more) || earlier.is_some() {
             answer.outcome = SandboxTakeOutcome::AlreadyTaken;
             answer.tip = branch_at;
             let record = (!params.preview && earlier.is_none()).then_some(take_record);
@@ -301,6 +324,17 @@ impl Take {
             Some(at) if !self.is_ancestor(at, tip)? => Err(self.diverged(at)),
             _ => Ok(()),
         }
+    }
+
+    /// Whether `result` has uncommitted files that no take has had: a person
+    /// is still to be offered them, although the branch holds the commits.
+    fn untaken(&self, result: &SandboxResult) -> bool {
+        result.snapshot.is_some()
+            && self
+                .sandbox
+                .taken
+                .as_ref()
+                .is_none_or(|taken| taken.snapshot != result.snapshot)
     }
 
     fn full_branch(&self) -> String {
@@ -458,6 +492,7 @@ impl Take {
     /// The changed files of `to` that something runs or follows by itself.
     fn auto_run(&self, base: &str, to: &str) -> Result<SandboxNames, ProtocolError> {
         let mut flagged = Vec::new();
+        let mut links_read = 0;
         for change in self.changes(base, to)? {
             let listed = change.path.split(|byte| *byte == b'/').any(|component| {
                 AUTO_RUN_NAMES
@@ -467,8 +502,11 @@ impl Take {
             let pointer =
                 change.old_mode == COMMIT_POINTER_MODE || change.new_mode == COMMIT_POINTER_MODE;
             let leaves = !listed && !pointer && change.new_mode == SYMLINK_MODE && {
-                let target = self.read_result(&["cat-file", "blob", &change.new_id])?;
-                leaves_tree(&change.path, &target)
+                links_read += 1;
+                links_read > MAX_LINKS_READ || {
+                    let target = self.read_result(&["cat-file", "blob", &change.new_id])?;
+                    leaves_tree(&change.path, &target)
+                }
             };
             if listed || pointer || leaves {
                 flagged.push(change.path);
@@ -486,9 +524,12 @@ impl Take {
             .results
             .to_str()
             .ok_or_else(|| failed("the result repository's path is not UTF-8".to_owned()))?;
-        let output = self.owner(&[
+        let mut command = git_command(&self.repository, &self.scope).map_err(failed)?;
+        command.args([
             "-c",
             "transfer.fsckObjects=true",
+            "-c",
+            "fetch.fsckObjects=true",
             "-c",
             "gc.auto=0",
             "-c",
@@ -504,7 +545,8 @@ impl Take {
             "--end-of-options",
             results,
             &refspec,
-        ])?;
+        ]);
+        let output = run_output_bounded(command, FETCH_TIMEOUT).map_err(failed)?;
         if output.status.success() {
             Ok(())
         } else {
