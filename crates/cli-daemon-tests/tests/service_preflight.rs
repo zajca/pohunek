@@ -336,6 +336,7 @@ fn session_info() -> SessionInfo {
         children: None,
         placement: None,
         output_force_closed: false,
+        preparation: None,
         custody: None,
         created_at: "2026-09-24T00:00:00Z".to_owned(),
         updated_at: "2026-09-24T00:00:00Z".to_owned(),

@@ -757,6 +757,7 @@ impl SessionRegistry {
             worktree_path: Some(worktree.clone()),
             warnings: Vec::new(),
             output_force_closed: false,
+            preparation: None,
             custody: None,
             metadata: moved.metadata.clone(),
             spawned_by: moved.spawned_by.clone(),

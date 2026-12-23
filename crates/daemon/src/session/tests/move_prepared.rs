@@ -407,6 +407,20 @@ async fn an_idle_session_is_sent_ahead_once_and_a_later_turn_sends_what_changed(
         .join(&first.checkpoint_id)
         .exists());
 
+    let shown = source
+        .registry
+        .inspect(&session())
+        .await
+        .expect("session")
+        .preparation
+        .expect("shown to the person");
+    assert_eq!(shown.peer.peer_id, "peer-b");
+    assert_eq!(
+        shown.prepared_at.as_deref(),
+        Some(first.captured_at.as_str())
+    );
+    assert_eq!(shown.paused, None);
+
     // The same idle period owes nothing more.
     preparer.pass().await;
     assert_eq!(held(&source, MoveRole::Source), Some(first.clone()));
@@ -678,6 +692,17 @@ async fn a_full_target_pauses_the_preparation() {
         .expect("checkpoints")
         .remove(0);
     assert_eq!(record.paused.as_deref(), Some("limit"));
+    let shown = source
+        .registry
+        .inspect(&session())
+        .await
+        .expect("session")
+        .preparation
+        .expect("shown to the person");
+    assert_eq!(
+        (shown.prepared_at, shown.paused.as_deref()),
+        (None, Some("limit"))
+    );
     assert_eq!((record.pending, record.complete), (None, None));
     assert_eq!(held(&target, MoveRole::Target), None);
     source.registry.stop(&session()).await.expect("stop");

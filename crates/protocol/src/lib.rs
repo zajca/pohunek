@@ -93,8 +93,9 @@ pub use condition::{SessionCondition, SessionRecovery};
 #[doc(inline)]
 pub use custody::{
     CustodyState, HostRef, MoveAwaits, MoveStep, SessionCustody, SessionMoveCancelParams,
-    SessionMoveCancelResult, SessionMoveParams, SessionMoveResult, SessionTakeBackParams,
-    SessionTakeBackResult, MOVE_COMMIT_UNANSWERED, MOVE_CONVERSATION_EXPIRED,
+    SessionMoveCancelResult, SessionMoveParams, SessionMoveResult, SessionPreparation,
+    SessionTakeBackParams, SessionTakeBackResult, MOVE_COMMIT_UNANSWERED,
+    MOVE_CONVERSATION_EXPIRED,
 };
 #[doc(inline)]
 pub use decimal::{
@@ -238,6 +239,7 @@ pub use recovery_note::{
 };
 #[doc(inline)]
 pub use repository::repository_identity;
+#[doc(inline)]
 pub use runtime_id::{
     BindingFieldError, BindingProvenance, CommandName, CommandNameError, DescriptorDigest,
     HistoricalRuntime, LaunchBinding, PackageDigest, PackageId, PackageIdentity, PackageVersion,

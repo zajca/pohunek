@@ -324,6 +324,7 @@ export type { SessionOutputParams } from "./SessionOutputParams";
 export type { SessionOutputResult } from "./SessionOutputResult";
 export type { SessionPlacement } from "./SessionPlacement";
 export type { SessionPlacementProcess } from "./SessionPlacementProcess";
+export type { SessionPreparation } from "./SessionPreparation";
 export type { SessionReadFormat } from "./SessionReadFormat";
 export type { SessionReadParams } from "./SessionReadParams";
 export type { SessionReadResult } from "./SessionReadResult";

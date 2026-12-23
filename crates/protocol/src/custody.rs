@@ -128,6 +128,25 @@ pub struct SessionCustody {
     pub reason: Option<String>,
 }
 
+/// What the answering host has sent ahead of a move of a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionPreparation.ts"))]
+pub struct SessionPreparation {
+    /// The host it was sent to.
+    pub peer: HostRef,
+    /// The state that host holds: when it was captured. Absent while it holds
+    /// none yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub prepared_at: Option<String>,
+    /// Why nothing more is sent: `limit` when a limit of one of the hosts is
+    /// reached. The next turn tries again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub paused: Option<String>,
+}
+
 /// [`SessionCustody::reason`] of a releasing move whose commit got no answer:
 /// the source asks the target until it knows who owns the session.
 pub const MOVE_COMMIT_UNANSWERED: &str = "commit_unanswered";

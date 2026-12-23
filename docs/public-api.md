@@ -2541,6 +2541,11 @@ Important fields:
   `fenced` and `releasing` and otherwise deletes this host's files only.
   Retention does not prune a session whose state is neither `owner` nor
   `away`. Changes are published as `session.updated`.
+- `preparation`: optional object, present while the answering host has sent
+  captures of the session ahead of a move: `peer` (the host, as in `custody`),
+  the optional `prepared_at` (when the state that host holds was captured) and
+  the optional `paused` (`limit`: a limit of one of the hosts is reached and the
+  next turn tries again). Changes are published as `session.updated`.
 - `metadata`: owner-controlled strings; must not contain secrets. The daemon
   treats every key opaquely; clients own the convention. One such
   client-defined convention is the `link.*` key family (`link.provider`,

@@ -80,6 +80,16 @@
       "native_session_id": "codex-native-fixture",
       "output_force_closed": true,
       "pid": 42424,
+      "preparation": {
+        "paused": "limit",
+        "peer": {
+          "host_id": "h-desk",
+          "label": "desk",
+          "overlay": "netbird",
+          "peer_id": "peer-desk"
+        },
+        "prepared_at": "2026-12-23T00:00:00Z"
+      },
       "project_id": "p-fixture",
       "project_label": "pohunek",
       "repo": "/workspace/pohunek",

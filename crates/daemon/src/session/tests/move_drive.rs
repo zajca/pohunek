@@ -846,12 +846,10 @@ fn unpublished(source: &Target) {
 
 /// The output of git with `arguments` in `repository`.
 fn git_in(repository: &std::path::Path, arguments: &[&str]) -> String {
-    let done = std::process::Command::new("git")
+    let done = pohunek_test_support::git::command()
         .arg("-C")
         .arg(repository)
         .args(arguments)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .expect("run git");
     assert!(done.status.success(), "git {arguments:?} failed");

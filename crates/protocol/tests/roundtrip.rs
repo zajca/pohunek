@@ -148,6 +148,7 @@ fn running_shell_session(exit_code: Option<i32>) -> SessionInfo {
         children: None,
         placement: None,
         output_force_closed: false,
+        preparation: None,
         custody: None,
         metadata: BTreeMap::new(),
         created_at: "2026-06-17T10:00:00Z".to_owned(),

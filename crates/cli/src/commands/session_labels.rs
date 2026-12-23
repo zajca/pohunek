@@ -4,6 +4,10 @@
 
 use std::fmt::Write as _;
 
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+use super::session::format_age;
 use protocol::SessionInfo;
 use serde::Serialize;
 
@@ -41,6 +45,28 @@ pub(super) fn custody_label(info: &SessionInfo) -> String {
     }
     if let Some(reason) = &custody.reason {
         let _ = write!(label, " reason={}", sanitize(reason));
+    }
+    label
+}
+
+/// What was sent ahead of a move: how old the state the other host holds is,
+/// which host, and why nothing more is sent.
+pub(super) fn preparation_label(info: &SessionInfo, now_ms: u64) -> String {
+    let Some(preparation) = info.preparation.as_ref() else {
+        return "<none>".to_owned();
+    };
+    let age = preparation
+        .prepared_at
+        .as_deref()
+        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+        .and_then(|at| u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok())
+        .map_or_else(
+            || "nothing".to_owned(),
+            |at| format_age(now_ms.saturating_sub(at)),
+        );
+    let mut label = format!("{age} on {}", sanitize(&preparation.peer.label));
+    if let Some(paused) = &preparation.paused {
+        let _ = write!(label, " paused={}", sanitize(paused));
     }
     label
 }

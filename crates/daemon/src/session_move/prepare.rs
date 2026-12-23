@@ -109,6 +109,7 @@ impl Preparer {
     /// Prepares what is due, and again when a session changes or falls due.
     pub(crate) async fn run(mut self, stop: CancellationToken) {
         let mut events = self.sessions.subscribe();
+        self.sessions.show_preparations().await;
         loop {
             let next = tokio::select! {
                 () = stop.cancelled() => break,

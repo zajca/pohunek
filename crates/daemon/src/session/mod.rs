@@ -2699,6 +2699,10 @@ impl SessionRegistry {
         if let Some(entry) = entry {
             entry.info.metadata.clone_from(&registered.info.metadata);
             entry.info.custody.clone_from(&registered.info.custody);
+            entry
+                .info
+                .preparation
+                .clone_from(&registered.info.preparation);
             entry.custody.clone_from(&registered.custody);
         }
     }
@@ -2973,6 +2977,7 @@ impl SessionRegistry {
                 // the record of a session that is restored elsewhere.
                 recovery_note: None,
                 custody: None,
+                preparation: None,
                 ..entry.info.clone()
             },
             // A deferred prompt lives in daemon memory only; the durable
@@ -8785,6 +8790,7 @@ impl SessionRegistry {
             if let Some(live) = sessions.get(id) {
                 if live.custody == entry.custody {
                     entry.info.custody.clone_from(&live.info.custody);
+                    entry.info.preparation.clone_from(&live.info.preparation);
                 }
             }
             if entry.deferred_initial_input.is_none() {
@@ -9681,6 +9687,7 @@ fn external_session_info(
         children: None,
         placement: None,
         output_force_closed: false,
+        preparation: None,
         custody: None,
         metadata: BTreeMap::new(),
         spawned_by: None,
@@ -9951,6 +9958,7 @@ fn create_intent_record(
         children: None,
         placement: None,
         output_force_closed: false,
+        preparation: None,
         custody: None,
         created_at: created_at.clone(),
         updated_at: created_at,

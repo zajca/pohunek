@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use protocol::{HostRef, ProtocolError, SessionId};
+use protocol::{HostRef, ProtocolError, SessionId, SessionPreparation};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -47,6 +47,54 @@ fn directories(root: &Path) -> Result<Vec<(String, std::time::SystemTime)>, Cont
 }
 
 impl SessionRegistry {
+    /// Shows clients what this host has sent ahead of `id`: of several hosts,
+    /// the one it last dealt with.
+    pub(crate) async fn show_preparation(&self, id: &SessionId) {
+        let records = match self.checkpoint_records().await {
+            Ok(records) => records,
+            Err(error) => {
+                tracing::warn!(code = %error.code, "preparations cannot be read");
+                return;
+            }
+        };
+        let view = records
+            .into_iter()
+            .filter(|record| record.role == MoveRole::Source && record.session_id == id.0)
+            .max_by(|one, other| one.updated_at.cmp(&other.updated_at))
+            .map(|record| {
+                Box::new(SessionPreparation {
+                    prepared_at: record.complete.map(|slot| slot.captured_at),
+                    peer: record.peer,
+                    paused: record.paused,
+                })
+            });
+        let published = {
+            let mut sessions = self.inner.sessions.write().await;
+            sessions
+                .get_mut(id)
+                .filter(|entry| entry.info.preparation != view)
+                .map(|entry| {
+                    entry.info.preparation = view;
+                    entry.published_info()
+                })
+        };
+        if let Some(info) = published {
+            self.emit(protocol::event::SESSION_UPDATED, &info);
+        }
+    }
+
+    /// [`Self::show_preparation`] of every session that has one, after a start.
+    pub(crate) async fn show_preparations(&self) {
+        let Ok(records) = self.checkpoint_records().await else {
+            return;
+        };
+        for record in records {
+            if record.role == MoveRole::Source {
+                self.show_preparation(&SessionId(record.session_id)).await;
+            }
+        }
+    }
+
     /// What this host holds of `session_id` with `peer` in the given role.
     pub(crate) async fn prepared_record(
         &self,
@@ -76,10 +124,13 @@ impl SessionRegistry {
         mut record: CheckpointRecord,
     ) -> Result<(), ProtocolError> {
         record.updated_at = timestamp_now();
-        let _persist = self.inner.persist_lock.lock().await;
+        let id = SessionId(record.session_id.clone());
+        let persist = self.inner.persist_lock.lock().await;
         let written = self
             .with_store(move |store| store.record_checkpoint(&record))
             .await?;
+        drop(persist);
+        self.show_preparation(&id).await;
         match written {
             StoreMutation::Synced(()) => Ok(()),
             StoreMutation::CommittedDurabilityUncertain { .. } => Err(refused(
@@ -465,9 +516,11 @@ impl SessionRegistry {
             self.drop_checkpoint(&record, &held, &root).await?;
         }
         let (id, host) = (session_id.0.clone(), peer.host_id.clone());
-        let _persist = self.inner.persist_lock.lock().await;
+        let persist = self.inner.persist_lock.lock().await;
         self.with_store(move |store| store.remove_checkpoint(&id, role, &host))
             .await?;
+        drop(persist);
+        self.show_preparation(session_id).await;
         Ok(true)
     }
 }

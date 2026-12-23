@@ -15,6 +15,7 @@ import type { SessionCustody } from "./SessionCustody";
 import type { SessionId } from "./SessionId";
 import type { SessionInitialInput } from "./SessionInitialInput";
 import type { SessionPlacement } from "./SessionPlacement";
+import type { SessionPreparation } from "./SessionPreparation";
 import type { SessionRuntime } from "./SessionRuntime";
 import type { SessionSandbox } from "./SessionSandbox";
 import type { SessionState } from "./SessionState";
@@ -281,6 +282,11 @@ export type SessionInfo = {
    * a session this host has owned since it was created.
    */
   custody?: SessionCustody;
+  /**
+   * What this host has sent ahead of a move of the session. Absent for a
+   * session that is not prepared.
+   */
+  preparation?: SessionPreparation;
   /**
    * Metadata set at creation or updated via `session.set_metadata`.
    * Owner-controlled; must not contain secrets.

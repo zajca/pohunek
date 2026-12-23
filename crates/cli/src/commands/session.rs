@@ -43,7 +43,7 @@ pub(crate) use remove::run_remove;
 use super::hooks_question;
 use super::plugin::sanitize;
 pub(crate) use super::session_detection::run_detection;
-use super::session_labels::{attach_ownership_label, custody_label};
+use super::session_labels::{attach_ownership_label, custody_label, preparation_label};
 use super::{host_fanout, sandbox};
 use crate::client::{Client, PinnedHost};
 #[cfg(test)]
@@ -2705,16 +2705,29 @@ fn render_list_table(sessions: &[(&SessionInfo, u32)]) -> String {
         .max()
         .unwrap_or(0)
         .max("ACTIVITY".len());
+
+    // The column appears only when some listed session is prepared.
+    let now = now_ms();
+    let prepared_width = sessions
+        .iter()
+        .filter(|(session, _)| session.preparation.is_some())
+        .map(|(session, _)| preparation_label(session, now).len())
+        .max()
+        .map(|width| width.max("PREPARED".len()));
+    let prepared_cell =
+        |label: &str| prepared_width.map_or_else(String::new, |width| format!("{label:<width$}  "));
+
     let mut output = String::new();
     let _ = writeln!(
         output,
-        "{:<id_width$}  {:<name_width$}  {:<agent_width$}  {:<8}  {:<12}  {:<activity_width$}  {:<12}  {:<4}  {:<6}  {:<project_width$}  {:<branch_width$}  {:<4}  {:<9}  {:<background_width$}  CWD",
+        "{:<id_width$}  {:<name_width$}  {:<agent_width$}  {:<8}  {:<12}  {:<activity_width$}  {:<12}  {:<4}  {:<6}  {:<project_width$}  {:<branch_width$}  {:<4}  {:<9}  {:<background_width$}  {}CWD",
         "ID", "NAME", "AGENT", "ORIGIN", "STATE", "ACTIVITY", "SOURCE", "PID", "SIZE", "PROJECT", "BRANCH", "WARN", "SUBAGENTS", "BACKGROUND",
+        prepared_cell("PREPARED"),
     );
     for (session, depth) in sessions {
         let _ = writeln!(
             output,
-            "{:<id_width$}  {:<name_width$}  {:<agent_width$}  {:<8}  {:<12}  {:<activity_width$}  {:<12}  {:<4}  {:<6}  {:<project_width$}  {:<branch_width$}  {:<4}  {:<9}  {:<background_width$}  {}",
+            "{:<id_width$}  {:<name_width$}  {:<agent_width$}  {:<8}  {:<12}  {:<activity_width$}  {:<12}  {:<4}  {:<6}  {:<project_width$}  {:<branch_width$}  {:<4}  {:<9}  {:<background_width$}  {}{}",
             tree_id_label(&session.id.0, *depth),
             name_label(session),
             session_agent_label(session),
@@ -2729,6 +2742,7 @@ fn render_list_table(sessions: &[(&SessionInfo, u32)]) -> String {
             warn_count_label(session),
             subagent_count_label(session),
             background_count_label(session),
+            prepared_cell(&preparation_label(session, now)),
             session.cwd.display(),
         );
     }
@@ -3033,6 +3047,7 @@ fn render_inspect_human(info: &SessionInfo) -> String {
         ("state", state_label(info.state).to_owned()),
         ("condition", info.condition().as_str().to_owned()),
         ("custody", custody_label(info)),
+        ("prepared", preparation_label(info, now_ms())),
         (
             "attach_ownership",
             attach_ownership_label(info.attach_ownership.as_ref()),
@@ -3304,7 +3319,7 @@ const SECONDS_PER_DAY: u64 = 86_400;
 
 /// Compact age of an elapsed duration in milliseconds, such as `45s`, `3m`,
 /// `2h` or `1d`.
-fn format_age(age_ms: u64) -> String {
+pub(super) fn format_age(age_ms: u64) -> String {
     let seconds = age_ms / MS_PER_SECOND;
     if seconds < SECONDS_PER_MINUTE {
         format!("{seconds}s")
@@ -3647,6 +3662,7 @@ mod tests {
             children: None,
             placement: None,
             output_force_closed: false,
+            preparation: None,
             custody: None,
             created_at: "2026-06-17T10:00:00Z".to_owned(),
             updated_at: "2026-06-17T10:01:00Z".to_owned(),

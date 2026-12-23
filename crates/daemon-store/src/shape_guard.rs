@@ -779,8 +779,9 @@ fn assert_every_field_is_reviewed(
         children: _,
         placement: _,
         output_force_closed: _,
-        // Never stored: the daemon publishes it from the record's custody.
+        // Never stored: the daemon publishes both from other records.
         custody: _,
+        preparation: _,
         metadata: _,
         spawned_by: _,
         skip_repo_hooks: _,

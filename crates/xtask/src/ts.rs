@@ -816,6 +816,7 @@ fn session_minimal() -> SessionInfo {
         children: None,
         placement: None,
         output_force_closed: false,
+        preparation: None,
         custody: None,
         metadata: BTreeMap::new(),
         created_at: CREATED_AT.to_owned(),
@@ -951,6 +952,16 @@ fn session_full() -> SessionInfo {
             move_step: Some(protocol::MoveStep::Away),
             since: Some("2026-12-22T00:00:00Z".to_owned()),
             reason: Some("committed".to_owned()),
+        })),
+        preparation: Some(Box::new(protocol::SessionPreparation {
+            peer: protocol::HostRef {
+                host_id: "h-desk".to_owned(),
+                overlay: "netbird".to_owned(),
+                peer_id: "peer-desk".to_owned(),
+                label: "desk".to_owned(),
+            },
+            prepared_at: Some("2026-12-23T00:00:00Z".to_owned()),
+            paused: Some("limit".to_owned()),
         })),
         metadata,
         spawned_by: Some(SpawnedBy {

@@ -811,6 +811,7 @@ mod tests {
             children: None,
             placement: None,
             output_force_closed: false,
+            preparation: None,
             custody: None,
             metadata: BTreeMap::new(),
             created_at: updated_at.clone(),
