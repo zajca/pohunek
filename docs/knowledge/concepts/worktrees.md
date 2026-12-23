@@ -201,15 +201,19 @@ the content changes. Where the host requires `post-create` and the start would
 run it, the question says so, and `n` starts nothing and keeps no answer. The first ten lines of a script are shown, each cut at 200 characters.
 
 The daemon asks before the start makes anything: no hook has run and no branch,
-checkout or session exists. A script that exists only once checked out (rewritten
-by a filter or line-end conversion, a link out of the tree, written by
-`pre-create`) is asked about after the checkout, which is then removed; a new
-branch of that start stays.
+checkout or session exists. A script that exists only once checked out
+(rewritten by a filter, `ident`, `working-tree-encoding` or a conversion to
+CRLF, a link out of the tree, written by `pre-create`) is asked about after the
+checkout, which is then removed; a new branch of that start stays, and a branch
+that `--reset-diverged` had reset is named with the ref that keeps its previous
+head. Attributes that leave the committed text as it is, such as `eol=lf` on
+Linux and macOS, do not defer the question.
 
 ### Starts that cannot ask
 
-Without a terminal, with `--json`, with `--host`, from inside a session or from
-an owner's shell, and on `session recover`, the start goes on without the
+Without a terminal, in a background job or under `timeout`, with `--json`, with
+`--host`, from inside a session or from an owner's shell, and on `session
+recover`, the start goes on without the
 unanswered scripts and carries a `hook` warning: `Repository scripts are off
 until you allow them: <events>.`, with the command that answers. The attach
 menu shows that line in its dialog. A script changed under a running session is
@@ -221,6 +225,8 @@ succeeds and warns.
 `pohunek project hooks <project> [--checkout DIR | --commit REV]` shows every
 script with its state. In a terminal it asks (`y` allows all shown, `n` turns
 them off, Ctrl-C keeps the answers); without one it only shows; `--yes` allows.
+A script that can never run is shown with its reason and takes no answer, and
+`--commit` shows a script that git rewrites on checkout without its text.
 `project rm` drops the answers.
 
 ### Rules
@@ -249,8 +255,10 @@ them off, Ctrl-C keeps the answers); without one it only shows; `--yes` allows.
 At the first start of a daemon over an older store, the scripts in use are
 allowed without a question: the last 64 script changes in the history of the
 base branches, every worktree and session directory, and the main checkout.
-Versions only on an unmerged branch without a checkout and sessions started with
-`--no-repo-hooks` are left out. The daemon serves no client until this ended;
+Versions only on an unmerged branch without a checkout are left out, and so is a
+checkout, the main one included, whose stored sessions all used
+`--no-repo-hooks`; then the history of the main checkout's `HEAD` is left out
+too. The daemon serves no client until this ended;
 it takes at most 20 seconds.
 
 A checkout carries its own hook layer, so a pull-request head started with
