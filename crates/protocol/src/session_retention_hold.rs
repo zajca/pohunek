@@ -25,11 +25,11 @@ pub enum SessionRetentionHold {
     /// The owned worktree's state could not be determined, so the sweep fails
     /// closed and keeps it.
     WorktreeUnknown,
+    /// The session's sandbox holds work that was not taken out of it.
+    SandboxWork,
     /// A value a newer daemon sent that this build does not know. Only the
     /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
     /// rejects the value and the daemon never holds or emits one.
-    /// The session's sandbox holds work that was not taken out of it.
-    SandboxWork,
     #[doc(hidden)]
     #[serde(rename = "unknown", skip_deserializing)]
     #[cfg_attr(feature = "ts", ts(skip))]

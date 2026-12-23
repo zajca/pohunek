@@ -833,8 +833,6 @@ impl PartialEq for ReadinessDeadlineHold {
 #[cfg(feature = "test-util")]
 impl Eq for ReadinessDeadlineHold {}
 
-impl SessionRegistryConfig {}
-
 impl Default for SessionRegistryConfig {
     fn default() -> Self {
         Self {

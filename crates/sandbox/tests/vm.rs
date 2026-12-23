@@ -1209,8 +1209,6 @@ fn what_cannot_be_ended_is_uncertain(host: &Host) {
     );
 }
 
-/// What the daemon asks `pohunek-sandbox host`, from a host without files to a
-/// reaped instance.
 /// A host without KVM or without bubblewrap is told apart before anything is
 /// installed or started, each with the one step that helps. The views are made
 /// by bubblewrap itself, so nothing of the real host changes.
@@ -1261,6 +1259,8 @@ fn a_host_without_kvm_or_bubblewrap_says_which() {
     assert_eq!(remedy, "Install bubblewrap");
 }
 
+/// What the daemon asks `pohunek-sandbox host`, from a host without files to a
+/// reaped instance.
 #[test]
 fn the_host_command_checks_sets_up_prepares_and_reaps() {
     let Some((directory, provider)) = Host::unprepared(None) else {

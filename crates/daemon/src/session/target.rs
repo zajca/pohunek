@@ -1822,9 +1822,6 @@ impl SessionRegistry {
     }
 }
 
-/// The refusal of a launch whose working directory does not exist. The hint
-/// names the directory; the assistant working directory also names the
-/// command that creates it.
 /// `command` as a sandboxed `shell` session runs it: the shell of the guest,
 /// with the launch of its instance.
 fn sandboxed_command(mut command: LaunchCommand, start: &SandboxStart) -> LaunchCommand {
@@ -1835,6 +1832,9 @@ fn sandboxed_command(mut command: LaunchCommand, start: &SandboxStart) -> Launch
     command
 }
 
+/// The refusal of a launch whose working directory does not exist. The hint
+/// names the directory; the assistant working directory also names the
+/// command that creates it.
 fn launch_cwd_missing_error(cwd: &Path, assistant_workdir: Option<&Path>) -> ProtocolError {
     let mut hint = format!(
         "the working directory {} does not exist; nothing was started",
