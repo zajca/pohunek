@@ -54,7 +54,7 @@ use serde_json::{json, Value};
 
 use super::schema::{MIGRATIONS, STORE_SCHEMA_VERSION};
 use super::{
-    ActiveAgentOrigin, BackgroundPolicy, CreateRequest, Custody, DesiredState, LaunchRights,
+    ActiveAgentOrigin, BackgroundPolicy, CheckpointRecord, CheckpointSlot, CreateRequest, Custody, DesiredState, LaunchRights,
     MoveOutcome, MoveRecord, MoveRequest, MoveRequester, MoveRole, MoveWhen,
     NativeIdentityOrdering, PostCreate, ProjectRecord, Record, ResumeBinding, RuntimeRecord,
     SentContent, SessionRecord, SessionTransaction, StoredInputRules, TransactionKind,
@@ -393,6 +393,60 @@ fn move_json() -> Value {
         "post_create": "pending",
         "schema_version": STORE_SCHEMA_VERSION
     })
+}
+
+/// A checkpoint record with every field set.
+fn checkpoint_json() -> Value {
+    let slot = |id: &str| {
+        json!({
+            "checkpoint_id": id,
+            "epoch": 2,
+            "captured_at": "2026-12-23T00:00:00Z",
+            "manifest_digest": "digest",
+            "prepared_commit": "commit",
+            "bytes": 10,
+            "chain_bytes": 20,
+        })
+    };
+    json!({
+        "schema_version": STORE_SCHEMA_VERSION,
+        "session_id": "s-1",
+        "role": "source",
+        "peer": {"host_id": "h-1", "overlay": "netbird", "peer_id": "p-1", "label": "desk"},
+        "complete": slot("c-1"),
+        "pending": slot("c-2"),
+        "paused": "disk",
+        "updated_at": "2026-12-23T00:00:00Z",
+    })
+}
+
+#[expect(
+    clippy::unneeded_field_pattern,
+    reason = "naming every field with `_` is what makes a field change a compile error"
+)]
+fn assert_every_checkpoint_field_is_reviewed(record: &CheckpointRecord) {
+    let CheckpointRecord {
+        schema_version: _,
+        session_id: _,
+        role,
+        peer,
+        complete,
+        pending: _,
+        paused: _,
+        updated_at: _,
+    } = record;
+    let _: &MoveRole = role;
+    let _: &HostRef = peer;
+    if let Some(CheckpointSlot {
+        checkpoint_id: _,
+        epoch: _,
+        captured_at: _,
+        manifest_digest: _,
+        prepared_commit: _,
+        bytes: _,
+        chain_bytes: _,
+    }) = complete
+    {}
 }
 
 #[expect(
@@ -883,6 +937,9 @@ fn record_kind_values() -> Vec<String> {
         Record::Move(..) => Record::Move(Box::new(
             serde_json::from_value::<MoveRecord>(move_json()).expect("move")
         )),
+        Record::Checkpoint(..) => Record::Checkpoint(Box::new(
+            serde_json::from_value::<CheckpointRecord>(checkpoint_json()).expect("checkpoint")
+        )),
     )
 }
 
@@ -1072,6 +1129,10 @@ fn persisted_enums() -> Vec<EnumEntry> {
     add(own("session.custody.state"), custody_state);
     add(own("move.role"), unit_values!(MoveRole: Source, Target));
     add(
+        own("checkpoint.role"),
+        unit_values!(MoveRole: Source, Target),
+    );
+    add(
         own("move.step"),
         unit_values!(
             MoveStep: Requested, Waiting, Fenced, Stopping, Captured, Staged, Releasing, Away,
@@ -1245,6 +1306,21 @@ const ABSOLUTE_FREE: &[&str] = &[
     "session.custody.peer.overlay",
     "session.custody.peer.peer_id",
     "session.custody.peer.label",
+    "checkpoint.session_id",
+    "checkpoint.peer.host_id",
+    "checkpoint.peer.overlay",
+    "checkpoint.peer.peer_id",
+    "checkpoint.peer.label",
+    "checkpoint.complete.checkpoint_id",
+    "checkpoint.complete.captured_at",
+    "checkpoint.complete.manifest_digest",
+    "checkpoint.complete.prepared_commit",
+    "checkpoint.pending.checkpoint_id",
+    "checkpoint.pending.captured_at",
+    "checkpoint.pending.manifest_digest",
+    "checkpoint.pending.prepared_commit",
+    "checkpoint.paused",
+    "checkpoint.updated_at",
     "move.move_id",
     "move.session_id",
     "move.peer.host_id",
@@ -1343,6 +1419,11 @@ fn sampled_shape() -> (BTreeSet<String>, Leaves) {
         typed::<MoveRecord>(&move_json(), |record| Record::Move(Box::new(record)));
     label("move", paths, found);
     assert_every_move_field_is_reviewed(&moved);
+    let (checkpoint, paths, found) = typed::<CheckpointRecord>(&checkpoint_json(), |record| {
+        Record::Checkpoint(Box::new(record))
+    });
+    label("checkpoint", paths, found);
+    assert_every_checkpoint_field_is_reviewed(&checkpoint);
     let wrap = |record| Record::Session(Box::new(record));
     let (session, session_paths, mut session_leaves) =
         typed::<SessionRecord>(&session_json(), wrap);

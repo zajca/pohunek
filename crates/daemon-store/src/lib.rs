@@ -79,6 +79,7 @@ mod launch_pin;
 mod legacy_binding;
 #[cfg(test)]
 mod lib_tests;
+mod checkpoints;
 mod moves;
 #[cfg(test)]
 mod moves_tests;
@@ -96,6 +97,7 @@ pub use custody::Custody;
 pub use dry_run::{DryRun, DryRunState};
 pub use launch_pin::LaunchPin;
 pub use legacy_binding::RecoveryOutcome;
+pub use checkpoints::{CheckpointRecord, CheckpointSlot};
 pub use moves::{
     BackgroundPolicy, CommitRefusal, CommitResult, MoveOutcome, MoveRecord, MoveRequest,
     MoveRequester, MoveRole, MoveWhen, PostCreate, ResolveResult, SentContent,
@@ -916,6 +918,7 @@ enum Record {
     Worktree(WorktreeBinding),
     Project(ProjectRecord),
     Move(Box<MoveRecord>),
+    Checkpoint(Box<CheckpointRecord>),
 }
 
 type StoreRecords = (
@@ -924,6 +927,7 @@ type StoreRecords = (
     Vec<ProjectRecord>,
     Vec<SessionRecord>,
     Vec<MoveRecord>,
+    Vec<CheckpointRecord>,
 );
 
 enum MetadataWriteOutcome {
@@ -1026,16 +1030,20 @@ struct Records {
     projects: Vec<Entry<ProjectRecord>>,
     sessions: Vec<Entry<SessionRecord>>,
     moves: Vec<Entry<MoveRecord>>,
+    checkpoints: Vec<Entry<CheckpointRecord>>,
 }
 
 impl Records {
-    fn from_store_records((resume, worktrees, projects, sessions, moves): StoreRecords) -> Self {
+    fn from_store_records(
+        (resume, worktrees, projects, sessions, moves, checkpoints): StoreRecords,
+    ) -> Self {
         Self {
             resume: resume.into_iter().map(Entry::new).collect(),
             worktrees: worktrees.into_iter().map(Entry::new).collect(),
             projects: projects.into_iter().map(Entry::new).collect(),
             sessions: sessions.into_iter().map(Entry::new).collect(),
             moves: moves.into_iter().map(Entry::new).collect(),
+            checkpoints: checkpoints.into_iter().map(Entry::new).collect(),
         }
     }
 }
@@ -2041,6 +2049,9 @@ impl Store {
             moves: emit_kind(&mut body, records.moves, |record| {
                 Record::Move(Box::new(record))
             })?,
+            checkpoints: emit_kind(&mut body, records.checkpoints, |record| {
+                Record::Checkpoint(Box::new(record))
+            })?,
         };
         for text in rejected {
             body.push_str(text);
@@ -2066,8 +2077,9 @@ impl Store {
             &mut records.resume,
             |binding| Record::Resume(Box::new(binding)),
             |stored| {
-                let (mut resume, worktrees, projects, sessions, moves) = stored;
-                (moves.is_empty()
+                let (mut resume, worktrees, projects, sessions, moves, checkpoints) = stored;
+                (checkpoints.is_empty()
+                    && moves.is_empty()
                     && worktrees.is_empty()
                     && projects.is_empty()
                     && sessions.is_empty()
@@ -2079,8 +2091,9 @@ impl Store {
             &mut records.worktrees,
             Record::Worktree,
             |stored| {
-                let (resume, mut worktrees, projects, sessions, moves) = stored;
-                (moves.is_empty()
+                let (resume, mut worktrees, projects, sessions, moves, checkpoints) = stored;
+                (checkpoints.is_empty()
+                    && moves.is_empty()
                     && resume.is_empty()
                     && projects.is_empty()
                     && sessions.is_empty()
@@ -2092,8 +2105,9 @@ impl Store {
             &mut records.projects,
             Record::Project,
             |stored| {
-                let (resume, worktrees, mut projects, sessions, moves) = stored;
-                (moves.is_empty()
+                let (resume, worktrees, mut projects, sessions, moves, checkpoints) = stored;
+                (checkpoints.is_empty()
+                    && moves.is_empty()
                     && resume.is_empty()
                     && worktrees.is_empty()
                     && sessions.is_empty()
@@ -2105,8 +2119,9 @@ impl Store {
             &mut records.sessions,
             |record| Record::Session(Box::new(record)),
             |stored| {
-                let (resume, worktrees, projects, mut sessions, moves) = stored;
-                (moves.is_empty()
+                let (resume, worktrees, projects, mut sessions, moves, checkpoints) = stored;
+                (checkpoints.is_empty()
+                    && moves.is_empty()
                     && resume.is_empty()
                     && worktrees.is_empty()
                     && projects.is_empty()
@@ -2118,13 +2133,28 @@ impl Store {
             &mut records.moves,
             |record| Record::Move(Box::new(record)),
             |stored| {
-                let (resume, worktrees, projects, sessions, mut moves) = stored;
-                (resume.is_empty()
+                let (resume, worktrees, projects, sessions, mut moves, checkpoints) = stored;
+                (checkpoints.is_empty()
+                    && resume.is_empty()
                     && worktrees.is_empty()
                     && projects.is_empty()
                     && sessions.is_empty()
                     && moves.len() == 1)
                     .then(|| moves.remove(0))
+            },
+        ) && settle(
+            &self.path,
+            &mut records.checkpoints,
+            |record| Record::Checkpoint(Box::new(record)),
+            |stored| {
+                let (resume, worktrees, projects, sessions, moves, mut checkpoints) = stored;
+                (moves.is_empty()
+                    && resume.is_empty()
+                    && worktrees.is_empty()
+                    && projects.is_empty()
+                    && sessions.is_empty()
+                    && checkpoints.len() == 1)
+                    .then(|| checkpoints.remove(0))
             },
         );
         let snapshot = settled.then(|| {
@@ -2524,6 +2554,7 @@ fn partition_lines(lines: Vec<schema::ParsedLine<'_>>) -> (StoreRecords, Vec<Rej
     let mut worktrees = Vec::new();
     let mut projects = Vec::new();
     let mut moves = Vec::new();
+    let mut checkpoints = Vec::new();
     let mut sessions = Vec::new();
     let mut rejected = Vec::new();
     for line in lines {
@@ -2567,6 +2598,10 @@ fn partition_lines(lines: Vec<schema::ParsedLine<'_>>) -> (StoreRecords, Vec<Rej
                 moves.push(*record);
                 continue;
             }
+            Ok(Record::Checkpoint(record)) => {
+                checkpoints.push(*record);
+                continue;
+            }
             Ok(Record::Project(record)) => {
                 projects.push(record);
                 continue;
@@ -2585,7 +2620,10 @@ fn partition_lines(lines: Vec<schema::ParsedLine<'_>>) -> (StoreRecords, Vec<Rej
             decodable,
         });
     }
-    ((resume, worktrees, projects, sessions, moves), rejected)
+    (
+        (resume, worktrees, projects, sessions, moves, checkpoints),
+        rejected,
+    )
 }
 
 /// [`partition_lines`] that warns for every skipped line.
@@ -2653,7 +2691,9 @@ fn record_pin(record: &Record) -> Vec<protocol::PackageDigest> {
     match record {
         Record::Session(record) => record.recovery.as_ref().map(pins).unwrap_or_default(),
         Record::Resume(binding) => pins(binding),
-        Record::Worktree(_) | Record::Project(_) | Record::Move(_) => Vec::new(),
+        Record::Worktree(_) | Record::Project(_) | Record::Move(_) | Record::Checkpoint(_) => {
+            Vec::new()
+        }
     }
 }
 

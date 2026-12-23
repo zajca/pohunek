@@ -229,7 +229,7 @@ pub enum ResolveResult {
 
 impl Store {
     /// Takes the writer lock every mutation of the file holds.
-    fn lock_writes(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(super) fn lock_writes(&self) -> std::sync::MutexGuard<'_, ()> {
         self.write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
