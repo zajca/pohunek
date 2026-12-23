@@ -127,6 +127,7 @@ pub(super) fn capture_with(
             worktree: &worktree,
             move_id,
             target_has: &haves,
+            link: None,
             area: &area,
         },
     )

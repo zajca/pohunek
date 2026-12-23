@@ -265,6 +265,7 @@ fn capture(context: &Context, worktree: &Path, target: &Path, area: &Area, id: &
             worktree,
             move_id: id,
             target_has: &has,
+            link: None,
             area,
         },
     )
@@ -302,6 +303,7 @@ fn import(
             move_id: id,
             code,
             area,
+            prepared: None,
             destination: Destination {
                 new_worktree: &path_for,
                 kept,
@@ -387,6 +389,181 @@ fn every_kind_of_change_arrives_identical_and_no_repository_program_runs() {
         "",
         "the move refs are gone"
     );
+}
+
+/// A capture of `hosts`, linked to `link`.
+fn capture_linked(
+    context: &Context,
+    hosts: &Hosts,
+    area: &Area,
+    id: &str,
+    link: Option<&str>,
+) -> Snapshot {
+    let has = target_haves(context, &hosts.target, area.path()).expect("haves");
+    snapshot(
+        context,
+        &SnapshotRequest {
+            worktree: &hosts.worktree,
+            move_id: id,
+            target_has: &has,
+            link,
+            area,
+        },
+    )
+    .expect("snapshot")
+}
+
+/// Imports into `hosts.target`, which has prepared `prepared`.
+fn import_over(
+    context: &Context,
+    hosts: &Hosts,
+    code: &CodeSection,
+    area: &Area,
+    id: &str,
+    prepared: Option<&str>,
+) -> Result<PathBuf, ContentError> {
+    let path = hosts.root.join(format!("arrived-{id}"));
+    let made = path.clone();
+    let path_for = move |_branch: &str| Ok(made.clone());
+    import_code(
+        context,
+        &ImportRequest {
+            repo: &hosts.target,
+            move_id: id,
+            code,
+            area,
+            prepared,
+            destination: Destination {
+                new_worktree: &path_for,
+                kept: None,
+            },
+        },
+    )
+    .map(|_done| path)
+}
+
+#[test]
+fn a_capture_linked_to_the_prepared_one_sends_only_what_changed() {
+    let hosts = Hosts::new();
+    hosts.work();
+    // Large enough that sending it twice shows.
+    let mut bulk = String::new();
+    for line in 0..20_000 {
+        writeln!(bulk, "line {line} {}", line * 7919).expect("write");
+    }
+    write(&hosts.worktree, "bulk.txt", &bulk);
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let prepared = capture_linked(&context, &hosts, &out, MOVE, None);
+    send_bundle(&out, &into, &prepared.code);
+    // The preparation: the target holds the objects under a private ref.
+    git(
+        &hosts.target,
+        &[
+            "fetch",
+            "--quiet",
+            into.path().join(BUNDLE_PART).to_str().expect("utf-8"),
+            &format!("refs/pohunek/move/{MOVE}/worktree:refs/pohunek/prepared/s-1"),
+        ],
+    );
+    let kept = prepared.code.worktree_commit.clone();
+    write(
+        &hosts.worktree,
+        "later.txt",
+        "written after the preparation\n",
+    );
+
+    let later = hosts.staging("source-later");
+    let arriving = hosts.staging("target-later");
+    let linked = capture_linked(&context, &hosts, &later, "move-later", Some(&kept));
+    assert_eq!(linked.code.linked.as_deref(), Some(kept.as_str()));
+    assert!(
+        linked.code.bundle.size * 10 < prepared.code.bundle.size,
+        "{} against {}",
+        linked.code.bundle.size,
+        prepared.code.bundle.size
+    );
+    send_bundle(&later, &arriving, &linked.code);
+
+    // Only the commit this host recorded is accepted as the second parent.
+    for recorded in [None, Some(prepared.code.index_commit.as_str())] {
+        let before = state_of(&hosts.target);
+        let error = import_over(
+            &context,
+            &hosts,
+            &linked.code,
+            &arriving,
+            "move-later",
+            recorded,
+        )
+        .expect_err("refused");
+        assert_eq!(error.refusal_code(), Some("unexpected_link"), "{error}");
+        assert_eq!(state_of(&hosts.target), before);
+    }
+
+    let arrived = import_over(
+        &context,
+        &hosts,
+        &linked.code,
+        &arriving,
+        "move-later",
+        Some(&kept),
+    )
+    .expect("import");
+    assert_eq!(carried(&arrived), carried(&hosts.worktree));
+    // The linked commits stay private: no branch and no log reaches them.
+    let reachable = git(
+        &hosts.target,
+        &["rev-list", "--branches", "--remotes", "--tags", "HEAD"],
+    );
+    assert!(
+        !reachable.contains(&kept),
+        "a branch reaches the preparation"
+    );
+    let history = git(&arrived, &["log", "--format=%H"]);
+    assert!(!history.contains(&kept), "the log shows the preparation");
+}
+
+#[test]
+fn a_link_the_target_lost_takes_the_full_capture() {
+    let hosts = Hosts::new();
+    hosts.work();
+    let context = context();
+    let out = hosts.staging("source");
+    let prepared = capture_linked(&context, &hosts, &out, MOVE, None);
+    let kept = prepared.code.worktree_commit;
+    write(
+        &hosts.worktree,
+        "later.txt",
+        "written after the preparation\n",
+    );
+
+    let later = hosts.staging("source-later");
+    let arriving = hosts.staging("target-later");
+    let linked = capture_linked(&context, &hosts, &later, "move-later", Some(&kept));
+    send_bundle(&later, &arriving, &linked.code);
+    let error = import_over(
+        &context,
+        &hosts,
+        &linked.code,
+        &arriving,
+        "move-later",
+        Some(&kept),
+    )
+    .expect_err("the target has no such commit");
+    assert_eq!(
+        error.refusal_code(),
+        Some("missing_prerequisite"),
+        "{error}"
+    );
+
+    let full = hosts.staging("source-full");
+    let whole = hosts.staging("target-full");
+    let taken = capture_linked(&context, &hosts, &full, "move-full", None);
+    assert_eq!(taken.code.linked, None);
+    send_bundle(&full, &whole, &taken.code);
+    import_over(&context, &hosts, &taken.code, &whole, "move-full", None).expect("import");
 }
 
 #[test]
@@ -734,6 +911,7 @@ fn crafted(hosts: &Hosts, name: &str, into: &Area) -> CodeSection {
         head: head.clone(),
         index_commit: index,
         worktree_commit: worktree,
+        linked: None,
         intent_to_add: Vec::new(),
         bundle: pohunek_daemon::checkpoint::BundlePart {
             size: bytes.len() as u64,
@@ -875,6 +1053,7 @@ fn a_manifest_is_read_only_in_its_exact_form() {
         head: "a".repeat(40),
         index_commit: "b".repeat(40),
         worktree_commit: "c".repeat(40),
+        linked: None,
         intent_to_add: Vec::new(),
         bundle: pohunek_daemon::checkpoint::BundlePart {
             size: 1,

@@ -67,6 +67,7 @@ fn manifest_of(session: &str, bundle: &[u8]) -> Vec<u8> {
             head: commit.clone(),
             index_commit: commit.clone(),
             worktree_commit: commit,
+            linked: None,
             intent_to_add: Vec::new(),
             bundle: BundlePart {
                 size: bundle.len() as u64,

@@ -185,6 +185,7 @@ fn import(
         move_id: &work.move_id,
         code: &work.manifest.code,
         area,
+        prepared: None,
         destination: Destination {
             new_worktree: &new_worktree,
             kept: work.kept.clone(),

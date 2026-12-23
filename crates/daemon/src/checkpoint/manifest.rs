@@ -85,6 +85,10 @@ pub struct CodeSection {
     pub index_commit: String,
     /// Commit of the files on disk, on top of `index_commit`.
     pub worktree_commit: String,
+    /// The prepared commit of an earlier capture, the second parent of
+    /// `worktree_commit`: what it holds is not in the bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<String>,
     /// Paths added with `git add --intent-to-add`.
     pub intent_to_add: Vec<String>,
     /// The bundle.
@@ -375,6 +379,7 @@ impl Manifest {
         let code = &self.code;
         let object_ids = [&code.head, &code.index_commit, &code.worktree_commit]
             .into_iter()
+            .chain(&code.linked)
             .chain(&code.bundle.prerequisites);
         if code.bundle.prerequisites.len() > MAX_PREREQUISITES
             || !object_ids.into_iter().all(|oid| is_object_id(oid))

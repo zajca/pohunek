@@ -107,6 +107,10 @@ pub struct SnapshotRequest<'a> {
     pub move_id: &'a str,
     /// Commits the target reported through [`target_haves`].
     pub target_has: &'a [String],
+    /// The worktree commit of an earlier capture that the target keeps. It is
+    /// linked in when this repository still holds it, so that the bundle
+    /// leaves out what it reaches.
+    pub link: Option<&'a str>,
     /// Where the bundle part is written.
     pub area: &'a Area,
 }
@@ -174,18 +178,32 @@ pub fn snapshot(
     let scratch = Scratch::create(request.area.path())?;
     let git = Git::new(context, request.worktree, scratch.path());
     let Inspection { state, left_behind } = scan(&git)?;
-    let index_commit = commit(&git, &state.index_tree, &state.head, "pohunek move: index")?;
+    let index_commit = commit(
+        &git,
+        &state.index_tree,
+        &[&state.head],
+        "pohunek move: index",
+    )?;
+    let linked = match request.link {
+        Some(link) => present_commits(&git, &[link.to_owned()])?.pop(),
+        None => None,
+    };
+    let mut parents = vec![index_commit.as_str()];
+    parents.extend(linked.as_deref());
     let worktree_commit = commit(
         &git,
         &state.worktree_tree,
-        &index_commit,
+        &parents,
         "pohunek move: work tree",
     )?;
     let reference = move_ref(request.move_id);
     git.run(&["update-ref", &reference, &worktree_commit])?;
 
     let mut revisions = format!("{reference}\n");
-    for have in present_commits(&git, request.target_has)? {
+    for have in present_commits(&git, request.target_has)?
+        .into_iter()
+        .chain(linked.clone())
+    {
         revisions.push('^');
         revisions.push_str(&have);
         revisions.push('\n');
@@ -211,6 +229,7 @@ pub fn snapshot(
             head: state.head.clone(),
             index_commit,
             worktree_commit,
+            linked,
             intent_to_add: state.intent_to_add.clone(),
             bundle: BundlePart {
                 size,
@@ -356,16 +375,18 @@ pub(super) fn read_bundle_header(path: &Path) -> Result<BundleHeader, ContentErr
     }
 }
 
-fn commit(git: &Git<'_>, tree: &str, parent: &str, message: &str) -> Result<String, ContentError> {
-    git.line(&[
-        "commit-tree",
-        "--no-gpg-sign",
-        tree,
-        "-p",
-        parent,
-        "-m",
-        message,
-    ])
+fn commit(
+    git: &Git<'_>,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+) -> Result<String, ContentError> {
+    let mut arguments = vec!["commit-tree", "--no-gpg-sign", tree];
+    for parent in parents {
+        arguments.extend(["-p", parent]);
+    }
+    arguments.extend(["-m", message]);
+    git.line(&arguments)
 }
 
 /// Splits NUL-terminated records.

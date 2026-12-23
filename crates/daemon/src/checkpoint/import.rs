@@ -89,6 +89,9 @@ pub struct ImportRequest<'a> {
     pub code: &'a CodeSection,
     /// The area that holds the bundle part.
     pub area: &'a Area,
+    /// The prepared commit this host has recorded for the session, the only
+    /// one the manifest may link to.
+    pub prepared: Option<&'a str>,
     /// Where the content goes.
     pub destination: Destination<'a>,
 }
@@ -602,12 +605,14 @@ fn read_tree_entries(git: &Git<'_>, commit: &str) -> Result<Tree, ContentError> 
 }
 
 fn check_chain(git: &Git<'_>, code: &CodeSection) -> Result<(), ContentError> {
-    for (commit, parent) in [
-        (&code.worktree_commit, &code.index_commit),
-        (&code.index_commit, &code.head),
+    let mut of_worktree = vec![code.index_commit.as_str()];
+    of_worktree.extend(code.linked.as_deref());
+    for (commit, expected) in [
+        (&code.worktree_commit, of_worktree),
+        (&code.index_commit, vec![code.head.as_str()]),
     ] {
         let parents = git.line(&["rev-list", "--parents", "--max-count=1", commit])?;
-        if parents.split(' ').skip(1).ne([parent.as_str()]) {
+        if parents.split(' ').skip(1).ne(expected) {
             return Err(ContentError::refused(
                 "broken_bundle",
                 "the move commits do not follow the manifest",
@@ -812,6 +817,13 @@ fn holds_what_it_replaces(
 /// Chooses where the content goes and names every change, making none.
 fn plan(git: &Git<'_>, request: &ImportRequest<'_>) -> Result<(CodePlan, Imported), ContentError> {
     let code = request.code;
+    // The name in the manifest is compared, never trusted.
+    if code.linked.is_some() && code.linked.as_deref() != request.prepared {
+        return Err(ContentError::refused(
+            "unexpected_link",
+            "the manifest links a commit this host has not prepared",
+        ));
+    }
     check_chain(git, code)?;
     let index = read_tree_entries(git, &code.index_commit)?;
     let worktree = read_tree_entries(git, &code.worktree_commit)?;

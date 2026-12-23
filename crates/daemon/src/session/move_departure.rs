@@ -647,6 +647,7 @@ fn capture(
             worktree: &departure.worktree.path,
             move_id,
             target_has: haves,
+            link: None,
             area: &area,
         },
     )?;
