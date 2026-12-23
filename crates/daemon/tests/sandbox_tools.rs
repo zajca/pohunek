@@ -269,7 +269,11 @@ async fn each_folder_the_owner_adds_arrives_or_is_named_alone() {
     let python = home.join(".local/share/uv/python");
     write(&python.join("small/note"), "small-arrived");
     sparse(&python.join("huge/file"), 5 * 1024 * 1024 * 1024);
+    // A link to what stays outside, in the tool and in a folder added to it.
+    std::os::unix::fs::symlink(home.join("notes"), home.join(".cargo/bin/outward"))
+        .expect("make a link");
     let read = vec![
+        home.join(".cargo"),
         shared.join("linked"),
         python.join("small"),
         home.join(".cargo/registry"),
@@ -310,6 +314,8 @@ async fn each_folder_the_owner_adds_arrives_or_is_named_alone() {
         );
     }
     assert!(!notes.iter().any(|note| note.contains("good")), "{notes:?}");
+    let outward = notes.join("\n").matches("bin/outward (a link to").count();
+    assert_eq!(outward, 1, "{notes:?}");
     assert!(
         notes.iter().any(|note| note.starts_with("uv is left out")),
         "{notes:?}"

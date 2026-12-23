@@ -1280,6 +1280,9 @@ fn say_left_out(name: &str, parts: &[Part], notes: &mut Vec<String>) {
         .iter()
         .flat_map(|part| part.left_out.iter().map(String::as_str))
         .collect();
+    // An added folder can hold what its tool holds too.
+    let mut named = HashSet::new();
+    left.retain(|entry| named.insert(*entry));
     if left.is_empty() {
         return;
     }

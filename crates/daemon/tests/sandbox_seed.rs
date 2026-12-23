@@ -238,7 +238,8 @@ async fn no_room_for_the_seed_is_named(host: &SandboxHost, directory: &Path) {
         directory,
         "git-fills",
         "for argument; do if [ \"$argument\" = index-pack ]; then head -c 4096 >/dev/null; \
-         echo 'fatal: write error: No space left on device' >&2; exit 128; fi; done\n\
+         said='Na zarizeni neni misto'; [ \"$LC_ALL\" = C ] && said='No space left on device'; \
+         echo \"fatal: write error: $said\" >&2; exit 128; fi; done\n\
          exec /usr/bin/git \"$@\"",
     );
     let refused = host
