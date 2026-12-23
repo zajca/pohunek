@@ -389,6 +389,9 @@ impl Preparer {
                 MoveRequester::Owner,
             )
             .await?;
+        if self.paused_by_target(id, &peer, &check.blockers).await? {
+            return Ok(());
+        }
         if check.host_id != peer.host_id || !check.blockers.is_empty() {
             return Err(failed(
                 "prepare_blocked",
@@ -469,6 +472,25 @@ impl Preparer {
                 Ok(None)
             }
         }
+    }
+
+    /// Shows the preparation of `id` as paused when `blockers` of the target
+    /// stay until a person acts there.
+    async fn paused_by_target(
+        &self,
+        id: &SessionId,
+        peer: &HostRef,
+        blockers: &[MoveFinding],
+    ) -> Result<bool, ProtocolError> {
+        let Some(reason) = blockers.iter().find_map(|blocker| match &*blocker.code {
+            "filter_not_configured" => Some("filter_not_configured"),
+            "move_too_large" => Some(PAUSED_LIMIT),
+            _ => None,
+        }) else {
+            return Ok(false);
+        };
+        self.sessions.pause_preparation(id, peer, reason).await?;
+        Ok(true)
     }
 
     /// Shows that the preparation of `id` stands still because its content

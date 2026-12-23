@@ -308,8 +308,8 @@ fn content_warnings(left: &LeftBehind, credentials: &[String]) -> Vec<MoveFindin
             ..finding(
                 "untracked_credentials",
                 format!(
-                    "untracked files that look like credentials travel too: {}; list them in \
-                     .git/info/exclude to leave them here",
+                    "untracked files that look like credentials travel too: {}; to leave them \
+                     here, list them in the file `git rev-parse --git-path info/exclude` names",
                     named.join(", ")
                 ),
             )

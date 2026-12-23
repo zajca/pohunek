@@ -215,8 +215,34 @@ async fn a_plan_names_what_stays_and_the_files_that_look_like_credentials() {
     assert!(branches.names.contains(&"aside".to_owned()), "{branches:?}");
     let credentials = finding(&planned.warnings, "untracked_credentials");
     assert_eq!(credentials.names, [".env"]);
-    assert!(credentials.detail.contains(".git/info/exclude"));
+    assert!(credentials
+        .detail
+        .contains("git rev-parse --git-path info/exclude"));
     assert!(!format!("{:?}", planned.warnings).contains("invented"));
+    // The way the warning names works in the session's own worktree.
+    let named = pohunek_test_support::git::command()
+        .arg("-C")
+        .arg(&worktree)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ])
+        .output()
+        .expect("run git");
+    let exclude = PathBuf::from(String::from_utf8(named.stdout).expect("utf-8").trim());
+    fs::create_dir_all(exclude.parent().expect("a parent")).expect("dir");
+    fs::write(&exclude, ".env\n").expect("exclude");
+    let left = pair.plan().await;
+    assert!(
+        !left
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "untracked_credentials"),
+        "{:?}",
+        left.warnings
+    );
     pair.end().await;
 }
 
@@ -264,6 +290,7 @@ async fn an_import_slower_than_one_request_still_moves_the_session() {
         // The import waits here for the lock before it adds its worktree.
         let guard = crate::worktree::lock_within(&lock, SHORT_REQUEST).expect("held");
         held.send(()).expect("ready");
+        // timing-allowed: #1563 a request deadline over a real socket cannot use virtual time.
         std::thread::sleep(SHORT_REQUEST * 2);
         drop(guard);
     });
@@ -388,5 +415,47 @@ async fn a_broken_branch_elsewhere_does_not_stop_the_plan() {
     let planned = pair.plan().await;
 
     assert_eq!(planned.blockers, []);
+    pair.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preparation_the_target_cannot_take_shows_the_missing_filter() {
+    let pair = Pair::new("plan-prepare-filter", |config| {
+        config.move_limits.turn_settle = std::time::Duration::ZERO;
+    })
+    .await;
+    private(
+        &pair.source.root.join("move.toml"),
+        &format!(
+            "[[send]]\nhost_id = \"{}\"\npeer = \"netbird:peer-b\"\n\
+             projects = [\"github.com/acme/app\"]\nprepare = [\"github.com/acme/app\"]\n",
+            pair.target_id
+        ),
+    );
+    let mut preparer = crate::session_move::prepare::Preparer::new(
+        pair.source.registry.clone(),
+        pair.driving.peers.clone(),
+        "h-a".to_owned(),
+        &pair.source.root,
+    );
+    let worktree = pair.worktree().await;
+    git_in(
+        &worktree,
+        &["config", "filter.seal.clean", "sed s/^/SEALED:/"],
+    );
+    fs::write(worktree.join(".gitattributes"), "sealed.txt filter=seal\n").expect("write");
+    fs::write(worktree.join("sealed.txt"), "invented\n").expect("write");
+
+    preparer.pass().await;
+
+    let shown = pair
+        .source
+        .registry
+        .inspect(&session())
+        .await
+        .expect("inspect")
+        .preparation
+        .expect("shown");
+    assert_eq!(shown.paused.as_deref(), Some("filter_not_configured"));
     pair.end().await;
 }
