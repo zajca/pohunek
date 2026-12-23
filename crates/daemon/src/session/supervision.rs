@@ -2210,14 +2210,14 @@ mod tests {
         assert!(
             {
                 let config = crate::session::SessionRegistryConfig::default();
-                config.worker_exchange_wait + 2 * config.worker_stop_bound()
+                config.worker_exchange_wait + 2 * config.worker_stop_bound(true)
             } <= 2 * pohunek_service_config::MAX_DEADLINE
         );
         // A stop that waits the longest behind an input still ends with its
         // typed error before the SDK's stop budget elapses.
         let config = crate::session::SessionRegistryConfig::default();
         assert!(
-            config.worker_input_stop_wait + 2 * config.worker_stop_bound()
+            config.worker_input_stop_wait + 2 * config.worker_stop_bound(true)
                 < Duration::from_millis(u64::from(pohunek_client::SESSION_STOP_REQUEST_BUDGET_MS))
         );
     }

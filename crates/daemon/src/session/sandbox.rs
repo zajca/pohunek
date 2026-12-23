@@ -6,17 +6,50 @@
 // Rust guideline compliant 2026-12-22
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use pohunek_worker_protocol::SANDBOX_STOP_GRACE;
 
 use protocol::{
     ErrorClass, ProtocolError, SessionId, SessionNewParams, SANDBOX_UNAVAILABLE_CODE,
     SESSION_NEW_SANDBOX_UNSUPPORTED_CODE,
 };
 
-use super::SessionRegistry;
+use super::{SessionRegistry, SessionRegistryConfig};
 use crate::sandbox_host::SandboxHost;
 
 /// The sandbox of this daemon's host, when it runs sandboxed sessions.
 pub(super) type Slot = OnceLock<Arc<SandboxHost>>;
+
+impl SessionRegistryConfig {
+    /// The stop grace of a generation: a sandboxed one is given at least the
+    /// time its machine needs to end with its disk synced.
+    pub(super) fn stop_grace_of(&self, sandboxed: bool) -> Duration {
+        if sandboxed {
+            self.stop_grace.max(SANDBOX_STOP_GRACE)
+        } else {
+            self.stop_grace
+        }
+    }
+
+    /// Longest the daemon waits for a worker to answer a stop.
+    ///
+    /// A worker's stop waits one grace for the process group after `SIGTERM`
+    /// and, up to the kill reap deadline, for the root after `SIGKILL`. Its
+    /// marker sweep then waits a grace after `SIGTERM`, a grace after
+    /// `SIGKILL` and up to a grace re-reading unreadable markers, before the
+    /// terminal-commit wait. A worker silent past all of them and the headroom
+    /// is frozen; the bound is deliberately generous because only a frozen
+    /// worker ever reaches it.
+    pub(crate) fn worker_stop_bound(&self, sandboxed: bool) -> Duration {
+        let grace = self.stop_grace_of(sandboxed);
+        grace
+            .saturating_mul(4)
+            .saturating_add(self.kill_reap_deadline.max(grace))
+            .saturating_add(self.terminal_commit_wait)
+            .saturating_add(self.worker_stop_headroom)
+    }
+}
 
 impl SessionRegistry {
     /// Refuses to resume a session that has a sandbox: a resume cannot put it

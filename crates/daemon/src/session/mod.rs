@@ -833,24 +833,7 @@ impl PartialEq for ReadinessDeadlineHold {
 #[cfg(feature = "test-util")]
 impl Eq for ReadinessDeadlineHold {}
 
-impl SessionRegistryConfig {
-    /// Longest the daemon waits for a worker to answer a stop.
-    ///
-    /// A worker's stop waits one grace for the process group after `SIGTERM`
-    /// and, up to the kill reap deadline, for the root after `SIGKILL`. Its
-    /// marker sweep then waits a grace after `SIGTERM`, a grace after
-    /// `SIGKILL` and up to a grace re-reading unreadable markers, before the
-    /// terminal-commit wait. A worker silent past all of them and the headroom
-    /// is frozen; the bound is deliberately generous because only a frozen
-    /// worker ever reaches it.
-    pub(crate) fn worker_stop_bound(&self) -> Duration {
-        self.stop_grace
-            .saturating_mul(4)
-            .saturating_add(self.kill_reap_deadline)
-            .saturating_add(self.terminal_commit_wait)
-            .saturating_add(self.worker_stop_headroom)
-    }
-}
+impl SessionRegistryConfig {}
 
 impl Default for SessionRegistryConfig {
     fn default() -> Self {
@@ -7442,7 +7425,11 @@ impl SessionRegistry {
             TransactionKind::Recover => "recover",
         };
         let transaction_id = format!("{operation}-{sequence}");
-        let (runtime, runtime_watch_cancel, previous_desired_state, stop_runtime, durable_intent) = {
+        let (runtime, runtime_watch_cancel, durable_intent);
+        let previous_desired_state;
+        let stop_runtime: Option<RuntimeWatchIdentity>;
+        let sandboxed;
+        {
             let mut sessions = self.inner.sessions.write().await;
             let entry = sessions
                 .get_mut(id)
@@ -7457,30 +7444,27 @@ impl SessionRegistry {
                 return Ok(SessionStopResult { stopped: false });
             }
 
-            let previous_desired_state = entry.desired_state;
-            let stop_runtime = RuntimeWatchIdentity::from_info(&entry.info);
+            previous_desired_state = entry.desired_state;
+            stop_runtime = RuntimeWatchIdentity::from_info(&entry.info);
             entry.stopping = true;
             entry.stop_transaction_id = Some(transaction_id.clone());
             entry.desired_state = desired_state;
-            (
-                entry.runtime.clone(),
-                entry.runtime_watch_cancel.clone(),
-                previous_desired_state,
-                stop_runtime,
-                Self::session_record(
-                    id,
-                    entry,
-                    desired_state,
-                    Some(SessionTransaction {
-                        id: transaction_id.clone(),
-                        kind: transaction_kind,
-                        phase: "requested".to_owned(),
-                        previous_worker_id: None,
-                        previous_worker_instance_id: None,
-                        daemon_instance_id: None,
-                    }),
-                ),
-            )
+            sandboxed = entry.info.sandbox.is_some();
+            runtime = entry.runtime.clone();
+            runtime_watch_cancel = entry.runtime_watch_cancel.clone();
+            durable_intent = Self::session_record(
+                id,
+                entry,
+                desired_state,
+                Some(SessionTransaction {
+                    id: transaction_id.clone(),
+                    kind: transaction_kind,
+                    phase: "requested".to_owned(),
+                    previous_worker_id: None,
+                    previous_worker_instance_id: None,
+                    daemon_instance_id: None,
+                }),
+            );
         };
         #[cfg(test)]
         self.hold_stop_intent(id).await;
@@ -7527,7 +7511,7 @@ impl SessionRegistry {
                 let transaction =
                     pohunek_worker_protocol::TransactionId::new(transaction_id.clone())
                         .map_err(|error| runtime_error("worker_stop_invalid", error.to_string()))?;
-                let bound = self.inner.config.worker_stop_bound();
+                let bound = self.inner.config.worker_stop_bound(sandboxed);
                 let waits = StopWaits {
                     exchange: self.inner.config.worker_exchange_wait,
                     input: self.inner.config.worker_input_stop_wait,

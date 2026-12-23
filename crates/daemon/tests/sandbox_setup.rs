@@ -267,6 +267,9 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     let worktrees = directory.path().join("worktrees");
     let servers = spawn_servers_configured("sandbox-run", Some(""), |config| {
         config.worktree_root = Some(worktrees);
+        // Far too short for a machine to stop in: a sandboxed session does
+        // not take the stop bound of a host one.
+        config.stop_grace = std::time::Duration::from_millis(1);
     })
     .await;
     let mut local = connect_unix(&servers.socket).await;
@@ -296,19 +299,7 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     );
     std::fs::write(repository.join("uncommitted"), "stays outside").expect("write a file");
 
-    // A profile that sets a host variable is for a session on the host.
-    std::fs::write(
-        servers.agents.join("tuned.toml"),
-        "base = \"shell\"\n\n[env]\nMARK = \"from-the-host\"\n",
-    )
-    .expect("write the profile");
-    let refusal = refused(
-        &mut local,
-        method::SESSION_NEW,
-        json!({"agent": "tuned", "cols": 100, "rows": 30, "sandbox": true, "repo": repository}),
-    )
-    .await;
-    assert_eq!(refusal.code, "sandbox_agent_unsupported", "{refusal:?}");
+    refuses_a_host_profile(&mut local, &servers.agents, &repository).await;
 
     let created: protocol::SessionNewResult = call(
         &mut local,
@@ -349,9 +340,69 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
         "{shown}"
     );
 
-    let _: serde_json::Value = call(&mut local, method::SESSION_STOP, json!(session.id)).await;
+    stop_keeps_the_last_writes(&mut local, &servers.socket, directory.path(), &session).await;
 
     starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
+}
+
+/// A profile that sets a host variable is for a session on the host.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn refuses_a_host_profile(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    agents: &Path,
+    repository: &Path,
+) {
+    std::fs::write(
+        agents.join("tuned.toml"),
+        "base = \"shell\"\n\n[env]\nMARK = \"from-the-host\"\n",
+    )
+    .expect("write the profile");
+    let refusal = refused(
+        local,
+        method::SESSION_NEW,
+        json!({"agent": "tuned", "cols": 100, "rows": 30, "sandbox": true, "repo": repository}),
+    )
+    .await;
+    assert_eq!(refusal.code, "sandbox_agent_unsupported", "{refusal:?}");
+}
+
+/// What the program wrote just before a stop is on the session disk after it:
+/// the machine syncs and powers off within the stop.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn stop_keeps_the_last_writes(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    directory: &Path,
+    session: &protocol::SessionInfo,
+) {
+    // Only the file holds the two words joined: the screen shows them apart.
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id, "text": "printf %s-%s last words > kept; echo wr-ote"}),
+    )
+    .await;
+    pohunek_test_support::wait::wait_until("the file to be written", || {
+        read_screen(socket, &session.id, &["\nwr-ote"])
+    })
+    .await;
+    let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session.id)).await;
+
+    let disk = directory
+        .join("sandbox/state/instances")
+        .join(&session.id.0)
+        .join("session.ext4");
+    let read = std::process::Command::new("debugfs")
+        .args(["-R", &format!("cat /upper{}/kept", session.cwd.display())])
+        .arg(&disk)
+        .output()
+        .expect("run debugfs");
+    assert_eq!(
+        String::from_utf8_lossy(&read.stdout),
+        "last-words",
+        "{}",
+        String::from_utf8_lossy(&read.stderr)
+    );
 }
 
 /// A session started with a directory alone takes what is checked out there,

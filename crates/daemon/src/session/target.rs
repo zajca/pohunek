@@ -1580,9 +1580,11 @@ impl SessionRegistry {
             retention_ms,
         )
         .map_err(|error| runtime_error("worker_initialize_invalid", error.to_string()))?;
-        let stop_grace_ms = u64::try_from(self.inner.config.stop_grace.as_millis())
+        let stop_grace = self.inner.config.stop_grace_of(command.sandbox.is_some());
+        let stop_grace_ms = u64::try_from(stop_grace.as_millis())
             .map_err(|error| runtime_error("worker_initialize_invalid", error.to_string()))?;
-        let kill_reap_ms = u64::try_from(self.inner.config.kill_reap_deadline.as_millis())
+        let kill_reap = self.inner.config.kill_reap_deadline.max(stop_grace);
+        let kill_reap_ms = u64::try_from(kill_reap.as_millis())
             .map_err(|error| runtime_error("worker_initialize_invalid", error.to_string()))?;
         let stop_policy = StopPolicy::with_kill_reap(stop_grace_ms, kill_reap_ms)
             .map_err(|error| runtime_error("worker_initialize_invalid", error.to_string()))?;

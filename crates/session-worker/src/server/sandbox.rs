@@ -21,9 +21,8 @@ use crate::pty::PtyOwner;
 /// Working directory of the supervisor; the program's directory is a path in
 /// the guest.
 const SUPERVISOR_CWD: &str = "/";
-/// The part of the worker's stop grace the program in the guest gets, leaving
-/// the rest to sync its disk and power off before the worker kills the
-/// supervisor.
+/// The largest part of the worker's stop grace the program in the guest gets,
+/// so that a short grace still leaves the guest time to sync.
 const GUEST_GRACE_PERCENT: u64 = 75;
 /// Socket on which the supervisor confirms its launch, beside the control
 /// socket, where no jail of the sandbox can reach it. No longer than the
@@ -44,7 +43,11 @@ pub(super) fn supervise(
     hook_socket: &Path,
     confirm_socket: &Path,
 ) -> Command {
-    let guest_grace = stop_grace_ms.saturating_mul(GUEST_GRACE_PERCENT) / 100;
+    // The program gets no longer than one on the host; the rest of the grace
+    // is the guest's to sync and power off.
+    let host_grace =
+        u64::try_from(crate::config::DEFAULT_STOP_GRACE.as_millis()).unwrap_or(u64::MAX);
+    let guest_grace = (stop_grace_ms.saturating_mul(GUEST_GRACE_PERCENT) / 100).min(host_grace);
     let mut args = launch.arguments.clone();
     args.extend([
         "--stop-grace-ms".to_owned(),
