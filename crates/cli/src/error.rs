@@ -1057,8 +1057,9 @@ pub(crate) fn for_host(err: CliError, host: &str) -> CliError {
 }
 
 /// `step` with `host` at each command between backticks. A `pohunek` command
-/// reaches the host with `--host`; the setup, and a command of another
-/// program, have to be run on it, which the words beside them say.
+/// reaches the host with `--host`; the setup and the doctor, which act where
+/// they run, and a command of another program have to be run on it, which the
+/// words beside them say. So has a step that takes root without backticks.
 fn step_for_host(step: &str, host: &str) -> String {
     let setup_there = format!(" on {host}");
     let other_there = format!("(on {host}) ");
@@ -1068,7 +1069,7 @@ fn step_for_host(step: &str, host: &str) -> String {
         // The text between an odd and an even backtick is a command.
         if index % 2 == 0 {
             shown.push_str(part);
-        } else if *part == "pohunek sandbox setup" {
+        } else if matches!(*part, "pohunek sandbox setup" | "pohunek doctor") {
             let _ = write!(shown, "`{part}`");
             if !parts
                 .get(index + 1)
@@ -1086,6 +1087,9 @@ fn step_for_host(step: &str, host: &str) -> String {
         } else {
             let _ = write!(shown, "`{part}`");
         }
+    }
+    if parts.len() == 1 && step.contains("sudo ") {
+        return format!("on {host}: {shown}");
     }
     shown
 }

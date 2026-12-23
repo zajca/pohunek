@@ -330,6 +330,25 @@ fn refusal_of(method: &str) -> Option<protocol::ProtocolError> {
              run `pohunek project set p --sandbox off` after `pohunek sandbox status`"
                 .to_owned(),
         ),
+        protocol::method::SESSION_RENAME => (
+            protocol::ErrorClass::Runtime,
+            "not_a_git_repo",
+            "git does not open /w",
+            "if you trust that directory, run `git config --global --add safe.directory /w`"
+                .to_owned(),
+        ),
+        protocol::method::SESSION_INPUT => (
+            protocol::ErrorClass::Runtime,
+            protocol::SANDBOX_UNAVAILABLE_CODE,
+            "the host cannot run a sandbox",
+            "run `pohunek doctor`".to_owned(),
+        ),
+        protocol::method::PROJECT_LIST => (
+            protocol::ErrorClass::Runtime,
+            protocol::SANDBOX_UNAVAILABLE_CODE,
+            "bubblewrap could not make a jail",
+            "save the profile and run: sudo apparmor_parser -r /etc/apparmor.d/bwrap".to_owned(),
+        ),
         _ => return None,
     };
     Some(protocol::ProtocolError::new(
@@ -621,6 +640,34 @@ fn a_sandbox_refusal_of_a_remote_host_names_the_host_in_its_step() {
         ] {
             assert!(shown.contains(step), "{args:?}: {shown}");
         }
+    }
+}
+
+#[test]
+fn steps_of_other_programs_say_which_host_they_are_for() {
+    let scene = Scene::new(false);
+    let target = format!("peer-a/{SESSION_ID}");
+    for (args, step) in [
+        (
+            vec!["session", "rename", target.as_str(), "other"],
+            "run (on peer-a) `git config --global --add safe.directory /w`",
+        ),
+        (
+            vec!["session", "input", target.as_str(), "text"],
+            "run `pohunek doctor` on peer-a",
+        ),
+        (
+            vec!["project", "list", "--host", "peer-a"],
+            "on peer-a: save the profile and run: sudo apparmor_parser",
+        ),
+    ] {
+        let output = scene
+            .command_of(&args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run pohunek");
+        let shown = String::from_utf8_lossy(&output.stderr);
+        assert!(shown.contains(step), "{args:?}: {shown}");
     }
 }
 

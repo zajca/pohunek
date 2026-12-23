@@ -545,10 +545,10 @@ fn run_named(remedy: &str) {
 }
 
 /// The main `HEAD` counts for a linked worktree also where git names no folder
-/// of the main worktree: with a separate git directory, and in a submodule.
+/// of the main worktree, as with a separate git directory.
 #[tokio::test]
-async fn a_main_head_requires_a_sandbox_where_git_names_no_main_folder() {
-    let servers = spawn_servers_over("policy-layouts", Some("")).await;
+async fn a_main_head_requires_a_sandbox_with_a_separate_git_directory() {
+    let servers = spawn_servers_over("policy-apart", Some("")).await;
     let mut local = connect_unix(&servers.socket).await;
     let directory = pohunek_test_support::tempdir().expect("fixture directory");
     let path = |at: &Path| at.to_str().expect("a UTF-8 path").to_owned();
@@ -575,6 +575,18 @@ async fn a_main_head_requires_a_sandbox_where_git_names_no_main_folder() {
     );
     commit_policy(&apart, REQUIRED);
     refuses(&mut local, json!({"cwd": linked}), "sandbox_required").await;
+
+    drop(local);
+    servers.stop().await;
+}
+
+/// In a submodule too, git names the git directory as the main worktree.
+#[tokio::test]
+async fn a_main_head_requires_a_sandbox_in_a_submodule() {
+    let servers = spawn_servers_over("policy-submodule", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let path = |at: &Path| at.to_str().expect("a UTF-8 path").to_owned();
 
     let library = repository(directory.path(), "library");
     commit_policy(&library, REQUIRED);
@@ -667,6 +679,32 @@ async fn a_main_policy_file_that_is_not_downloaded_is_refused_with_the_fetch() {
 
     run_named(&remedy);
     starts(&mut local, json!({"cwd": linked})).await;
+
+    drop(local);
+    servers.stop().await;
+}
+
+/// A main `HEAD` that holds the policy as a link holds no policy that can be
+/// read, so a worktree of a branch without it starts nothing.
+#[tokio::test]
+async fn a_main_policy_that_is_a_link_is_refused() {
+    let servers = spawn_servers_over("policy-main-link", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let project = repository(directory.path(), "linking");
+    let linked = directory.path().join("linked");
+    let linked_path = linked.to_str().expect("a UTF-8 path");
+    git(
+        &project,
+        &["worktree", "add", "-q", "-b", "other", linked_path],
+    );
+    std::fs::create_dir(project.join(".pohunek")).expect("create .pohunek");
+    std::os::unix::fs::symlink("elsewhere.toml", project.join(".pohunek/sandbox.toml"))
+        .expect("make a link");
+    git(&project, &["add", "--all"]);
+    git(&project, &["commit", "-q", "-m", "a link"]);
+
+    refuses(&mut local, json!({"cwd": linked}), "sandbox_required").await;
 
     drop(local);
     servers.stop().await;

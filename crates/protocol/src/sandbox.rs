@@ -130,8 +130,10 @@ pub struct SandboxResult {
     pub snapshot_failure: Option<String>,
     /// When what is kept was exported (RFC 3339).
     pub exported_at: String,
-    /// Folders left out of the snapshot because they hold their own
-    /// repository, with control characters quoted; at most
+    /// Folders whose work did not come out, with control characters quoted: a
+    /// repository of its own that holds some, a submodule's folder with files
+    /// and no repository, a repository under `.git/modules` with commits of its
+    /// own, or one the export did not look at, which the entry says. At most
     /// [`MAX_SANDBOX_LEFT_OUT`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<String>>"))]

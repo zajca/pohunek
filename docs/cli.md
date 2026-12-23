@@ -620,9 +620,11 @@ another repository follows that repository's requirement. The file is at most
 session instead of being ignored. For a session in a linked worktree, the main
 worktree adds to this: its file, and the one its `HEAD` commits. That `HEAD`
 counts in every layout but a bare repository, also where git names no folder of
-the main worktree (a separate git directory, a submodule). Of what cannot be
-read there, only a file that `HEAD` lists and whose content is not downloaded
-refuses the session, with the command that fetches it.
+the main worktree (a separate git directory, a submodule). The file that `HEAD`
+lists refuses the session when it is a link, too large, not a policy, or its
+content is not downloaded, and then the refusal names the command that fetches
+it. The main worktree's own file refuses when what it says is not a policy or is
+too large. One that is a link or cannot be opened there refuses nothing.
 
 `session new` for such a project is sandboxed with or without `--sandbox`,
 whichever client sends it; one started in a subdirectory starts at the root of

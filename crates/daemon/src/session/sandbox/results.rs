@@ -220,7 +220,7 @@ pub(super) fn missing(result: &SandboxResult) -> Vec<String> {
         result
             .left_out
             .iter()
-            .map(|name| format!("left out: `{name}` has its own repository")),
+            .map(|name| format!("left out: `{name}` did not come out of the sandbox")),
     );
     if result.left_out_omitted > 0 {
         lines.push(format!("and {} more folders", result.left_out_omitted));
