@@ -406,8 +406,20 @@ impl Unanswered {
 
 impl Drop for Unanswered {
     fn drop(&mut self) {
-        // Ends every request that waits, then lets the helper unmount.
+        // Ends every request that waits.
         drop(self.device.take());
+        // Unmounted by name: the helper's own unmount of a dead mount does not
+        // happen on every host, and the fixture cannot be removed under it.
+        let unmounted = std::process::Command::new("fusermount3")
+            .args(["-u", "-z", "--"])
+            .arg(&self.at)
+            .status();
+        if !unmounted
+            .as_ref()
+            .is_ok_and(std::process::ExitStatus::success)
+        {
+            eprintln!("left mounted: {}: {unmounted:?}", self.at.display());
+        }
         drop(self.watched.take());
         let _ = self.helper.wait();
     }
