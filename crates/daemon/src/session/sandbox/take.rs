@@ -26,7 +26,7 @@ use super::super::{runtime_error, session_not_found, SessionRegistry};
 use super::not_startable;
 use super::refuse_head_as_branch;
 use super::repository::{owner_command, owner_output};
-use super::repository::{shell_word, ResultRepository, UNFOLLOWED_NOTE};
+use super::repository::{shell_word, AutoRun, ResultRepository, OUTSIDE_NOTE, UNFOLLOWED_NOTE};
 use super::results::missing;
 use crate::sandbox_host::{limit_result_git, RESULT_REF, SNAPSHOT_REF};
 use crate::worktree::{run_output_bounded, validate_git_ref_arg, GitScope, RepoHookLayer};
@@ -191,7 +191,7 @@ impl Take {
             branch_at: branch_at.clone(),
         };
         self.require_work(result)?;
-        self.describe(base, result, branch_at.as_deref(), &mut answer)?;
+        let behind = self.describe(base, result, branch_at.as_deref(), &mut answer)?;
         answer.state = Some(state.clone());
 
         let included = if params.uncommitted {
@@ -244,7 +244,8 @@ impl Take {
             &answer.auto_run
         };
         if flagged.total() > 0 && !params.accept_auto_run_files {
-            return Err(self.needs_confirmation(flagged, &state, included.is_some()));
+            let behind = behind[usize::from(included.is_some())];
+            return Err(self.needs_confirmation(flagged, &state, included.is_some(), behind));
         }
         self.write(included.is_some(), &tip)?;
         answer.outcome = if branch_at.is_some() {
@@ -290,6 +291,7 @@ impl Take {
         flagged: &SandboxNames,
         state: &SandboxTakeState,
         uncommitted: bool,
+        behind: bool,
     ) -> ProtocolError {
         let mut listed = flagged
             .names
@@ -298,10 +300,12 @@ impl Take {
             .collect::<Vec<_>>()
             .join(", ");
         let more = flagged.total() - flagged.names.len() as u64;
-        if flagged.names.is_empty() {
-            listed = format!("{more} with names too long to list here");
-        } else if more > 0 {
+        if more > 0 {
             listed = format!("{listed} and {more} more");
+        }
+        // The refusal carries no notes of its own.
+        if behind {
+            listed = format!("{listed}; {OUTSIDE_NOTE}");
         }
         let (what, parts) = if uncommitted {
             ("the commits and uncommitted changes hold", "both parts")
@@ -335,27 +339,32 @@ impl Take {
     }
 
     /// Fills in what came out: the counts and the files to be decided on.
+    /// Says of the commits alone, and with the uncommitted files, whether a
+    /// link of them leads to what was not examined.
     fn describe(
         &self,
         base: &str,
         result: &SandboxResult,
         branch_at: Option<&str>,
         answer: &mut SandboxTakeResult,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<[bool; 2], ProtocolError> {
         answer.commits = self.commits(base, &result.commit)?;
         // What ran by itself on the branch already. A commit the result
         // repository lacks is one the take does not build on, which is refused
         // later.
         let held = match branch_at {
-            Some(at) if self.has_commit(at)? => Some((at, self.auto_run(base, at)?.0)),
+            Some(at) if self.has_commit(at)? => Some((at, self.auto_run(base, at)?.paths)),
             _ => None,
         };
         let mut incomplete = false;
-        let mut unheld = |to: &str| -> Result<BTreeSet<Vec<u8>>, ProtocolError> {
-            let (mut flagged, unfollowed) = self.auto_run(base, to)?;
-            incomplete |= unfollowed;
+        let mut unheld = |to: &str| -> Result<(BTreeSet<Vec<u8>>, bool), ProtocolError> {
+            let found = self.auto_run(base, to)?;
+            incomplete |= found.incomplete;
+            let outside = found.outside;
+            let mut flagged: BTreeSet<Vec<u8>> = found.paths.into_iter().collect();
             // A file that ran by itself on the branch, and is the same in
-            // content and mode, is not asked about again.
+            // content and mode, is not asked about again. A link to what was
+            // not examined is: the same link can lead to other content.
             if let Some((at, ran)) = &held {
                 let differing: BTreeSet<Vec<u8>> = self
                     .results
@@ -364,16 +373,21 @@ impl Take {
                     .into_iter()
                     .map(|change| change.path)
                     .collect();
-                flagged.retain(|path| differing.contains(path) || !ran.contains(path));
+                flagged.retain(|path| {
+                    outside.contains(path) || differing.contains(path) || !ran.contains(path)
+                });
             }
-            Ok(flagged)
+            Ok((flagged, !outside.is_empty()))
         };
-        let mut flagged = unheld(&result.commit)?;
+        let (mut flagged, committed_behind) = unheld(&result.commit)?;
+        let mut behind = committed_behind;
         answer.auto_run = names(flagged.iter().map(Vec::as_slice));
         if let Some(snapshot) = &result.snapshot {
             // The commits go with the snapshot, so a file the working tree no
             // longer has still lands in the branch.
-            flagged.extend(unheld(snapshot)?);
+            let (loose, loose_behind) = unheld(snapshot)?;
+            flagged.extend(loose);
+            behind |= loose_behind;
             let uncommitted = self
                 .results
                 .changes(&result.commit, snapshot)
@@ -384,6 +398,9 @@ impl Take {
         if incomplete {
             answer.notes.push(UNFOLLOWED_NOTE.to_owned());
         }
+        if behind {
+            answer.notes.push(OUTSIDE_NOTE.to_owned());
+        }
         if answer.commits > 1 || (answer.commits > 0 && result.snapshot.is_some()) {
             answer.notes.push(
                 "files are compared at the ends only: what the commits in between changed and \
@@ -391,7 +408,7 @@ impl Take {
                     .to_owned(),
             );
         }
-        Ok(())
+        Ok([committed_behind, behind])
     }
 
     /// Refuses a branch that is in use, or holds what `tip` does not build on.
@@ -614,12 +631,10 @@ impl Take {
             .map_err(|_error| failed("git counted no number".to_owned()))
     }
 
-    /// The changed files of `to` that something runs or follows by itself, and
-    /// whether links were left unfollowed.
-    fn auto_run(&self, base: &str, to: &str) -> Result<(BTreeSet<Vec<u8>>, bool), ProtocolError> {
+    /// The changed files of `to` that something runs or follows by itself.
+    fn auto_run(&self, base: &str, to: &str) -> Result<AutoRun, ProtocolError> {
         let changes = self.results.changes(base, to).map_err(failed)?;
-        let flagged = self.results.auto_run(&changes, to).map_err(failed)?;
-        Ok((flagged.paths.into_iter().collect(), flagged.incomplete))
+        self.results.auto_run(&changes, to).map_err(failed)
     }
 
     /// Fetches the result or the snapshot into the branch. git itself refuses
