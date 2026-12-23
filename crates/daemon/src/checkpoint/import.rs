@@ -503,14 +503,8 @@ pub fn import_code_journaled(
         receive_bundle(&git, &bundle, code)?;
     }
 
-    let planned = plan(&git, request).and_then(|(plan, imported)| {
-        journal(&plan)?;
-        Ok((plan, imported))
-    });
-    let (plan, imported) = match planned {
-        Ok(planned) => planned,
-        Err(error) => return Err(error),
-    };
+    let (plan, imported) = plan(&git, request)?;
+    journal(&plan)?;
     let import = CodeImport {
         context: context.clone(),
         scratch_parent: request.area.path().to_path_buf(),
