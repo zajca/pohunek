@@ -27,6 +27,7 @@ use serde::Serialize;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::time::Instant;
 
+use super::attach::reconnect::AttachEnded;
 use super::attach::run_attach;
 use super::move_hosts;
 use super::plugin::sanitize;
@@ -1478,8 +1479,13 @@ enum Left {
     Nowhere,
     /// A move was running and ended with the session still here.
     Stayed,
-    /// Another host owns it, under the name this host knows it by.
-    Moved { to: String, epoch: Option<u64> },
+    /// Another host owns it, under the name this host knows it by. `waited`
+    /// says the running move was already announced.
+    Moved {
+        to: String,
+        epoch: Option<u64>,
+        waited: bool,
+    },
     /// Only the target knows who owns it.
     Unknown { to: String },
 }
@@ -1500,16 +1506,19 @@ pub(crate) async fn attach_following(
         let attached = Box::pin(run_attach(&host, paths, &target, take, viewer)).await;
         let refused = match &attached {
             // The person left.
-            Ok(false) => return Ok(()),
+            Ok(AttachEnded::Left) => return Ok(()),
             // Only a terminal is taken along; a piped attach ends as it did.
-            Ok(true) if !std::io::stdout().is_terminal() => return Ok(()),
-            Ok(true) => None,
+            Ok(_) if !std::io::stdout().is_terminal() => return Ok(()),
+            Ok(_) => None,
             Err(error) => match daemon_refusal(error).map(|refused| refused.code.as_str()) {
                 Some("session_moved" | "session_moving" | "session_not_running") => Some(()),
                 _ => return attached.map(drop),
             },
         };
-        match whereabouts(&host, paths, &id).await? {
+        // A stream a move closed ends with a session that stayed when the
+        // move was rolled back before it could be asked about.
+        let moving = matches!(attached, Ok(AttachEnded::Moving));
+        match whereabouts(&host, paths, &id, moving).await? {
             Left::Stayed if refused.is_none() => {
                 eprintln!("[pohunek] the move did not happen; attaching here again");
             }
@@ -1522,7 +1531,11 @@ pub(crate) async fn attach_following(
                 );
                 return Ok(());
             }
-            Left::Moved { to, epoch: next } => {
+            Left::Moved {
+                to,
+                epoch: next,
+                waited,
+            } => {
                 // An epoch that does not grow is a loop of redirects.
                 if let Some(next) = next {
                     if next <= epoch {
@@ -1543,7 +1556,10 @@ pub(crate) async fn attach_following(
                     );
                     return Ok(());
                 }
-                eprintln!("[pohunek] the session moved to {to}; attaching there");
+                // A person who watched the move has read where it goes.
+                if !waited {
+                    eprintln!("[pohunek] the session moved to {to}; attaching there");
+                }
                 target.host = Some(to.clone());
                 host = to;
             }
@@ -1556,7 +1572,12 @@ pub(crate) async fn attach_following(
 }
 
 /// Asks `host` where the session went, waiting out a move that is running.
-async fn whereabouts(host: &str, paths: &Paths, id: &SessionId) -> Result<Left, CliError> {
+async fn whereabouts(
+    host: &str,
+    paths: &Paths,
+    id: &SessionId,
+    moving: bool,
+) -> Result<Left, CliError> {
     // A host that cannot be asked explains nothing.
     let Ok(mut events) = subscribe_to(host, paths).await else {
         return Ok(Left::Nowhere);
@@ -1576,6 +1597,7 @@ async fn whereabouts(host: &str, paths: &Paths, id: &SessionId) -> Result<Left, 
                         to: sanitize(&owner.label),
                         // The record that held the epoch is gone.
                         epoch: None,
+                        waited,
                     }));
             }
         };
@@ -1591,6 +1613,7 @@ async fn whereabouts(host: &str, paths: &Paths, id: &SessionId) -> Result<Left, 
                 return Ok(Left::Moved {
                     to,
                     epoch: Some(custody.epoch),
+                    waited,
                 })
             }
             CustodyState::Releasing
@@ -1600,11 +1623,14 @@ async fn whereabouts(host: &str, paths: &Paths, id: &SessionId) -> Result<Left, 
             }
             CustodyState::Fenced | CustodyState::Releasing => {
                 if !waited {
-                    eprintln!("[pohunek] the session is moving to {to}; waiting");
+                    eprintln!(
+                        "[pohunek] the session is moving to {to}; attaching there when it \
+                         arrives"
+                    );
                     waited = true;
                 }
             }
-            _ if waited => return Ok(Left::Stayed),
+            _ if waited || moving => return Ok(Left::Stayed),
             _ => return Ok(Left::Nowhere),
         }
         loop {

@@ -10,8 +10,9 @@ use crate::client::{Client, PinnedHost};
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::target::Target;
-use protocol::{SessionInfo, SessionState};
+use protocol::{CustodyState, SessionInfo, SessionState};
 use socket2::{SockRef, TcpKeepalive};
+use std::io::IsTerminal as _;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time;
@@ -141,8 +142,8 @@ pub(super) struct AttachReconnectCall {
 }
 
 /// Spends one reconnect permit: retries after the probe saw the session
-/// running, or ends the attach when the session is gone or lost. `false` ends
-/// the loop; the attach then reports the session lost to the panel.
+/// running, or says how the attach ends: the session is gone or lost, or a
+/// move takes it away, which the caller follows.
 pub(super) async fn reconnect_or_finish(
     host: &PinnedHost,
     paths: &Paths,
@@ -150,20 +151,28 @@ pub(super) async fn reconnect_or_finish(
     config: &AttachReconnectConfig,
     call: AttachReconnectCall,
     program_status: &mut ProgramStatus,
-) -> Result<bool, CliError> {
+) -> Result<Option<AttachEnded>, CliError> {
     match call.permit {
         AttachReconnectPermit::Retry { deadline, attempt } => {
+            // A closed stream asks first: a move explains it, and only a
+            // terminal is taken along.
+            if call.outage == AttachOutage::Closed
+                && std::io::stdout().is_terminal()
+                && move_takes_the_session(host, paths, target).await
+            {
+                return Ok(Some(AttachEnded::Moving));
+            }
             if !wait_for_attach_reconnect(host, paths, target, config, deadline, attempt, call)
                 .await?
             {
                 write_program_status_report(&program_status.lost_report());
-                return Ok(false);
+                return Ok(Some(AttachEnded::Lost));
             }
-            Ok(true)
+            Ok(None)
         }
         AttachReconnectPermit::Disabled => {
             write_program_status_report(&program_status.lost_report());
-            Ok(false)
+            Ok(Some(AttachEnded::Lost))
         }
         AttachReconnectPermit::WindowExpired => {
             eprintln!(
@@ -171,7 +180,7 @@ pub(super) async fn reconnect_or_finish(
                 target.session_id
             );
             write_program_status_report(&program_status.lost_report());
-            Ok(false)
+            Ok(Some(AttachEnded::Lost))
         }
         AttachReconnectPermit::AttemptsExhausted => {
             eprintln!(
@@ -182,9 +191,41 @@ pub(super) async fn reconnect_or_finish(
                 target.session_id
             );
             write_program_status_report(&program_status.lost_report());
-            Ok(false)
+            Ok(Some(AttachEnded::Lost))
         }
     }
+}
+
+/// How long a closed stream waits to learn whether a move closed it.
+const MOVE_PROBE_BOUND: Duration = Duration::from_secs(2);
+
+/// Whether the session is moving or has moved. A daemon that does not say in
+/// time leaves the reconnect to find out.
+async fn move_takes_the_session(host: &PinnedHost, paths: &Paths, target: &Target) -> bool {
+    let inspected = time::timeout(MOVE_PROBE_BOUND, inspect_session(host, paths, target)).await;
+    match inspected {
+        Ok(Ok(session)) => session.custody.is_some_and(|custody| {
+            matches!(
+                custody.state,
+                CustodyState::Fenced | CustodyState::Releasing | CustodyState::Away
+            )
+        }),
+        // The session's record is gone and the move's still answers.
+        Ok(Err(error)) => protocol_error_from_attach_failure(&error)
+            .is_some_and(|source| source.code == "session_moved"),
+        Err(_elapsed) => false,
+    }
+}
+
+async fn inspect_session(
+    host: &PinnedHost,
+    paths: &Paths,
+    target: &Target,
+) -> Result<SessionInfo, CliError> {
+    let mut client = Client::connect_pinned(host, paths).await?;
+    let request = build_inspect_request(target)?;
+    let result = client.request(&request).await?;
+    Ok(protocol::tolerant::from_value(result)?)
 }
 
 /// Sets the kernel keepalive of `stream` from `liveness` (#2539).
@@ -229,10 +270,23 @@ pub(super) enum AttachStreamEnd {
     LivenessLost(AttachTransportLoss),
 }
 
-impl AttachStreamEnd {
-    /// Whether the person ended the attach, not the session or its stream.
-    pub(super) fn left_by_person(self) -> bool {
-        matches!(self, Self::Detached | Self::InputClosed)
+/// How an attach ended, for a caller that follows a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttachEnded {
+    /// The person left.
+    Left,
+    /// The session or its stream ended the attach.
+    Lost,
+    /// A move closed the stream.
+    Moving,
+}
+
+impl AttachEnded {
+    pub(super) fn of(end: AttachStreamEnd) -> Self {
+        match end {
+            AttachStreamEnd::Detached | AttachStreamEnd::InputClosed => Self::Left,
+            _ => Self::Lost,
+        }
     }
 }
 
@@ -400,10 +454,7 @@ async fn probe_attach_reconnect(
     paths: &Paths,
     target: &Target,
 ) -> Result<AttachReconnectDecision, CliError> {
-    let mut client = Client::connect_pinned(host, paths).await?;
-    let request = build_inspect_request(target)?;
-    let result = client.request(&request).await?;
-    let session: SessionInfo = protocol::tolerant::from_value(result)?;
+    let session = inspect_session(host, paths, target).await?;
     Ok(reconnect_decision_from_state(session.state))
 }
 

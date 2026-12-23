@@ -1144,8 +1144,7 @@ fn a_terminal_waits_out_a_running_move_and_follows_it() {
     let (text, _code) = attach(&machines);
     assert!(
         text.starts_with(
-            "[pohunek] the session is moving to mac-mini; waiting\n\
-             [pohunek] the session moved to mac-mini; attaching there\n"
+            "[pohunek] the session is moving to mac-mini; attaching there when it arrives\n"
         ),
         "{text}"
     );
@@ -1229,14 +1228,7 @@ fn an_attached_terminal_follows_the_session_that_moves_away() {
         .collect();
     assert_eq!(
         lines,
-        [
-            format!(
-                "[pohunek] attach stream closed; retrying session {SESSION} in 0.5s \
-                 (attempt 1 of 3, 20.0s window remaining)"
-            )
-            .as_str(),
-            "[pohunek] the session moved to mac-mini; attaching there",
-        ],
+        ["[pohunek] the session moved to mac-mini; attaching there"],
         "{text:?}"
     );
     assert!(text.contains("target_reached"), "{text:?}");

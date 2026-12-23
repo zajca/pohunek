@@ -23,7 +23,7 @@ mod input;
 mod menu;
 mod ownership;
 mod program_status;
-mod reconnect;
+pub(super) mod reconnect;
 mod requests;
 mod resume;
 mod resume_report;
@@ -58,7 +58,7 @@ use self::ownership::{resolve_attach_ownership, stream_ownership};
 use self::reconnect::{
     apply_attach_keepalive, attach_transport_loss, confirm_session_ended, is_session_ended_refusal,
     next_reconnect_call, reconnect_decision_from_error, reconnect_or_finish,
-    reconnectable_attach_error, reset_reconnect_budget, AttachReconnectBudget,
+    reconnectable_attach_error, reset_reconnect_budget, AttachEnded, AttachReconnectBudget,
     AttachReconnectDecision, AttachStreamEnd,
 };
 use self::requests::{
@@ -108,7 +108,7 @@ pub(crate) async fn run_attach(
     target: &Target,
     take: bool,
     viewer: bool,
-) -> Result<bool, CliError> {
+) -> Result<AttachEnded, CliError> {
     // The mode cleanup a stream that kept the terminal owes. It survives the
     // small-terminal reset of the resume memory below, so a window that shrank
     // during the outage still gets the cleanup, and every exit path of the
@@ -129,7 +129,7 @@ async fn run_attach_loop(
     take: bool,
     viewer: bool,
     cleanup_owed: &mut bool,
-) -> Result<bool, CliError> {
+) -> Result<AttachEnded, CliError> {
     // Every connection of this attach, retries and menu actions included, goes
     // to the peer the name selects now.
     let host = &PinnedHost::resolve(host).await?;
@@ -233,7 +233,7 @@ async fn run_attach_loop(
                     let ended = confirm_session_ended(host, paths, target).await?;
                     if ended {
                         write_program_status_report(&program_status.lost_report());
-                        return Ok(true);
+                        return Ok(AttachEnded::Lost);
                     }
                 }
                 AttachStreamEnd::StreamClosed
@@ -274,9 +274,9 @@ async fn run_attach_loop(
             &attach_config,
             resuming,
         ) else {
-            return Ok(!end.left_by_person());
+            return Ok(AttachEnded::of(end));
         };
-        if !reconnect_or_finish(
+        if let Some(ended) = reconnect_or_finish(
             host,
             paths,
             target,
@@ -286,7 +286,7 @@ async fn run_attach_loop(
         )
         .await?
         {
-            return Ok(true);
+            return Ok(ended);
         }
         reattaching = true;
     }
