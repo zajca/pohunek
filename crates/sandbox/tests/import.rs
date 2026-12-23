@@ -32,6 +32,11 @@ impl Session {
     /// A session over a repository with one commit, or `None` on a host that
     /// cannot jail.
     fn new() -> Option<Self> {
+        Self::holding(&[])
+    }
+
+    /// [`Self::new`] whose base commit also holds `files`.
+    fn holding(files: &[&str]) -> Option<Self> {
         if let Err(error) = Bubblewrap::discover() {
             assert!(
                 std::env::var_os(REQUIRE).is_none(),
@@ -45,7 +50,12 @@ impl Session {
         git(at, &["init", "-q", "-b", "main", "guest"]);
         // Unique, so the base commit names this session among all processes.
         std::fs::write(at.join("guest/kept"), format!("{}\n", at.display())).expect("write a file");
-        git(&at.join("guest"), &["add", "kept"]);
+        for file in files {
+            let path = at.join("guest").join(file);
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("create a folder");
+            std::fs::write(path, "held\n").expect("write a file");
+        }
+        git(&at.join("guest"), &["add", "-A"]);
         git(&at.join("guest"), &["commit", "-q", "-m", "base"]);
         let base = git(&at.join("guest"), &["rev-parse", "HEAD"]);
         git(
@@ -123,17 +133,26 @@ impl Session {
 
     /// A commit on the base whose tree holds `entries` as they are written.
     fn commit_of_tree(&self, entries: &[(&str, &str, &str)]) -> String {
+        self.commit_of(&self.tree(entries))
+    }
+
+    /// A tree that holds `entries` as they are written.
+    fn tree(&self, entries: &[(&str, &str, &str)]) -> String {
         let mut tree = Vec::new();
         for (mode, name, object) in entries {
             tree.extend_from_slice(format!("{mode} {name}\0").as_bytes());
             tree.extend(unhex(object));
         }
-        let guest = self.guest();
-        let tree = text(piped(
-            &guest,
+        text(piped(
+            &self.guest(),
             &["hash-object", "-t", "tree", "-w", "--literally", "--stdin"],
             &tree,
-        ));
+        ))
+    }
+
+    /// A commit of `tree` on the base.
+    fn commit_of(&self, tree: &str) -> String {
+        let guest = self.guest();
         git(
             &guest,
             &["commit-tree", &tree, "-p", &self.base, "-m", "bent"],
@@ -447,6 +466,194 @@ fn a_name_another_system_reads_as_git_s_own_is_refused() {
         session.spool_commits(&tip, &pack);
         session.refusal();
     }
+}
+
+#[test]
+fn a_tree_that_expands_beyond_the_paths_of_the_base_is_refused() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    // Ten folders that each name the next one ten times: 10^10 paths.
+    let mut tree = session.tree(&[("100644", "leaf", &session.blob())]);
+    for _ in 0..10 {
+        let names: Vec<String> = (0..10).map(|number| format!("d{number}")).collect();
+        let entries: Vec<(&str, &str, &str)> = names
+            .iter()
+            .map(|name| ("40000", name.as_str(), tree.as_str()))
+            .collect();
+        tree = session.tree(&entries);
+    }
+    let tip = session.commit_of(&tree);
+    session.spool_commits(&tip, &session.pack(&tip, &session.base));
+    let reason = session.refusal();
+    assert!(
+        reason.contains("files and folders beyond the base"),
+        "{reason}"
+    );
+
+    // The base's own paths are not counted against the limit.
+    let Some(large) = Session::holding(&["a", "b", "c", "d"]) else {
+        return;
+    };
+    let guest = large.guest();
+    std::fs::write(guest.join("e"), "one more\n").expect("write a file");
+    git(&guest, &["add", "e"]);
+    git(&guest, &["commit", "-q", "-m", "one more"]);
+    let head = git(&guest, &["rev-parse", "HEAD"]);
+    large.spool_commits(&head, &large.pack(&head, &large.base));
+    let within = large.import_within(Limits { paths: 1, ..LIMITS });
+    let answer = within.expect("run the import");
+    assert!(
+        matches!(answer.commits, Verdict::Accepted { .. }),
+        "{answer:?}"
+    );
+    let beyond = large.import_within(Limits { paths: 0, ..LIMITS });
+    let answer = beyond.expect("run the import");
+    assert!(
+        matches!(answer.commits, Verdict::Refused { .. }),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn what_the_base_already_has_under_a_path_is_taken() {
+    const HELD: &str = "units/dev-disk-by\\x2dlabel.swap";
+    let Some(session) = Session::holding(&[HELD]) else {
+        return;
+    };
+    let guest = session.guest();
+    std::fs::write(guest.join("units/other"), "one\n").expect("write a file");
+    std::fs::write(guest.join(HELD), "changed\n").expect("change a file");
+    git(&guest, &["add", "-A"]);
+    git(&guest, &["commit", "-q", "-m", "beside it"]);
+    let head = git(&guest, &["rev-parse", "HEAD"]);
+    session.spool_commits(&head, &session.pack(&head, &session.base));
+    let answer = session.import().commits;
+    assert!(matches!(answer, Verdict::Accepted { .. }), "{answer:?}");
+
+    // The same name where the base has none is still refused.
+    std::fs::copy(guest.join(HELD), guest.join("by\\x2dlabel.swap")).expect("copy a file");
+    git(&guest, &["add", "-A"]);
+    git(&guest, &["commit", "-q", "-m", "elsewhere"]);
+    let head = git(&guest, &["rev-parse", "HEAD"]);
+    session.spool_commits(&head, &session.pack(&head, &session.base));
+    let answer = session.import().commits;
+    let Verdict::Refused { reason } = answer else {
+        panic!("not refused: {answer:?}");
+    };
+    assert!(reason.contains("backslash"), "{reason}");
+}
+
+#[test]
+fn whatever_a_guest_names_is_an_answer_the_host_takes() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let long = format!("{}\\{}", "a".repeat(3000), "b".repeat(3000));
+    let tip = session.commit_of_tree(&[("100644", &long, &session.blob())]);
+    session.spool_commits(&tip, &session.pack(&tip, &session.base));
+    let reason = session.refusal();
+    assert!(!reason.contains("cannot be believed"), "{reason}");
+    assert!(reason.len() <= 4096, "{}", reason.len());
+
+    session.spool(
+        COMMITS,
+        &Header {
+            failure: Some("x".repeat(20_000)),
+            ..Header::default()
+        },
+        &[],
+    );
+    let answer = session.import();
+    let Verdict::Failed { reason } = answer.commits else {
+        panic!("not failed: {answer:?}");
+    };
+    assert_eq!(reason.len(), 4096);
+
+    session.spool(
+        COMMITS,
+        &Header {
+            left_out: vec!["not hex".to_owned()],
+            ..Header::default()
+        },
+        &[],
+    );
+    let reason = session.refusal();
+    assert!(reason.contains("hexadecimal"), "{reason}");
+}
+
+#[test]
+fn a_git_that_warns_about_every_tree_does_not_stall_the_import() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let guest = session.guest();
+    // More warnings about trees than the pipe of stderr holds, and after the
+    // trees a blob that the pipe of the pack cannot hold.
+    let paths: String = (0..2000)
+        .map(|number| {
+            let blob = piped(
+                &guest,
+                &["hash-object", "-w", "--stdin"],
+                format!("{number}").as_bytes(),
+            );
+            let mut tree = format!("100664 f{number}\0").into_bytes();
+            tree.extend(unhex(&text(blob)));
+            let path = session.directory.path().join(format!("tree-{number}"));
+            std::fs::write(&path, tree).expect("write a tree");
+            format!("{}\n", path.display())
+        })
+        .collect();
+    // Read from a file: git answers while it reads, more than a pipe holds.
+    let listed = session.directory.path().join("trees");
+    std::fs::write(&listed, paths).expect("write the list");
+    let hashed = command(
+        &guest,
+        &[
+            "hash-object",
+            "-t",
+            "tree",
+            "-w",
+            "--literally",
+            "--stdin-paths",
+        ],
+    )
+    .stdin(std::fs::File::open(&listed).expect("open the list"))
+    .output()
+    .expect("run git");
+    assert!(hashed.status.success(), "{hashed:?}");
+    let ids = text(hashed.stdout);
+    let mut noise = 0x2545_f491_4f6c_dd1d_u64;
+    let large: Vec<u8> = (0..300 * 1024)
+        .map(|_| {
+            noise ^= noise << 13;
+            noise ^= noise >> 7;
+            noise ^= noise << 17;
+            noise.to_le_bytes()[0]
+        })
+        .collect();
+    let large = text(piped(&guest, &["hash-object", "-w", "--stdin"], &large));
+    let names: Vec<String> = (0..2000).map(|number| format!("d{number:04}")).collect();
+    let mut entries: Vec<(&str, &str, &str)> = names
+        .iter()
+        .zip(ids.lines())
+        .map(|(name, id)| ("40000", name.as_str(), id))
+        .collect();
+    entries.push(("100644", "large", &large));
+    let tip = session.commit_of_tree(&entries);
+    session.spool_commits(&tip, &session.pack(&tip, &session.base));
+
+    let answer = session
+        .import_within(Limits {
+            wall_seconds: 120,
+            ..LIMITS
+        })
+        .expect("run the import");
+
+    let Verdict::Refused { reason } = answer.commits else {
+        panic!("not refused: {answer:?}");
+    };
+    assert!(reason.contains("mode"), "{reason}");
 }
 
 /// The accepted packs and the spool, by name and content.
