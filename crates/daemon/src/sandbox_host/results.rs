@@ -12,7 +12,7 @@ use std::process::Stdio;
 use pohunek_sandbox::host_command::{Action, Reply};
 use pohunek_sandbox::import::{Answer, Verdict};
 use pohunek_sandbox::InstanceId;
-use protocol::ProtocolError;
+use protocol::{ProtocolError, SandboxRefusedConnection};
 
 use super::{refused, seed, unavailable, SandboxHost, SEEDS};
 
@@ -238,5 +238,35 @@ async fn run(command: &mut tokio::process::Command) -> io::Result<()> {
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         )))
+    }
+}
+
+/// Largest list of refused connections that is read.
+const MAX_REFUSALS_BYTES: u64 = 64 * 1024;
+
+impl SandboxHost {
+    /// The connections the network of instance `id` refused, none when there
+    /// is no list to read.
+    pub(crate) async fn refused_connections(&self, id: &str) -> Vec<SandboxRefusedConnection> {
+        let list = self
+            .state_directory()
+            .join("instances")
+            .join(id)
+            .join("refusals.json");
+        tokio::task::spawn_blocking(move || {
+            let mut content = Vec::new();
+            std::fs::File::open(list)
+                .and_then(|file| {
+                    io::Read::read_to_end(
+                        &mut io::Read::take(file, MAX_REFUSALS_BYTES),
+                        &mut content,
+                    )
+                })
+                .ok()
+                .and_then(|_read| serde_json::from_slice(&content).ok())
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
     }
 }

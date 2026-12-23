@@ -4,6 +4,7 @@ import type { SandboxAttestation } from "./SandboxAttestation";
 import type { SandboxKind } from "./SandboxKind";
 import type { SandboxNetwork } from "./SandboxNetwork";
 import type { SandboxProvider } from "./SandboxProvider";
+import type { SandboxRefusedConnection } from "./SandboxRefusedConnection";
 import type { SandboxResult } from "./SandboxResult";
 import type { SandboxTaken } from "./SandboxTaken";
 
@@ -57,4 +58,9 @@ export type SessionSandbox = {
    * What the last `sandbox take` wrote to the owner's repository.
    */
   taken?: SandboxTaken;
+  /**
+   * The last connections the network refused since the session's last
+   * launch, the newest last. Only `session.inspect` responses carry it.
+   */
+  refused?: Array<SandboxRefusedConnection>;
 };

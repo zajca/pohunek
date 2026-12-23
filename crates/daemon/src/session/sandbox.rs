@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use pohunek_worker_protocol::SANDBOX_STOP_GRACE;
 
 use protocol::{
-    ErrorClass, ProtocolError, SessionId, SessionNewParams, SessionWarning, SessionWarningKind,
-    SANDBOX_UNAVAILABLE_CODE, SESSION_NEW_SANDBOX_UNSUPPORTED_CODE,
+    ErrorClass, ProtocolError, SessionId, SessionInfo, SessionNewParams, SessionWarning,
+    SessionWarningKind, SANDBOX_UNAVAILABLE_CODE, SESSION_NEW_SANDBOX_UNSUPPORTED_CODE,
 };
 
 use super::{SessionRegistry, SessionRegistryConfig};
@@ -365,3 +365,14 @@ impl SessionRegistry {
 #[cfg(test)]
 #[path = "sandbox_tests.rs"]
 mod tests;
+
+impl SessionRegistry {
+    /// Puts what the network of a sandboxed session refused onto `info`, for
+    /// the answer of `session.inspect` alone.
+    pub(crate) async fn add_refused_connections(&self, info: &mut SessionInfo) {
+        let (Some(host), Some(sandbox)) = (self.sandbox_host(), info.sandbox.as_mut()) else {
+            return;
+        };
+        sandbox.refused = host.refused_connections(&info.id.0).await;
+    }
+}

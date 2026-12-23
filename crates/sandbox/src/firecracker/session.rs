@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver as Events, RecvTimeoutError, Sender};
 use std::thread;
@@ -17,6 +18,7 @@ use nix::sys::signal::{SigSet, Signal};
 use rustix::termios::{tcgetattr, tcgetwinsize, tcsetattr, OptionalActions, Termios};
 
 use super::export::Receiver;
+use super::refusals;
 use crate::control::{send, GuestUser, HostMessage, Program, Size, MAX_HOST_MESSAGE_BYTES};
 use crate::egress;
 use crate::import::EXPORT_DEADLINE;
@@ -148,7 +150,7 @@ pub(super) struct Guest<'a> {
     pub(super) hooks: Option<UnixListener>,
     /// The jailed egress and the guest port it serves, when the session has a
     /// network.
-    pub(super) egress: Option<(JailCommand, UnixListener)>,
+    pub(super) egress: Option<(JailCommand, UnixListener, PathBuf)>,
     /// The jailed relay, ready to start.
     pub(super) relay: JailCommand,
     /// Starts the relay's jail.
@@ -186,7 +188,7 @@ pub(super) fn serve(
     // Started after the gate, and before the guest is told to use it.
     let network = egress.is_some();
     let egress = egress
-        .map(|(command, listener)| start_egress(keeper, command, &listener))
+        .map(|(command, listener, refusals)| start_egress(keeper, command, &listener, refusals))
         .transpose()?;
     send(
         &mut control,
@@ -253,9 +255,10 @@ pub(super) fn serve(
     }
     // The machine is gone, so the relay reaches the end of the output.
     end(&mut relay, RELAY_DEADLINE)?;
-    if let Some(mut egress) = egress {
+    if let Some((mut egress, refusals)) = egress {
         egress.kill()?;
         egress.wait()?;
+        refusals.finish();
     }
     exit
 }
@@ -265,12 +268,20 @@ fn start_egress(
     keeper: &JailKeeper,
     mut command: JailCommand,
     listener: &UnixListener,
-) -> io::Result<Child> {
+    record: PathBuf,
+) -> io::Result<(Child, refusals::Keeper)> {
     let (handover, stdin) = UnixStream::pair()?;
-    command.stdin(Stdio::from(OwnedFd::from(stdin)));
-    let egress = keeper.spawn(command)?;
+    command
+        .stdin(Stdio::from(OwnedFd::from(stdin)))
+        .stdout(Stdio::piped());
+    let mut egress = keeper.spawn(command)?;
+    let reports = egress
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("egress has no standard output"))?;
+    let refusals = refusals::keep(reports, record);
     egress::hand_over(&handover, listener)?;
-    Ok(egress)
+    Ok((egress, refusals))
 }
 
 fn watch_requests(requests: UnixListener, events: Sender<Event>) {

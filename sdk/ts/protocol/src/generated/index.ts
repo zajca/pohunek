@@ -233,6 +233,7 @@ export type { SandboxNames } from "./SandboxNames";
 export type { SandboxNetwork } from "./SandboxNetwork";
 export type { SandboxPacking } from "./SandboxPacking";
 export type { SandboxProvider } from "./SandboxProvider";
+export type { SandboxRefusedConnection } from "./SandboxRefusedConnection";
 export type { SandboxResult } from "./SandboxResult";
 export type { SandboxSetupParams } from "./SandboxSetupParams";
 export type { SandboxSetupState } from "./SandboxSetupState";

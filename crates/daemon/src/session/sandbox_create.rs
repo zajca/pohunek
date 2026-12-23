@@ -59,6 +59,7 @@ pub(super) fn pending() -> SessionSandbox {
         result: None,
         fully_exported: false,
         taken: None,
+        refused: Vec::new(),
     }
 }
 

@@ -226,8 +226,8 @@ pub use runtime_id::{
 };
 #[doc(inline)]
 pub use sandbox::{
-    SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider, SandboxResult,
-    SandboxSnapshotState, SandboxTaken, SessionSandbox, MAX_SANDBOX_LEFT_OUT,
+    SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider, SandboxRefusedConnection,
+    SandboxResult, SandboxSnapshotState, SandboxTaken, SessionSandbox, MAX_SANDBOX_LEFT_OUT,
     MAX_SANDBOX_TEXT_BYTES,
 };
 #[doc(inline)]

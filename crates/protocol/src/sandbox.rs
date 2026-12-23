@@ -158,6 +158,22 @@ pub struct SandboxTaken {
     pub snapshot: Option<String>,
 }
 
+/// A destination the network of a sandbox refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SandboxRefusedConnection.ts"))]
+pub struct SandboxRefusedConnection {
+    /// The name or address the guest asked for. It is the guest's text: quote
+    /// it wherever it is shown.
+    pub host: String,
+    /// The port, when a connection was asked for rather than a name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub port: Option<u16>,
+    /// Why it was refused.
+    pub reason: String,
+}
+
 /// The sandbox a session runs in, for its whole life.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -195,6 +211,14 @@ pub struct SessionSandbox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub taken: Option<SandboxTaken>,
+    /// The last connections the network refused since the session's last
+    /// launch, the newest last. Only `session.inspect` responses carry it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        feature = "ts",
+        ts(optional, as = "Option<Vec<SandboxRefusedConnection>>")
+    )]
+    pub refused: Vec<SandboxRefusedConnection>,
 }
 
 /// Parameters of `session.remove_discarding_work`.

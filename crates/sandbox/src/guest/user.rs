@@ -22,6 +22,31 @@ const DIRECTORY_MODE: u32 = 0o755;
 /// Mode `sudo` requires of a file of rules.
 const SUDOERS_MODE: u32 = 0o440;
 
+/// The name every guest has, so that nothing of the host is named in it.
+const HOST_NAME: &str = "sandbox";
+
+/// Gives the machine its host name, which `sudo` also resolves from the hosts
+/// file rather than by asking the network.
+pub(crate) fn name_machine() -> io::Result<()> {
+    rustix::system::sethostname(HOST_NAME.as_bytes())?;
+    let hosts = Path::new(ETC).join("hosts");
+    let mut text = match fs::read_to_string(&hosts) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        text => text?,
+    };
+    let line = format!("127.0.1.1 {HOST_NAME}");
+    // The root keeps what an earlier run wrote.
+    if text.lines().any(|known| known == line) {
+        return Ok(());
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&line);
+    text.push('\n');
+    fs::write(hosts, text)
+}
+
 /// Writes the account of `user` in place of any the image has with its name or
 /// number, lets it run `sudo` without a password and makes its home.
 pub(crate) fn set_up(user: &GuestUser) -> io::Result<()> {

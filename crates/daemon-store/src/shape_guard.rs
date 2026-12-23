@@ -461,6 +461,7 @@ fn assert_every_field_is_reviewed(
         result,
         fully_exported: _,
         taken: _,
+        refused: _,
     }) = session.info.sandbox.as_deref()
     {
         let _: (

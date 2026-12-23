@@ -330,6 +330,7 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
         session.warnings
     );
     the_guest_answers(&mut local, &servers.socket, &home, &session).await;
+    the_refused_connections_are_listed(&mut local, &servers.socket, &session).await;
     // What the host has now is not what the session was created with.
     std::fs::write(
         home.join(".cargo/bin/hello-tool"),
@@ -427,7 +428,7 @@ async fn the_guest_answers(
     session: &protocol::SessionInfo,
 ) {
     let script = "git log -1 --format=seen:%s:%an; test -e uncommitted || echo absent:yes; \
-                  echo where:$(pwd); echo who:$(id -u):$HOME; sudo -n true && echo sudo:ok; \
+                  echo where:$(pwd); echo who:$(id -u):$HOME; sudo -n true && echo sudo:ok; echo host:$(hostname); getent hosts sandbox; \
                   touch ~/made && echo home:ok; hello-tool; \
                   touch ~/.cargo/bin/added && echo tools:writable; \
                   test -e ~/.cargo/credentials.toml || echo credential:absent; \
@@ -452,6 +453,8 @@ async fn the_guest_answers(
         "leaked:0",
         &who,
         "\nsudo:ok",
+        "\nhost:sandbox",
+        "\n127.0.1.1",
         "\nhome:ok",
         "\ntool:ran",
         "\ntools:writable",
@@ -470,6 +473,47 @@ async fn the_guest_answers(
         shown.contains(&format!("where:{}", session.cwd.display())),
         "{shown}"
     );
+}
+
+/// What the guest may not reach is listed by inspect, and by nothing else.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn the_refused_connections_are_listed(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    session: &protocol::SessionInfo,
+) {
+    // A private address and a closed port: neither needs a network.
+    let script = "(echo > /dev/tcp/10.1.2.3/80); (echo > /dev/tcp/45.0.0.9/22)";
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id, "text": script}),
+    )
+    .await;
+    let refused = pohunek_test_support::wait::wait_until("both refusals are listed", || async {
+        let mut asking = connect_unix(socket).await;
+        let info: protocol::SessionInfo =
+            call(&mut asking, method::SESSION_INSPECT, json!(session.id)).await;
+        let refused = info.sandbox?.refused;
+        (refused.len() == 2).then_some(refused)
+    })
+    .await;
+    let seen: Vec<(&str, Option<u16>, &str)> = refused
+        .iter()
+        .map(|one| (one.host.as_str(), one.port, one.reason.as_str()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("10.1.2.3", Some(80), "private addresses are refused"),
+            ("45.0.0.9", Some(22), "port 22 is not open"),
+        ]
+    );
+    let listed: Vec<protocol::SessionInfo> = call(local, method::SESSION_LIST, json!({})).await;
+    assert!(listed
+        .iter()
+        .filter_map(|info| info.sandbox.as_ref())
+        .all(|sandbox| sandbox.refused.is_empty()));
 }
 
 /// An added folder that turns out to be a secret refuses the create, naming it.

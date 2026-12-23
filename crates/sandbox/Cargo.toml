@@ -16,7 +16,7 @@ pohunek-worker-protocol.workspace = true
 # Descriptor flags and the kill of a held jail.
 nix = { workspace = true, features = ["signal"] }
 # Terminal modes and sizes of the supervisor and the guest, without `unsafe`.
-rustix = { workspace = true, features = ["fs", "net", "process", "pty", "termios"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "pty", "system", "termios"] }
 serde.workspace = true
 serde_json.workspace = true
 # Digests of the files a launch uses.

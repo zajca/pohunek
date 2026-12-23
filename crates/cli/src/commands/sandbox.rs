@@ -7,6 +7,7 @@
 
 // Rust guideline compliant 2026-12-22
 
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, IsTerminal as _, Read, Write as _};
 use std::path::{Path, PathBuf};
@@ -166,10 +167,22 @@ async fn install(
 /// One line for a session's sandbox: its branch and the commit it started from.
 pub(crate) fn summary(sandbox: &SessionSandbox) -> String {
     let branch = sanitize(&sandbox.branch);
-    match sandbox.base_commit.get(..12) {
+    let mut text = match sandbox.base_commit.get(..12) {
         Some(commit) => format!("branch {branch} from {}", sanitize(commit)),
         None => format!("branch {branch}"),
+    };
+    for refused in &sandbox.refused {
+        // The host is the guest's own text, so it is shown quoted.
+        let port = refused.port.map(|port| format!(" port {port}"));
+        let _ = write!(
+            text,
+            "; refused {:?}{}: {}",
+            refused.host,
+            port.unwrap_or_default(),
+            sanitize(&refused.reason)
+        );
     }
+    text
 }
 
 fn download_mib(downloads: &[SandboxDownload]) -> u64 {

@@ -7,6 +7,7 @@
 mod export;
 mod instance;
 mod processes;
+mod refusals;
 mod run;
 mod session;
 mod vmm;

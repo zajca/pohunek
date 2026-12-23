@@ -58,6 +58,7 @@ async fn finished_sandboxed_session(tag: &str) -> (SessionRegistry, SessionId, P
         result: None,
         fully_exported: false,
         taken: None,
+        refused: Vec::new(),
     }));
     (registry, done.id, marker)
 }

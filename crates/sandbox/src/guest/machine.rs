@@ -377,6 +377,7 @@ fn serve(
     let mut to_host = dial(VsockPort::Terminal)?;
     let mut from_host = to_host.try_clone()?;
     enter_root(checkout.is_some(), !tools.is_empty())?;
+    crate::user::name_machine()?;
     if let Some(user) = user {
         crate::user::set_up(user)?;
     }

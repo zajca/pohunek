@@ -15,6 +15,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::refusals;
 use super::session::{self, block_signals, RawTerminal};
 use super::{
     create_private_directory, jail_error, read_json, vmm, write_file, write_json, Instance,
@@ -139,7 +140,7 @@ fn run_session(
     let claim =
         super::instance::claim(&directory).map_err(|source| io_error(&directory, source))?;
 
-    forget_gate_record(&directory)?;
+    forget_reports(&directory)?;
 
     let (monitor, files) = checked_files(&prepared, &record)?;
 
@@ -297,13 +298,18 @@ fn relay_command(
     .map_err(|error| jail_error(&error))
 }
 
-/// Removes what the guest of an earlier launch reported, so the record is of
-/// this launch or absent.
-fn forget_gate_record(directory: &Path) -> Result<(), SandboxError> {
-    match fs::remove_file(directory.join(GATE_RECORD)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(io_error(directory, error)),
-        _ => Ok(()),
+/// Removes what an earlier launch reported, so each report is of this launch or
+/// absent.
+fn forget_reports(directory: &Path) -> Result<(), SandboxError> {
+    for report in [GATE_RECORD, refusals::RECORD] {
+        match fs::remove_file(directory.join(report)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(io_error(directory, error))
+            }
+            _ => {}
+        }
     }
+    Ok(())
 }
 
 /// Opens and checks the monitor and every file of the instance's machine.
@@ -339,7 +345,7 @@ fn checked_files(
 
 /// An egress process to start with its guest port, and what renews its
 /// resolver file.
-type Egress = ((JailCommand, UnixListener), Follower);
+type Egress = ((JailCommand, UnixListener, PathBuf), Follower);
 
 /// The jail and guest port of the session's egress, when it has a network.
 fn egress_of(
@@ -364,7 +370,8 @@ fn egress_of(
     .command(bubblewrap)
     .map_err(|error| jail_error(&error))?;
     let listener = listen_on(&directory.join(SOCKETS), VsockPort::Net)?;
-    Ok(Some(((command, listener), follower)))
+    let refusals = directory.join(refusals::RECORD);
+    Ok(Some(((command, listener, refusals), follower)))
 }
 
 /// Replaces the socket directory and listens for the guest's `ports`.
