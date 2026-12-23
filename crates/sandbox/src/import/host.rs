@@ -19,6 +19,8 @@ use super::{
     MAX_LEFT_OUT, MAX_TEXT_BYTES,
 };
 use crate::artifact::io_error;
+use crate::firecracker::HOST_ROOT;
+use crate::host::{bubblewrap_could_not_jail, jail_refusal};
 use crate::jail::{Access, Bubblewrap, Jail, JailKeeper, Mount, Network, Source};
 use crate::SandboxError;
 
@@ -150,21 +152,26 @@ fn run_importer(request: &Request<'_>) -> Result<Option<String>, SandboxError> {
     finish(
         &mut importer,
         Duration::from_secs(request.limits.wall_seconds),
+        request.output,
     )
-    .map_err(run)
 }
 
 /// Waits for the jail, killing it after `patience`. Returns why when the time
 /// or another limit ended it.
-fn finish(jail: &mut Child, patience: Duration) -> io::Result<Option<String>> {
+fn finish(
+    jail: &mut Child,
+    patience: Duration,
+    output: &Path,
+) -> Result<Option<String>, SandboxError> {
+    let failed = |source| io_error(output, source);
     let deadline = Instant::now() + patience;
     let status = loop {
-        if let Some(status) = jail.try_wait()? {
+        if let Some(status) = jail.try_wait().map_err(failed)? {
             break status;
         }
         if Instant::now() >= deadline {
-            jail.kill()?;
-            jail.wait()?;
+            jail.kill().map_err(failed)?;
+            jail.wait().map_err(failed)?;
             return Ok(Some("the import took too long".to_owned()));
         }
         thread::sleep(POLL);
@@ -176,7 +183,15 @@ fn finish(jail: &mut Child, patience: Duration) -> io::Result<Option<String>> {
     if let Some(stderr) = jail.stderr.take() {
         stderr
             .take(MAX_TEXT_BYTES as u64)
-            .read_to_string(&mut said)?;
+            .read_to_string(&mut said)
+            .map_err(failed)?;
+    }
+    if bubblewrap_could_not_jail(&said) {
+        let (what, remedy) = jail_refusal(
+            Path::new(HOST_ROOT),
+            &said.trim().escape_debug().to_string(),
+        );
+        return Err(SandboxError::Unavailable { what, remedy });
     }
     let ended = format!(
         "the import jail ended with {status}: {}",
@@ -185,7 +200,7 @@ fn finish(jail: &mut Child, patience: Duration) -> io::Result<Option<String>> {
     if status.code().is_none_or(|code| code > SIGNALLED) {
         return Ok(Some(ended));
     }
-    Err(io::Error::other(ended))
+    Err(failed(io::Error::other(ended)))
 }
 
 /// Reads the answer in `out` and moves the packs it names into `packs`.

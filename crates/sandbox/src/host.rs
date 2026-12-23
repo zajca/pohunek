@@ -73,6 +73,14 @@ pub(crate) fn kernel_release(root: &Path) -> std::io::Result<String> {
         .to_owned())
 }
 
+/// Whether `said`, what a jail wrote to its error pipe, is bubblewrap's own
+/// report that it could not set the jail up. A program it cannot start inside
+/// (`execvp`) is a matter of that program.
+pub(crate) fn bubblewrap_could_not_jail(said: &str) -> bool {
+    let said = said.trim_start();
+    said.starts_with("bwrap: ") && !said.contains("execvp")
+}
+
 /// What to tell the owner when bubblewrap could not make a jail with
 /// `failure`: the reason and one step that fixes it.
 ///

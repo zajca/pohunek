@@ -7,6 +7,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use crate::firecracker::jail_error;
+use crate::host::{bubblewrap_could_not_jail, jail_refusal};
 use crate::jail::{Access, Bubblewrap, Jail, JailKeeper, Mount, Network, Source};
 use crate::SandboxError;
 
@@ -99,10 +101,17 @@ impl GitProgram {
     /// Shows that the program starts in a jail like the import's, so a host
     /// where it cannot is refused before a session works on anything.
     ///
+    /// `host_root` is the host's file system root.
+    ///
     /// # Errors
     ///
-    /// Returns [`SandboxError::Unavailable`] when it does not.
-    pub fn check(&self, bubblewrap: &Bubblewrap) -> Result<(), SandboxError> {
+    /// Returns [`SandboxError::Unavailable`]: with the step for the host when
+    /// bubblewrap cannot make the jail, else with the one for git.
+    pub fn check(&self, host_root: &Path, bubblewrap: &Bubblewrap) -> Result<(), SandboxError> {
+        let no_jail = |why: &str| {
+            let (what, remedy) = jail_refusal(host_root, &why.escape_debug().to_string());
+            SandboxError::Unavailable { what, remedy }
+        };
         let unusable = |why: String| SandboxError::Unavailable {
             what: format!("git does not run in the import jail: {why}"),
             remedy: REMEDY.to_owned(),
@@ -117,22 +126,21 @@ impl GitProgram {
         };
         let mut command = jail
             .command(bubblewrap)
-            .map_err(|error| unusable(error.to_string()))?;
+            .map_err(|error| jail_error(&error))?;
         command.stderr(Stdio::piped());
-        let keeper = JailKeeper::new().map_err(|error| unusable(error.to_string()))?;
+        let keeper = JailKeeper::new().map_err(|error| no_jail(&error.to_string()))?;
         let output = keeper
             .spawn(command)
             .and_then(std::process::Child::wait_with_output)
-            .map_err(|error| unusable(error.to_string()))?;
+            .map_err(|error| no_jail(&error.to_string()))?;
         if output.status.success() {
-            Ok(())
-        } else {
-            Err(unusable(
-                String::from_utf8_lossy(&output.stderr)
-                    .trim()
-                    .escape_debug()
-                    .to_string(),
-            ))
+            return Ok(());
         }
+        let said = String::from_utf8_lossy(&output.stderr);
+        let said = said.trim();
+        if bubblewrap_could_not_jail(said) {
+            return Err(no_jail(said));
+        }
+        Err(unusable(said.escape_debug().to_string()))
     }
 }

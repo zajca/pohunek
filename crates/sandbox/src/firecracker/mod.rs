@@ -76,7 +76,7 @@ const CHECK_MEMORY_MIB: u32 = 512;
 const RUN_DIRECTORIES: [&str; 2] = ["s", "resolver"];
 const RUN_FILES: [&str; 4] = ["config.json", "cpu.json", "monitor.json", INSTANCE_RECORD];
 /// The host's file system root.
-const HOST_ROOT: &str = "/";
+pub(crate) const HOST_ROOT: &str = "/";
 
 /// The host files the provider runs a sandbox with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,7 +221,8 @@ impl Firecracker {
             other => unavailable(&other.to_string(), "Install bubblewrap 0.9 or newer"),
         })?;
         // Known now, and otherwise only when work is taken out of a session.
-        GitProgram::find(std::env::var_os("PATH").as_deref())?.check(&bubblewrap)?;
+        GitProgram::find(std::env::var_os("PATH").as_deref())?
+            .check(Path::new(HOST_ROOT), &bubblewrap)?;
         Ok((vendor, bubblewrap))
     }
 
@@ -854,7 +855,7 @@ fn run_jail(bubblewrap: &Bubblewrap, jail: &Jail) -> Result<String, RunError> {
 }
 
 /// What the owner is told when a jail cannot be built.
-fn jail_error(error: &JailError) -> SandboxError {
+pub(crate) fn jail_error(error: &JailError) -> SandboxError {
     let remedy = match error {
         JailError::Writable(path) => format!(
             "This bubblewrap binds files by path, so only you may write their directories: \
