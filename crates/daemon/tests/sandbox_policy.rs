@@ -544,6 +544,134 @@ fn run_named(remedy: &str) {
     assert!(completed.success(), "{remedy}");
 }
 
+/// The main `HEAD` counts for a linked worktree also where git names no folder
+/// of the main worktree: with a separate git directory, and in a submodule.
+#[tokio::test]
+async fn a_main_head_requires_a_sandbox_where_git_names_no_main_folder() {
+    let servers = spawn_servers_over("policy-layouts", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let path = |at: &Path| at.to_str().expect("a UTF-8 path").to_owned();
+
+    let apart = directory.path().join("apart");
+    let git_dir = directory.path().join("apart.git");
+    git(
+        directory.path(),
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            &path(&git_dir),
+            &path(&apart),
+        ],
+    );
+    git(&apart, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let linked = directory.path().join("apart-linked");
+    git(
+        &apart,
+        &["worktree", "add", "-q", "-b", "other", &path(&linked)],
+    );
+    commit_policy(&apart, REQUIRED);
+    refuses(&mut local, json!({"cwd": linked}), "sandbox_required").await;
+
+    let library = repository(directory.path(), "library");
+    commit_policy(&library, REQUIRED);
+    let outer = repository(directory.path(), "outer");
+    git(
+        &outer,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &path(&library),
+            "inner",
+        ],
+    );
+    let linked = directory.path().join("submodule-linked");
+    git(
+        &outer.join("inner"),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            &path(&linked),
+            "HEAD~1",
+        ],
+    );
+    refuses(&mut local, json!({"cwd": linked}), "sandbox_required").await;
+
+    drop(local);
+    servers.stop().await;
+}
+
+/// The main `HEAD` of a partial clone can list a policy file whose content was
+/// never downloaded: a worktree of a branch without it starts nothing, and the
+/// refusal names the fetch and the waiver.
+#[tokio::test]
+async fn a_main_policy_file_that_is_not_downloaded_is_refused_with_the_fetch() {
+    let servers = spawn_servers_over("policy-main-blob", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let origin = repository(directory.path(), "origin");
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    commit_policy(&origin, "required = false\n");
+    let url = format!("file://{}", origin.display());
+    let clone = directory.path().join("clone");
+    let cloned = clone.to_str().expect("a UTF-8 path");
+    git(
+        directory.path(),
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--no-checkout",
+            &url,
+            cloned,
+        ],
+    );
+    let linked = directory.path().join("linked");
+    let linked_path = linked.to_str().expect("a UTF-8 path");
+    git(
+        &clone,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "other",
+            linked_path,
+            "HEAD~1",
+        ],
+    );
+
+    let refusal = refused(
+        &mut local,
+        method::SESSION_NEW,
+        plain(&json!({"cwd": linked})),
+    )
+    .await;
+    assert_eq!(refusal.code, "sandbox_required", "{refusal:?}");
+    let remedy = refusal.recover.expect("a remedy");
+    assert!(
+        remedy.contains("show main-worktree/HEAD:.pohunek/sandbox.toml"),
+        "{remedy}"
+    );
+    assert!(remedy.contains("--sandbox off"), "{remedy}");
+    assert_no_session(&mut local).await;
+
+    run_named(&remedy);
+    starts(&mut local, json!({"cwd": linked})).await;
+
+    drop(local);
+    servers.stop().await;
+}
+
 /// A worktree of a bare repository is judged by what it holds: the repository
 /// has nothing checked out, whatever its `HEAD` lacks and however git is set.
 #[tokio::test]

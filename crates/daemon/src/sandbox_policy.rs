@@ -189,7 +189,12 @@ fn files_require(
     }
     let commits = Commits::new(checkout, search_path, deadline, LazyFetch::Never);
     // A bare repository has nothing checked out.
-    if commits.require("HEAD", !detected.is_bare)? {
+    let head = if detected.is_bare {
+        Missing::Passed
+    } else {
+        Missing::Refused
+    };
+    if commits.require("HEAD", head)? {
         return Ok(true);
     }
     if main_requires(detected, &commits)? {
@@ -201,7 +206,7 @@ fn files_require(
             (*revision).clone(),
             format!("refs/remotes/origin/{revision}"),
         ] {
-            if commits.require(&name, false)? {
+            if commits.require(&name, Missing::Passed)? {
                 return Ok(true);
             }
         }
@@ -209,13 +214,14 @@ fn files_require(
     Ok(false)
 }
 
-/// Whether the main checkout of a linked worktree requires a sandbox. A bare
-/// repository has none. What cannot be read there refuses nothing: the
-/// worktree's own files were read, and `commits` reads the main `HEAD` through
-/// the worktree.
+/// Whether the main worktree of a linked worktree requires a sandbox. A bare
+/// repository has none. What cannot be read there refuses nothing, but for a
+/// policy file that the main `HEAD` is known to hold: `commits` reads that
+/// `HEAD` through the worktree, also where git names no folder of the main
+/// worktree, as for a separate git directory or a submodule.
 fn main_requires(detected: &DetectedProject, commits: &Commits) -> Result<bool, ProtocolError> {
     let main = &detected.repo_root;
-    if *main == detected.checkout_path || main.join(".git").symlink_metadata().is_err() {
+    if *main == detected.checkout_path || commits.of_a_bare_repository() {
         return Ok(false);
     }
     if let Ok(Some(content)) = read_in_checkout(main) {
@@ -224,7 +230,7 @@ fn main_requires(detected: &DetectedProject, commits: &Commits) -> Result<bool, 
             return Ok(true);
         }
     }
-    commits.require("main-worktree/HEAD", false)
+    commits.require("main-worktree/HEAD", Missing::RefusedWhereListed)
 }
 
 /// [`requires`] where git names no repository, which it also does when it
@@ -426,7 +432,7 @@ pub(crate) fn refuse_required_commit(
     let deadline = Instant::now() + READ_TIMEOUT;
     let commits = Commits::new(repository, search_path, deadline, LazyFetch::Allow);
     let found = commits
-        .require(revision, true)
+        .require(revision, Missing::Refused)
         .map_err(|error| or_way_out(error, &requirer))?;
     if found {
         return Err(required(
@@ -469,6 +475,19 @@ pub(crate) fn required(message: &str, remedy: &str) -> ProtocolError {
     )
 }
 
+/// What an object that is not in the repository means for the revision read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    /// The revision is being checked out, so whatever cannot be read of it
+    /// refuses.
+    Refused,
+    /// A policy file that the revision's tree lists is refused when its
+    /// content is not here; anything else that is missing requires nothing.
+    RefusedWhereListed,
+    /// The revision has no policy known.
+    Passed,
+}
+
 /// The committed policy files of one repository.
 struct Commits {
     repository: PathBuf,
@@ -490,16 +509,30 @@ impl Commits {
         }
     }
 
+    /// Whether git says that the repository is bare: the first worktree it
+    /// lists is marked so. A git that does not answer says bare, as it gives
+    /// no main worktree to read.
+    fn of_a_bare_repository(&self) -> bool {
+        let listed = self.reader.run(&["worktree", "list", "--porcelain"], None);
+        listed.map_or(true, |listed| {
+            String::from_utf8_lossy(&listed)
+                .lines()
+                .take_while(|line| !line.is_empty())
+                .any(|line| line == "bare")
+        })
+    }
+
     /// Whether the policy file of the commit `revision` names requires a
-    /// sandbox. A revision that names no commit requires nothing, and so does
-    /// one that is not `checked_out` and lacks an object.
+    /// sandbox. A revision that names no commit requires nothing; `missing`
+    /// says what one that lacks an object requires.
     ///
     /// # Errors
     ///
     /// Returns `sandbox_required` for a file that cannot be read as a policy,
     /// and `git_failed` when git cannot run or read a checked out commit, or
     /// the deadline passed.
-    fn require(&self, revision: &str, checked_out: bool) -> Result<bool, ProtocolError> {
+    fn require(&self, revision: &str, missing: Missing) -> Result<bool, ProtocolError> {
+        let checked_out = missing == Missing::Refused;
         let named = [format!("{revision}^{{commit}}")];
         let found = self.reader.objects(&named).map_err(git_failed)?;
         let Some(RepositoryObject::Found { id: commit, .. }) = found.into_iter().next() else {
@@ -524,10 +557,11 @@ impl Commits {
             .reader
             .run(&["--no-replace-objects", "cat-file", "-s", &object], None);
         // The entry is there and its content is not, as in a partial clone.
-        if size.is_err() && checked_out && Instant::now() < self.deadline {
+        if size.is_err() && missing != Missing::Passed && Instant::now() < self.deadline {
             let fetch = format!(
-                "run `git -C {} show {revision}:{path}` to fetch it",
-                shell_word(&self.repository.to_string_lossy())
+                "run `git -C {} show {}` to fetch it",
+                shell_word(&self.repository.to_string_lossy()),
+                shell_word(&format!("{revision}:{path}"))
             );
             let mut error = unreadable(&place, "git has no copy of it here");
             error.recover = Some(fetch);

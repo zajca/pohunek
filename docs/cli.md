@@ -617,7 +617,12 @@ clone, and `project show` then lists `sandbox off`. A waiver counts only for
 the project the directory belongs to: `--project` or `--repo` with a `--cwd` in
 another repository follows that repository's requirement. The file is at most
 4096 bytes, has no other key and is not a link; anything else refuses the
-session instead of being ignored.
+session instead of being ignored. For a session in a linked worktree, the main
+worktree adds to this: its file, and the one its `HEAD` commits. That `HEAD`
+counts in every layout but a bare repository, also where git names no folder of
+the main worktree (a separate git directory, a submodule). Of what cannot be
+read there, only a file that `HEAD` lists and whose content is not downloaded
+refuses the session, with the command that fetches it.
 
 `session new` for such a project is sandboxed with or without `--sandbox`,
 whichever client sends it; one started in a subdirectory starts at the root of
