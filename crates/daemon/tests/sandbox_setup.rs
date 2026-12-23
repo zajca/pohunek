@@ -482,6 +482,22 @@ async fn a_submodule_with_its_own_work_is_kept(
     let _: protocol::SessionRemoveResult =
         call(local, method::SESSION_REMOVE, json!(session)).await;
 
+    // The boundary of a shallow fetch came from where it was fetched, even
+    // under a pointer the session moved.
+    let shallow = "git init -q vendor \
+         && git -C vendor fetch -q --depth 1 \"file://$PWD\" HEAD \
+         && git -C vendor checkout -q FETCH_HEAD \
+         && git -c user.name=a -c user.email=a@example.com commit -q -m shallow vendor";
+    let (session, left_out) =
+        submodule_session(local, socket, &repository, "submodule-shallow", shallow).await;
+    assert!(left_out.is_empty(), "{left_out:?}");
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session}),
+    )
+    .await;
+
     // A commit made in the submodule, which the session's own commit points
     // at, is on no remote.
     let moved = "git init -q vendor \
