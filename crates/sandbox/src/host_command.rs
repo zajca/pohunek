@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::firecracker::{Firecracker, Images};
+use crate::import::Answer;
 use crate::{InstanceId, Plan, Readiness, ReapOutcome, SandboxError};
 
 /// Longest request read; a plan is far smaller.
@@ -62,6 +63,15 @@ pub enum Action {
         /// The instance.
         instance: InstanceId,
     },
+    /// Imports what the guest of an instance exported, in the import jail.
+    Import {
+        /// The instance.
+        instance: InstanceId,
+        /// The bare repository of its seed.
+        seed: PathBuf,
+        /// Where the accepted packs go.
+        packs: PathBuf,
+    },
     /// Names the instances of which a process runs. Signals nothing.
     Running,
     /// Ends what a lost worker left of an instance.
@@ -86,6 +96,11 @@ pub enum Reply {
     Prepared {
         /// The arguments of the supervisor that name it.
         arguments: Vec<String>,
+    },
+    /// What the import jail made of an export.
+    Imported {
+        /// Its answer.
+        answer: Answer,
     },
     /// The instances of which a process runs, or may.
     Running {
@@ -175,6 +190,13 @@ fn answer(provider: &Firecracker, action: Action) -> Result<Reply, SandboxError>
             provider.resume(&instance)?;
             prepared(provider, &instance)?
         }
+        Action::Import {
+            instance,
+            seed,
+            packs,
+        } => Reply::Imported {
+            answer: provider.import(&instance, &seed, &packs)?,
+        },
         Action::Running => Reply::Running {
             instances: provider
                 .running()?

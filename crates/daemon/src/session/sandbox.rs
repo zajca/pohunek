@@ -19,6 +19,7 @@ use super::{SessionRegistry, SessionRegistryConfig};
 use crate::sandbox_host::SandboxHost;
 
 mod remove;
+mod results;
 mod resume;
 mod survivors;
 
@@ -102,7 +103,14 @@ impl SessionRegistry {
     #[cfg(feature = "test-util")]
     pub fn enable_sandbox(&self, config: crate::sandbox_host::SandboxHostConfig) {
         // The first configuration stays.
-        let _ = self.inner.sandbox.set(Arc::new(SandboxHost::new(config)));
+        if self
+            .inner
+            .sandbox
+            .set(Arc::new(SandboxHost::new(config)))
+            .is_ok()
+        {
+            self.follow_sandboxed_sessions();
+        }
     }
 }
 

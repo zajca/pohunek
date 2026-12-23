@@ -1,0 +1,207 @@
+//! Taking in what a session's guest exported: the import runs in the provider,
+//! and the accepted work lands in a bare repository of the session that only
+//! the host writes.
+
+// Rust guideline compliant 2026-12-23
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use pohunek_sandbox::host_command::{Action, Reply};
+use pohunek_sandbox::import::{Answer, Verdict, COMMITS};
+use pohunek_sandbox::InstanceId;
+use protocol::ProtocolError;
+
+use super::{refused, seed, unavailable, SandboxHost, SEEDS};
+
+/// Directory of the result repositories, one per session.
+const RESULTS: &str = "results";
+/// The ref of the last accepted commits.
+pub const RESULT_REF: &str = "refs/pohunek/result";
+/// The ref of the last accepted snapshot; absent for a clean working tree.
+pub const SNAPSHOT_REF: &str = "refs/pohunek/snapshot";
+
+/// One import that has to be recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Imported {
+    /// What the import jail made of the transfers.
+    pub answer: Answer,
+}
+
+impl SandboxHost {
+    /// The result repository of session `id`, which may not exist.
+    #[must_use]
+    pub fn result_repository(&self, id: &str) -> PathBuf {
+        self.config
+            .directory
+            .join(RESULTS)
+            .join(format!("{id}.git"))
+    }
+
+    fn spool(&self, id: &str) -> PathBuf {
+        self.state_directory()
+            .join("instances")
+            .join(id)
+            .join("export")
+    }
+
+    /// Takes in what the guest of session `id` exported and the caller has not
+    /// discarded, moving the refs of its result repository to what was
+    /// accepted. `None` when there is nothing to take in.
+    ///
+    /// The export stays until [`Self::discard_export`], so a caller that fails
+    /// to record the outcome imports it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error when the import cannot run.
+    pub async fn import(&self, id: &str, git: &Path) -> Result<Option<Imported>, ProtocolError> {
+        if !self.spool(id).join(COMMITS).is_file() {
+            return Ok(None);
+        }
+        let _turn = self.turn.lock().await;
+        let (files, instance) = self.addressed(id).await?;
+        let failed = |what: String| unavailable(&what, "run `pohunek doctor`");
+        let unrecorded =
+            |error: io::Error| failed(format!("the export cannot be taken in: {error}"));
+        let work = self.work_of(&instance).map_err(unrecorded)?;
+        let seed = self.config.directory.join(SEEDS).join(format!(
+            "{}.git",
+            seed::name_of(&work.commit, work.extra.as_deref())
+        ));
+        let results = self.result_repository(id);
+        create_result_repository(git, &results, &seed, work.commit.len())
+            .await
+            .map_err(unrecorded)?;
+        let request = Action::Import {
+            instance,
+            seed,
+            packs: results.join("objects/pack"),
+        };
+        let answer = match self.ask(&files.images, request).await? {
+            Reply::Imported { answer } => answer,
+            reply => return Err(refused(reply)),
+        };
+        move_refs(git, &results, &work.commit, &answer)
+            .await
+            .map_err(unrecorded)?;
+        Ok(Some(Imported { answer }))
+    }
+
+    /// Removes the export of session `id`, once its outcome is recorded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the removal.
+    pub fn discard_export(&self, id: &str) -> io::Result<()> {
+        match fs::remove_dir_all(self.spool(id)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Removes the result repository of session `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the removal.
+    pub(super) fn discard_results(&self, id: &InstanceId) -> io::Result<()> {
+        match fs::remove_dir_all(self.result_repository(id.as_str())) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// The commits the seed of `instance` holds, from its record.
+    fn work_of(&self, instance: &InstanceId) -> io::Result<SeededWork> {
+        let record = self
+            .state_directory()
+            .join("instances")
+            .join(instance.as_str())
+            .join("instance.json");
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(record)?)?;
+        let checkout = &record["plan"]["checkout"];
+        let commit = checkout["commit"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("the instance has no checkout"))?;
+        Ok(SeededWork {
+            commit: commit.to_owned(),
+            extra: checkout["extra_ref"]["commit"].as_str().map(str::to_owned),
+        })
+    }
+}
+
+struct SeededWork {
+    commit: String,
+    extra: Option<String>,
+}
+
+/// A bare repository at `at` that sees the seed's objects, unless it is there.
+/// Its `HEAD` names no commit, so nothing in the guest's work is read as
+/// attributes of the repository.
+async fn create_result_repository(
+    git: &Path,
+    at: &Path,
+    seed: &Path,
+    id_length: usize,
+) -> io::Result<()> {
+    let alternates = at.join("objects/info/alternates");
+    if alternates.is_file() {
+        return Ok(());
+    }
+    let format = if id_length == 64 { "sha256" } else { "sha1" };
+    run(seed::host_git(git)
+        .args(["init", "--quiet", "--bare", "--template="])
+        .arg(format!("--object-format={format}"))
+        .arg(at))
+    .await?;
+    fs::create_dir_all(at.join("objects/pack"))?;
+    fs::create_dir_all(at.join("objects/info"))?;
+    let mut line = seed.join("objects").into_os_string();
+    line.push("\n");
+    fs::write(alternates, line.as_encoded_bytes())
+}
+
+/// Points the refs of `results` at what `answer` accepted. A refused transfer
+/// leaves its ref as it was.
+async fn move_refs(git: &Path, results: &Path, base: &str, answer: &Answer) -> io::Result<()> {
+    let update = |name: &'static str, to: Option<String>| async move {
+        let mut command = seed::host_git(git);
+        command.arg("--git-dir").arg(results).arg("update-ref");
+        match to {
+            Some(commit) => command.arg(name).arg(commit),
+            None => command.arg("-d").arg(name),
+        };
+        run(&mut command).await
+    };
+    match &answer.commits {
+        Verdict::Accepted { tip, .. } => update(RESULT_REF, Some(tip.clone())).await?,
+        Verdict::Unchanged => update(RESULT_REF, Some(base.to_owned())).await?,
+        _ => return Ok(()),
+    }
+    match &answer.snapshot {
+        Verdict::Accepted { tip, .. } => update(SNAPSHOT_REF, Some(tip.clone())).await,
+        // A snapshot of other commits says nothing about these.
+        _ => update(SNAPSHOT_REF, None).await,
+    }
+}
+
+async fn run(command: &mut tokio::process::Command) -> io::Result<()> {
+    let output = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "git {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}

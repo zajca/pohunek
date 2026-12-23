@@ -1,0 +1,172 @@
+//! What a sandboxed session brought out: taken in once its program ended, and
+//! recorded on the session.
+
+// Rust guideline compliant 2026-12-23
+
+use pohunek_sandbox::import::{Answer, Verdict};
+use protocol::{
+    event, ProtocolError, RuntimeState, SandboxResult, SandboxSnapshotState, SessionId,
+    SessionSandbox, MAX_SANDBOX_LEFT_OUT,
+};
+
+use super::super::{runtime_error, timestamp_now, SessionRegistry};
+
+impl SessionRegistry {
+    /// Takes in what the last run of the sandboxed session `id` exported and
+    /// records it. Does nothing while the session may run.
+    ///
+    /// The caller holds the lifecycle lock of `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error when the import cannot run, and
+    /// the errors of the record; the export then stays for another try.
+    pub(super) async fn import_result(&self, id: &SessionId) -> Result<(), ProtocolError> {
+        let Some(host) = self.sandbox_host() else {
+            return Ok(());
+        };
+        let ended = {
+            let sessions = self.inner.sessions.read().await;
+            sessions.get(id).is_some_and(|entry| {
+                entry.info.sandbox.is_some()
+                    && entry.info.runtime.as_ref().is_some_and(|runtime| {
+                        matches!(runtime.state, RuntimeState::Lost | RuntimeState::Terminal)
+                    })
+            })
+        };
+        if !ended {
+            return Ok(());
+        }
+        let search_path = self.refreshed_search_path().await;
+        let git = crate::git::executable(&search_path)
+            .map_err(|message| runtime_error("git_failed", message))?;
+        let Some(imported) = host.import(&id.0, &git).await? else {
+            return Ok(());
+        };
+        self.record_result(id, &imported.answer).await?;
+        if let Err(error) = host.discard_export(&id.0) {
+            // Imported again next time, which changes nothing.
+            tracing::warn!(session.id = %id.0, error = %error, "a sandbox export is kept");
+        }
+        Ok(())
+    }
+
+    /// Takes in the export of session `id` under its lifecycle lock, for a
+    /// caller that holds none. A failure is logged: the export stays, and
+    /// whatever needs the result tries again.
+    pub(crate) async fn take_in(&self, id: &SessionId) {
+        let _guard = self.lock_lifecycle(id).await;
+        if let Err(error) = self.import_result(id).await {
+            tracing::warn!(session.id = %id.0, error = %error.msg, "a sandbox export is not imported");
+        }
+    }
+
+    async fn record_result(&self, id: &SessionId, answer: &Answer) -> Result<(), ProtocolError> {
+        let persist = self.inner.persist_lock.lock().await;
+        let mut sessions = self.inner.sessions.write().await;
+        let Some(entry) = sessions.get_mut(id) else {
+            return Ok(());
+        };
+        let Some(sandbox) = entry.info.sandbox.as_deref() else {
+            return Ok(());
+        };
+        let mut updated = sandbox.clone();
+        apply(&mut updated, answer, timestamp_now());
+        let updated_at = timestamp_now();
+        if let Some(store) = self.store_for_write()? {
+            let session_id = id.0.clone();
+            let sandbox = updated.clone();
+            let written_at = updated_at.clone();
+            let failed = |what: String| {
+                runtime_error(
+                    "session_store_failed",
+                    format!("failed to record the sandbox result of {}: {what}", id.0),
+                )
+            };
+            self.inner
+                .background
+                .spawn_blocking("replace_session_sandbox", move || {
+                    store.replace_session_sandbox(&session_id, &sandbox, &written_at)
+                })
+                .await
+                .map_err(|_join_error| failed("the task panicked".to_owned()))?
+                .map_err(|error| failed(error.to_string()))?;
+        }
+        entry.info.sandbox = Some(Box::new(updated));
+        entry.info.updated_at = updated_at;
+        let info = entry.published_info();
+        drop(sessions);
+        drop(persist);
+        self.emit(event::SESSION_UPDATED, &info);
+        Ok(())
+    }
+}
+
+/// Puts what `answer` brought onto the record. Commits that were not taken
+/// leave the earlier result, with the reason beside it.
+fn apply(sandbox: &mut SessionSandbox, answer: &Answer, now: String) {
+    let base = sandbox.base_commit.clone();
+    let commit = match &answer.commits {
+        Verdict::Accepted { tip, .. } => Some(tip.clone()),
+        Verdict::Unchanged => Some(base.clone()),
+        _ => None,
+    };
+    let refused = match &answer.commits {
+        Verdict::Refused { reason } => Some(format!("the commits were refused: {reason}")),
+        Verdict::Failed { reason } => Some(format!("the commits could not be exported: {reason}")),
+        Verdict::Absent => Some("the commits did not arrive".to_owned()),
+        Verdict::Accepted { .. } | Verdict::Unchanged => None,
+    };
+    let (snapshot_state, snapshot, snapshot_failure) = match (&refused, &answer.snapshot) {
+        (Some(reason), _) => (SandboxSnapshotState::Failed, None, Some(reason.clone())),
+        (None, Verdict::Accepted { tip, .. }) => {
+            (SandboxSnapshotState::Taken, Some(tip.clone()), None)
+        }
+        (None, Verdict::Unchanged) => (SandboxSnapshotState::Clean, None, None),
+        (None, Verdict::Refused { reason } | Verdict::Failed { reason }) => {
+            (SandboxSnapshotState::Failed, None, Some(reason.clone()))
+        }
+        (None, Verdict::Absent) => (
+            SandboxSnapshotState::Failed,
+            None,
+            Some("the snapshot did not arrive".to_owned()),
+        ),
+    };
+    let named = answer.left_out.len().min(MAX_SANDBOX_LEFT_OUT);
+    let omitted = u32::try_from(answer.left_out.len() - named)
+        .unwrap_or(u32::MAX)
+        .saturating_add(answer.left_out_omitted);
+    sandbox.fully_exported = refused.is_none()
+        && snapshot_state != SandboxSnapshotState::Failed
+        && !answer.unexported_refs
+        && answer.left_out.is_empty()
+        && omitted == 0;
+    let earlier = sandbox.result.as_ref().map(|result| result.commit.clone());
+    sandbox.result = Some(SandboxResult {
+        commit: commit.or(earlier).unwrap_or(base),
+        snapshot_state,
+        snapshot,
+        snapshot_failure: snapshot_failure.map(|text| quoted(text.as_bytes())),
+        exported_at: now,
+        left_out: answer
+            .left_out
+            .iter()
+            .take(named)
+            .map(|hex| quoted(&bytes_of(hex)))
+            .collect(),
+        left_out_omitted: omitted,
+    });
+}
+
+/// `text` with its control characters and whatever is no text quoted.
+fn quoted(text: &[u8]) -> String {
+    String::from_utf8_lossy(text).escape_debug().to_string()
+}
+
+fn bytes_of(hex: &str) -> Vec<u8> {
+    hex.as_bytes()
+        .chunks(2)
+        .filter_map(|pair| std::str::from_utf8(pair).ok())
+        .filter_map(|pair| u8::from_str_radix(pair, 16).ok())
+        .collect()
+}

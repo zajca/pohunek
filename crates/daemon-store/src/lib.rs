@@ -65,7 +65,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pohunek_platform::filesystem::{AtomicReplaceError, FsError, TrustedDir};
-use protocol::{ProjectSource, RepoHookScript, RuntimeRef, RuntimeState, SessionInfo};
+use protocol::{
+    ProjectSource, RepoHookScript, RuntimeRef, RuntimeState, SessionInfo, SessionSandbox,
+};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -1398,6 +1400,34 @@ impl Store {
         if let Some(recovery) = record.recovery.as_mut() {
             recovery.metadata.clone_from(metadata);
         }
+        Ok(self.write_entries(records, &snapshot)?.with_value(true))
+    }
+
+    /// Replaces what one session's current record says of its sandbox, and
+    /// leaves every other field as persisted. No record at all is a no-op
+    /// success.
+    pub fn replace_session_sandbox(
+        &self,
+        session_id: &str,
+        sandbox: &SessionSandbox,
+        updated_at: &str,
+    ) -> io::Result<StoreMutation<bool>> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = self.snapshot()?;
+        let mut records = snapshot.records.clone();
+        let Some(entry) = records
+            .sessions
+            .iter_mut()
+            .find(|entry| entry.record.session_id == session_id)
+        else {
+            return Ok(StoreMutation::Synced(false));
+        };
+        let record = entry.edit();
+        record.info.sandbox = Some(Box::new(sandbox.clone()));
+        updated_at.clone_into(&mut record.info.updated_at);
         Ok(self.write_entries(records, &snapshot)?.with_value(true))
     }
 

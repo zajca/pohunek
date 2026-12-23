@@ -4,20 +4,28 @@
 // Rust guideline compliant 2026-12-23
 
 use protocol::{
-    ErrorClass, ProtocolError, SessionId, SessionRemoveResult, SessionSandbox,
-    SANDBOX_WORK_NOT_TAKEN_CODE,
+    ErrorClass, ProtocolError, SandboxSnapshotState, SessionId, SessionRemoveResult,
+    SessionSandbox, SANDBOX_WORK_NOT_TAKEN_CODE,
 };
 
 use super::super::{SessionRegistry, UnansweredStop, UnconfirmedCleanup};
 use super::{not_startable, unavailable};
 
 /// Whether removing a session would lose work of its sandbox. Only a record
-/// that proves the work was taken out says no; a sandbox whose machine never
-/// started holds none.
+/// that proves there is none, or that it was taken out, says no; a sandbox
+/// whose machine never started holds none.
 pub(in crate::session) fn holds_work(sandbox: &SessionSandbox) -> bool {
     let started = !sandbox.base_commit.is_empty();
-    let taken_out = sandbox.fully_exported && sandbox.taken.is_some();
-    started && !taken_out
+    let Some(result) = sandbox.result.as_ref().filter(|_| sandbox.fully_exported) else {
+        return started;
+    };
+    let nothing_new = result.commit == sandbox.base_commit
+        && result.snapshot_state == SandboxSnapshotState::Clean;
+    let taken_out = sandbox
+        .taken
+        .as_ref()
+        .is_some_and(|taken| taken.commit == result.commit && taken.snapshot == result.snapshot);
+    started && !nothing_new && !taken_out
 }
 
 impl SessionRegistry {
@@ -121,6 +129,11 @@ impl SessionRegistry {
         &self,
         id: &SessionId,
     ) -> Result<(), ProtocolError> {
+        if self.sandbox_of(id).await?.is_none() {
+            return Ok(());
+        }
+        // What the last run brought out decides, so it is taken in first.
+        self.take_in(id).await;
         if !self
             .sandbox_of(id)
             .await?

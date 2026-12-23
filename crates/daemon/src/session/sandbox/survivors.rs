@@ -5,7 +5,7 @@
 
 // Rust guideline compliant 2026-12-23
 
-use protocol::{DoctorCheck, DoctorStatus, ProtocolError, RuntimeState, SessionId};
+use protocol::{DoctorCheck, DoctorStatus, ProtocolError, RuntimeState, SessionId, SessionInfo};
 
 use super::super::SessionRegistry;
 
@@ -48,6 +48,18 @@ impl SessionRegistry {
         let Some(host) = self.sandbox_host() else {
             return;
         };
+        // Exports of runs that ended while no daemon ran.
+        let sandboxed: Vec<SessionId> = {
+            let sessions = self.inner.sessions.read().await;
+            sessions
+                .iter()
+                .filter(|(_, entry)| entry.info.sandbox.is_some())
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for id in &sandboxed {
+            self.take_in(id).await;
+        }
         let unowned = match self.unowned_sandboxes().await {
             Ok(unowned) => unowned,
             Err(error) => {
@@ -76,6 +88,9 @@ impl SessionRegistry {
     /// Runs [`Self::end_unowned_sandboxes`] beside the daemon's start, which a
     /// slow or missing helper must not delay.
     pub fn spawn_sandbox_sweep_in(&self, tasks: &crate::shutdown::DaemonShutdown) {
+        if self.sandbox_host().is_none() {
+            return;
+        }
         let sweep = tokio::spawn({
             let sessions = self.clone();
             async move { sessions.end_unowned_sandboxes().await }
@@ -87,6 +102,27 @@ impl SessionRegistry {
                 sweep.abort();
             },
         );
+    }
+
+    /// Takes in what a sandboxed session brings out as its program ends, so it
+    /// is on the session before anybody asks. What is missed is taken in when
+    /// it is needed.
+    pub(super) fn follow_sandboxed_sessions(&self) {
+        let mut events = self.subscribe();
+        let sessions = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(event) => {
+                        if let Some(id) = ended_sandbox(&event) {
+                            sessions.take_in(&id).await;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
     }
 
     /// The `doctor` check of the sandbox, which also names every machine left
@@ -107,4 +143,14 @@ impl SessionRegistry {
             ),
         ))
     }
+}
+
+/// The sandboxed session `event` says has no program any more.
+fn ended_sandbox(event: &protocol::Event) -> Option<SessionId> {
+    let session: SessionInfo =
+        serde_json::from_value(event.payload().get("session")?.clone()).ok()?;
+    let ended = session.runtime.as_ref().is_some_and(|runtime| {
+        matches!(runtime.state, RuntimeState::Lost | RuntimeState::Terminal)
+    });
+    (ended && session.sandbox.is_some()).then_some(session.id)
 }

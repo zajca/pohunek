@@ -7,7 +7,10 @@
 // Rust guideline compliant 2026-12-22
 
 mod pins;
+mod results;
 mod seed;
+
+pub use results::{Imported, RESULT_REF, SNAPSHOT_REF};
 
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, Read as _, Write as _};
@@ -318,7 +321,17 @@ impl SandboxHost {
     pub async fn remove(&self, id: &str) -> Result<(), ProtocolError> {
         let _turn = self.turn.lock().await;
         let (files, instance) = self.addressed(id).await?;
-        self.end(&files.images, Action::Remove { instance }).await?;
+        self.end(
+            &files.images,
+            Action::Remove {
+                instance: instance.clone(),
+            },
+        )
+        .await?;
+        // A result left behind costs room only; the removal is done.
+        if let Err(error) = self.discard_results(&instance) {
+            tracing::warn!(error = %error, "the sandbox result of a removed session is kept");
+        }
         let seeds = self.config.directory.join(SEEDS);
         let instances = self.state_directory().join("instances");
         // A seed left behind costs room only; the removal is done.

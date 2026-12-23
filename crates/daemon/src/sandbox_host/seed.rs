@@ -152,7 +152,7 @@ fn entries(directory: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// The daemon's `git`, run without blocking and ended with its caller.
-fn host_git(git: &Path) -> Command {
+pub(super) fn host_git(git: &Path) -> Command {
     let mut command = Command::from(crate::git::command_of(git));
     command.kill_on_drop(true);
     command

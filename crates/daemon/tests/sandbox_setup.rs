@@ -449,6 +449,53 @@ async fn refuses_a_host_profile(
     assert_eq!(refusal.code, "sandbox_agent_unsupported", "{refusal:?}");
 }
 
+/// What the last run of `id` brought out, once the daemon recorded it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn result_of(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    id: &protocol::SessionId,
+) -> (protocol::SessionSandbox, protocol::SandboxResult) {
+    let shared = tokio::sync::Mutex::new(local);
+    let shared = &shared;
+    pohunek_test_support::wait::wait_until("the result of the run", || async move {
+        let mut local = shared.lock().await;
+        let info: protocol::SessionInfo =
+            call(&mut **local, method::SESSION_INSPECT, json!(id)).await;
+        let sandbox = *info.sandbox.expect("a sandboxed session");
+        let result = sandbox.result.clone()?;
+        Some((sandbox, result))
+    })
+    .await
+}
+
+/// The stopped run left an untracked file and no commit: the snapshot holds
+/// it in the session's own repository on the host.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn the_result_holds_what_was_left(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    directory: &Path,
+    session: &protocol::SessionInfo,
+) {
+    let (sandbox, result) = result_of(local, &session.id).await;
+    assert_eq!(result.commit, sandbox.base_commit, "{result:?}");
+    assert_eq!(
+        result.snapshot_state,
+        protocol::SandboxSnapshotState::Taken,
+        "{result:?}"
+    );
+    assert!(sandbox.fully_exported, "{sandbox:?}");
+    let repository = directory
+        .join("sandbox/results")
+        .join(format!("{}.git", session.id.0));
+    let kept = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&repository)
+        .args(["cat-file", "blob", "refs/pohunek/snapshot:kept"])
+        .output()
+        .expect("run git");
+    assert_eq!(String::from_utf8_lossy(&kept.stdout), "last-words");
+}
+
 /// A resumed session is the same guest directory on the same disk, with the
 /// record of its sandbox carried over.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -463,7 +510,9 @@ async fn resume_runs_on_the_same_disk(
     let resumed = answer.session;
     assert_eq!(resumed.id, before.id);
     assert_eq!(resumed.cwd, before.cwd);
-    assert_eq!(resumed.sandbox, before.sandbox);
+    let sandbox = resumed.sandbox.as_deref().expect("a sandboxed session");
+    assert!(!sandbox.fully_exported, "a new run may hold more");
+    assert!(sandbox.result.is_some(), "what came out before stays");
     let _: serde_json::Value = call(
         local,
         method::SESSION_INPUT,
@@ -644,6 +693,7 @@ async fn stop_keeps_the_last_writes(
     let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session.id)).await;
 
     assert_eq!(file_on_disk(directory, session, "kept"), "last-words");
+    the_result_holds_what_was_left(local, directory, session).await;
 }
 
 /// A session started with a directory alone takes what is checked out there,
@@ -696,6 +746,12 @@ async fn starts_from_the_named_checkout(
     );
     assert!(session.warnings.is_empty(), "{:?}", session.warnings);
     let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session.id)).await;
+    let _: protocol::SessionRemoveResult =
+        call(local, method::SESSION_REMOVE, json!(session.id)).await;
+    assert!(!directory
+        .join("sandbox/results")
+        .join(format!("{}.git", session.id.0))
+        .exists());
 
     // A branch that carries the derived name of a session is not its start.
     git(repository, &["branch", "sandbox/derived", "side"]);

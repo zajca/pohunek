@@ -26,7 +26,7 @@ pub use run::{run, Session};
 
 use crate::artifact::{io_error, verify, Stamp};
 use crate::host::{jail_refusal, kernel_release, Vendor};
-use crate::import::GitProgram;
+use crate::import::{self, Answer, GitProgram};
 use crate::jail::{Access, Bubblewrap, Jail, JailError, JailKeeper};
 use crate::{
     Artifact, InstanceId, LaunchCommand, Plan, Provider, Readiness, ReapOutcome, SandboxError,
@@ -640,6 +640,42 @@ impl Firecracker {
         }
         running.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         Ok(running)
+    }
+
+    /// Imports what the guest of `instance` exported against the repository
+    /// `seed` of its seed, and moves the accepted packs into `packs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError`] for an instance without a checkout, a host
+    /// whose git the jail cannot run, and an import that cannot run.
+    pub fn import(
+        &self,
+        instance: &InstanceId,
+        seed: &Path,
+        packs: &Path,
+    ) -> Result<Answer, SandboxError> {
+        let directory = self.instance_directory(instance);
+        let record: Instance = read_json(&directory.join(INSTANCE_RECORD))?;
+        let checkout = record.plan.checkout.ok_or_else(|| {
+            io_error(&directory, io::Error::other("the instance has no checkout"))
+        })?;
+        let known: Vec<String> = checkout
+            .extra_ref
+            .map(|extra| extra.commit)
+            .into_iter()
+            .collect();
+        import::import(&import::Request {
+            program: &self.supervisor,
+            spool: &directory.join(export::SPOOL),
+            output: &directory.join("import"),
+            seed,
+            packs,
+            base: &checkout.commit,
+            known: &known,
+            git: &GitProgram::find(std::env::var_os("PATH").as_deref())?,
+            limits: import::LIMITS,
+        })
     }
 
     /// Ends what a lost worker left of an instance, and removes its run
