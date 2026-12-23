@@ -17,16 +17,16 @@ use protocol::RuntimeState;
 use protocol::{
     quoted_guest_name, ErrorClass, ProtocolError, SandboxName, SandboxNames, SandboxResult,
     SandboxSnapshotState, SandboxTakeOutcome, SandboxTakeParams, SandboxTakeResult,
-    SandboxTakeState, SandboxTaken, SessionId, SessionSandbox, MAX_SANDBOX_TAKE_NAMES,
-    SANDBOX_BRANCH_CHECKED_OUT_CODE, SANDBOX_BRANCH_DIVERGED_CODE, SANDBOX_IMPORT_REFUSED_CODE,
-    SANDBOX_RESULT_CHANGED_CODE, SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
+    SandboxTakeState, SandboxTaken, SessionId, SessionSandbox, MAX_CONTROL_LINE_BYTES,
+    MAX_SANDBOX_TAKE_NAMES, SANDBOX_BRANCH_CHECKED_OUT_CODE, SANDBOX_BRANCH_DIVERGED_CODE,
+    SANDBOX_IMPORT_REFUSED_CODE, SANDBOX_RESULT_CHANGED_CODE, SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
 };
 
 use super::super::{runtime_error, session_not_found, SessionRegistry};
 use super::not_startable;
 use super::refuse_head_as_branch;
 use super::repository::{owner_command, owner_output};
-use super::repository::{shell_word, ResultRepository};
+use super::repository::{shell_word, ResultRepository, UNFOLLOWED_NOTE};
 use super::results::missing;
 use crate::sandbox_host::{limit_result_git, RESULT_REF, SNAPSHOT_REF};
 use crate::worktree::{run_output_bounded, validate_git_ref_arg, GitScope, RepoHookLayer};
@@ -34,6 +34,9 @@ use crate::worktree::{run_output_bounded, validate_git_ref_arg, GitScope, RepoHo
 /// Longest the fetch into the owner's repository takes: an export may carry
 /// hundreds of megabytes.
 const FETCH_TIMEOUT: Duration = Duration::from_mins(10);
+/// Most bytes one list of names takes in an answer. Its three lists, or the
+/// message of a refusal, stay within one line of the protocol.
+const MAX_NAMES_BYTES: usize = MAX_CONTROL_LINE_BYTES / 5;
 
 /// What one take reads and writes.
 struct Take {
@@ -134,7 +137,13 @@ impl SessionRegistry {
             .await
             .map_err(|error| failed(format!("the task panicked: {error}")))??;
         if let Some(taken) = taken {
-            self.record_taken(&id, taken).await?;
+            // The branch is written already: an error would deny that.
+            if let Err(error) = self.record_taken(&id, taken).await {
+                result.notes.push(format!(
+                    "that this was taken is not recorded: {}",
+                    error.msg.escape_debug()
+                ));
+            }
         }
         result.notes.extend(stale);
         Ok(result)
@@ -182,7 +191,7 @@ impl Take {
             branch_at: branch_at.clone(),
         };
         self.require_work(result)?;
-        self.describe(base, result, &mut answer)?;
+        self.describe(base, result, branch_at.as_deref(), &mut answer)?;
         answer.state = Some(state.clone());
 
         let included = if params.uncommitted {
@@ -289,7 +298,9 @@ impl Take {
             .collect::<Vec<_>>()
             .join(", ");
         let more = flagged.total() - flagged.names.len() as u64;
-        if more > 0 {
+        if flagged.names.is_empty() {
+            listed = format!("{more} with names too long to list here");
+        } else if more > 0 {
             listed = format!("{listed} and {more} more");
         }
         let (what, parts) = if uncommitted {
@@ -316,9 +327,9 @@ impl Take {
             SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
             format!("{what} files that tools run by themselves: {listed}"),
             Some(format!(
-                "read them under {parts} of `pohunek session diff {id}` and run the command \
-                 it ends with; `{command} --expect {expected} --accept-auto-run-files` takes \
-                 what this refusal is about"
+                "read them under {parts} of `pohunek session diff {id}`; then \
+                 `{command} --expect {expected} --accept-auto-run-files` takes what this refusal \
+                 is about"
             )),
         )
     }
@@ -328,15 +339,41 @@ impl Take {
         &self,
         base: &str,
         result: &SandboxResult,
+        branch_at: Option<&str>,
         answer: &mut SandboxTakeResult,
     ) -> Result<(), ProtocolError> {
         answer.commits = self.commits(base, &result.commit)?;
-        let mut flagged = self.auto_run(base, &result.commit)?;
+        // What ran by itself on the branch already. A commit the result
+        // repository lacks is one the take does not build on, which is refused
+        // later.
+        let held = match branch_at {
+            Some(at) if self.has_commit(at)? => Some((at, self.auto_run(base, at)?.0)),
+            _ => None,
+        };
+        let mut incomplete = false;
+        let mut unheld = |to: &str| -> Result<BTreeSet<Vec<u8>>, ProtocolError> {
+            let (mut flagged, unfollowed) = self.auto_run(base, to)?;
+            incomplete |= unfollowed;
+            // A file that ran by itself on the branch, and is the same in
+            // content and mode, is not asked about again.
+            if let Some((at, ran)) = &held {
+                let differing: BTreeSet<Vec<u8>> = self
+                    .results
+                    .changes(at, to)
+                    .map_err(failed)?
+                    .into_iter()
+                    .map(|change| change.path)
+                    .collect();
+                flagged.retain(|path| differing.contains(path) || !ran.contains(path));
+            }
+            Ok(flagged)
+        };
+        let mut flagged = unheld(&result.commit)?;
         answer.auto_run = names(flagged.iter().map(Vec::as_slice));
         if let Some(snapshot) = &result.snapshot {
             // The commits go with the snapshot, so a file the working tree no
             // longer has still lands in the branch.
-            flagged.extend(self.auto_run(base, snapshot)?);
+            flagged.extend(unheld(snapshot)?);
             let uncommitted = self
                 .results
                 .changes(&result.commit, snapshot)
@@ -344,6 +381,9 @@ impl Take {
             answer.uncommitted = names(uncommitted.iter().map(|change| change.path.as_slice()));
         }
         answer.auto_run_uncommitted = names(flagged.iter().map(Vec::as_slice));
+        if incomplete {
+            answer.notes.push(UNFOLLOWED_NOTE.to_owned());
+        }
         if answer.commits > 1 || (answer.commits > 0 && result.snapshot.is_some()) {
             answer.notes.push(
                 "files are compared at the ends only: what the commits in between changed and \
@@ -513,14 +553,19 @@ impl Take {
             }))
     }
 
-    /// Whether `tip` builds on `commit`. A commit the result repository lacks
-    /// is one it does not build on.
-    fn is_ancestor(&self, commit: &str, tip: &str) -> Result<bool, ProtocolError> {
+    /// Whether the result repository holds `commit`.
+    fn has_commit(&self, commit: &str) -> Result<bool, ProtocolError> {
         let present = self
             .results
             .run(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
             .map_err(failed)?;
-        if !present.status.success() {
+        Ok(present.status.success())
+    }
+
+    /// Whether `tip` builds on `commit`. A commit the result repository lacks
+    /// is one it does not build on.
+    fn is_ancestor(&self, commit: &str, tip: &str) -> Result<bool, ProtocolError> {
+        if !self.has_commit(commit)? {
             return Ok(false);
         }
         let output = self
@@ -569,11 +614,12 @@ impl Take {
             .map_err(|_error| failed("git counted no number".to_owned()))
     }
 
-    /// The changed files of `to` that something runs or follows by itself.
-    fn auto_run(&self, base: &str, to: &str) -> Result<BTreeSet<Vec<u8>>, ProtocolError> {
+    /// The changed files of `to` that something runs or follows by itself, and
+    /// whether links were left unfollowed.
+    fn auto_run(&self, base: &str, to: &str) -> Result<(BTreeSet<Vec<u8>>, bool), ProtocolError> {
         let changes = self.results.changes(base, to).map_err(failed)?;
         let flagged = self.results.auto_run(&changes, to).map_err(failed)?;
-        Ok(flagged.into_iter().collect())
+        Ok((flagged.paths.into_iter().collect(), flagged.incomplete))
     }
 
     /// Fetches the result or the snapshot into the branch. git itself refuses
@@ -630,12 +676,18 @@ impl Take {
 
 fn names<'a>(paths: impl Iterator<Item = &'a [u8]>) -> SandboxNames {
     let mut listed = SandboxNames::default();
+    let mut room = MAX_NAMES_BYTES;
     for path in paths {
-        if listed.names.len() < MAX_SANDBOX_TAKE_NAMES {
-            listed.names.push(SandboxName {
-                name: quoted_guest_name(path),
-                bytes: hex(path),
-            });
+        let name = SandboxName {
+            name: quoted_guest_name(path),
+            bytes: hex(path),
+        };
+        // Two strings always serialize.
+        let length = serde_json::to_string(&name).map_or(usize::MAX, |json| json.len());
+        // Once one is left out, so is every later one.
+        if listed.omitted == 0 && listed.names.len() < MAX_SANDBOX_TAKE_NAMES && length <= room {
+            room -= length;
+            listed.names.push(name);
         } else {
             listed.omitted = listed.omitted.saturating_add(1);
         }

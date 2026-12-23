@@ -38,6 +38,8 @@ fn guest_diff() -> String {
 }
 /// Exit status of a program that `SIGINT` ended, as the shell reports it.
 const INTERRUPTED: &str = "client-exit:130:";
+/// The note of the fixture's diff, which ends with a command.
+const NOTE: &str = "to take what is shown here: `pohunek sandbox take s-take-1 --expect`";
 
 /// The parameters of each `sandbox.take`, in arrival order.
 type Takes = Arc<Mutex<Vec<Value>>>;
@@ -87,6 +89,7 @@ fn reply(request: &Request, takes: &Takes) -> Option<Value> {
             "diff": guest_diff(),
             "base": "main",
             "truncated": false,
+            "note": NOTE,
             "sandbox": {"commit": "a".repeat(40)},
         }),
         method::SANDBOX_TAKE => {
@@ -290,6 +293,11 @@ fn a_terminal_is_given_nothing_of_the_guests_file_that_it_would_act_on() {
     for acting in ['\u{1b}', '\u{7}', '\u{202e}'] {
         assert!(!shown.contains(acting), "{shown:?}");
     }
+
+    // Nothing the guest wrote follows the command of the note.
+    let (before, after) = shown.split_once(NOTE).expect("the note");
+    assert!(before.contains("diff --git a/f b/f"), "{shown:?}");
+    assert!(!after.contains("cGF3bmVk"), "{shown:?}");
 
     // A pipe gets the diff as it is.
     let env = TestEnv::new().expect("create the hermetic test environment");

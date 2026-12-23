@@ -52,6 +52,16 @@ pub(super) fn print_diff(result: &SessionDiffResult, session_id: &str, host: &st
     if result.truncated {
         eprintln!("warning: diff for session {session_id} was truncated to fit the size cap");
     }
+    // A sandbox's guest wrote the files, so a terminal is given none of what
+    // it would act on; a pipe gets the diff as it is.
+    if result.sandbox.is_some() && io::stdout().is_terminal() {
+        print!("{}", inert(&result.diff));
+    } else {
+        print!("{}", result.diff);
+    }
+    // After the diff, so that no line the guest wrote follows the command the
+    // note ends with. A failed flush shows with the next write.
+    let _ = io::stdout().flush();
     if let Some(note) = &result.note {
         let command = "pohunek sandbox take";
         eprintln!(
@@ -61,13 +71,6 @@ pub(super) fn print_diff(result: &SessionDiffResult, session_id: &str, host: &st
                 &format!("{command} {named} ")
             )
         );
-    }
-    // A sandbox's guest wrote the files, so a terminal is given none of what
-    // it would act on; a pipe gets the diff as it is.
-    if result.sandbox.is_some() && io::stdout().is_terminal() {
-        print!("{}", inert(&result.diff));
-    } else {
-        print!("{}", result.diff);
     }
 }
 

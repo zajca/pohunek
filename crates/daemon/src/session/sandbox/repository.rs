@@ -5,8 +5,9 @@
 
 // Rust guideline compliant 2026-12-23
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read as _};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
@@ -123,6 +124,18 @@ pub(super) fn owner_output(
     let mut command = owner_command(repository, scope).map_err(failed)?;
     command.args(args);
     run_output_bounded(command, GIT_COMMAND_TIMEOUT).map_err(failed)
+}
+
+/// Said where [`AutoRun::incomplete`] is.
+pub(super) const UNFOLLOWED_NOTE: &str =
+    "not every link was followed, so every changed file counts as one that tools may run";
+
+/// What of a list of changes something runs or follows by itself.
+#[derive(Debug)]
+pub(super) struct AutoRun {
+    pub(super) paths: Vec<Vec<u8>>,
+    /// The bound on links was reached: every change is in `paths`.
+    pub(super) incomplete: bool,
 }
 
 /// One file that differs between two trees.
@@ -258,7 +271,7 @@ impl ResultRepository {
 
     /// The paths of `changes`, which lead to the tree `to`, that something runs
     /// or follows by itself.
-    pub(super) fn auto_run(&self, changes: &[Change], to: &str) -> Result<Vec<Vec<u8>>, String> {
+    pub(super) fn auto_run(&self, changes: &[Change], to: &str) -> Result<AutoRun, String> {
         let followed = self.followed(to)?;
         let mut flagged = Vec::new();
         let mut links_read = 0;
@@ -275,7 +288,10 @@ impl ResultRepository {
                 flagged.push(change.path.clone());
             }
         }
-        Ok(flagged)
+        Ok(AutoRun {
+            paths: flagged,
+            incomplete: followed.incomplete,
+        })
     }
 
     fn blob(&self, id: &str) -> Result<Vec<u8>, String> {
@@ -287,7 +303,8 @@ impl ResultRepository {
     }
 
     /// What the links with a listed name in the tree `tree` lead to inside it:
-    /// a tool that follows `AGENTS.md` or `.githooks` reads those files.
+    /// a tool that follows `AGENTS.md` or `.githooks` reads those files. A link
+    /// at or below one of them is followed in turn.
     fn followed(&self, tree: &str) -> Result<Followed, String> {
         let args = [
             "ls-tree",
@@ -298,7 +315,7 @@ impl ResultRepository {
             tree,
         ];
         let links = self.stream(&args, |output| {
-            let mut links = HashMap::new();
+            let mut links = BTreeMap::new();
             let mut listed = 0;
             while let Some(record) = field(output)? {
                 // `mode type id`, tab, path.
@@ -317,65 +334,96 @@ impl ResultRepository {
             Ok(links)
         })?;
         let mut followed = Followed::default();
-        let listed: Vec<&Vec<u8>> = links.keys().filter(|path| is_listed(path)).collect();
-        if listed.len() > MAX_LINKS_READ {
-            followed.everything = true;
-            return Ok(followed);
-        }
+        let mut starts: VecDeque<&Vec<u8>> = links.keys().filter(|path| is_listed(path)).collect();
+        let mut queued: HashSet<&Vec<u8>> = starts.iter().copied().collect();
         let mut targets = HashMap::new();
-        for link in listed {
-            let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
-            let mut at: Vec<Vec<u8>> = components(link);
-            let first = at.pop();
-            pending.extend(first);
-            let mut hops = 0;
-            // What lies outside the tree is nothing a change could name.
-            let mut outside = false;
-            while let Some(name) = pending.pop_front() {
-                match name.as_slice() {
-                    b"" | b"." => continue,
-                    b".." => {
-                        if at.pop().is_none() {
-                            outside = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    _ => at.push(name),
-                }
-                let path = at.join(&b'/');
-                let Some(id) = links.get(&path) else {
-                    continue;
-                };
-                hops += 1;
-                if hops > MAX_LINK_HOPS {
-                    outside = true;
-                    break;
-                }
-                followed.paths.insert(path);
-                if !targets.contains_key(id) {
-                    targets.insert(id.clone(), self.blob(id)?);
-                }
-                let target = &targets[id];
-                at.pop();
-                if target.starts_with(b"/") {
-                    outside = true;
-                    break;
-                }
-                for part in components(target).into_iter().rev() {
-                    pending.push_front(part);
-                }
+        while let Some(link) = starts.pop_front() {
+            if queued.len() > MAX_LINKS_READ {
+                followed.everything = true;
+                followed.incomplete = true;
+                break;
             }
-            if outside {
+            let Some((reached, hops)) = self.resolve(link, &links, &mut targets, &mut followed)?
+            else {
+                continue;
+            };
+            if reached.is_empty() {
+                followed.everything |= hops > 0;
                 continue;
             }
-            if !at.is_empty() {
-                followed.paths.insert(at.join(&b'/'));
-            } else if hops > 0 {
-                followed.everything = true;
+            let below = [reached.as_slice(), b"/"].concat();
+            let further = links
+                .get_key_value(&reached)
+                .into_iter()
+                .chain(
+                    links
+                        .range::<[u8], _>((Bound::Included(below.as_slice()), Bound::Unbounded))
+                        .take_while(|(path, _)| path.starts_with(&below)),
+                )
+                .map(|(path, _)| path);
+            for link in further {
+                if queued.insert(link) {
+                    starts.push_back(link);
+                }
             }
+            followed.paths.insert(reached);
         }
         Ok(followed)
+    }
+
+    /// The path `link` leads to through the links of the tree, empty for its
+    /// root, and after how many of them; `None` when that is outside the tree. Each link passed goes into
+    /// `followed`.
+    fn resolve<'a>(
+        &self,
+        link: &[u8],
+        links: &'a BTreeMap<Vec<u8>, String>,
+        targets: &mut HashMap<&'a String, Vec<u8>>,
+        followed: &mut Followed,
+    ) -> Result<Option<(Vec<u8>, usize)>, String> {
+        let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut at: Vec<Vec<u8>> = components(link);
+        let first = at.pop();
+        pending.extend(first);
+        let mut hops = 0;
+        while let Some(name) = pending.pop_front() {
+            match name.as_slice() {
+                b"" | b"." => continue,
+                b".." => {
+                    // What lies outside the tree is nothing a change could name.
+                    if at.pop().is_none() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                _ => at.push(name),
+            }
+            let path = at.join(&b'/');
+            let Some(id) = links.get(&path) else {
+                continue;
+            };
+            hops += 1;
+            if hops > MAX_LINK_HOPS {
+                return Ok(None);
+            }
+            followed.paths.insert(path);
+            if !targets.contains_key(id) {
+                targets.insert(id, self.blob(id)?);
+            }
+            // The system reads a target up to its first NUL.
+            let target = targets[id]
+                .split(|byte| *byte == 0)
+                .next()
+                .unwrap_or_default();
+            at.pop();
+            if target.starts_with(b"/") {
+                return Ok(None);
+            }
+            for part in components(target).into_iter().rev() {
+                pending.push_front(part);
+            }
+        }
+        Ok(Some((at.join(&b'/'), hops)))
     }
 }
 
@@ -385,6 +433,8 @@ struct Followed {
     paths: HashSet<Vec<u8>>,
     /// A link leads to the root, or there are too many to read.
     everything: bool,
+    /// There are too many to read.
+    incomplete: bool,
 }
 
 impl Followed {
@@ -458,7 +508,9 @@ fn parse_change(header: &[u8], path: Vec<u8>) -> Option<Change> {
 /// Whether the symlink at `path` pointing to `target` may lead out of the
 /// tree. A `..` after a name is one too: that name may itself be a link.
 fn leaves_tree(path: &[u8], target: &[u8]) -> bool {
-    if target.starts_with(b"/") {
+    // The system ends a target at a NUL, so what follows it hides where the
+    // link leads.
+    if target.starts_with(b"/") || target.contains(&0) {
         return true;
     }
     let mut depth = path.split(|byte| *byte == b'/').count() - 1;

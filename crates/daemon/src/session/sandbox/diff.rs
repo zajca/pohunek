@@ -21,7 +21,7 @@ use super::super::diff::{session_diff_base_unresolved, DIFF_OUTPUT_FLAGS};
 use super::super::{runtime_error, session_not_found, SessionRegistry};
 use super::not_startable;
 use super::repository::owner_output;
-use super::repository::{shell_word, ResultRepository};
+use super::repository::{shell_word, ResultRepository, UNFOLLOWED_NOTE};
 use super::results::missing;
 use crate::sandbox_host::limit_result_git;
 use crate::worktree::{run_output_bounded, GitScope, RepoHookLayer, GIT_COMMAND_TIMEOUT};
@@ -84,32 +84,39 @@ impl SessionRegistry {
         };
         let base_commit = sandbox.base_commit.clone();
         let scope = GitScope::new(RepoHookLayer::Skip, &search_path);
-        let pin = match (&repository, &state_shown) {
-            (Some(repository), Some(shown)) => Some(format!(
-                "to take what is shown here: `pohunek sandbox take {} --expect {}:{}:{} \
-                 --accept-auto-run-files`, with `--uncommitted` for both parts",
-                id.0,
-                shown.commit,
-                shown.snapshot.as_deref().unwrap_or_default(),
-                branch_at(repository, &scope, &sandbox.branch)?,
-            )),
-            _ => None,
-        };
+        let shown_state = state_shown.clone();
+        let session = id.0.clone();
         let compared = tokio::task::spawn_blocking(move || {
-            let tip = result.snapshot.as_ref().unwrap_or(&result.commit);
-            let from = match (base, repository) {
+            let from = match (base, &repository) {
                 (Some(base), Some(repository)) => {
-                    fork_point(&results, &scope, &repository, &base, tip)?
+                    fork_point(&results, &scope, repository, &base, &result.commit)?
                 }
                 (Some(base), None) => return Err(session_diff_base_unresolved(&base, "")),
                 (None, _) => base_commit,
             };
-            parts(&results, &from, &result.commit, result.snapshot.as_deref())
+            let mut compared = parts(&results, &from, &result.commit, result.snapshot.as_deref())?;
+            // The command names where the branch stands. Only files that run
+            // by themselves need it, and the diff does not depend on the
+            // owner's repository otherwise.
+            if let (true, Some(repository), Some(shown)) =
+                (compared.flagged, &repository, &shown_state)
+            {
+                compared.pin = branch_at(repository, &scope, &sandbox.branch).map(|branch_at| {
+                    format!(
+                        "to take what is shown here: `pohunek sandbox take {session} --expect \
+                         {}:{}:{branch_at} --accept-auto-run-files`, with `--uncommitted` for both \
+                         parts",
+                        shown.commit,
+                        shown.snapshot.as_deref().unwrap_or_default(),
+                    )
+                });
+            }
+            Ok(compared)
         })
         .await
         .map_err(|error| failed(format!("the diff task panicked: {error}")))??;
         note.extend(compared.left_out);
-        note.extend(pin.filter(|_command| compared.flagged));
+        note.extend(compared.pin);
         Ok(SessionDiffResult {
             diff: compared.diff,
             base: shown,
@@ -120,15 +127,21 @@ impl SessionRegistry {
     }
 }
 
-/// Where `branch` of the owner's repository stands, empty when there is none.
-fn branch_at(repository: &Path, scope: &GitScope, branch: &str) -> Result<String, ProtocolError> {
+/// Where `branch` of the owner's repository stands, empty when there is none,
+/// and `None` when the repository does not say.
+fn branch_at(repository: &Path, scope: &GitScope, branch: &str) -> Option<String> {
     let name = format!("refs/heads/{branch}");
     let output = owner_output(
         repository,
         scope,
         &["rev-parse", "--verify", "--quiet", &name],
-    )?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    )
+    .ok()?;
+    match output.status.code() {
+        Some(0) => Some(String::from_utf8_lossy(&output.stdout).trim().to_owned()),
+        Some(1) => Some(String::new()),
+        _ => None,
+    }
 }
 
 fn failed(detail: String) -> ProtocolError {
@@ -214,6 +227,8 @@ struct Compared {
     flagged: bool,
     truncated: bool,
     left_out: Vec<String>,
+    /// The command that takes what is shown.
+    pin: Option<String>,
 }
 
 /// The commits from `from` to `commit` and the uncommitted changes of
@@ -227,7 +242,7 @@ fn parts(
 ) -> Result<Compared, ProtocolError> {
     let short = |id: &str| id.get(..SHORT_ID).unwrap_or(id).to_owned();
     let mut parts = Vec::new();
-    let files = files(results, from, commit).map_err(failed)?;
+    let (files, mut incomplete) = files(results, from, commit).map_err(failed)?;
     let committed = !files.is_empty();
     let label = if committed {
         format!(
@@ -240,7 +255,8 @@ fn parts(
     };
     parts.push(Part { label, files });
     if let Some(snapshot) = snapshot {
-        let files = self::files(results, commit, snapshot).map_err(failed)?;
+        let (files, unfollowed) = self::files(results, commit, snapshot).map_err(failed)?;
+        incomplete |= unfollowed;
         if !files.is_empty() {
             parts.push(Part {
                 label: format!(
@@ -258,9 +274,14 @@ fn parts(
             flagged: false,
             truncated: false,
             left_out: Vec::new(),
+            pin: None,
         });
     }
-    Ok(fitted(results, parts))
+    let mut compared = fitted(results, parts);
+    if incomplete {
+        compared.left_out.push(UNFOLLOWED_NOTE.to_owned());
+    }
+    Ok(compared)
 }
 
 fn fitted(results: &ResultRepository, mut parts: Vec<Part>) -> Compared {
@@ -329,11 +350,13 @@ fn fitted(results: &ResultRepository, mut parts: Vec<Part>) -> Compared {
         flagged,
         truncated,
         left_out,
+        pin: None,
     }
 }
 
-/// The diffs of the files between `from` and `to`, each with its path.
-fn files(results: &ResultRepository, from: &str, to: &str) -> Result<Vec<File>, String> {
+/// The diffs of the files between `from` and `to`, each with its path, and
+/// whether links were left unfollowed.
+fn files(results: &ResultRepository, from: &str, to: &str) -> Result<(Vec<File>, bool), String> {
     let changes = results.changes(from, to)?;
     let flagged = results.auto_run(&changes, to)?;
     let mut args = vec!["diff"];
@@ -344,7 +367,8 @@ fn files(results: &ResultRepository, from: &str, to: &str) -> Result<Vec<File>, 
     // the texts apart from the listed files.
     args.extend(["--ignore-submodules=none", "-O/dev/null"]);
     args.extend(["--end-of-options", from, to, "--"]);
-    let flagged: std::collections::HashSet<Vec<u8>> = flagged.into_iter().collect();
+    let incomplete = flagged.incomplete;
+    let flagged: std::collections::HashSet<Vec<u8>> = flagged.paths.into_iter().collect();
     let first: Vec<bool> = changes
         .iter()
         .map(|change| flagged.contains(&change.path))
@@ -353,7 +377,7 @@ fn files(results: &ResultRepository, from: &str, to: &str) -> Result<Vec<File>, 
     if texts.len() != changes.len() {
         return Err("git compared other files than it listed".to_owned());
     }
-    Ok(changes
+    let files = changes
         .into_iter()
         .zip(texts)
         .zip(first)
@@ -365,7 +389,8 @@ fn files(results: &ResultRepository, from: &str, to: &str) -> Result<Vec<File>, 
             from: from.to_owned(),
             to: to.to_owned(),
         })
-        .collect())
+        .collect();
+    Ok((files, incomplete))
 }
 
 /// The output of `git diff` cut into the diffs of its files, the one at an

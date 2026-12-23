@@ -421,7 +421,7 @@ impl SandboxHost {
                     ),
                 )
             })?
-            .map_err(|error| seed_refusal(&work.repository, &error))?;
+            .map_err(|error| seed_refusal(&work.repository, &seeds, &error))?;
         let disk = repository.with_extension("ext4");
         let request = Action::Seed {
             repository,
@@ -858,8 +858,22 @@ fn require_room(directory: &Path) -> Result<(), ProtocolError> {
 }
 
 /// Why no seed of `repository` was built, with the step that helps.
-fn seed_refusal(repository: &Path, error: &io::Error) -> ProtocolError {
+fn seed_refusal(repository: &Path, seeds: &Path, error: &io::Error) -> ProtocolError {
     let said = error.to_string();
+    if said.contains("No space left on device") {
+        let shown = seeds.display();
+        let free = rustix::fs::statvfs(seeds).map_or_else(
+            |error| format!("its free space cannot be read: {error}"),
+            |space| {
+                let free = space.f_bavail.saturating_mul(space.f_frsize);
+                format!("{} MiB free", free / (1024 * 1024))
+            },
+        );
+        return unavailable(
+            &format!("the seed cannot be built in {shown}, {free}: {said}"),
+            &format!("free space on the file system of {shown}, then start the session again"),
+        );
+    }
     let remedy = if said.contains("lazy fetching disabled") || said.contains("promisor") {
         format!(
             "run `git -C {} fetch --refetch --no-filter origin` to complete this partial clone",

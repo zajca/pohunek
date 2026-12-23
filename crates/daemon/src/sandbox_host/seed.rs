@@ -11,7 +11,8 @@ use std::process::Stdio;
 
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 
 /// The ref of a seed, so nothing in it is unreachable.
 const SEED_REF: &str = "refs/heads/base";
@@ -151,17 +152,7 @@ pub(super) async fn repository(
     drop(wanted);
     let copied = tokio::io::copy(&mut packed, &mut received).await;
     drop((packed, received));
-    for (child, what, said) in [
-        (&mut pack, "pack-objects", pack_said),
-        (&mut index, "index-pack", index_said),
-    ] {
-        let status = child.wait().await?;
-        if !status.success() {
-            let said = said.await.map_err(io::Error::other)?;
-            return Err(failed_with(what, status, &said));
-        }
-    }
-    copied?;
+    ended(&mut pack, pack_said, &mut index, index_said, copied).await?;
     if !boundary.is_empty() {
         let mut held = String::new();
         // Only what the seed has: the source can be cut elsewhere too.
@@ -195,6 +186,34 @@ pub(super) async fn repository(
     }
     fs::rename(&staged, &finished)?;
     Ok(finished)
+}
+
+/// Waits for the two gits that copied a history, and gives the error of the
+/// one that failed first.
+async fn ended(
+    pack: &mut Child,
+    pack_said: JoinHandle<Vec<u8>>,
+    index: &mut Child,
+    index_said: JoinHandle<Vec<u8>>,
+    copied: io::Result<u64>,
+) -> io::Result<()> {
+    let mut ends = [
+        (pack.wait().await?, "pack-objects", pack_said),
+        (index.wait().await?, "index-pack", index_said),
+    ];
+    // A broken pipe says that `index-pack` went away, and `pack-objects` ended
+    // for that reason alone.
+    if matches!(&copied, Err(error) if error.kind() == io::ErrorKind::BrokenPipe) {
+        ends.reverse();
+    }
+    for (status, what, said) in ends {
+        if !status.success() {
+            let said = said.await.map_err(io::Error::other)?;
+            return Err(failed_with(what, status, &said));
+        }
+    }
+    copied?;
+    Ok(())
 }
 
 /// Deletes the seeds under `seeds` that no instance record under `instances`
@@ -250,11 +269,13 @@ fn entries(directory: &Path) -> io::Result<Vec<PathBuf>> {
 /// The daemon's `git`, run without blocking and ended with its caller.
 ///
 /// It fetches nothing: an object a partial clone does not hold is an error
-/// here rather than a wait for a remote.
+/// here rather than a wait for a remote. It answers in English, as its
+/// refusals are told apart by their text.
 pub(super) fn host_git(git: &Path) -> Command {
     let mut command = Command::from(crate::git::command_of(git));
     command.kill_on_drop(true);
     command.env("GIT_NO_LAZY_FETCH", "1");
+    command.env("LC_ALL", "C");
     command
 }
 
