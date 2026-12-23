@@ -32,6 +32,11 @@ const MAX_LEFT_OUT: usize = 256;
 const MAX_PATH_BYTES: usize = 1024;
 /// Longest reason a header gives.
 const MAX_REASON_BYTES: usize = 1024;
+/// Who a snapshot is committed as for an owner who set no name or address:
+/// git refuses an empty one, and nothing set later would reach the export. The
+/// commits of the program take no part in this.
+const SNAPSHOT_NAME: &str = "Pohunek sandbox";
+const SNAPSHOT_EMAIL: &str = "sandbox@pohunek.invalid";
 /// Times a snapshot is tried: a repository can appear while it is made.
 const SNAPSHOT_TRIES: usize = 2;
 
@@ -128,8 +133,21 @@ impl Work {
     /// files give the same commit however often they are exported.
     fn commit(&self, tree: &str, head: &str) -> io::Result<String> {
         let date = self.line(&["show", "--no-patch", "--format=%cI", head])?;
+        let or_fixed = |own: &str, fixed: &str| {
+            if own.trim().is_empty() {
+                fixed.to_owned()
+            } else {
+                own.to_owned()
+            }
+        };
+        let name = or_fixed(&self.author_name, SNAPSHOT_NAME);
+        let email = or_fixed(&self.author_email, SNAPSHOT_EMAIL);
         let output = checked(
             self.git()
+                .env("GIT_AUTHOR_NAME", &name)
+                .env("GIT_AUTHOR_EMAIL", &email)
+                .env("GIT_COMMITTER_NAME", &name)
+                .env("GIT_COMMITTER_EMAIL", &email)
                 .env("GIT_AUTHOR_DATE", &date)
                 .env("GIT_COMMITTER_DATE", &date)
                 .args(["commit-tree", tree, "-p", head, "-m"])
