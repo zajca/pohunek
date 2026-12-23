@@ -432,6 +432,8 @@ async fn the_guest_answers(
                   touch ~/.cargo/bin/added && echo tools:writable; \
                   test -e ~/.cargo/credentials.toml || echo credential:absent; \
                   cat $HOME/../shared/note; test -e $HOME/../shared/key || echo key:absent; \
+                  uv; test -L ~/.local/bin/uvx -o -e ~/.local/bin/uvx || echo uvx:absent; \
+                  test -e ~/.local/bin/beside-uv || echo beside:absent; \
                   echo leaked:$(env | grep -c -e '^XDG' -e '^POHUNEK_SOCKET')";
     let _: serde_json::Value = call(
         local,
@@ -456,6 +458,9 @@ async fn the_guest_answers(
         "\ncredential:absent",
         "\nnote:shared",
         "\nkey:absent",
+        "\nuv:ran",
+        "\nuvx:absent",
+        "\nbeside:absent",
     ];
     let shown = pohunek_test_support::wait::wait_until("the guest's answers", || {
         read_screen(socket, &session.id, &wanted)
@@ -562,6 +567,15 @@ fn tool_folders(directory: &Path) {
         .expect("make the tool runnable");
     std::fs::write(home.join(".cargo/credentials.toml"), "synthetic").expect("write a file");
     std::fs::write(home.join(".ssh/key"), "synthetic").expect("write a file");
+    // uv installed as files: its own two names come in, `uvx` only as a file.
+    let local = home.join(".local/bin");
+    std::fs::create_dir_all(&local).expect("create a folder");
+    for name in ["uv", "beside-uv"] {
+        std::fs::write(local.join(name), "#!/bin/sh\necho uv:ran\n").expect("write a program");
+        std::fs::set_permissions(local.join(name), std::fs::Permissions::from_mode(0o755))
+            .expect("make the program runnable");
+    }
+    std::os::unix::fs::symlink(home.join(".ssh/key"), local.join("uvx")).expect("make a link");
     std::fs::write(shared.join("note"), "note:shared\n").expect("write a file");
     std::os::unix::fs::symlink(home.join(".ssh/key"), shared.join("key")).expect("make a link");
 }

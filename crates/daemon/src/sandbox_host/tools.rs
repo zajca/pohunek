@@ -351,23 +351,38 @@ fn node(home: &Path) -> Option<Source> {
     })
 }
 
-/// uv's interpreters and tools, and the links in `.local/bin` that lead there.
+/// uv's interpreters and tools, and of `.local/bin` the links that lead there
+/// and uv's own two programs.
 fn uv(home: &Path) -> Option<Source> {
-    let mut source = plain(home, "uv", ".local/share/uv", &["python", "tools"], &[])?;
     let bin = home.join(".local/bin");
     let uv = home.join(".local/share/uv");
-    let links: Vec<PathBuf> = children(&bin)
+    // The standalone installer puts the programs there as files.
+    let own = |name: &str| {
+        matches!(name, "uv" | "uvx")
+            && fs::symlink_metadata(bin.join(name)).is_ok_and(|file| {
+                file.is_file() && file.uid() == rustix::process::geteuid().as_raw()
+            })
+    };
+    let entries: Vec<PathBuf> = children(&bin)
         .into_iter()
         .filter(|name| {
-            fs::read_link(bin.join(name)).is_ok_and(|target| bin.join(target).starts_with(&uv))
+            own(name)
+                || fs::read_link(bin.join(name))
+                    .is_ok_and(|target| bin.join(target).starts_with(&uv))
         })
         .map(PathBuf::from)
         .collect();
-    if !links.is_empty() {
+    let mut source = plain(home, "uv", ".local/share/uv", &["python", "tools"], &[]);
+    if !entries.is_empty() {
+        let source = source.get_or_insert_with(|| Source {
+            name: "uv",
+            folders: Vec::new(),
+            bins: Vec::new(),
+        });
         source.bins.push(bin.clone());
-        source.folders.push((bin, links));
+        source.folders.push((bin, entries));
     }
-    Some(source)
+    source
 }
 
 fn setting(path: &Path) -> Option<String> {
