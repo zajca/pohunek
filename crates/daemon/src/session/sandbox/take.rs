@@ -358,7 +358,10 @@ impl Take {
         // repository lacks is one the take does not build on, which is refused
         // later.
         let held = match branch_at {
-            Some(at) if self.has_commit(at)? => Some((at, self.auto_run(base, at)?.paths)),
+            Some(at) if self.has_commit(at)? => {
+                let ran: BTreeSet<Vec<u8>> = self.auto_run(base, at)?.paths.into_iter().collect();
+                Some((at, ran))
+            }
             _ => None,
         };
         let mut incomplete = false;

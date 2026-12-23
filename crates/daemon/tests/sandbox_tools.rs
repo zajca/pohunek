@@ -16,7 +16,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use pohunek_daemon::sandbox_host::TOOL_SPARE_BYTES;
+use pohunek_daemon::sandbox_host::{SandboxHost, Work, TOOL_SPARE_BYTES};
+use pohunek_sandbox::Checkout;
 use pohunek_test_support::process_env::{in_own_process, ProcessEnv};
 use protocol::{method, SessionNewResult, SessionWarningKind};
 use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
@@ -100,30 +101,6 @@ async fn session_reading(
     script: &str,
     wanted: &[&str],
 ) -> (Vec<String>, Vec<String>) {
-    // Far above what any build of a scenario takes.
-    let deadline = Duration::from_mins(5);
-    session_reading_within(
-        (tool_spare_bytes, deadline),
-        name,
-        directory,
-        read,
-        files,
-        script,
-        wanted,
-    )
-    .await
-}
-
-/// [`session_reading`] on a host that also gives a build up after `deadline`.
-async fn session_reading_within(
-    (tool_spare_bytes, deadline): (u64, Duration),
-    name: &str,
-    directory: &Path,
-    read: Vec<PathBuf>,
-    files: &[PathBuf; 6],
-    script: &str,
-    wanted: &[&str],
-) -> (Vec<String>, Vec<String>) {
     let [kernel, rootfs, monitor, helper, guest, supervisor] = files;
     let worktrees = directory.join("worktrees");
     let servers = spawn_servers_configured(name, Some(""), |config| {
@@ -134,7 +111,6 @@ async fn session_reading_within(
     let mut host = config(directory, supervisor.clone(), guest.clone());
     host.read = read;
     host.tool_spare_bytes = tool_spare_bytes;
-    host.build_deadline = deadline;
     servers.registry.enable_sandbox(host);
     set_up(&mut local, directory, [monitor, helper, rootfs, kernel]).await;
     let repository = host_repository(directory);
@@ -324,38 +300,92 @@ async fn a_secret_folder_an_xdg_variable_moved_is_not_read() {
 }
 
 /// A folder on a mount that does not answer is left out and named: the tool and
-/// every other folder arrive.
+/// every other folder go inside as on a host without it.
 #[tokio::test]
 async fn a_folder_that_does_not_answer_costs_no_other() {
-    let Some(files) = machine_files() else {
+    let Some([kernel, rootfs, monitor, helper, guest, supervisor]) = machine_files() else {
         return;
     };
     let directory = pohunek_test_support::tempdir().expect("fixture directory");
-    let home = directory.path().join("home");
-    write(&home.join(".cargo/bin/tool"), "tool-arrived");
-    let shared = directory.path().join("shared");
-    write(&shared.join("good/note"), "good-arrived");
-    let mount = Unanswered::mount(&directory.path().join("mount"));
-    let stalled = mount.at.join("folder");
-    let script = format!(
-        "cat $HOME/.cargo/bin/tool; echo; cat {}/good/note; echo; echo look\"\"ed",
-        shared.display(),
+    write(
+        &directory.path().join("home/.cargo/bin/tool"),
+        "tool-arrived",
     );
-    // Only the folder that never answers can run out of this.
-    let (notes, _) = session_reading_within(
-        (TOOL_SPARE_BYTES, Duration::from_secs(15)),
-        "unanswered",
+    let good = directory.path().join("shared");
+    write(&good.join("note"), "good-arrived");
+    let servers = spawn_servers_configured("unanswered", Some(""), |_config| {}).await;
+    let mut local = connect_unix(&servers.socket).await;
+    servers
+        .registry
+        .enable_sandbox(config(directory.path(), supervisor.clone(), guest.clone()));
+    set_up(
+        &mut local,
         directory.path(),
-        vec![stalled.clone(), shared.join("good")],
-        &files,
-        &script,
-        &["\ntool-arrived", "\ngood-arrived"],
+        [&monitor, &helper, &rootfs, &kernel],
     )
     .await;
+    let repository = host_repository(directory.path());
+    let work = Work {
+        git: PathBuf::from("/usr/bin/git"),
+        checkout: Checkout {
+            path: "/home/owner/work".to_owned(),
+            commit: head_of(&repository),
+            branch: "sandbox/scenario".to_owned(),
+            author_name: "Owner".to_owned(),
+            author_email: "owner@example.invalid".to_owned(),
+            extra_ref: None,
+        },
+        repository,
+    };
+    // The disks are built here, with the ordinary deadline.
+    let whole = SandboxHost::new(config(directory.path(), supervisor.clone(), guest.clone()));
+    let prepared = whole
+        .prepare("s-01WHOLE", &work)
+        .await
+        .expect("an instance without the mount");
+    assert!(prepared.notes.is_empty(), "{:?}", prepared.notes);
+
+    let mount = Unanswered::mount(&directory.path().join("mount"));
+    let stalled = mount.at.join("folder");
+    let mut settings = config(directory.path(), supervisor, guest);
+    settings.read = vec![stalled.clone(), good];
+    // Ends the wait for the folder that never answers. What else this host
+    // does is to look at a few small files and at disks that are there.
+    settings.build_deadline = Duration::from_secs(30);
+    let prepared = SandboxHost::new(settings)
+        .prepare("s-01UNANSWERED", &work)
+        .await;
     // Ahead of the runtime, which waits for the threads held in the mount.
     drop(mount);
+    let notes = prepared.expect("an instance beside the mount").notes;
     let named = format!("names {}, which is left out", stalled.display());
     assert!(notes.iter().any(|note| note.contains(&named)), "{notes:?}");
+    let disks = |id: &str| -> serde_json::Value {
+        let record = directory
+            .path()
+            .join("sandbox/state/instances")
+            .join(id)
+            .join("instance.json");
+        let record = std::fs::read(record).expect("read the record");
+        let record: serde_json::Value = serde_json::from_slice(&record).expect("a record");
+        record["plan"]["tool_disks"].clone()
+    };
+    let expected = disks("s-01WHOLE");
+    // The Rust tool and the other folder.
+    assert_eq!(expected.as_array().map(Vec::len), Some(2), "{expected}");
+    assert_eq!(disks("s-01UNANSWERED"), expected);
+}
+
+/// The commit `HEAD` of `repository` names.
+fn head_of(repository: &Path) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "{}", output.status);
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
 /// A mounted file system whose requests nobody answers, as one of a server that
