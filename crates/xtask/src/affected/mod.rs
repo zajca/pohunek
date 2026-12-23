@@ -476,9 +476,9 @@ const RULES: &[Rule] = &[
         Pattern::File(".github/workflows/ci.yml"),
         Effect::Tests(&[readers(
             "xtask",
-            "test(/^affected_ci::/)"
+            "test(/^(affected_ci|sandbox_lane)::/)"
         )]),
-        "CI workflow whose test-job scripts the affected scenarios require to select every test",
+        "CI workflow whose test-job scripts the affected scenarios require to select every test, and whose machine lane the sandbox_lane test checks",
     ),
     rule(
         Pattern::File("crates/xtask/src/affected/mod.rs"),

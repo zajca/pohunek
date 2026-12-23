@@ -469,6 +469,7 @@ fn work_whose_path_lies_in_the_guests_memory_outlasts_a_stop() {
     // Below a memory mount; directly in one; inside a home that is in one.
     for (number, (path, home)) in [
         ("/dev/shm/owner/work/project", "/home/owner"),
+        // hermetic-allowed: #2933 the guest's own /tmp is the subject
         ("/tmp/project", "/home/owner"),
         ("/run/owner/work/project", "/run/owner"),
     ]
