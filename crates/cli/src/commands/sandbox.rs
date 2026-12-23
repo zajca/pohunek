@@ -60,7 +60,36 @@ pub(super) fn print_diff(result: &SessionDiffResult, session_id: &str) {
     if let Some(note) = &result.note {
         eprintln!("{note}");
     }
-    print!("{}", result.diff);
+    // A sandbox's guest wrote the files, so a terminal is given none of what
+    // it would act on; a pipe gets the diff as it is.
+    if result.sandbox.is_some() && io::stdout().is_terminal() {
+        print!("{}", inert(&result.diff));
+    } else {
+        print!("{}", result.diff);
+    }
+}
+
+/// `text` with what a terminal acts on written out: control characters other
+/// than newline and tab, and the characters that reorder what is shown.
+fn inert(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for character in text.chars() {
+        let acts = match character {
+            '\n' | '\t' => false,
+            '\u{61c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => true,
+            other => other.is_control(),
+        };
+        if acts {
+            shown.extend(character.escape_default());
+        } else {
+            shown.push(character);
+        }
+    }
+    shown
 }
 
 /// `pohunek sandbox` subcommands.

@@ -1,5 +1,6 @@
-//! `pohunek sandbox take` on a terminal against a scripted daemon: the step
-//! where a person agrees to files that tools run by themselves.
+//! `pohunek sandbox take` and `session diff` of a sandboxed session on a
+//! terminal against a scripted daemon: where a person reads what a guest wrote
+//! and agrees to files that tools run by themselves.
 
 #![cfg(unix)]
 
@@ -28,6 +29,13 @@ const AUTO_RUN: &str = "`session diff` first. [y/N]";
 const EXITED: &str = "client-exit:";
 /// The session the fixture daemon holds.
 const SESSION: &str = "s-take-1";
+/// What a guest's file holds to write the clipboard and hide a line, and a
+/// reordering character.
+const ACTING: &str = "+\u{1b}]52;c;cGF3bmVk\u{7}\u{1b}[1A\u{1b}[2Kgone\r\u{202e}\ttab\n";
+/// The diff of the fixture session.
+fn guest_diff() -> String {
+    format!("diff --git a/f b/f\n{ACTING}")
+}
 /// Exit status of a program that `SIGINT` ended, as the shell reports it.
 const INTERRUPTED: &str = "client-exit:130:";
 
@@ -75,6 +83,12 @@ fn reply(request: &Request, takes: &Takes) -> Option<Value> {
         }),
         method::SESSION_LIST => json!([session]),
         method::SESSION_INSPECT => session,
+        method::SESSION_DIFF => json!({
+            "diff": guest_diff(),
+            "base": "main",
+            "truncated": false,
+            "sandbox": {"commit": "a".repeat(40)},
+        }),
         method::SANDBOX_TAKE => {
             let params = request.params().clone();
             let preview = params["preview"] == json!(true);
@@ -137,6 +151,11 @@ fn serve(env: &TestEnv) -> Takes {
 /// Runs `sandbox take` on a terminal, typing each answer once its question
 /// shows. Returns the transcript and the requests made.
 fn take_on_a_terminal(answers: &[(&str, &[u8])]) -> (String, Vec<Value>) {
+    on_a_terminal(&["sandbox", "take", SESSION], answers)
+}
+
+/// [`take_on_a_terminal`] for any command line.
+fn on_a_terminal(arguments: &[&str], answers: &[(&str, &[u8])]) -> (String, Vec<Value>) {
     let env = TestEnv::new().expect("create the hermetic test environment");
     let takes = serve(&env);
     let pair = native_pty_system()
@@ -156,7 +175,7 @@ fn take_on_a_terminal(answers: &[(&str, &[u8])]) -> (String, Vec<Value>) {
         "trap : INT; \"$0\" \"$@\"; echo \"{EXITED}$?:\"; read release"
     ));
     command.arg(std_command.get_program());
-    command.args(["sandbox", "take", SESSION]);
+    command.args(arguments);
     command.env_clear();
     for (name, value) in std_command.get_envs() {
         if let Some(value) = value {
@@ -258,4 +277,53 @@ fn an_interrupt_at_the_question_writes_nothing() {
     let (shown, takes) = take_on_a_terminal(&[(UNCOMMITTED, b"\x03")]);
     assert!(shown.contains(INTERRUPTED), "{shown}");
     assert_eq!(writes(&takes), Vec::<&Value>::new());
+}
+
+#[test]
+fn a_terminal_is_given_nothing_of_the_guests_file_that_it_would_act_on() {
+    let (shown, _) = on_a_terminal(&["session", "diff", SESSION], &[]);
+    assert!(shown.contains("client-exit:0:"), "{shown}");
+    assert!(
+        shown.contains("+\\u{1b}]52;c;cGF3bmVk\\u{7}\\u{1b}[1A\\u{1b}[2Kgone\\r\\u{202e}"),
+        "{shown:?}"
+    );
+    for acting in ['\u{1b}', '\u{7}', '\u{202e}'] {
+        assert!(!shown.contains(acting), "{shown:?}");
+    }
+
+    // A pipe gets the diff as it is.
+    let env = TestEnv::new().expect("create the hermetic test environment");
+    serve(&env);
+    let output = env
+        .command(pohunek_test_support::bin_exe("pohunek"))
+        .args(["session", "diff", SESSION])
+        .output()
+        .expect("run pohunek");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), guest_diff());
+}
+
+#[test]
+fn a_take_is_held_to_the_state_the_owner_names() {
+    let named = format!("{}::{}", "c".repeat(40), "d".repeat(40));
+    let (shown, takes) = on_a_terminal(
+        &["sandbox", "take", SESSION, "--expect", &named],
+        &[(UNCOMMITTED, b"\n"), (AUTO_RUN, b"y\n")],
+    );
+    assert!(shown.contains("client-exit:0:"), "{shown}");
+    let wanted = json!({"commit": "c".repeat(40), "branch_at": "d".repeat(40)});
+    assert_eq!(takes.len(), 2, "{takes:?}");
+    // The preview shows the pinned state, and the take stays held to it.
+    for params in &takes {
+        assert_eq!(params["expected"], wanted, "{takes:?}");
+    }
+    // What was accepted is said.
+    assert!(
+        shown.contains("It holds these files that tools run by themselves"),
+        "{shown}"
+    );
+
+    let (shown, takes) = on_a_terminal(&["sandbox", "take", SESSION, "--expect", "nothing"], &[]);
+    assert!(shown.contains("as a refusal prints it"), "{shown}");
+    assert_eq!(takes, Vec::<Value>::new());
 }
