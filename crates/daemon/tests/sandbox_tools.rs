@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use pohunek_test_support::process_env::{in_own_process, ProcessEnv};
 use protocol::{method, SessionNewResult, SessionWarningKind};
 use serde_json::json;
 
@@ -21,6 +22,10 @@ use crate::sandbox_setup::{config, host_repository, machine_files, read_screen, 
 const WITHHELD: &str = "withheld-marker";
 /// What a file beside it holds, which must arrive.
 const ARRIVES: &str = "arriving-marker";
+/// Size of a sparse file that leaves its folder just within its limit.
+const NEARLY_A_FOLDER: u64 = 3900 * 1024 * 1024;
+/// Longest path the system opens, without its NUL.
+const PATH_LIMIT: usize = 4095;
 
 /// Every place a credential can be, below the home. Written out here rather
 /// than taken from the daemon, so that a place it stops leaving out is seen.
@@ -43,6 +48,14 @@ const CREDENTIAL_PLACES: &[&str] = &[
     ".local/share/mise/installs/node/22.0.0/.npmrc",
     ".local/share/mise/installs/pipx-black/1.0.0/black/uv-receipt.toml",
     ".local/share/mise/installs/pipx-black/1.0.0/venvs/black/pipx_metadata.json",
+    ".local/share/uv/python/cpython-3/pip.conf",
+    ".local/share/uv/tools/ruff/pip.conf",
+    ".local/share/mise/installs/node/22.0.0/pip.conf",
+    ".local/share/mise/installs/pipx-black/1.0.0/black/pip.conf",
+    ".local/share/mise/installs/pipx-black/1.0.0/venvs/black/pip.conf",
+    ".config/pip/pip.conf",
+    ".pip/pip.conf",
+    ".config/git/credentials",
 ];
 
 /// Files of the same folders that are part of the tools.
@@ -53,6 +66,10 @@ const TOOL_FILES: &[&str] = &[
     ".nvm/versions/node/v0.9.0/etc/control",
     ".bun/install/global/control",
     ".local/share/uv/tools/ruff/control",
+    ".local/share/uv/python/cpython-3/control",
+    ".config/pip/control",
+    ".pip/control",
+    ".config/git/control",
     ".local/share/mise/installs/node/22.0.0/etc/control",
     ".local/share/mise/installs/pipx-black/1.0.0/black/control",
     ".local/share/mise/installs/pipx-black/1.0.0/venvs/black/control",
@@ -65,7 +82,8 @@ fn write(path: &Path, content: &str) {
 
 /// A session on a daemon whose `[sandbox] read` is `read`, which ran `script`
 /// until it showed every one of `wanted`. Returns the warnings of the create
-/// about what was left out.
+/// about what was left out, and the copies of tool folders there were while the
+/// session lived: its removal prunes them.
 async fn session_reading(
     name: &str,
     directory: &Path,
@@ -73,7 +91,7 @@ async fn session_reading(
     files: &[PathBuf; 6],
     script: &str,
     wanted: &[&str],
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let [kernel, rootfs, monitor, helper, guest, supervisor] = files;
     let worktrees = directory.join("worktrees");
     let servers = spawn_servers_configured(name, Some(""), |config| {
@@ -105,6 +123,13 @@ async fn session_reading(
         read_screen(&servers.socket, &session.id, &["\nlooked"])
     })
     .await;
+    let copies = std::fs::read_dir(directory.join("sandbox/tools"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.expect("an entry").file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tree-"))
+        .collect();
     let _: serde_json::Value = call(
         &mut local,
         method::SESSION_REMOVE_DISCARDING_WORK,
@@ -117,12 +142,13 @@ async fn session_reading(
             "the guest does not show {seen:?}: {screen}"
         );
     }
-    session
+    let notes = session
         .warnings
         .iter()
         .filter(|warning| warning.kind == SessionWarningKind::SandboxToolLeftOut)
         .map(|warning| warning.message.clone())
-        .collect()
+        .collect();
+    (notes, copies)
 }
 
 /// No file at a place a credential can be reaches the guest, also when
@@ -130,6 +156,9 @@ async fn session_reading(
 /// link to another place.
 #[tokio::test]
 async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
+    if !in_own_process() {
+        return;
+    }
     let Some(files) = machine_files() else {
         return;
     };
@@ -149,7 +178,18 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
     for file in TOOL_FILES {
         write(&home.join(file), ARRIVES);
     }
-    let read = [
+    // A tool home the environment moved out of the home.
+    let moved = directory.path().join("moved-cargo");
+    for file in ["credentials.toml", "config.toml"] {
+        write(&moved.join(file), WITHHELD);
+    }
+    write(&moved.join("bin/control"), ARRIVES);
+    let mut environment = ProcessEnv::lock();
+    environment.set("CARGO_HOME", &moved);
+    let mut read = [
+        ".config/git",
+        ".config/pip",
+        ".pip",
         ".cargo",
         ".nvm",
         ".bun",
@@ -159,6 +199,7 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
     ]
     .map(|folder| home.join(folder))
     .to_vec();
+    read.push(moved.clone());
 
     let marker = |text: &str| {
         let (first, rest) = text.split_at(4);
@@ -166,13 +207,15 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
         format!("{first}\"\"{rest}")
     };
     let script = format!(
-        "cd $HOME; echo withheld:$(grep -rl {} $HOME/.. 2>/dev/null | wc -l); \
-         for f in {}; do grep -q {} $f || echo missing:$f; done; echo look\"\"ed",
+        "cd $HOME; echo withheld:$(grep -rl {} $HOME/.. {} 2>/dev/null | wc -l); \
+         for f in {} {}/bin/control; do grep -q {} $f || echo missing:$f; done; echo look\"\"ed",
         marker(WITHHELD),
+        moved.display(),
         TOOL_FILES.join(" "),
+        moved.display(),
         marker(ARRIVES),
     );
-    let _notes = session_reading(
+    let _ = session_reading(
         "credentials",
         directory.path(),
         read,
@@ -210,7 +253,25 @@ async fn each_folder_the_owner_adds_arrives_or_is_named_alone() {
         std::os::unix::fs::PermissionsExt::from_mode(0o000),
     )
     .expect("make the file unreadable");
+    // A toolchain linked from elsewhere is in its tool as a link only.
+    write(&shared.join("linked/note"), "linked-arrived");
+    write(
+        &home.join(".rustup/settings.toml"),
+        "default_toolchain = \"linked\"\n",
+    );
+    std::fs::create_dir_all(home.join(".rustup/toolchains")).expect("create a folder");
+    std::os::unix::fs::symlink(
+        shared.join("linked"),
+        home.join(".rustup/toolchains/linked"),
+    )
+    .expect("link a toolchain");
+    // A tool that is left out for its size, with a folder of it that fits.
+    let python = home.join(".local/share/uv/python");
+    write(&python.join("small/note"), "small-arrived");
+    sparse(&python.join("huge/file"), 5 * 1024 * 1024 * 1024);
     let read = vec![
+        shared.join("linked"),
+        python.join("small"),
         home.join(".cargo/registry"),
         shared.join("big"),
         shared.join("locked"),
@@ -218,16 +279,24 @@ async fn each_folder_the_owner_adds_arrives_or_is_named_alone() {
     ];
     let script = format!(
         "cat $HOME/.cargo/bin/tool; echo; cat $HOME/.cargo/registry/crate; echo; \
-         cat {shared}/good/note; echo; echo look\"\"ed",
+         cat {shared}/good/note; echo; cat {shared}/linked/note; echo; \
+         cat {python}/small/note; echo; echo look\"\"ed",
+        python = python.display(),
         shared = shared.display(),
     );
-    let notes = session_reading(
+    let (notes, _) = session_reading(
         "added",
         directory.path(),
         read,
         &files,
         &script,
-        &["\ntool-arrived", "\nregistry-arrived", "\ngood-arrived"],
+        &[
+            "\ntool-arrived",
+            "\nregistry-arrived",
+            "\ngood-arrived",
+            "\nlinked-arrived",
+            "\nsmall-arrived",
+        ],
     )
     .await;
     for (folder, file) in [("big", "big/huge"), ("locked", "locked/file")] {
@@ -241,4 +310,119 @@ async fn each_folder_the_owner_adds_arrives_or_is_named_alone() {
         );
     }
     assert!(!notes.iter().any(|note| note.contains("good")), "{notes:?}");
+    assert!(
+        notes.iter().any(|note| note.starts_with("uv is left out")),
+        "{notes:?}"
+    );
+}
+
+/// A file of `length` bytes that takes no room.
+fn sparse(path: &Path, length: u64) {
+    write(path, "");
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_len(length))
+        .expect("make a large file");
+}
+
+/// A file below `folder` whose path is just within what the system opens, so
+/// that no copy of the folder has room for its name.
+fn at_the_path_limit(folder: &Path) -> PathBuf {
+    let mut path = folder.join("aa");
+    let length = |path: &Path| path.as_os_str().len();
+    while length(&path) + 201 < PATH_LIMIT - 100 {
+        path = path.join("d".repeat(200));
+    }
+    let rest = PATH_LIMIT - length(&path) - 1;
+    path = path.join("f".repeat(rest));
+    write(&path, "deep");
+    path
+}
+
+/// A folder the owner adds that does not fit beside its tool, or cannot be
+/// copied, is dropped and named: the tool and every other folder arrive, and no
+/// copy stays behind.
+#[tokio::test]
+async fn an_added_folder_that_does_not_go_never_costs_the_tool() {
+    let Some(files) = machine_files() else {
+        return;
+    };
+    // A file system small enough for a few sparse folders to fill it.
+    let directory = tempfile::Builder::new()
+        .prefix("ph-tools-")
+        .tempdir_in("/dev/shm")
+        .expect("a fixture directory in memory");
+    let space = rustix::fs::statvfs(directory.path()).expect("the free space");
+    let free = space.f_bavail * space.f_frsize;
+    let too_many = usize::try_from(free / (2 * NEARLY_A_FOLDER) + 1).expect("a count");
+    assert!(
+        too_many < 20,
+        "{free} bytes are free in /dev/shm, more than these folders fill"
+    );
+    let home = directory.path().join("home");
+    write(&home.join(".cargo/bin/tool"), "tool-arrived");
+    let registry = home.join(".cargo/registry");
+    write(&registry.join("good/note"), "good-arrived");
+    let shared = directory.path().join("shared");
+    write(&shared.join("fine/note"), "fine-arrived");
+    let mut added = vec![shared.join("deep")];
+    for number in 0..too_many {
+        let folder = registry.join(format!("big-{number:02}"));
+        sparse(&folder.join("zz-huge"), NEARLY_A_FOLDER);
+        added.push(folder);
+    }
+    let deep: Vec<PathBuf> = added
+        .iter()
+        .map(|folder| at_the_path_limit(folder))
+        .collect();
+    let mut read = added.clone();
+    read.push(registry.join("good"));
+    read.push(shared.join("fine"));
+    // What a daemon that ended during a build left behind.
+    let tools = directory.path().join("sandbox/tools");
+    write(&tools.join("rust-0.tree-1-0/0/bin/tool"), "left behind");
+    std::fs::set_permissions(
+        directory.path().join("sandbox"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("keep the sandbox directory private");
+    std::fs::set_permissions(&tools, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .expect("keep the tools private");
+
+    let script = format!(
+        "cat $HOME/.cargo/bin/tool; echo; cat {registry}/good/note; echo; \
+         cat {shared}/fine/note; echo; echo look\"\"ed",
+        registry = registry.display(),
+        shared = shared.display(),
+    );
+    let (notes, copies) = session_reading(
+        "unfit",
+        directory.path(),
+        read,
+        &files,
+        &script,
+        &["\ntool-arrived", "\ngood-arrived", "\nfine-arrived"],
+    )
+    .await;
+    for folder in &added {
+        let named = folder.display().to_string();
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains(&format!("names {named}, which is left out"))),
+            "{named}: {notes:?}"
+        );
+    }
+    assert!(
+        notes.iter().any(|note| note.contains("MiB are free")),
+        "{notes:?}"
+    );
+    // A copy that fails names the file.
+    let shared_deep = deep[0].display().to_string();
+    assert!(
+        notes.iter().any(|note| note.contains(&shared_deep)),
+        "{notes:?}"
+    );
+    assert!(copies.is_empty(), "{copies:?}");
 }

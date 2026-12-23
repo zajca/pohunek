@@ -11,7 +11,11 @@ The places of the tool folders that can hold a credential never go in, also
 through `[sandbox] read`: Cargo's `credentials` and `config` files, npm's
 `etc/npmrc` and `.npmrc` of every Node version of nvm and mise, Bun's
 `.npmrc` and `bunfig.toml`, uv's credential store and tool receipts (also
-those below mise), pipx's metadata below mise, and `~/.config/mise`. Each
+those below mise), pipx's metadata below mise, `pip.conf` in the prefix of
+every uv and mise interpreter and environment and in the home, git's
+`~/.config/git/credentials`, and `~/.config/mise`. The same places are left out
+where a variable such as `CARGO_HOME` moves their folder. Each
 folder of `[sandbox] read` is judged alone: one that is too large or cannot
-be read is left out and named, and one inside a tool's folder goes in beside
-what the tool brings.
+be read or copied is left out and named, and one inside a tool's folder goes in
+beside what the tool brings. Where a disk has no room, added folders are
+dropped before the tool.

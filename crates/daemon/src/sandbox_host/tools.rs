@@ -8,12 +8,13 @@
 
 // Rust guideline compliant 2026-12-23
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pohunek_sandbox::firecracker::Images;
@@ -28,6 +29,9 @@ use super::{create_private_directory, unavailable, SandboxHost, Work};
 const NOTES: &str = "left-out.json";
 /// Directory of the tool disks, under the sandbox directory.
 const TOOLS: &str = "tools";
+/// Marks the tree a tool disk is written from, ahead of the process and the
+/// number of its build.
+const TREE: &str = ".tree-";
 /// Files of a project that pin its toolchain, in the order rustup reads them.
 const PIN_FILES: [&str; 2] = ["rust-toolchain", "rust-toolchain.toml"];
 
@@ -100,6 +104,32 @@ const EXCLUDED: &[&str] = &[
     ".local/share/mise/installs/*/*/.npmrc",
     ".local/share/mise/installs/*/*/*/uv-receipt.toml",
     ".local/share/mise/installs/*/*/venvs/*/pipx_metadata.json",
+    // `pip config --site` writes into the prefix of an interpreter or an
+    // environment, with the password of an index address.
+    ".local/share/uv/python/*/pip.conf",
+    ".local/share/uv/tools/*/pip.conf",
+    ".local/share/mise/installs/*/*/pip.conf",
+    ".local/share/mise/installs/*/*/*/pip.conf",
+    ".local/share/mise/installs/*/*/venvs/*/pip.conf",
+    // Not of a tool folder, and `[sandbox] read` can name the folder around.
+    ".config/pip/pip.conf",
+    ".pip/pip.conf",
+    ".config/git/credentials",
+];
+
+/// Variables that move a folder of [`EXCLUDED`], with the folder each moves.
+/// The places below it are left out where it is moved to as well.
+const MOVED: &[(&str, &str)] = &[
+    ("CARGO_HOME", ".cargo"),
+    ("NVM_DIR", ".nvm"),
+    ("BUN_INSTALL", ".bun"),
+    ("UV_CREDENTIALS_DIR", ".local/share/uv/credentials"),
+    ("UV_PYTHON_INSTALL_DIR", ".local/share/uv/python"),
+    ("UV_TOOL_DIR", ".local/share/uv/tools"),
+    ("MISE_CONFIG_DIR", ".config/mise"),
+    ("MISE_DATA_DIR", ".local/share/mise"),
+    ("XDG_CONFIG_HOME", ".config"),
+    ("XDG_DATA_HOME", ".local/share"),
 ];
 
 /// One disk to be built: folders of the host, and of each the entries that go.
@@ -154,17 +184,97 @@ impl Deadline {
     }
 }
 
-/// What a source holds now.
+/// What one walk found: the tool itself, or one folder added to it. Each is
+/// judged alone.
 #[derive(Debug)]
-pub(super) struct Scanned {
-    pub(super) name: &'static str,
-    pub(super) mounts: ToolFolders,
+struct Part {
+    /// The added folder as the owner is told of it; `None` for the tool.
+    added: Option<PathBuf>,
+    /// The folders, by their place, that it needs mounted.
+    places: Vec<usize>,
+    /// What goes: the folder's place, the path below it and its size.
+    entries: Vec<(usize, PathBuf, u64)>,
     /// Changes with every path, size, time and link target.
-    pub(super) digest: String,
-    pub(super) bytes: u64,
-    /// Each folder's entries to copy, by the folder's place.
-    entries: Vec<(usize, PathBuf)>,
+    digest: Vec<u8>,
+    left_out: Vec<String>,
+}
+
+impl Part {
+    fn bytes(&self) -> u64 {
+        self.entries.iter().map(|(_, _, size)| size).sum()
+    }
+}
+
+/// What the disk of some parts holds.
+#[derive(Debug)]
+struct Planned {
+    mounts: ToolFolders,
+    digest: String,
+    bytes: u64,
     folders: Vec<PathBuf>,
+    /// The entries to copy of each part, nothing twice.
+    entries: Vec<Vec<(usize, PathBuf)>>,
+}
+
+impl Planned {
+    fn of(source: &Source, parts: &[Part]) -> Self {
+        // A folder of which nothing goes is not mounted: its overlay would hide
+        // what the guest has there.
+        let places: Vec<usize> = parts
+            .iter()
+            .flat_map(|part| part.places.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let folders: Vec<PathBuf> = places
+            .iter()
+            .map(|index| source.folders[*index].0.clone())
+            .collect();
+        let mut hash = Sha256::new();
+        for folder in &folders {
+            hash.update(folder.as_os_str().as_encoded_bytes());
+            hash.update([0]);
+        }
+        let mut taken = HashSet::new();
+        let mut bytes = 0_u64;
+        let entries = parts
+            .iter()
+            .map(|part| {
+                hash.update(&part.digest);
+                let mut copied = Vec::new();
+                for (folder, entry, size) in &part.entries {
+                    let place = places.iter().position(|index| index == folder);
+                    let Some(place) = place else { continue };
+                    if taken.insert((place, entry.clone())) {
+                        bytes = bytes.saturating_add(*size);
+                        copied.push((place, entry.clone()));
+                    }
+                }
+                copied
+            })
+            .collect();
+        let bins = source
+            .bins
+            .iter()
+            .filter(|bin| folders.iter().any(|folder| bin.starts_with(folder)));
+        let text = |path: &PathBuf| path.to_str().map(str::to_owned);
+        Self {
+            mounts: ToolFolders {
+                folders: folders.iter().filter_map(text).collect(),
+                bins: bins.filter_map(text).collect(),
+            },
+            digest: super::hexadecimal(&hash.finalize()[..8]),
+            bytes,
+            folders,
+            entries,
+        }
+    }
+}
+
+/// The room a disk of `bytes` takes while it is built: the copy and the disk
+/// hold the files once each.
+fn needed(bytes: u64) -> u64 {
+    bytes.saturating_mul(2).saturating_add(SPARE_BYTES)
 }
 
 /// The sources under `home`: the known tools that are there, with the
@@ -208,7 +318,7 @@ pub(super) fn sources(
             "`[sandbox] read` names more than {MAX_TOOL_FOLDERS} folders"
         ));
     }
-    add_folders(&mut found, folders, notes);
+    add_folders(&mut found, folders);
     Ok(found)
 }
 
@@ -218,7 +328,7 @@ pub(super) fn sources(
 /// mount hides what another one brought: a folder inside a tool's mount goes
 /// into that tool's disk, and a tool's mount inside an added folder gets the
 /// rest of that folder's part below it.
-fn add_folders(found: &mut Vec<Source>, mut folders: Vec<PathBuf>, notes: &mut Vec<String>) {
+fn add_folders(found: &mut Vec<Source>, mut folders: Vec<PathBuf>) {
     // An outer folder before an inner one.
     folders.sort();
     folders.dedup();
@@ -241,20 +351,6 @@ fn add_folders(found: &mut Vec<Source>, mut folders: Vec<PathBuf>, notes: &mut V
         bins: Vec::new(),
     };
     for folder in folders {
-        let covered = found.iter().any(|source| {
-            source.folders.iter().any(|(top, entries)| {
-                entries
-                    .iter()
-                    .any(|entry| folder.starts_with(resolved(&top.join(entry))))
-            })
-        });
-        if covered {
-            notes.push(format!(
-                "`[sandbox] read` names {}, which a tool folder covers already",
-                folder.display()
-            ));
-            continue;
-        }
         let holding = tops
             .iter()
             .filter(|(_, _, top)| folder.starts_with(top))
@@ -535,34 +631,53 @@ fn children(directory: &Path) -> Vec<String> {
     names
 }
 
-/// The places of [`EXCLUDED`] under `home`, each as it is named and, where a
-/// folder on the way is a link, as it resolves.
+/// The places of [`EXCLUDED`] under `home` and where [`MOVED`] takes them,
+/// each as it is named and, where a folder on the way is a link, as it
+/// resolves.
 fn excluded_places(home: &Path) -> Vec<PathBuf> {
     let resolved = fs::canonicalize(home).ok();
-    let mut places = Vec::new();
+    let moved: Vec<(&str, PathBuf)> = MOVED
+        .iter()
+        .filter_map(|(variable, folder)| {
+            let to = PathBuf::from(std::env::var_os(variable)?);
+            to.is_absolute().then_some((*folder, to))
+        })
+        .collect();
+    let mut named = Vec::new();
     for pattern in EXCLUDED {
         for home in std::iter::once(home).chain(resolved.as_deref()) {
-            let place = home.join(pattern);
-            let fixed: PathBuf = place
-                .components()
-                .take_while(|part| part.as_os_str() != "*")
-                .collect();
-            // Where a link leads is kept out too: `[sandbox] read` can name
-            // the target itself. The parent counts for a place that is not
-            // there yet.
-            for part in std::iter::once(fixed.as_path()).chain(fixed.parent()) {
-                let real = fs::canonicalize(part).ok();
-                let rest = place.strip_prefix(part).ok();
-                if let (Some(real), Some(rest)) = (real, rest) {
-                    places.push(if rest.as_os_str().is_empty() {
-                        real
-                    } else {
-                        real.join(rest)
-                    });
-                }
-            }
-            places.push(place);
+            named.push(home.join(pattern));
         }
+        for (folder, to) in &moved {
+            if let Ok(rest) = Path::new(pattern).strip_prefix(folder) {
+                named.push(if rest.as_os_str().is_empty() {
+                    to.clone()
+                } else {
+                    to.join(rest)
+                });
+            }
+        }
+    }
+    let mut places = Vec::new();
+    for place in named {
+        let fixed: PathBuf = place
+            .components()
+            .take_while(|part| part.as_os_str() != "*")
+            .collect();
+        // Where a link leads is kept out too: `[sandbox] read` can name the
+        // target itself. The parent counts for a place that is not there yet.
+        for part in std::iter::once(fixed.as_path()).chain(fixed.parent()) {
+            let real = fs::canonicalize(part).ok();
+            let rest = place.strip_prefix(part).ok();
+            if let (Some(real), Some(rest)) = (real, rest) {
+                places.push(if rest.as_os_str().is_empty() {
+                    real
+                } else {
+                    real.join(rest)
+                });
+            }
+        }
+        places.push(place);
     }
     places.sort();
     places.dedup();
@@ -581,19 +696,19 @@ fn excluded(places: &[PathBuf], path: &Path) -> bool {
     })
 }
 
-/// Walks `source` and says what it holds now. `notes` takes what is left out.
-///
-/// `None` when nothing of the disk is left.
-pub(super) fn scan(
+/// Walks the tool of `source`, or one folder added to it, and says what it
+/// holds now.
+fn walk_part(
     home: &Path,
+    excluded: &[PathBuf],
     source: &Source,
+    added: Option<&Added>,
     deadline: Deadline,
-    notes: &mut Vec<String>,
-) -> Option<Scanned> {
+) -> io::Result<Part> {
     let mut walk = Walk {
         home,
         deadline,
-        excluded: excluded_places(home),
+        excluded,
         tops: source.folders.iter().map(|(top, _)| top.clone()).collect(),
         hash: Sha256::new(),
         bytes: 0,
@@ -601,134 +716,48 @@ pub(super) fn scan(
         walked: HashSet::new(),
         left_out: Vec::new(),
     };
-    for (top, _) in &source.folders {
-        walk.hash.update(top.as_os_str().as_encoded_bytes());
-        walk.hash.update([0]);
-    }
-    let tool = walk.judged(|walk| {
+    let places = if let Some(added) = added {
+        let top = &source.folders[added.folder].0;
+        walk.visit(added.folder, top, &added.entry)?;
+        vec![added.folder]
+    } else {
         for (index, (top, entries)) in source.folders.iter().enumerate() {
             for entry in entries {
                 walk.visit(index, top, entry)?;
             }
         }
-        Ok(())
-    });
-    let mut total = walk.bytes;
-    let mut mounted = HashSet::new();
-    match tool {
-        Ok(()) => mounted.extend(
-            source
-                .folders
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, entries))| !entries.is_empty())
-                .map(|(index, _)| index),
-        ),
-        Err(error) => notes.push(format!("{} is left out: {error}", source.name)),
-    }
-    for added in &source.added {
-        let top = &source.folders[added.folder].0;
-        // Each has the whole limit for itself.
-        walk.bytes = 0;
-        match walk.judged(|walk| walk.visit(added.folder, top, &added.entry)) {
-            Ok(()) => {
-                total = total.saturating_add(walk.bytes);
-                mounted.insert(added.folder);
-            }
-            Err(error) => notes.push(format!(
-                "`[sandbox] read` names {}, which is left out: {error}",
-                added.named.display()
-            )),
-        }
-    }
-    if mounted.is_empty() {
-        return None;
-    }
-    if !walk.left_out.is_empty() {
-        let more = walk.left_out.len().saturating_sub(MAX_NAMED);
-        walk.left_out.truncate(MAX_NAMED);
-        let mut said = walk.left_out.join(", ");
-        if more > 0 {
-            said = format!("{said} and {more} more");
-        }
-        notes.push(format!("not in the sandbox, of {}: {said}", source.name));
-    }
-    // A folder of which nothing goes is not mounted: its overlay would hide
-    // what the guest has there.
-    let places: Vec<usize> = (0..source.folders.len())
-        .filter(|index| mounted.contains(index))
-        .collect();
-    let folders: Vec<PathBuf> = places
-        .iter()
-        .map(|index| walk.tops[*index].clone())
-        .collect();
-    let entries = walk
-        .entries
-        .into_iter()
-        .filter_map(|(folder, entry)| {
-            let place = places.iter().position(|index| *index == folder)?;
-            Some((place, entry))
-        })
-        .collect();
-    let bins = source
-        .bins
-        .iter()
-        .filter(|bin| folders.iter().any(|folder| bin.starts_with(folder)));
-    let text = |path: &PathBuf| path.to_str().map(str::to_owned);
-    Some(Scanned {
-        name: source.name,
-        mounts: ToolFolders {
-            folders: folders.iter().filter_map(text).collect(),
-            bins: bins.filter_map(text).collect(),
-        },
-        digest: walk
-            .hash
-            .finalize()
-            .iter()
-            .take(8)
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<Vec<_>>()
-            .concat(),
-        bytes: total,
-        entries,
-        folders,
+        (0..source.folders.len())
+            .filter(|index| !source.folders[*index].1.is_empty())
+            .collect()
+    };
+    Ok(Part {
+        added: added.map(|added| added.named.clone()),
+        places,
+        entries: walk.entries,
+        digest: walk.hash.finalize().to_vec(),
+        left_out: walk.left_out,
     })
 }
 
 struct Walk<'a> {
     home: &'a Path,
     deadline: Deadline,
-    excluded: Vec<PathBuf>,
+    excluded: &'a [PathBuf],
     tops: Vec<PathBuf>,
     hash: Sha256,
     bytes: u64,
-    entries: Vec<(usize, PathBuf)>,
+    entries: Vec<(usize, PathBuf, u64)>,
     /// What `entries` holds, so that nothing is taken twice.
     walked: HashSet<(usize, PathBuf)>,
     left_out: Vec<String>,
 }
 
 impl Walk<'_> {
-    /// Runs `walk` and takes back all it recorded when it fails.
-    fn judged(&mut self, walk: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<()> {
-        let (hash, entries, left_out) =
-            (self.hash.clone(), self.entries.len(), self.left_out.len());
-        let walked = walk(self);
-        if walked.is_err() {
-            self.hash = hash;
-            for taken in self.entries.drain(entries..) {
-                self.walked.remove(&taken);
-            }
-            self.left_out.truncate(left_out);
-        }
-        walked
-    }
-
     fn visit(&mut self, folder: usize, top: &Path, entry: &Path) -> io::Result<()> {
         // An empty entry leaves a separator at the end, so that a tool's folder
         // that is a link is walked as the folder it leads to.
         let path = top.join(entry);
-        if excluded(&self.excluded, &path) || self.walked.contains(&(folder, entry.to_path_buf())) {
+        if excluded(self.excluded, &path) || self.walked.contains(&(folder, entry.to_path_buf())) {
             return Ok(());
         }
         let named =
@@ -813,42 +842,66 @@ impl Walk<'_> {
         self.hash.update(target);
         self.hash.update([0]);
         self.walked.insert((folder, entry.to_path_buf()));
-        self.entries.push((folder, entry.to_path_buf()));
+        let size = if metadata.is_file() {
+            metadata.len()
+        } else {
+            0
+        };
+        self.entries.push((folder, entry.to_path_buf(), size));
     }
 }
 
-/// Copies what `scanned` found into `staged`, folder `i` into its directory
+/// The tree a disk is written from. It goes with its owner, so that no way out
+/// of a build leaves it, also the one of a copy that is finished after its
+/// caller gave up.
+#[derive(Debug)]
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Err(error) = remove_tree(&self.0) {
+            tracing::warn!(tree = %self.0.display(), %error, "the copy of a tool folder is kept");
+        }
+    }
+}
+
+/// Copies `entries` of `folders` into `staged`, folder `i` into its directory
 /// `i`, keeping modes and links.
 ///
 /// # Errors
 ///
-/// Returns the error of a file that cannot be copied.
-pub(super) fn stage(scanned: &Scanned, staged: &Path, deadline: Deadline) -> io::Result<()> {
-    fs::create_dir_all(staged)?;
-    for (index, top) in scanned.folders.iter().enumerate() {
-        let into = staged.join(index.to_string());
-        fs::create_dir(&into)?;
-        for (_, entry) in scanned
-            .entries
-            .iter()
-            .filter(|(folder, _)| *folder == index)
-        {
-            if entry.as_os_str().is_empty() {
-                continue;
-            }
-            let (from, to) = (top.join(entry), into.join(entry));
+/// Returns the error of a file that cannot be copied, with its path.
+fn stage(
+    folders: &[PathBuf],
+    entries: &[(usize, PathBuf)],
+    staged: &Path,
+    deadline: Deadline,
+) -> io::Result<()> {
+    for index in 0..folders.len() {
+        fs::create_dir_all(staged.join(index.to_string()))?;
+    }
+    for (index, entry) in entries {
+        if entry.as_os_str().is_empty() {
+            continue;
+        }
+        let from = folders[*index].join(entry);
+        let to = staged.join(index.to_string()).join(entry);
+        let copied = (|| {
             if let Some(parent) = to.parent() {
                 fs::create_dir_all(parent)?;
             }
             let metadata = fs::symlink_metadata(&from)?;
             if metadata.is_symlink() {
-                std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+                std::os::unix::fs::symlink(fs::read_link(&from)?, &to)
             } else if metadata.is_dir() {
-                fs::create_dir_all(&to)?;
+                fs::create_dir_all(&to)
             } else {
-                copy(&from, &to, &metadata, deadline)?;
+                copy(&from, &to, &metadata, deadline)
             }
-        }
+        })();
+        copied.map_err(|error: io::Error| {
+            io::Error::new(error.kind(), format!("{}: {error}", from.display()))
+        })?;
     }
     Ok(())
 }
@@ -934,18 +987,17 @@ impl SandboxHost {
         let read = self.config.read.clone();
         let private = vec![self.config.directory.clone()];
         let allowed = self.config.build_deadline;
+        let directory = self.config.directory.join(TOOLS);
+        let leftovers = directory.clone();
         let found = tokio::task::spawn_blocking(move || {
-            let deadline = Deadline::after(allowed);
+            remove_leftovers(&leftovers);
             let mut notes = Vec::new();
             let sources = sources(&home, pinned.as_deref(), &read, &private, &mut notes)?;
-            let scanned: Vec<Scanned> = sources
-                .iter()
-                .filter_map(|source| scan(&home, source, deadline, &mut notes))
-                .collect();
-            Ok::<_, String>((scanned, notes))
+            let excluded = excluded_places(&home);
+            Ok::<_, String>((sources, excluded, notes))
         });
-        // The walk looks at the deadline itself; this bounds a call into a
-        // mount that does not answer, whose thread is left behind.
+        // This bounds a call into a mount that does not answer, whose thread is
+        // left behind.
         let Ok(found) = tokio::time::timeout(allowed.saturating_mul(2), found).await else {
             notes.push(format!(
                 "no tool is inside: the folders were not read within {} s",
@@ -953,7 +1005,7 @@ impl SandboxHost {
             ));
             return Ok(Vec::new());
         };
-        let (scanned, left_out) = match found {
+        let (sources, excluded, found_notes) = match found {
             Ok(Ok(found)) => found,
             Ok(Err(refusal)) => {
                 return Err(unavailable(
@@ -965,23 +1017,197 @@ impl SandboxHost {
                 return Err(unavailable(&error.to_string(), "run `pohunek doctor`"));
             }
         };
-        notes.extend(left_out);
-        let directory = self.config.directory.join(TOOLS);
+        notes.extend(found_notes);
         if let Err(error) = create_private_directory(&directory) {
             notes.push(format!("no tool is inside: {error}"));
             return Ok(Vec::new());
         }
+        let excluded = Arc::new(excluded);
         let mut disks = Vec::new();
-        for scanned in scanned {
-            let name = scanned.name;
-            let folders = scanned.mounts.folders.join(", ");
-            match self.tool_disk(images, &directory, scanned).await {
-                Ok(disk) => disks.push(disk),
-                Err(reason) => notes.push(format!("{name} ({folders}) is left out: {reason}")),
+        for source in sources {
+            let source = Arc::new(source);
+            let parts = self.parts(&source, &excluded, notes).await;
+            if let Some(disk) = self
+                .tool_disk(images, &directory, &source, parts, notes)
+                .await
+            {
+                disks.push(disk);
             }
         }
         keep_notes(&directory, notes);
         Ok(disks)
+    }
+
+    /// The tool of `source` and each folder added to it, as far as each can be
+    /// read within its own deadline.
+    async fn parts(
+        &self,
+        source: &Arc<Source>,
+        excluded: &Arc<Vec<PathBuf>>,
+        notes: &mut Vec<String>,
+    ) -> Vec<Part> {
+        let allowed = self.config.build_deadline;
+        let tool = source
+            .folders
+            .iter()
+            .any(|(_, entries)| !entries.is_empty())
+            .then_some(None);
+        let wanted = tool.into_iter().chain((0..source.added.len()).map(Some));
+        let mut parts: Vec<Part> = Vec::new();
+        for added in wanted {
+            let (home, source_of, excluded) = (
+                self.config.home.clone(),
+                Arc::clone(source),
+                Arc::clone(excluded),
+            );
+            let walk = tokio::task::spawn_blocking(move || {
+                let added = added.map(|at| &source_of.added[at]);
+                walk_part(
+                    &home,
+                    &excluded,
+                    &source_of,
+                    added,
+                    Deadline::after(allowed),
+                )
+            });
+            let walked = match tokio::time::timeout(allowed.saturating_mul(2), walk).await {
+                Ok(Ok(walked)) => walked,
+                Ok(Err(error)) => Err(io::Error::other(error)),
+                Err(_elapsed) => Err(io::Error::other(format!(
+                    "it was not read within {} s",
+                    allowed.as_secs()
+                ))),
+            };
+            let added = added.map(|at| &source.added[at]);
+            let brought = added.is_some_and(|added| {
+                parts.iter().any(|part| {
+                    part.added.is_none()
+                        && part.entries.iter().any(|(folder, entry, _)| {
+                            *folder == added.folder && *entry == added.entry
+                        })
+                })
+            });
+            match (walked, added) {
+                (_, Some(added)) if brought => notes.push(format!(
+                    "`[sandbox] read` names {}, which a tool folder covers already",
+                    added.named.display()
+                )),
+                (Ok(part), _) => parts.push(part),
+                (Err(error), Some(added)) => notes.push(left_out(&added.named, &error.to_string())),
+                (Err(error), None) => notes.push(format!("{} is left out: {error}", source.name)),
+            }
+        }
+        parts
+    }
+
+    /// The disk of as many of `parts` as go: what does not is dropped and
+    /// named, added folders first. `None` when nothing is left.
+    async fn tool_disk(
+        &self,
+        images: &Images,
+        directory: &Path,
+        source: &Source,
+        mut parts: Vec<Part>,
+        notes: &mut Vec<String>,
+    ) -> Option<ToolDisk> {
+        loop {
+            if parts.is_empty() {
+                return None;
+            }
+            let planned = Planned::of(source, &parts);
+            let disk = directory.join(format!("{}-{}.ext4", source.name, planned.digest));
+            let mounts = planned.mounts.clone();
+            let failure = if disk.is_file() {
+                None
+            } else {
+                self.build_disk(images, directory, source, &parts, planned, &disk)
+                    .await
+                    .err()
+            };
+            let Some((failed, reason)) = failure else {
+                say_left_out(source.name, &parts, notes);
+                return Some(ToolDisk { path: disk, mounts });
+            };
+            // The one that failed, else the largest added folder.
+            let dropped = failed.or_else(|| {
+                (0..parts.len())
+                    .filter(|at| parts[*at].added.is_some())
+                    .max_by_key(|at| parts[*at].bytes())
+            });
+            let Some(dropped) = dropped else {
+                let folders = mounts.folders.join(", ");
+                notes.push(format!("{} ({folders}) is left out: {reason}", source.name));
+                return None;
+            };
+            match parts.remove(dropped).added {
+                Some(named) => notes.push(left_out(&named, &reason)),
+                None => notes.push(format!("{} is left out: {reason}", source.name)),
+            }
+        }
+    }
+
+    /// Writes the disk of `planned`. An error names the part that caused it,
+    /// when one did.
+    async fn build_disk(
+        &self,
+        images: &Images,
+        directory: &Path,
+        source: &Source,
+        parts: &[Part],
+        planned: Planned,
+        disk: &Path,
+    ) -> Result<(), (Option<usize>, String)> {
+        let free = free_bytes(directory).map_err(|error| (None, error.to_string()))?;
+        let room = needed(planned.bytes);
+        if free < room {
+            // A tool that does not fit on its own makes way for no folder.
+            let tool = parts.iter().position(|part| part.added.is_none());
+            let too_large = tool.filter(|at| needed(parts[*at].bytes()) > free);
+            let reason = format!(
+                "its disk needs {} MiB and {} MiB are free",
+                room / MIB,
+                free / MIB
+            );
+            return Err((too_large, reason));
+        }
+        let number = self.staged.fetch_add(1, Ordering::Relaxed);
+        let stem = format!("{}-{}", source.name, planned.digest);
+        let mut staged =
+            Staged(directory.join(format!("{stem}{TREE}{}-{number}", std::process::id())));
+        let allowed = self.config.build_deadline;
+        let folders = Arc::new(planned.folders);
+        for (at, entries) in planned.entries.into_iter().enumerate() {
+            let folders = Arc::clone(&folders);
+            let copy = tokio::task::spawn_blocking(move || {
+                let copied = stage(&folders, &entries, &staged.0, Deadline::after(allowed));
+                (staged, copied)
+            });
+            let copied = match tokio::time::timeout(allowed.saturating_mul(2), copy).await {
+                Ok(Ok(copied)) => copied,
+                Ok(Err(error)) => return Err((Some(at), error.to_string())),
+                Err(_elapsed) => {
+                    let reason = format!("it was not copied within {} s", allowed.as_secs());
+                    return Err((Some(at), reason));
+                }
+            };
+            staged = copied.0;
+            if let Err(error) = copied.1 {
+                remove_staged(staged).await;
+                return Err((Some(at), format!("it cannot be copied: {error}")));
+            }
+        }
+        let request = Action::Seed {
+            repository: staged.0.clone(),
+            disk: disk.to_path_buf(),
+        };
+        let built = self.ask(images, request).await;
+        // The copy is of no use once the disk is written, or could not be.
+        remove_staged(staged).await;
+        match built {
+            Ok(Reply::Done) => Ok(()),
+            Ok(reply) => Err((None, format!("its disk cannot be written: {reply:?}"))),
+            Err(error) => Err((None, error.msg)),
+        }
     }
 
     /// What of the owner's tools the last build left out.
@@ -990,57 +1216,6 @@ impl SandboxHost {
             .ok()
             .and_then(|notes| serde_json::from_slice(&notes).ok())
             .unwrap_or_default()
-    }
-
-    async fn tool_disk(
-        &self,
-        images: &Images,
-        directory: &Path,
-        scanned: Scanned,
-    ) -> Result<ToolDisk, String> {
-        let stem = format!("{}-{}", scanned.name, scanned.digest);
-        let disk = directory.join(format!("{stem}.ext4"));
-        let mounts = scanned.mounts.clone();
-        if disk.is_file() {
-            return Ok(ToolDisk { path: disk, mounts });
-        }
-        // The copy and the disk hold the files once each.
-        let needed = scanned.bytes.saturating_mul(2).saturating_add(SPARE_BYTES);
-        let free = free_bytes(directory).map_err(|error| error.to_string())?;
-        if free < needed {
-            return Err(format!(
-                "its disk needs {} MiB and {} MiB are free",
-                needed / MIB,
-                free / MIB
-            ));
-        }
-        let number = self.staged.fetch_add(1, Ordering::Relaxed);
-        let staged = directory.join(format!("{stem}.tree-{number}"));
-        let copied = staged.clone();
-        let allowed = self.config.build_deadline;
-        let copy = tokio::task::spawn_blocking(move || {
-            remove_tree(&copied)?;
-            stage(&scanned, &copied, Deadline::after(allowed))
-        });
-        tokio::time::timeout(allowed.saturating_mul(2), copy)
-            .await
-            .map_err(|_elapsed| format!("it was not copied within {} s", allowed.as_secs()))?
-            .map_err(|error| error.to_string())?
-            .map_err(|error| format!("it cannot be copied: {error}"))?;
-        let request = Action::Seed {
-            repository: staged.clone(),
-            disk: disk.clone(),
-        };
-        let built = self.ask(images, request).await;
-        // The copy is of no use once the disk is written, or could not be.
-        let removed = tokio::task::spawn_blocking(move || remove_tree(&staged)).await;
-        if !matches!(removed, Ok(Ok(()))) {
-            tracing::warn!(tool = %disk.display(), "the copy of a tool folder is kept");
-        }
-        match built.map_err(|error| error.msg)? {
-            Reply::Done => Ok(ToolDisk { path: disk, mounts }),
-            reply => Err(format!("its disk cannot be written: {reply:?}")),
-        }
     }
 
     /// The toolchain the project pins at the commit `work` starts from.
@@ -1071,6 +1246,50 @@ impl SandboxHost {
             Err(error) => tracing::warn!(error = %error, "unused tool disks are kept"),
         }
     }
+}
+
+async fn remove_staged(staged: Staged) {
+    if let Err(error) = tokio::task::spawn_blocking(move || drop(staged)).await {
+        tracing::warn!(%error, "the copy of a tool folder may be kept");
+    }
+}
+
+/// Removes the trees a daemon that ended during a build left behind. The ones
+/// of this process are in use or go with their build.
+fn remove_leftovers(directory: &Path) {
+    let own = format!("{TREE}{}-", std::process::id());
+    for path in entries(directory).unwrap_or_default() {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.contains(TREE) && !name.contains(&own) {
+            drop(Staged(path));
+        }
+    }
+}
+
+/// The note about a folder of `[sandbox] read` that does not go.
+fn left_out(named: &Path, reason: &str) -> String {
+    format!(
+        "`[sandbox] read` names {}, which is left out: {reason}",
+        named.display()
+    )
+}
+
+/// Names what the walks of `parts` left out of the tool `name`.
+fn say_left_out(name: &str, parts: &[Part], notes: &mut Vec<String>) {
+    let mut left: Vec<&str> = parts
+        .iter()
+        .flat_map(|part| part.left_out.iter().map(String::as_str))
+        .collect();
+    if left.is_empty() {
+        return;
+    }
+    let more = left.len().saturating_sub(MAX_NAMED);
+    left.truncate(MAX_NAMED);
+    let mut said = left.join(", ");
+    if more > 0 {
+        said = format!("{said} and {more} more");
+    }
+    notes.push(format!("not in the sandbox, of {name}: {said}"));
 }
 
 /// What `git` prints of the repository of `work`, or nothing when it has none
