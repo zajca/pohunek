@@ -430,7 +430,8 @@ async fn a_submodule_with_its_own_work_is_kept(
         &repository,
         &["commit", "-q", "--allow-empty", "-m", "first"],
     );
-    let pointer = format!("160000,{},vendor", head_of(&repository));
+    let given = head_of(&repository);
+    let pointer = format!("160000,{given},vendor");
     git(
         &repository,
         &["update-index", "--add", "--cacheinfo", &pointer],
@@ -468,6 +469,66 @@ async fn a_submodule_with_its_own_work_is_kept(
         json!({"session_id": session.id}),
     )
     .await;
+
+    // A clone of the submodule at the commit the session was given, which only
+    // a tag of its own holds, is nothing to keep.
+    let clean = format!(
+        "git init -q vendor && git -C vendor fetch -q \"$PWD\" {given} \
+         && git -C vendor checkout -q FETCH_HEAD && git -C vendor tag v1"
+    );
+    let (session, left_out) =
+        submodule_session(local, socket, &repository, "submodule-clean", &clean).await;
+    assert!(left_out.is_empty(), "{left_out:?}");
+    let _: protocol::SessionRemoveResult =
+        call(local, method::SESSION_REMOVE, json!(session)).await;
+
+    // A commit made in the submodule, which the session's own commit points
+    // at, is on no remote.
+    let moved = "git init -q vendor \
+         && git -C vendor -c user.name=a -c user.email=a@example.com commit -q --allow-empty -m own \
+         && git -c user.name=a -c user.email=a@example.com commit -q -m moved vendor";
+    let (session, left_out) =
+        submodule_session(local, socket, &repository, "submodule-moved", moved).await;
+    assert_eq!(left_out, ["vendor"]);
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session}),
+    )
+    .await;
+}
+
+/// Runs `script` in a new session of `repository`, stops it and returns the
+/// session with the folders its result left out.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn submodule_session(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    repository: &Path,
+    name: &str,
+    script: &str,
+) -> (protocol::SessionId, Vec<String>) {
+    let created: protocol::SessionNewResult = call(
+        local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true, "repo": repository,
+               "name": name}),
+    )
+    .await;
+    let session = created.session.id;
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session, "text": format!("{script} && echo wr-ote")}),
+    )
+    .await;
+    pohunek_test_support::wait::wait_until("the script to end", || {
+        read_screen(socket, &session, &["\nwr-ote"])
+    })
+    .await;
+    let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session)).await;
+    let (_, result) = result_of(local, &session).await;
+    (session, result.left_out)
 }
 
 /// Work leaves the guest of a real session, and then what a guest could send
@@ -1205,6 +1266,7 @@ pub(crate) fn file_on_disk(
         .join(&session.id.0)
         .join("session.ext4");
     // A checkout whose path lies in the guest's memory is kept aside.
+    // hermetic-allowed: #2933 the guest's own memory mounts are the subject
     let kept = ["/tmp", "/run", "/dev/shm"]
         .iter()
         .any(|memory| session.cwd.starts_with(memory));

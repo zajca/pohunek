@@ -256,8 +256,11 @@ impl Work {
     }
 
     /// Whether `entry` is a commit pointer and the repository at `folder` has
-    /// it checked out, has no change in its working tree and has no commit
-    /// that none of its remotes holds. One that git cannot read is not.
+    /// it checked out, has no change in its working tree and has no commit of
+    /// its own on `HEAD`, a local branch or the stash. A commit of its own is
+    /// one that none of its remotes holds, that is not beyond the boundary of
+    /// a shallow clone and is not the pointer the session was given. One that
+    /// git cannot read is not.
     fn only_points(&self, folder: &OsStr, entry: &[u8]) -> bool {
         let mut fields = entry.split(u8::is_ascii_whitespace);
         if fields.next() != Some(b"160000") {
@@ -282,11 +285,42 @@ impl Work {
                 .output()?;
             Ok(checked(output)?.trim_ascii_end().to_vec())
         };
-        let elsewhere = ["rev-list", "--count", "--all", "HEAD", "--not", "--remotes"];
+        // A pointer the session moved may name a commit that only this clone
+        // has.
+        let given = || -> io::Result<bool> {
+            let output = self
+                .git()
+                .args(["ls-tree", &self.base, "--"])
+                .arg(folder)
+                .stderr(Stdio::piped())
+                .output()?;
+            Ok(checked(output)? == entry)
+        };
+        let own = || -> io::Result<bool> {
+            let mut arguments = vec!["rev-list", "--count", "HEAD", "--branches"];
+            let stash = ask(&["for-each-ref", "--format=%(objectname)", "refs/stash"])?;
+            arguments.extend((!stash.is_empty()).then_some("refs/stash"));
+            arguments.extend(["--not", "--remotes"]);
+            if given()? {
+                arguments.extend(std::str::from_utf8(pointer).ok());
+            }
+            let shallow = ask(&["rev-parse", "--git-path", "shallow"])?;
+            let shallow = self
+                .repository
+                .join(folder)
+                .join(OsStr::from_bytes(&shallow));
+            let boundary = match fs::read_to_string(shallow) {
+                Ok(boundary) => boundary,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(error),
+            };
+            arguments.extend(boundary.lines());
+            Ok(ask(&arguments)? != b"0")
+        };
         ask(&["rev-parse", "--verify", "HEAD"]).is_ok_and(|head| head == pointer)
             && ask(&["status", "--porcelain", "--untracked-files=all"])
                 .is_ok_and(|changes| changes.is_empty())
-            && ask(&elsewhere).is_ok_and(|count| count == b"0")
+            && own().is_ok_and(|own| !own)
     }
 
     /// Sends `header` and the pack of what its tip adds to `excluded`.
