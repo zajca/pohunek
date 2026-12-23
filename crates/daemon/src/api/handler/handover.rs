@@ -86,6 +86,7 @@ pub(super) async fn handle_session_move(request: &Request, state: &DaemonState) 
                 &params.to,
                 params.plan_only,
                 params.end_background,
+                params.unattended,
             )
             .await
     };

@@ -119,7 +119,10 @@ fn unreachable(reason: &str) -> ProtocolError {
 /// answer.
 pub(crate) fn call_error(error: ClientError) -> ProtocolError {
     match error {
-        ClientError::Protocol(refused) => refused,
+        ClientError::Protocol(refused)
+        | ClientError::RemoteProtocol {
+            source: refused, ..
+        } => refused,
         other => unreachable(&other.to_string()),
     }
 }

@@ -136,12 +136,12 @@ async fn an_ended_session_moves_to_the_other_host_and_starts_there() {
 
     // A running agent that is not idle is left alone.
     let planned = driver
-        .move_session(session(), &host_id, true, false)
+        .move_session(session(), &host_id, true, false, false)
         .await
         .expect("plan");
     assert_eq!(codes(&planned), ["session_not_idle"]);
     let refused = driver
-        .move_session(session(), &host_id, false, false)
+        .move_session(session(), &host_id, false, false, false)
         .await
         .expect_err("refused");
     assert_eq!(refused.code, "move_blocked");
@@ -149,7 +149,7 @@ async fn an_ended_session_moves_to_the_other_host_and_starts_there() {
 
     source.registry.stop(&session()).await.expect("stop");
     let planned = driver
-        .move_session(session(), &host_id, true, false)
+        .move_session(session(), &host_id, true, false, false)
         .await
         .expect("plan");
     assert_eq!(codes(&planned), [] as [&str; 0]);
@@ -157,7 +157,7 @@ async fn an_ended_session_moves_to_the_other_host_and_starts_there() {
     assert_eq!(custody(&source), Some((CustodyState::Owner, 1)));
 
     let moved = driver
-        .move_session(session(), &host_id, false, false)
+        .move_session(session(), &host_id, false, false, false)
         .await
         .expect("move");
     let move_id = moved.move_id.expect("a move");
@@ -196,7 +196,7 @@ async fn a_move_the_target_cannot_stage_returns_the_session_to_the_source() {
     let driver = driver(&source, &host_id, port);
 
     let moved = driver
-        .move_session(session(), &host_id, false, false)
+        .move_session(session(), &host_id, false, false, false)
         .await
         .expect("move");
     let move_id = moved.move_id.expect("a move");
@@ -254,7 +254,7 @@ async fn a_sent_conversation_leaves_the_store_and_returns_with_the_session() {
     with_session(&source).await;
     source.registry.stop(&session()).await.expect("stop");
     let outward = driver(&source, &target_id, target_port)
-        .move_session(session(), &target_id, false, false)
+        .move_session(session(), &target_id, false, false, false)
         .await
         .expect("move")
         .move_id
@@ -277,7 +277,7 @@ async fn a_sent_conversation_leaves_the_store_and_returns_with_the_session() {
     let mut homeward = driver(&target, &source_id, source_port);
     homeward.host_id.clone_from(&target_id);
     let back = homeward
-        .move_session(session(), &source_id, false, false)
+        .move_session(session(), &source_id, false, false, false)
         .await
         .expect("move back")
         .move_id
@@ -306,7 +306,7 @@ async fn an_archived_conversation_expires_and_a_take_back_says_so() {
     with_session(&source).await;
     source.registry.stop(&session()).await.expect("stop");
     let moved = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, false, false)
+        .move_session(session(), &target_id, false, false, false)
         .await
         .expect("move")
         .move_id
@@ -357,7 +357,7 @@ async fn taking_a_session_back_restores_its_conversation() {
     with_session(&source).await;
     source.registry.stop(&session()).await.expect("stop");
     let moved = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, false, false)
+        .move_session(session(), &target_id, false, false, false)
         .await
         .expect("move")
         .move_id
@@ -457,7 +457,7 @@ async fn a_live_idle_agent_is_stopped_and_starts_on_the_target() {
 
     // Work left running is named, and only the request to end it moves.
     let refused = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, true, false)
+        .move_session(session(), &target_id, true, false, false)
         .await
         .expect("a plan");
     assert_eq!(codes(&refused), ["background_work"]);
@@ -465,7 +465,7 @@ async fn a_live_idle_agent_is_stopped_and_starts_on_the_target() {
     assert!(running(&source).await, "a plan stops nothing");
 
     let moved = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, false, true)
+        .move_session(session(), &target_id, false, true, false)
         .await
         .expect("move")
         .move_id
@@ -508,7 +508,7 @@ async fn a_failed_move_of_a_live_agent_resumes_it_once() {
     idle(&source).await;
 
     let moved = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, false, false)
+        .move_session(session(), &target_id, false, false, false)
         .await
         .expect("move")
         .move_id
@@ -538,7 +538,7 @@ async fn a_source_that_dies_at(halt: Halt, tag: &str) {
     let mut dying = driver(&source, &target_id, port);
     dying.halt = Some(halt);
     let moved = dying
-        .move_session(session(), &target_id, false, false)
+        .move_session(session(), &target_id, false, false, false)
         .await
         .expect("move")
         .move_id
@@ -708,7 +708,7 @@ async fn a_commit_that_loses(lost: Lost, tag: &str) {
 
     let driving = driver(&source, &target_id, lossy_port);
     let moved = driving
-        .move_session(session(), &target_id, false, false)
+        .move_session(session(), &target_id, false, false, false)
         .await
         .expect("move")
         .move_id
@@ -781,7 +781,7 @@ async fn a_target_is_named_as_its_overlay_names_it() {
     let driving = driver(&source, &target_id, port);
     for name in ["Laptop", "peer-b", target_id.as_str()] {
         let planned = driving
-            .move_session(session(), name, true, false)
+            .move_session(session(), name, true, false, false)
             .await
             .expect("a plan");
         assert!(
@@ -790,11 +790,26 @@ async fn a_target_is_named_as_its_overlay_names_it() {
             planned.blockers
         );
     }
-    let unknown = driving
-        .move_session(session(), "desktop", true, false)
+    // An unlisted host is a finding of the plan, with the repository the
+    // list would need, and an error of the move.
+    let unlisted = driving
+        .move_session(session(), "desktop", true, false, false)
+        .await
+        .expect("a plan");
+    assert_eq!(codes(&unlisted), ["target_not_allowed"]);
+    assert_eq!(unlisted.repository.as_deref(), Some("github.com/acme/app"));
+    let refused = driving
+        .move_session(session(), "desktop", false, false, false)
         .await
         .expect_err("no such target");
-    assert_eq!(unknown.code, "move_peer_not_allowed");
+    assert_eq!(refused.code, "move_peer_not_allowed");
+    // The target that does not list this host says so, and only that waits.
+    fs::write(target.root.join("move.toml"), "").expect("an empty list");
+    let unwelcome = driving
+        .move_session(session(), &target_id, true, false, false)
+        .await
+        .expect("a plan");
+    assert_eq!(codes(&unwelcome), ["source_not_allowed"]);
     source.registry.stop(&session()).await.expect("stop");
     stop.cancel();
 }
@@ -811,7 +826,7 @@ async fn a_session_is_taken_back_while_its_handover_is_unanswered() {
     let lossy_port = lossy(port, Lost::Request, &stop).await;
     let driving = driver(&source, &target_id, lossy_port);
     let moved = driving
-        .move_session(session(), &target_id, false, false)
+        .move_session(session(), &target_id, false, false, false)
         .await
         .expect("move")
         .move_id

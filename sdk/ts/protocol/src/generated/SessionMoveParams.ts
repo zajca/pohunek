@@ -23,4 +23,9 @@ export type SessionMoveParams = {
    * stop and is not started again.
    */
   end_background?: boolean;
+  /**
+   * Nobody is at a terminal to answer a question of the agent on the
+   * target, so one that may be asked there blocks the move.
+   */
+  unattended?: boolean;
 };

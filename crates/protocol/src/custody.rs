@@ -118,6 +118,10 @@ pub struct SessionCustody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub move_step: Option<MoveStep>,
+    /// Since when the session is in this state on the answering host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub since: Option<String>,
     /// Why the latest move stands where it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -175,6 +179,11 @@ pub struct SessionMoveParams {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub end_background: bool,
+    /// Nobody is at a terminal to answer a question of the agent on the
+    /// target, so one that may be asked there blocks the move.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub unattended: bool,
 }
 
 /// Result of `session.move`.
@@ -191,4 +200,13 @@ pub struct SessionMoveResult {
     pub blockers: Vec<MoveFinding>,
     /// What will differ on the target.
     pub warnings: Vec<MoveFinding>,
+    /// Identity of the session's repository, as the allow-list names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub repository: Option<String>,
+    /// Longest wait between two asks of a host that owes an answer about a
+    /// move: once it is reachable again, it is asked within this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
+    pub retry_max_ms: Option<u64>,
 }

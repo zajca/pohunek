@@ -19,4 +19,13 @@ export type SessionMoveResult = {
    * What will differ on the target.
    */
   warnings: Array<MoveFinding>;
+  /**
+   * Identity of the session's repository, as the allow-list names it.
+   */
+  repository?: string;
+  /**
+   * Longest wait between two asks of a host that owes an answer about a
+   * move: once it is reachable again, it is asked within this time.
+   */
+  retry_max_ms?: number;
 };

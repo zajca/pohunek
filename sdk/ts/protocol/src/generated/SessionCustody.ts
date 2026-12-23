@@ -27,6 +27,10 @@ export type SessionCustody = {
    */
   move_step?: MoveStep;
   /**
+   * Since when the session is in this state on the answering host.
+   */
+  since?: string;
+  /**
    * Why the latest move stands where it does.
    */
   reason?: string;

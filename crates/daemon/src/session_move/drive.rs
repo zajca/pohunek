@@ -62,6 +62,16 @@ pub(crate) enum Halt {
 /// The code of the error that carries a halt out of the driver.
 const HALTED: &str = "move_driver_halted";
 
+/// The code of a refusal by either allow-list.
+const NOT_ALLOWED: &str = "move_peer_not_allowed";
+
+/// What the person asked of the move.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    end_background: bool,
+    unattended: bool,
+}
+
 /// What a plan found: the facts to move, when nothing stands in the way.
 struct Plan {
     findings: SessionMoveResult,
@@ -126,10 +136,21 @@ impl Driver {
         to: &str,
         plan_only: bool,
         end_background: bool,
+        unattended: bool,
     ) -> Result<SessionMoveResult, ProtocolError> {
         let move_id = ulid::Ulid::new().to_string();
-        let entry = self.send_entry(to).await?;
-        let plan = self.plan(&id, &move_id, &entry, end_background).await?;
+        let entry = match self.send_entry(to).await {
+            Ok(entry) => Some(entry),
+            // A plan still says what else stands in the way, and names the
+            // repository the list would need.
+            Err(error) if plan_only && error.code == NOT_ALLOWED => None,
+            Err(error) => return Err(error),
+        };
+        let asked = Asked {
+            end_background,
+            unattended,
+        };
+        let plan = self.plan(&id, &move_id, entry.as_ref(), asked).await?;
         let mut result = plan.findings;
         if plan_only {
             return Ok(result);
@@ -206,15 +227,24 @@ impl Driver {
         &self,
         id: &SessionId,
         move_id: &str,
-        entry: &MoveSendEntry,
-        end_background: bool,
+        entry: Option<&MoveSendEntry>,
+        asked: Asked,
     ) -> Result<Plan, ProtocolError> {
+        let Asked {
+            end_background,
+            unattended,
+        } = asked;
+        let retry = self.sessions.move_limits().retry_max;
+        let retry_max_ms = Some(u64::try_from(retry.as_millis()).unwrap_or(u64::MAX));
+        let planned = |repository: Option<String>, blockers, warnings| SessionMoveResult {
+            move_id: None,
+            blockers,
+            warnings,
+            repository,
+            retry_max_ms,
+        };
         let refused = |blockers: Vec<MoveFinding>| Plan {
-            findings: SessionMoveResult {
-                move_id: None,
-                blockers,
-                warnings: Vec::new(),
-            },
+            findings: planned(None, blockers, Vec::new()),
             ready: None,
         };
         if self.sessions.has_outgoing_move(id).await {
@@ -227,7 +257,21 @@ impl Driver {
             Ok(departure) => departure,
             Err(blockers) => return Ok(refused(blockers)),
         };
-        let mut blockers = Vec::new();
+        let mut blockers = departure.busy.clone();
+        let repository = departure.repository.clone();
+        let Some(entry) = entry else {
+            blockers.push(finding(
+                "target_not_allowed",
+                format!(
+                    "<host> is not a move target yet; run: pohunek move allow-to <host> --project \
+                     {repository}"
+                ),
+            ));
+            return Ok(Plan {
+                findings: planned(Some(repository), blockers, Vec::new()),
+                ready: None,
+            });
+        };
         if !entry.projects.contains(&departure.repository) {
             blockers.push(finding(
                 "project_not_allowed",
@@ -238,25 +282,30 @@ impl Driver {
                 ),
             ));
         }
-        let peer = HostRef {
-            host_id: entry.peer.host_id.clone(),
-            overlay: entry.peer.overlay.clone(),
-            peer_id: entry.peer.peer_id.clone(),
-            label: self
-                .peers
-                .name(&entry.peer.overlay, &entry.peer.peer_id)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| entry.peer.host_id.clone()),
-        };
+        let peer = self.host_of(entry).await;
         if !self.target_takes_moves(&peer).await? {
             return Ok(refused(vec![finding(
                 "move_unsupported_on_target",
                 "pohunek there does not take moved sessions; update it, then run this again",
             )]));
         }
-        let check = self.check(&departure, move_id, &peer).await?;
+        let Some(check) = self
+            .check_unless_unwelcome(&departure, move_id, &peer, unattended)
+            .await?
+        else {
+            blockers.push(MoveFinding {
+                on_target: true,
+                ..finding(
+                    "source_not_allowed",
+                    "sessions from this host are not accepted yet; run there: pohunek move \
+                     allow-from <this host>",
+                )
+            });
+            return Ok(Plan {
+                findings: planned(Some(repository), blockers, Vec::new()),
+                ready: None,
+            });
+        };
         if check.host_id != peer.host_id {
             blockers.push(finding(
                 "peer_identity_differs",
@@ -271,13 +320,26 @@ impl Driver {
             check,
         });
         Ok(Plan {
-            findings: SessionMoveResult {
-                move_id: None,
-                blockers,
-                warnings,
-            },
+            findings: planned(Some(repository), blockers, warnings),
             ready,
         })
+    }
+
+    /// The host of `entry` under the name its overlay shows for it.
+    async fn host_of(&self, entry: &MoveSendEntry) -> HostRef {
+        let name = self
+            .peers
+            .name(&entry.peer.overlay, &entry.peer.peer_id)
+            .await;
+        HostRef {
+            host_id: entry.peer.host_id.clone(),
+            overlay: entry.peer.overlay.clone(),
+            peer_id: entry.peer.peer_id.clone(),
+            label: name
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| entry.peer.host_id.clone()),
+        }
     }
 
     async fn target_takes_moves(&self, peer: &HostRef) -> Result<bool, ProtocolError> {
@@ -290,11 +352,32 @@ impl Driver {
         Ok(capabilities.session_move_supported)
     }
 
+    /// The target's check, or `None` when it does not accept this host yet:
+    /// the one refusal that passes once the person there allows it.
+    async fn check_unless_unwelcome(
+        &self,
+        departure: &Departure,
+        move_id: &str,
+        peer: &HostRef,
+        unattended: bool,
+    ) -> Result<Option<HandoverCheckResult>, ProtocolError> {
+        match self.check(departure, move_id, peer, unattended).await {
+            Ok(check) => Ok(Some(check)),
+            Err(error)
+                if error.code == NOT_ALLOWED && error.to_string().contains("reason=not_listed") =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn check(
         &self,
         departure: &Departure,
         move_id: &str,
         peer: &HostRef,
+        unattended: bool,
     ) -> Result<HandoverCheckResult, ProtocolError> {
         let limits = self.sessions.move_limits();
         let mut target = self.peers.connect(peer, limits.git_timeout).await?;
@@ -317,7 +400,7 @@ impl Driver {
                 agent: recovery.agent.clone(),
                 agent_options: recovery.agent_options.clone(),
                 launch_args_digest: Some(crate::session::launch_args_digest(&recovery.args)),
-                unattended: false,
+                unattended,
                 binding: LaunchBinding::clone(&departure.binding),
                 program_version: departure.program_version.clone(),
                 size_bytes: departure.conversation_bytes,

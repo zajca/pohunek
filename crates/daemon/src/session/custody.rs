@@ -94,6 +94,7 @@ pub(super) fn view(custody: &Custody, moved: Option<&MoveRecord>) -> SessionCust
         epoch: custody.epoch,
         peer: custody.peer.clone(),
         move_step: moved.map(|record| record.step),
+        since: Some(custody.since.clone()),
         reason: moved.and_then(|record| record.reason.clone()),
     }
 }

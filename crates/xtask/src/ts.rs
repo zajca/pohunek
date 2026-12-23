@@ -948,6 +948,7 @@ fn session_full() -> SessionInfo {
                 label: "desk".to_owned(),
             }),
             move_step: Some(protocol::MoveStep::Away),
+            since: Some("2026-12-22T00:00:00Z".to_owned()),
             reason: Some("committed".to_owned()),
         })),
         metadata,

@@ -29,7 +29,7 @@ async fn move_over(source: &Target, target: &Target, stop: &CancellationToken) -
     with_session(source).await;
     source.registry.stop(&session()).await.expect("stop");
     let moved = driver(source, &target_id, port)
-        .move_session(session(), &target_id, false, false)
+        .move_session(session(), &target_id, false, false, false)
         .await
         .expect("move")
         .move_id
@@ -77,7 +77,7 @@ async fn a_kept_worktree_is_not_prepared_again() {
     let mut homeward = driver(&target, &source_id, source_port);
     homeward.host_id = target_id;
     let back = homeward
-        .move_session(session(), &source_id, false, false)
+        .move_session(session(), &source_id, false, false, false)
         .await
         .expect("move back")
         .move_id

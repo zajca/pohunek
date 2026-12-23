@@ -49,6 +49,9 @@ pub(crate) struct Departure {
     /// Bytes of the conversation and its companion files.
     pub(crate) conversation_bytes: u64,
     pub(crate) hook_scripts: Vec<HandoverHookScript>,
+    /// What only has to end before the session can leave: a running turn or
+    /// work in the background.
+    pub(crate) busy: Vec<MoveFinding>,
 }
 
 /// One part to send: its name, size, digest and file.
@@ -207,7 +210,20 @@ impl SessionRegistry {
         id: &SessionId,
         end_background: bool,
     ) -> Result<Departure, Vec<MoveFinding>> {
-        let mut blockers = self.busy_blockers(id, end_background).await;
+        // A turn and background work pass; the rest is found all the same, so
+        // that nobody waits for a move that cannot happen.
+        let (busy, mut blockers): (Vec<_>, Vec<_>) = self
+            .busy_blockers(id, end_background)
+            .await
+            .into_iter()
+            .partition(|finding| passes(&finding.code));
+        let waiting = |found: Vec<MoveFinding>, busy: &[MoveFinding]| {
+            if busy.is_empty() {
+                found
+            } else {
+                busy.to_vec()
+            }
+        };
         let unreadable = |code: &str| vec![finding(code, UNREADABLE_RECORD)];
         let (live, program_version, record, recovery) = self.departing_record(id).await?;
         let owned = id.0.clone();
@@ -247,20 +263,38 @@ impl SessionRegistry {
                  start a new session there",
             ));
         }
+        // What a running agent has not written yet is no verdict: the plan
+        // after its turn decides.
         let reference = conversation_reference(&recovery).ok_or_else(|| {
-            vec![finding(
+            let found = vec![finding(
                 "missing_conversation",
                 "the agent has reported no conversation yet; send it a message, wait for the answer, \
                  then run this again",
-            )]
+            )];
+            if blockers.is_empty() {
+                waiting(found, &busy)
+            } else {
+                found
+            }
         })?;
-        let (state, conversation_bytes, hook_scripts) = self
+        let inspected = self
             .inspect_content(id, &worktree.path, &transfer, &config_home, &reference)
-            .await
-            .map_err(|error| vec![content_finding(&error)])?;
-        if !blockers.is_empty() {
-            return Err(blockers);
-        }
+            .await;
+        let (state, conversation_bytes, hook_scripts) = match inspected {
+            Ok(inspected) if blockers.is_empty() => inspected,
+            Ok(_) => {
+                blockers.extend(busy);
+                return Err(blockers);
+            }
+            Err(error) if blockers.is_empty() => {
+                return Err(waiting(vec![content_finding(&error)], &busy));
+            }
+            Err(error) => {
+                blockers.push(content_finding(&error));
+                blockers.extend(busy);
+                return Err(blockers);
+            }
+        };
         Ok(Departure {
             session_id: id.clone(),
             live,
@@ -276,6 +310,7 @@ impl SessionRegistry {
             config_home,
             conversation_bytes,
             hook_scripts,
+            busy,
         })
     }
 
@@ -565,6 +600,11 @@ fn conversation_reference(recovery: &ResumeBinding) -> Option<String> {
         let path = recovery.native_session_path.as_deref()?;
         Path::new(path).file_stem()?.to_str().map(str::to_owned)
     })
+}
+
+/// Whether the finding `code` goes away by itself once the agent is done.
+fn passes(code: &str) -> bool {
+    matches!(code, "session_not_idle" | "background_work")
 }
 
 /// What the session's record alone says against a move.
