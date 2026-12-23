@@ -160,6 +160,8 @@ pub(super) async fn reconnect_or_finish(
                 && std::io::stdout().is_terminal()
                 && move_takes_the_session(host, paths, target).await
             {
+                // An attach that follows reports the session again.
+                write_program_status_report(&program_status.lost_report());
                 return Ok(Some(AttachEnded::Moving));
             }
             if !wait_for_attach_reconnect(host, paths, target, config, deadline, attempt, call)
