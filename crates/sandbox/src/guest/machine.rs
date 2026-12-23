@@ -56,8 +56,9 @@ const WAIT_POLL: Duration = Duration::from_millis(10);
 /// export. It comes out of the margin the host allows on top of the program's
 /// grace and the export's deadline.
 const END_GRACE: Duration = Duration::from_secs(2);
-/// Longest the session disk takes to become read-only.
-const SEAL_DEADLINE: Duration = Duration::from_secs(5);
+/// Longest the program's end waits for the session disk to become read-only.
+/// It comes out of the same margin as [`END_GRACE`].
+const SEAL_DEADLINE: Duration = Duration::from_secs(1);
 /// How long the rest of the terminal output may take after the program ended.
 /// A process the program left behind keeps the terminal open for ever.
 const DRAIN_DEADLINE: Duration = Duration::from_secs(1);
