@@ -125,6 +125,7 @@ impl Host {
                 .join("session.ext4"),
             session_disk_mib: 256,
             checkout: None,
+            user: None,
             network: None::<Policy>,
             vsock: vec![VsockPort::Control, VsockPort::Terminal, VsockPort::Hooks],
             cpus: 1,

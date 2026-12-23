@@ -374,6 +374,7 @@ impl Firecracker {
             session_disk: self.images.root_disk.path.clone(),
             session_disk_mib: 1,
             checkout: None,
+            user: None,
             network: None,
             vsock: vec![crate::VsockPort::Control, crate::VsockPort::Terminal],
             cpus: CHECK_CPUS,

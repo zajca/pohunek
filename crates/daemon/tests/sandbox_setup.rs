@@ -31,6 +31,8 @@ async fn doctor_sandbox(local: &mut Framed<UnixStream, LinesCodec>) -> Option<Do
 
 pub(crate) fn config(directory: &Path, supervisor: PathBuf, guest: PathBuf) -> SandboxHostConfig {
     SandboxHostConfig {
+        // Never the home of whoever runs the scenarios.
+        home: directory.join("home"),
         // Long enough that a scenario sees one idle export of a session.
         idle_export_interval: std::time::Duration::from_mins(10),
         directory: directory.join("sandbox"),
@@ -314,23 +316,8 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
         session.warnings
     );
 
-    let script = "git log -1 --format=seen:%s:%an; test -e uncommitted || echo absent:yes; \
-                  echo where:$(pwd); echo leaked:$(env | grep -c -e '^XDG' -e '^POHUNEK_SOCKET')";
-    let _: serde_json::Value = call(
-        &mut local,
-        method::SESSION_INPUT,
-        json!({"session_id": session.id, "text": script}),
-    )
-    .await;
-    let wanted = ["seen:from the host:Owner", "absent:yes", "leaked:0"];
-    let shown = pohunek_test_support::wait::wait_until("the guest's answers", || {
-        read_screen(&servers.socket, &session.id, &wanted)
-    })
-    .await;
-    assert!(
-        shown.contains(&format!("where:{}", session.cwd.display())),
-        "{shown}"
-    );
+    let home = directory.path().join("home");
+    the_guest_answers(&mut local, &servers.socket, &home, &session).await;
 
     stop_keeps_the_last_writes(&mut local, &servers.socket, directory.path(), &session).await;
     resume_runs_on_the_same_disk(&mut local, &servers.socket, &session).await;
@@ -353,6 +340,47 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
 
     starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
     starts_from_what_origin_holds(&mut local, &servers.socket, directory.path(), &repository).await;
+}
+
+/// What the program of a new session finds: the commit of the host, nothing
+/// uncommitted, its directory, the owner as who it is and no host environment.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn the_guest_answers(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    home: &Path,
+    session: &protocol::SessionInfo,
+) {
+    let script = "git log -1 --format=seen:%s:%an; test -e uncommitted || echo absent:yes; \
+                  echo where:$(pwd); echo who:$(id -u):$HOME; sudo -n true && echo sudo:ok; \
+                  touch ~/made && echo home:ok; echo leaked:$(env | grep -c -e '^XDG' -e '^POHUNEK_SOCKET')";
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id, "text": script}),
+    )
+    .await;
+    let who = format!(
+        "who:{}:{}",
+        rustix::process::getuid().as_raw(),
+        home.display(),
+    );
+    let wanted = [
+        "seen:from the host:Owner",
+        "absent:yes",
+        "leaked:0",
+        &who,
+        "\nsudo:ok",
+        "\nhome:ok",
+    ];
+    let shown = pohunek_test_support::wait::wait_until("the guest's answers", || {
+        read_screen(socket, &session.id, &wanted)
+    })
+    .await;
+    assert!(
+        shown.contains(&format!("where:{}", session.cwd.display())),
+        "{shown}"
+    );
 }
 
 /// A repository of the host with one commit and one file that is not committed.

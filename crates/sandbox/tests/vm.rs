@@ -140,6 +140,7 @@ impl Host {
             session_disk: self.session_disk(instance),
             session_disk_mib: 256,
             checkout: None,
+            user: None,
             network: None,
             vsock: vec![VsockPort::Control, VsockPort::Terminal, VsockPort::Hooks],
             cpus: 1,

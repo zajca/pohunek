@@ -185,6 +185,17 @@ pub(crate) async fn takes_from_a_running_session(
     .await;
     let seen = diff_of(local, &id).await;
     assert!(seen.diff.contains("+first"), "{seen:?}");
+    // What the export wrote leaves the repository the user's to commit in.
+    let commit = "git add one && git commit -qm kept && printf com-%s mitted";
+    type_line(local, socket, &id, commit, "com-mitted").await;
+    type_line(
+        local,
+        socket,
+        &id,
+        "git reset -q HEAD^; printf un-%s done",
+        "un-done",
+    )
+    .await;
 
     type_line(
         local,

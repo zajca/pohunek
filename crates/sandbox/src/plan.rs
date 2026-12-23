@@ -4,6 +4,7 @@
 //! or a host device, so a provider cannot be asked for one. Unknown fields are
 //! refused when a plan is read.
 
+use crate::control::GuestUser;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -192,6 +193,9 @@ pub struct Plan {
     /// The repository the guest works in; without it there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout: Option<Checkout>,
+    /// Who the program runs as; without it, the guest's root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<GuestUser>,
     /// What the guest reaches on the network; without it there is none.
     pub network: Option<Policy>,
     /// Ports the guest reaches.

@@ -17,7 +17,7 @@ use nix::sys::signal::{SigSet, Signal};
 use rustix::termios::{tcgetattr, tcgetwinsize, tcsetattr, OptionalActions, Termios};
 
 use super::export::Receiver;
-use crate::control::{send, HostMessage, Program, Size, MAX_HOST_MESSAGE_BYTES};
+use crate::control::{send, GuestUser, HostMessage, Program, Size, MAX_HOST_MESSAGE_BYTES};
 use crate::egress;
 use crate::import::EXPORT_DEADLINE;
 use crate::jail::{JailCommand, JailKeeper};
@@ -167,9 +167,10 @@ pub(super) fn serve(
     terminal: impl FnOnce(&mut Child) -> Result<UnixStream, String>,
     machine: &mut Child,
     program: Program,
-    checkout: Option<Checkout>,
+    work: (Option<Checkout>, Option<GuestUser>),
     stop_grace: Duration,
 ) -> io::Result<u8> {
+    let (checkout, user) = work;
     let Guest {
         mut control,
         export,
@@ -193,6 +194,7 @@ pub(super) fn serve(
             size: size(),
             network,
             checkout,
+            user,
         },
         MAX_HOST_MESSAGE_BYTES,
     )?;

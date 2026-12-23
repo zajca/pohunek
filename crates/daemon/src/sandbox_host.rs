@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use pohunek_sandbox::control::GuestUser;
 use pohunek_sandbox::egress::Policy;
 use pohunek_sandbox::firecracker::Images;
 use pohunek_sandbox::host_command::{Action, Reply, Request};
@@ -70,6 +71,9 @@ pub struct SandboxHostConfig {
     /// turned idle: what a lost machine loses of its work, against one export
     /// of the whole tree.
     pub idle_export_interval: std::time::Duration,
+    /// The owner's home directory: the program has the same path inside, and
+    /// the tool folders are read from below it.
+    pub home: PathBuf,
 }
 
 /// What a session's machine is given.
@@ -119,6 +123,23 @@ struct Files {
 }
 
 impl SandboxHost {
+    /// The owner as the program is inside: the daemon's own user, under the
+    /// home the configuration names.
+    fn guest_user(&self) -> Option<GuestUser> {
+        let uid = nix::unistd::getuid();
+        // An account the host's files do not list still has its number.
+        let name = nix::unistd::User::from_uid(uid)
+            .ok()
+            .flatten()
+            .map_or_else(String::new, |user| user.name);
+        GuestUser::of(
+            &name,
+            uid.as_raw(),
+            nix::unistd::getgid().as_raw(),
+            self.config.home.to_str()?,
+        )
+    }
+
     /// [`SandboxHostConfig::idle_export_interval`].
     pub(crate) fn idle_export_interval(&self) -> std::time::Duration {
         self.config.idle_export_interval
@@ -241,6 +262,7 @@ impl SandboxHost {
                 .join(SESSION_DISK),
             session_disk_mib: size.disk_mib,
             checkout: Some(work.checkout.clone()),
+            user: self.guest_user(),
             network: Some(Policy::default()),
             vsock: vec![
                 VsockPort::Control,

@@ -15,6 +15,7 @@ mod export;
 mod machine;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod network;
+mod user;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn main() -> std::process::ExitCode {

@@ -3,6 +3,7 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader, Read, Write as _};
 use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::unix::fs::{fchown, lchown};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
@@ -19,7 +20,7 @@ use nix::sys::socket::{connect, socket, AddressFamily, SockFlag, SockType, Vsock
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{setsid, Pid};
 use pohunek_sandbox::control::{
-    receive, send, GuestMessage, HostMessage, Program, Size, MAX_GUEST_MESSAGE_BYTES,
+    receive, send, GuestMessage, GuestUser, HostMessage, Program, Size, MAX_GUEST_MESSAGE_BYTES,
     MAX_HOST_MESSAGE_BYTES,
 };
 use pohunek_sandbox::gate::{report, Answer, CpuReport};
@@ -96,11 +97,19 @@ fn run() -> io::Result<()> {
         size,
         network,
         checkout,
+        user,
     } = started
     else {
         return Err(io::Error::other("the host sent no program to run"));
     };
-    let outcome = serve(&mut control, &program, size, network, checkout.as_ref());
+    let outcome = serve(
+        &mut control,
+        &program,
+        size,
+        network,
+        checkout.as_ref(),
+        user.as_ref(),
+    );
     if let (Ok(_), Some(checkout)) = (&outcome, &checkout) {
         // On the disk first: an export that overruns loses no write.
         nix::unistd::sync();
@@ -259,9 +268,12 @@ fn enter_root(seeded: bool) -> io::Result<()> {
 
 /// Clones the seed at the checkout's path, unless an earlier launch did: the
 /// work on the session disk stays as it was left.
-fn check_out(checkout: &Checkout) -> io::Result<()> {
+fn check_out(checkout: &Checkout, user: Option<&GuestUser>) -> io::Result<()> {
     if Path::new(&checkout.path).join(".git").exists() {
         return Ok(());
+    }
+    if let (Some(user), Some(parent)) = (user, Path::new(&checkout.path).parent()) {
+        crate::user::create_for(user, parent)?;
     }
     // The seed's files belong to the host user's number.
     git(&[
@@ -291,7 +303,12 @@ fn check_out(checkout: &Checkout) -> io::Result<()> {
         inside(&["update-ref", &extra.name, &extra.commit])?;
     }
     // Nothing is fetched or pushed from inside.
-    inside(&["remote", "remove", "origin"])
+    inside(&["remote", "remove", "origin"])?;
+    // Made by the guest's root, and the user's to work in.
+    match user {
+        Some(user) => crate::user::give(user, Path::new(&checkout.path)),
+        None => Ok(()),
+    }
 }
 
 fn git(arguments: &[&str]) -> Command {
@@ -335,14 +352,18 @@ fn serve(
     size: Size,
     network: bool,
     checkout: Option<&Checkout>,
+    user: Option<&GuestUser>,
 ) -> io::Result<(u8, u64)> {
     // Connected first: the host waits for it before it reads why a later step
     // failed. The socket stays usable in the new root.
     let mut to_host = dial(VsockPort::Terminal)?;
     let mut from_host = to_host.try_clone()?;
     enter_root(checkout.is_some())?;
+    if let Some(user) = user {
+        crate::user::set_up(user)?;
+    }
     if let Some(checkout) = checkout {
-        check_out(checkout)?;
+        check_out(checkout, user)?;
     }
     if network {
         crate::network::start(dial)?;
@@ -353,6 +374,10 @@ fn serve(
         .find(|(name, _)| name == HOOK_SOCKET_VARIABLE)
     {
         listen_for_hooks(Path::new(path))?;
+        if let Some(user) = user {
+            // Connecting needs the right to write to the socket.
+            lchown(path, Some(user.uid), Some(user.gid))?;
+        }
     }
 
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
@@ -365,13 +390,26 @@ fn serve(
     let mut master = File::from(master);
     resize(&master, size)?;
 
+    let account = user.map_or_else(
+        || "-".to_owned(),
+        |user| format!("{}:{}", user.uid, user.gid),
+    );
+    let named = user.into_iter().flat_map(|user| {
+        [
+            ("USER", user.name.as_str()),
+            ("LOGNAME", user.name.as_str()),
+            ("HOME", user.home.as_str()),
+        ]
+    });
     let child = Command::new("/proc/self/exe")
         .arg(BECOME_PROGRAM)
         .arg(&slave_path)
         .arg(&program.cwd)
+        .arg(account)
         .args(&program.argv)
         .env_clear()
         .envs(program.env.iter().map(|(name, value)| (name, value)))
+        .envs(named)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -544,6 +582,10 @@ fn supervise(
     }
 }
 
+fn number(text: &str) -> io::Result<u32> {
+    text.parse().map_err(io::Error::other)
+}
+
 fn resize(terminal: &File, size: Size) -> io::Result<()> {
     tcsetwinsize(
         terminal,
@@ -582,12 +624,24 @@ fn become_program(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> io
         let missing = || io::Error::other("no terminal, directory or program");
         let terminal = arguments.next().ok_or_else(missing)?;
         let cwd = arguments.next().ok_or_else(missing)?;
+        let account = arguments.next().ok_or_else(missing)?;
+        let account = account
+            .to_str()
+            .and_then(|account| account.split_once(':'))
+            .map(|(uid, gid)| Ok::<_, io::Error>((number(uid)?, number(gid)?)))
+            .transpose()?;
         let program = arguments.next().ok_or_else(missing)?;
         setsid()?;
         // A session leader without a controlling terminal takes the first one
         // it opens.
         let terminal = File::options().read(true).write(true).open(terminal)?;
         let mut command = Command::new(program);
+        if let Some((uid, gid)) = account {
+            // The terminal is the user's to open again by name.
+            fchown(&terminal, Some(uid), None)?;
+            // With no supplementary group of the guest's root left.
+            command.uid(uid).gid(gid);
+        }
         command
             .args(arguments)
             .current_dir(cwd)

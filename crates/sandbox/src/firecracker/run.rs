@@ -216,13 +216,13 @@ fn run_session(
     };
     let connect_terminal =
         |machine: &mut Child| accept(&ports.terminal, machine, Instant::now() + GATE_DEADLINE);
-    let checkout = plan.checkout.clone();
+    let work = (plan.checkout.clone(), plan.user.clone());
     session::serve(
         guest,
         connect_terminal,
         &mut machine,
         program,
-        checkout,
+        work,
         stop_grace,
     )
     .map_err(|source| io_error(&directory, source))

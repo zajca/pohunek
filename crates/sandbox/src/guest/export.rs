@@ -23,6 +23,9 @@ use crate::machine::{dial, GIT, GUEST_PATH};
 /// The index a snapshot is built in, apart from the program's own. Each export
 /// has its own, so one that was killed leaves no lock in the way of the next.
 const INDEX_PREFIX: &str = "/run/pohunek-export-index-";
+/// Where the objects of exports go: the export runs as the guest's root, and
+/// what it writes must not land in the user's repository.
+const OBJECTS: &str = "/var/pohunek-export-objects";
 /// Most left-out folders a header names.
 const MAX_LEFT_OUT: usize = 256;
 /// Longest path of one, in bytes.
@@ -55,6 +58,12 @@ pub(crate) struct Work {
 impl Work {
     /// Sends the commits, then the snapshot.
     pub(crate) fn export(&self) -> io::Result<()> {
+        // Those of an earlier export are of no use.
+        match fs::remove_dir_all(OBJECTS) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        fs::create_dir_all(OBJECTS)?;
         let head = self.line(&["rev-parse", "--verify", "HEAD^{commit}"]);
         let commits = match &head {
             Ok(head) => Header {
@@ -283,6 +292,11 @@ impl Work {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_OBJECT_DIRECTORY", OBJECTS)
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                self.repository.join(".git/objects"),
+            )
             .env("GIT_AUTHOR_NAME", &self.author_name)
             .env("GIT_AUTHOR_EMAIL", &self.author_email)
             .env("GIT_COMMITTER_NAME", &self.author_name)
