@@ -100,6 +100,48 @@ impl SessionRegistry {
         limit
     }
 
+    /// The worktrees of copies that may hold work the owner of their session
+    /// does not have, each with the session and the host that owns it.
+    async fn newer_work_worktrees(&self) -> Vec<(PathBuf, String, String)> {
+        self.list_raw()
+            .await
+            .into_iter()
+            .filter_map(|session| {
+                let custody = session.custody.filter(|custody| custody.newer_work_here)?;
+                let peer = custody
+                    .peer
+                    .map_or_else(|| "another host".to_owned(), |peer| peer.label);
+                let path = session.worktree_path?;
+                Some((canonical_or_original(&path), session.id.0, peer))
+            })
+            .collect()
+    }
+
+    /// What a prune leaves in place, canonical so that it matches the binder's
+    /// paths.
+    async fn prune_holds(&self) -> Holds {
+        // A live session, also one still starting up, holds its worktree; one
+        // that runs in place has none.
+        let live = self
+            .list_raw()
+            .await
+            .into_iter()
+            .filter(custody::holds_worktree)
+            .filter_map(|session| {
+                session
+                    .worktree_path
+                    .map(|path| (canonical_or_original(&path), session.id.0))
+            })
+            .collect();
+        let newer = self
+            .newer_work_worktrees()
+            .await
+            .into_iter()
+            .map(|(path, id, _)| (path, id))
+            .collect();
+        Holds { live, newer }
+    }
+
     /// [`Self::remove_project`] for the process tree of `caller`; `None` is the
     /// owner.
     ///
@@ -133,26 +175,12 @@ impl SessionRegistry {
             Some(caller) => Some(self.removal_limit(caller).await),
             None => None,
         };
-        // Gather the worktree paths of LIVE sessions up front (the session map is
-        // an async lock we cannot take inside `spawn_blocking`). The prune skips a
-        // worktree a live session is still using, so its checkout is not pulled out
-        // from under it; an in-place session (no worktree path) never blocks a
-        // prune. "Live" is the non-terminal set (`Starting`/`Running`) — a session
-        // still starting up holds its worktree too — matching `project show`'s own
-        // live-session filter. Keyed canonical so it matches the binder's paths.
-        let live: Vec<(PathBuf, String)> = if prune_worktrees {
-            self.list_raw()
-                .await
-                .into_iter()
-                .filter(custody::holds_worktree)
-                .filter_map(|session| {
-                    session
-                        .worktree_path
-                        .map(|path| (canonical_or_original(&path), session.id.0))
-                })
-                .collect()
+        // Gathered up front: the session map is an async lock that cannot be
+        // taken inside `spawn_blocking`.
+        let holds = if prune_worktrees {
+            self.prune_holds().await
         } else {
-            Vec::new()
+            Holds::default()
         };
         let reference = reference.to_owned();
         let search_path = self.search_path_snapshot();
@@ -165,11 +193,11 @@ impl SessionRegistry {
                     // Resolve first so a missing/ambiguous reference errors before any
                     // worktree is touched, and so we have the id to scope the prune.
                     let record = projects.resolve(&reference)?;
+                    let mut kept_for_newer_work: Vec<String> = Vec::new();
                     let (pruned_count, skipped_worktrees) = if prune_worktrees {
                         match &worktree {
                             Some(manager) => {
-                                let skip: HashSet<PathBuf> =
-                                    live.iter().map(|(path, _)| path.clone()).collect();
+                                let skip = holds.paths();
                                 // Remove-hook warnings have no field on the prune response, so
                                 // log them: the prune is a fire-and-forget admin action.
                                 let mut hook_warnings = Vec::new();
@@ -194,16 +222,9 @@ impl SessionRegistry {
                                         "remove hook warning during project prune"
                                     );
                                 }
+                                kept_for_newer_work = holders(&prune.skipped, &holds.newer);
                                 // Map each skipped worktree path back to its live session id.
-                                let skipped = prune
-                                    .skipped
-                                    .iter()
-                                    .filter_map(|path| {
-                                        live.iter()
-                                            .find(|(live_path, _)| live_path == path)
-                                            .map(|(_, id)| id.clone())
-                                    })
-                                    .collect();
+                                let skipped = holders(&prune.skipped, &holds.live);
                                 (prune.removed, skipped)
                             }
                             // No worktree manager ⇒ no worktrees were ever created.
@@ -218,7 +239,8 @@ impl SessionRegistry {
                     // (removed = false) and report the skips; the operator retries `rm`
                     // once those sessions stop. Only when nothing was skipped is the record
                     // actually forgotten.
-                    let removed = if skipped_worktrees.is_empty() {
+                    let removed = if skipped_worktrees.is_empty() && kept_for_newer_work.is_empty()
+                    {
                         projects.remove(&reference)?
                     } else {
                         false
@@ -227,6 +249,7 @@ impl SessionRegistry {
                         removed,
                         pruned_worktrees: pruned_count,
                         skipped_worktrees,
+                        newer_work_worktrees: kept_for_newer_work,
                     })
                 },
             )
@@ -278,6 +301,14 @@ impl SessionRegistry {
         if in_use {
             return Err(ProtocolError::worktree_in_use().into());
         }
+        // Work only this copy of a moved session holds goes with the session,
+        // when a person says so, and no other way.
+        let newer = self.newer_work_worktrees().await;
+        if let Some((_, session, peer)) = newer.iter().find(|(held, _, _)| *held == target) {
+            return Err(
+                ProtocolError::session_remove_newer_work(session, peer, "an earlier time").into(),
+            );
+        }
         let path = path.to_owned();
         let search_path = self.search_path_snapshot();
         self.store_for_write()?;
@@ -316,4 +347,32 @@ impl SessionRegistry {
                 )
             })?
     }
+}
+
+/// Worktrees a prune skips, each with its session.
+#[derive(Debug, Default)]
+struct Holds {
+    /// Of live sessions.
+    live: Vec<(PathBuf, String)>,
+    /// Of copies that may hold newer work.
+    newer: Vec<(PathBuf, String)>,
+}
+
+impl Holds {
+    fn paths(&self) -> HashSet<PathBuf> {
+        let held = self.live.iter().chain(&self.newer);
+        held.map(|(path, _)| path.clone()).collect()
+    }
+}
+
+/// The sessions `held` names for the worktrees a prune `skipped`.
+fn holders(skipped: &[PathBuf], held: &[(PathBuf, String)]) -> Vec<String> {
+    skipped
+        .iter()
+        .filter_map(|path| {
+            held.iter()
+                .find(|(held, _)| held == path)
+                .map(|(_, id)| id.clone())
+        })
+        .collect()
 }

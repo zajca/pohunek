@@ -748,6 +748,9 @@ impl Driver {
             Err(error) if error.code == HALTED => return,
             Err(error) => {
                 warn!(session_id = %id.0, move_id, code = %error.code, "a move failed");
+                // What the move staged goes first, which leaves a full disk room
+                // for the record of its end.
+                self.sessions.discard_departure(move_id, &worktree).await;
                 // Refused once a commit may have been sent: the target's answer
                 // decides then.
                 if let Err(rollback) = self
@@ -762,6 +765,7 @@ impl Driver {
                         "a failed move was not rolled back"
                     );
                 }
+                return;
             }
         }
         self.sessions.discard_departure(move_id, &worktree).await;

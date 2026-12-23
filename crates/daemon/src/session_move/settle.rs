@@ -166,6 +166,24 @@ impl Settler {
     /// Asks every peer once about what is owed. Whether something still is.
     pub(crate) async fn pass(&self) -> bool {
         let mut owed = self.carry_requests().await;
+        match self.sessions.stranded_moves().await {
+            Ok(stranded) => {
+                for move_id in stranded {
+                    if let Err(error) = self
+                        .sessions
+                        .rollback_source_move(&move_id, "interrupted")
+                        .await
+                    {
+                        warn!(move_id, code = %error.code, "a stopped move was not rolled back");
+                        owed = true;
+                    }
+                }
+            }
+            Err(error) => {
+                warn!(code = %error.code, "stopped moves cannot be read");
+                owed = true;
+            }
+        }
         match self.sessions.unsettled_source_moves().await {
             Ok(moves) => {
                 for unsettled in moves {

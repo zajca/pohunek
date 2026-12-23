@@ -120,7 +120,7 @@ impl WorktreeManager {
         if prune.outside.is_some() {
             return Ok(prune);
         }
-        let mut removed_sessions = Vec::new();
+        let mut removed = Vec::new();
         for binding in bindings {
             let canonical = canonical_or_original(&binding.path);
             if skip.contains(&canonical) {
@@ -142,14 +142,14 @@ impl WorktreeManager {
                     "git worktree remove failed during project prune; dropping binding anyway"
                 );
             });
-            // A session binds at most one worktree, so dropping by session id drops
-            // exactly this binding and never a skipped (live) one.
-            removed_sessions.push(binding.session_id);
+            // A session that moved back can bind a second worktree, so exactly
+            // this binding is dropped.
+            removed.push(binding);
             prune.removed += 1;
         }
-        for session_id in &removed_sessions {
+        for binding in &removed {
             self.store
-                .remove_worktree_session(session_id)
+                .remove_worktree_binding(binding)
                 .map(StoreMutation::into_value)
                 .map_err(|err| store_error("drop worktree bindings", &err))?;
         }
@@ -202,7 +202,7 @@ impl WorktreeManager {
             );
         });
         self.store
-            .remove_worktree_session(&binding.session_id)
+            .remove_worktree_binding(&binding)
             .map(StoreMutation::into_value)
             .map_err(|err| store_error("drop worktree binding", &err))?;
         Ok(RemoveOne::Removed)

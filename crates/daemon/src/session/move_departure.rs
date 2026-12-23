@@ -13,6 +13,7 @@ use protocol::{
 };
 
 use super::arrival_note::{clear_move_directory, ended_work};
+use super::custody::is_running;
 use super::move_record::MovedRecord;
 use super::{is_terminal, timestamp_now, SessionRegistry};
 use crate::agent::profile::OptionRequest;
@@ -169,7 +170,15 @@ impl SessionRegistry {
         let mut blockers = Vec::new();
         let info = &entry.info;
         if !is_terminal(info.state) {
-            if info.state != SessionState::Running || info.activity != Some(AgentActivity::Idle) {
+            // An input the agent has not answered yet makes its idle stale.
+            let unanswered = self
+                .turn_events()
+                .existing_progress(id)
+                .is_some_and(|progress| progress.input_awaits_turn(self.move_limits().turn_settle));
+            if info.state != SessionState::Running
+                || info.activity != Some(AgentActivity::Idle)
+                || unanswered
+            {
                 let next = match info.activity {
                     Some(AgentActivity::Blocked) => {
                         "the agent is waiting for your answer; attach and answer, then run this \
@@ -306,14 +315,7 @@ impl SessionRegistry {
                 blockers.extend(busy);
                 return Err(blockers);
             }
-            Err(error) if blockers.is_empty() => {
-                return Err(waiting(vec![content_finding(&error)], &busy));
-            }
-            Err(error) => {
-                blockers.push(content_finding(&error));
-                blockers.extend(busy);
-                return Err(blockers);
-            }
+            Err(error) => return Err(uninspected(content_finding(&error), blockers, busy)),
         };
         Ok(Departure {
             session_id: id.clone(),
@@ -620,12 +622,31 @@ impl SessionRegistry {
     pub(crate) async fn has_outgoing_move(&self, id: &SessionId) -> bool {
         self.load_moves().await.is_ok_and(|moves| {
             moves.iter().any(|record| {
+                // A move taken back while its commit was out has no outcome.
                 record.role == MoveRole::Source
                     && record.session_id == id.0
                     && record.outcome.is_none()
+                    && is_running(record)
             })
         })
     }
+}
+
+/// What stands in the way when the content cannot be inspected: `found`, what
+/// was found before and what passes with time.
+fn uninspected(
+    found: MoveFinding,
+    mut blockers: Vec<MoveFinding>,
+    busy: Vec<MoveFinding>,
+) -> Vec<MoveFinding> {
+    // What a running agent has not finished writing is no verdict; anything
+    // else will not pass with the turn.
+    if blockers.is_empty() && !busy.is_empty() && found.code.contains("conversation") {
+        return busy;
+    }
+    blockers.push(found);
+    blockers.extend(busy);
+    blockers
 }
 
 /// The id of the conversation the record names; the file is named after it.

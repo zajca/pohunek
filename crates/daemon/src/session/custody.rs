@@ -169,7 +169,7 @@ pub(super) fn holds_worktree(session: &SessionInfo) -> bool {
 }
 
 /// Whether the move still has to end.
-fn is_running(record: &MoveRecord) -> bool {
+pub(super) fn is_running(record: &MoveRecord) -> bool {
     !matches!(
         record.step,
         MoveStep::Away

@@ -110,6 +110,14 @@ enum Held<'a> {
     Removed,
 }
 
+/// Whether `record` is of a move that really ran between the two hosts. A
+/// revocation of a move this host never received connects nothing.
+fn connects(record: &MoveRecord) -> bool {
+    record.role == MoveRole::Source
+        || record.outcome != Some(MoveOutcome::Revoked)
+        || record.manifest_digest.is_some()
+}
+
 /// The custody a claim leaves a registered session with, when it changes it.
 /// `arriving` is the record of a take-over the claim tells of.
 fn custody_after(
@@ -420,10 +428,7 @@ impl SessionRegistry {
         }
         // The first claim of a take-over; a repeated one finds its record.
         let arriving = match taken_over {
-            Some(taken)
-                if !moves.iter().any(|record| record.move_id == move_id)
-                    && self.entry_custody(session_id).await.is_ok() =>
-            {
+            Some(taken) if !moves.iter().any(|record| record.move_id == move_id) => {
                 if claim.owner.host_id != source.host_id
                     || self
                         .traced(session_id, &source, taken.checkpoint_id)
@@ -440,7 +445,11 @@ impl SessionRegistry {
             }
             _ => None,
         };
-        if arriving.is_none() && !moves.iter().any(|record| same_host(&record.peer, &source)) {
+        if arriving.is_none()
+            && !moves
+                .iter()
+                .any(|record| connects(record) && same_host(&record.peer, &source))
+        {
             if self.entry_custody(session_id).await.is_ok() {
                 return Err(ProtocolError::move_peer_not_allowed(
                     "no_move_with_this_host",
@@ -706,7 +715,17 @@ impl SessionRegistry {
             epoch,
             owner: own.clone(),
         };
-        let records = notices(&moves, &claim, None, &own);
+        let mut records = notices(&moves, &claim, None, &own);
+        // The move custody names holds what the take-back changed, also when a
+        // later move with the same host is the one that carries the notice.
+        if !records.iter().any(|record| record.move_id == move_id) {
+            records.extend(
+                moves
+                    .iter()
+                    .find(|record| record.move_id == move_id)
+                    .cloned(),
+            );
+        }
         let custody = Custody {
             epoch,
             state: CustodyState::Owner,
@@ -725,6 +744,41 @@ impl SessionRegistry {
         Ok(SessionTakeBackResult {
             session: self.inspect(id).await?,
         })
+    }
+
+    /// Drops the word of a take-over its owner has not heard, when the session
+    /// is removed here: the owner keeps it instead of stopping its copy for one
+    /// that no longer exists.
+    async fn withdraw_untold_take_over(&self, id: &SessionId) {
+        let _guard = self.lock_lifecycle(id).await;
+        let dropped = async {
+            let untold: Vec<MoveRecord> = self
+                .session_moves(id)
+                .await?
+                .into_iter()
+                .filter(|record| {
+                    record.role == MoveRole::Target
+                        && record.notice_epoch.is_some()
+                        && !record.peer_acknowledged
+                        && record.outcome == Some(MoveOutcome::Committed)
+                })
+                .map(|mut record| {
+                    record.notice_epoch = None;
+                    record.notice_owner = None;
+                    record.peer_acknowledged = true;
+                    record.updated_at = timestamp_now();
+                    record
+                })
+                .collect();
+            if untold.is_empty() {
+                return Ok(());
+            }
+            self.write_claim(id, None, &untold).await
+        };
+        let dropped: Result<(), ProtocolError> = dropped.await;
+        if let Err(error) = dropped {
+            warn!(session_id = %id.0, code = %error.code, "the owner is still told of a removed copy");
+        }
     }
 
     /// Ends the moves of the removed session `id` that had sent nothing: nothing
@@ -806,7 +860,8 @@ impl SessionRegistry {
             if !newer {
                 return Ok(ClaimAnswer::new(effect, known));
             }
-            let records = notices(&moves, &claim, from, own);
+            let mut records = notices(&moves, &claim, from, own);
+            records.extend(arriving);
             self.write_claim(id, None, &records).await?;
             let known = if claim.epoch > known.epoch {
                 claim
@@ -929,6 +984,7 @@ impl SessionRegistry {
             .remove_with_unanswered(id, cleanup, UnansweredStop::Refuse, lose_newer_work)
             .await?;
         self.end_requests_of_removed(id).await;
+        self.withdraw_untold_take_over(id).await;
         if superseded {
             self.note_newer_work_dropped(id).await;
             // The removal stands; a later move here then finds the files.

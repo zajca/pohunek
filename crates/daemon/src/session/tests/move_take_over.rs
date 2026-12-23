@@ -757,7 +757,7 @@ async fn dies_moving(pair: &Pair, halt: Halt) -> String {
         .move_id
         .expect("a move");
     let reached = match halt {
-        Halt::Uploaded => MoveStep::Captured,
+        Halt::Captured | Halt::Uploaded => MoveStep::Captured,
         Halt::Staged => MoveStep::Staged,
         _ => MoveStep::Releasing,
     };
@@ -1187,6 +1187,13 @@ async fn a_copy_superseded_by_a_take_back_is_removed_only_on_request() {
         .expect_err("the only copy of that work");
     assert_eq!(refused.code, "session_remove_newer_work");
     assert!(there.join("there.txt").exists());
+    let refused = target
+        .registry
+        .remove_worktree(&there)
+        .await
+        .expect_err("the worktree holds the only copy");
+    assert_eq!(refused.code, "session_remove_newer_work");
+    assert!(there.join("there.txt").exists());
     target
         .registry
         .remove_with_consent(&session(), UnconfirmedCleanup::Refuse, true)
@@ -1235,4 +1242,156 @@ async fn a_removed_session_leaves_no_requested_move_behind() {
         .expect("requests")
         .is_empty());
     stop.cancel();
+}
+
+/// Peers through which the source reaches the served target.
+fn towards_target(pair_port: u16) -> PeerLinks {
+    PeerLinks::new(super::move_drive::overlays(
+        "peer-b",
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        pair_port,
+    ))
+}
+
+/// A move whose rollback never got to the disk ends without a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_no_driver_carries_is_rolled_back_by_the_settlement() {
+    let pair = prepared("stranded").await;
+    let moved = dies_moving(&pair, Halt::Captured).await;
+    assert_eq!(
+        custody(&pair.source).map(|held| held.0),
+        Some(CustodyState::Fenced)
+    );
+
+    let settler = Settler::new(
+        pair.source.registry.clone(),
+        towards_target(pair.port),
+        "h-a".to_owned(),
+    );
+    Box::pin(settler.pass()).await;
+
+    assert_eq!(record_of(&pair.source, &moved).step, MoveStep::RolledBack);
+    assert_eq!(
+        custody(&pair.source).map(|held| held.0),
+        Some(CustodyState::Owner)
+    );
+    wait_until("the agent to run", || async {
+        running(&pair.source).await.then_some(())
+    })
+    .await;
+    pair.source.registry.stop(&session()).await.expect("stop");
+    pair.stop.cancel();
+}
+
+/// A move taken back while its commit was out has no answer, and does not
+/// stand in the way of the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_taken_back_from_releasing_can_move_again() {
+    let mut pair = prepared("again").await;
+    dies_moving(&pair, Halt::Releasing).await;
+    pair.source.restart().await;
+    pair.source
+        .registry
+        .take_back(
+            &protocol::SessionTakeBackParams {
+                session_id: session(),
+                confirm: true,
+            },
+            "h-a",
+        )
+        .await
+        .expect("take back");
+
+    assert!(!pair.source.registry.has_outgoing_move(&session()).await);
+    pair.stop.cancel();
+}
+
+/// The owner is not told of a take-over whose copy was removed again, and
+/// keeps the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_over_removed_before_the_source_heard_leaves_the_source_alone() {
+    let pair = prepared("withdrawn").await;
+    take(&pair, &silent(), true).await.expect("take over");
+    stop_taken(&pair).await;
+    pair.target
+        .registry
+        .remove_with_consent(&session(), UnconfirmedCleanup::Accept, false)
+        .await
+        .expect("removed");
+
+    assert!(
+        pair.target
+            .registry
+            .pending_notices()
+            .await
+            .expect("notices")
+            .iter()
+            .all(|notice| notice.peer.peer_id != "peer-a"),
+        "nothing is left to say to the source"
+    );
+    pair.stop.cancel();
+}
+
+/// A host that only asked about a move this one never received cannot claim
+/// the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_of_an_unknown_move_admits_no_claim() {
+    let host = quick("unknown-move");
+    with_session(&host).await;
+    idle(&host).await;
+    let stranger = protocol::HostRef {
+        host_id: "h-stranger".to_owned(),
+        overlay: "netbird".to_owned(),
+        peer_id: "peer-stranger".to_owned(),
+        label: "stranger".to_owned(),
+    };
+    let unknown = ulid::Ulid::new().to_string();
+    host.registry
+        .resolve_incoming_move(&session(), &unknown, 5, stranger.clone())
+        .await
+        .expect("revoked");
+
+    let refused = host
+        .registry
+        .supersede_from_peer(
+            &session(),
+            &unknown,
+            crate::session::OwnerClaim {
+                epoch: 9,
+                owner: stranger.clone(),
+            },
+            stranger,
+            "h-a",
+            None,
+        )
+        .await
+        .expect_err("no move connects the two");
+
+    assert_eq!(refused.code, "move_peer_not_allowed");
+    host.registry.stop(&session()).await.expect("stop");
+}
+
+/// Input the agent has not shown to work on makes its idle stale.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_just_accepted_keeps_the_session_from_leaving() {
+    let host = Target::configured("unanswered", JSON_TRUST, |config| {
+        config.move_limits.turn_settle = Duration::from_secs(5);
+    });
+    with_session(&host).await;
+    idle(&host).await;
+    // The note of the move that brought it here was typed a moment ago.
+    wait_until("the session to be idle", || async {
+        host.registry
+            .busy_blockers(&session(), false)
+            .await
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+
+    host.registry.note_input(&session());
+
+    let blockers = host.registry.busy_blockers(&session(), false).await;
+    assert_eq!(blockers[0].code, "session_not_idle", "{blockers:?}");
+    host.registry.stop(&session()).await.expect("stop");
 }

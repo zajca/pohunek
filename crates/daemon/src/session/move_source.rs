@@ -235,6 +235,37 @@ impl SessionRegistry {
             .collect())
     }
 
+    /// Source moves that stopped half way while this daemon ran: nothing was
+    /// committed and no driver carries them, so their rollback did not get to
+    /// the disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error.
+    pub(crate) async fn stranded_moves(&self) -> Result<Vec<String>, ProtocolError> {
+        if self.inner.store.is_none() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .load_moves()
+            .await?
+            .into_iter()
+            .filter(|record| {
+                record.role == MoveRole::Source
+                    && record.outcome.is_none()
+                    && matches!(
+                        record.step,
+                        MoveStep::Fenced
+                            | MoveStep::Stopping
+                            | MoveStep::Captured
+                            | MoveStep::Staged
+                    )
+                    && !self.is_move_driven(&record.move_id)
+            })
+            .map(|record| record.move_id)
+            .collect())
+    }
+
     /// The record of the move `move_id`.
     ///
     /// # Errors

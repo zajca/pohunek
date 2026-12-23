@@ -369,6 +369,8 @@ pub(crate) struct TurnProgress {
     /// The largest start handed to a turn record, which later starts follow
     /// even when the wall clock stepped back.
     record_start_floor: AtomicU64,
+    /// Unix nanoseconds of the last input that reached the runtime.
+    input_nanos: AtomicU64,
     table: Mutex<TurnTable>,
 }
 
@@ -506,13 +508,23 @@ impl TurnProgress {
         self.table().depart_changed(owner);
     }
 
+    /// Whether input reached the runtime less than `within` ago and no turn
+    /// has started since: the agent may not have shown yet that it works.
+    pub(crate) fn input_awaits_turn(&self, within: Duration) -> bool {
+        let input = self.input_nanos.load(Ordering::Relaxed);
+        input > self.turn_started_nanos.load(Ordering::Relaxed)
+            && u128::from(unix_nanos_now().saturating_sub(input)) < within.as_nanos()
+    }
+
     fn note_input(&self) {
+        self.input_nanos.store(unix_nanos_now(), Ordering::Relaxed);
         let mut table = self.table();
         table.token = true;
         table.returned_start = None;
     }
 
     fn forget_input(&self) {
+        self.input_nanos.store(0, Ordering::Relaxed);
         self.table().discard_input();
     }
 

@@ -229,19 +229,22 @@ impl Preparer {
                     warn!(session_id = %id.0, code = %error.code, "an expired capture stays kept");
                 }
             }
-            // The trace of a removed session ends now, whatever the target says.
+            // The target may have taken a removed session over: its trace stays
+            // until the target confirms the drop, while anything is kept of
+            // what was sent.
+            let released = expired || (record.pending.is_none() && record.complete.is_none());
             let gone = !self.sessions.has_session(&id).await;
             if let Some(retry) = self
                 .dropping
                 .get(&key)
-                .filter(|retry| !gone && retry.due > now)
+                .filter(|retry| !(gone && released) && retry.due > now)
             {
                 next = Some(next.map_or(retry.due, |next| next.min(retry.due)));
                 continue;
             }
             if let Err(error) = self.drop_there(&id, &record.peer).await {
                 debug!(session_id = %id.0, code = %error.code, "the target keeps it");
-                if !gone {
+                if !(gone && released) {
                     let limits = self.sessions.move_limits();
                     let wait = self
                         .dropping
