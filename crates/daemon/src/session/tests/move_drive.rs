@@ -976,6 +976,7 @@ async fn a_target_is_named_as_its_overlay_names_it() {
         .await
         .expect("a plan");
     assert_eq!(codes(&unlisted), ["target_not_allowed"]);
+    assert!(!unlisted.blockers[0].detail.contains('<'), "{unlisted:?}");
     assert_eq!(unlisted.repository.as_deref(), Some("github.com/acme/app"));
     let refused = driving
         .move_session(session(), "desktop", false, owner(false, false))
@@ -989,6 +990,7 @@ async fn a_target_is_named_as_its_overlay_names_it() {
         .await
         .expect("a plan");
     assert_eq!(codes(&unwelcome), ["source_not_allowed"]);
+    assert!(!unwelcome.blockers[0].detail.contains('<'), "{unwelcome:?}");
     source.registry.stop(&session()).await.expect("stop");
     stop.cancel();
 }
@@ -1415,6 +1417,17 @@ async fn a_request_that_ends_work_says_so_until_it_is_approved() {
             .collect::<Vec<_>>(),
         ["background_work_ends"]
     );
+    let waiting = driving
+        .move_session(session(), "desktop", true, owner(false, false))
+        .await
+        .expect_err("one request at a time");
+    let pending = asked.peer.as_ref().expect("the target of the request");
+    let withdraw = format!(
+        "`pohunek session move {} {} --cancel`",
+        pending.label,
+        session().0
+    );
+    assert!(waiting.msg.contains(&withdraw), "{}", waiting.msg);
 
     driving
         .move_session(session(), "Laptop", false, owner(false, false))
