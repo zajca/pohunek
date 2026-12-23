@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use pohunek_daemon::sandbox_host::TOOL_SPARE_BYTES;
 use pohunek_test_support::process_env::{in_own_process, ProcessEnv};
 use protocol::{method, SessionNewResult, SessionWarningKind};
 use serde_json::json;
@@ -89,6 +90,7 @@ async fn session_reading(
     directory: &Path,
     read: Vec<PathBuf>,
     files: &[PathBuf; 6],
+    tool_spare_bytes: u64,
     script: &str,
     wanted: &[&str],
 ) -> (Vec<String>, Vec<String>) {
@@ -101,6 +103,7 @@ async fn session_reading(
     let mut local = connect_unix(&servers.socket).await;
     let mut host = config(directory, supervisor.clone(), guest.clone());
     host.read = read;
+    host.tool_spare_bytes = tool_spare_bytes;
     servers.registry.enable_sandbox(host);
     set_up(&mut local, directory, [monitor, helper, rootfs, kernel]).await;
     let repository = host_repository(directory);
@@ -220,6 +223,7 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
         directory.path(),
         read,
         &files,
+        TOOL_SPARE_BYTES,
         &script,
         &["withheld:0\n"],
     )
@@ -293,6 +297,7 @@ async fn each_folder_the_owner_adds_arrives_or_is_named_alone() {
         directory.path(),
         read,
         &files,
+        TOOL_SPARE_BYTES,
         &script,
         &[
             "\ntool-arrived",
@@ -354,18 +359,16 @@ async fn an_added_folder_that_does_not_go_never_costs_the_tool() {
     let Some(files) = machine_files() else {
         return;
     };
-    // A file system small enough for a few sparse folders to fill it.
+    // In memory, where the builds of other work take none of the room.
     let directory = tempfile::Builder::new()
         .prefix("ph-tools-")
         .tempdir_in("/dev/shm")
         .expect("a fixture directory in memory");
     let space = rustix::fs::statvfs(directory.path()).expect("the free space");
-    let free = space.f_bavail * space.f_frsize;
-    let too_many = usize::try_from(free / (2 * NEARLY_A_FOLDER) + 1).expect("a count");
-    assert!(
-        too_many < 20,
-        "{free} bytes are free in /dev/shm, more than these folders fill"
-    );
+    // Whatever the size of the host, a tool disk has at most the room of one
+    // nearly full folder: too little to hold that folder twice, as a build does,
+    // and enough for the tool.
+    let spare = (space.f_bavail * space.f_frsize).saturating_sub(NEARLY_A_FOLDER);
     let home = directory.path().join("home");
     write(&home.join(".cargo/bin/tool"), "tool-arrived");
     let registry = home.join(".cargo/registry");
@@ -373,7 +376,7 @@ async fn an_added_folder_that_does_not_go_never_costs_the_tool() {
     let shared = directory.path().join("shared");
     write(&shared.join("fine/note"), "fine-arrived");
     let mut added = vec![shared.join("deep")];
-    for number in 0..too_many {
+    for number in 0..2 {
         let folder = registry.join(format!("big-{number:02}"));
         sparse(&folder.join("zz-huge"), NEARLY_A_FOLDER);
         added.push(folder);
@@ -407,6 +410,7 @@ async fn an_added_folder_that_does_not_go_never_costs_the_tool() {
         directory.path(),
         read,
         &files,
+        spare,
         &script,
         &["\ntool-arrived", "\ngood-arrived", "\nfine-arrived"],
     )

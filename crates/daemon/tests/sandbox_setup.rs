@@ -71,6 +71,7 @@ pub(crate) fn config(directory: &Path, supervisor: PathBuf, guest: PathBuf) -> S
         read: vec![directory.join("shared")],
         // Far above what any build of a scenario takes.
         build_deadline: std::time::Duration::from_mins(5),
+        tool_spare_bytes: pohunek_daemon::sandbox_host::TOOL_SPARE_BYTES,
         host_root: PathBuf::from("/"),
         // Long enough that a scenario sees one idle export of a session.
         idle_export_interval: std::time::Duration::from_mins(10),

@@ -14,6 +14,7 @@ mod tools;
 
 pub(crate) use results::{limit_result_git, ResultsHold};
 pub use results::{Imported, RESULT_REF, SNAPSHOT_REF};
+pub use tools::TOOL_SPARE_BYTES;
 
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, Read as _, Write as _};
@@ -89,6 +90,10 @@ pub struct SandboxHostConfig {
     /// folders, and copying one of them. A repository or folder on a mount that
     /// does not answer would otherwise hold every later create.
     pub build_deadline: Duration,
+    /// Room a file system keeps free beyond what a tool disk takes while it
+    /// is built: [`TOOL_SPARE_BYTES`], unless a scenario sets the room a disk
+    /// has.
+    pub tool_spare_bytes: u64,
     /// Root of the host's file system, below which its kernel release is read.
     pub host_root: PathBuf,
 }

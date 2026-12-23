@@ -40,7 +40,7 @@ const MAX_TOOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// How much of a file is copied between two looks at the deadline.
 const COPY_CHUNK_BYTES: u64 = 8 * MIB;
 /// Room left free beyond what a tool disk takes.
-const SPARE_BYTES: u64 = 1024 * MIB;
+pub const TOOL_SPARE_BYTES: u64 = 1024 * MIB;
 const MIB: u64 = 1024 * 1024;
 /// Longest settings or alias file that is read to find a version.
 const MAX_SETTING_BYTES: u64 = 64 * 1024;
@@ -273,8 +273,8 @@ impl Planned {
 
 /// The room a disk of `bytes` takes while it is built: the copy and the disk
 /// hold the files once each.
-fn needed(bytes: u64) -> u64 {
-    bytes.saturating_mul(2).saturating_add(SPARE_BYTES)
+fn needed(bytes: u64, spare: u64) -> u64 {
+    bytes.saturating_mul(2).saturating_add(spare)
 }
 
 /// The sources under `home`: the known tools that are there, with the
@@ -1158,11 +1158,12 @@ impl SandboxHost {
         disk: &Path,
     ) -> Result<(), (Option<usize>, String)> {
         let free = free_bytes(directory).map_err(|error| (None, error.to_string()))?;
-        let room = needed(planned.bytes);
+        let spare = self.config.tool_spare_bytes;
+        let room = needed(planned.bytes, spare);
         if free < room {
             // A tool that does not fit on its own makes way for no folder.
             let tool = parts.iter().position(|part| part.added.is_none());
-            let too_large = tool.filter(|at| needed(parts[*at].bytes()) > free);
+            let too_large = tool.filter(|at| needed(parts[*at].bytes(), spare) > free);
             let reason = format!(
                 "its disk needs {} MiB and {} MiB are free",
                 room / MIB,
