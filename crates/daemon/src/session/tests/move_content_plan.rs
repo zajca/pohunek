@@ -244,6 +244,48 @@ async fn a_filter_the_target_does_not_configure_is_refused_before_the_stop() {
     pair.end().await;
 }
 
+/// Long enough for each git run of a capture, shorter than the held import.
+const SHORT_REQUEST: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_slower_than_one_request_still_moves_the_session() {
+    let pair = Pair::new("plan-slow", |config| {
+        config.move_limits.git_timeout = SHORT_REQUEST;
+    })
+    .await;
+    let repo = pair.target.repo.clone();
+    let scope = crate::worktree::GitScope::new(
+        crate::worktree::RepoHookLayer::Skip,
+        &pair.target.registry.search_path_snapshot(),
+    );
+    let lock = crate::worktree::admin_lock(&repo, &scope).expect("the lock");
+    let (held, holding) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        // The import waits here for the lock before it adds its worktree.
+        let guard = crate::worktree::lock_within(&lock, SHORT_REQUEST).expect("held");
+        held.send(()).expect("ready");
+        std::thread::sleep(SHORT_REQUEST * 2);
+        drop(guard);
+    });
+    holding.recv().expect("the lock is held");
+
+    let moved = pair
+        .driving
+        .move_session(session(), &pair.target_id, false, owner(false, false))
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+
+    assert_eq!(
+        super::move_drive::ended(&pair.source, &moved).await,
+        MoveStep::Away
+    );
+    holder.join().expect("joined");
+    pair.target.registry.stop(&session()).await.expect("stop");
+    pair.stop.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_preparation_shows_why_it_stands_still_and_which_credential_files_it_sent() {
     let pair = Pair::new("plan-prepare", |config| {

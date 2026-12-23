@@ -83,6 +83,10 @@ pub(crate) struct Asked {
     pub(crate) requester: MoveRequester,
 }
 
+/// How often a living target is asked for the answer of one import, so that an
+/// import of a large session has this many git time limits.
+const STAGE_ASKS: u32 = 6;
+
 /// What of the busy findings stands in the way of `requester`: the turn that
 /// asks is the one a session's own move waits for.
 fn waited_for(busy: &[MoveFinding], requester: MoveRequester) -> Vec<MoveFinding> {
@@ -948,16 +952,33 @@ impl Driver {
         for part in &departing.parts {
             self.send_part(&mut target, &opener, part).await?;
         }
-        target
-            .call::<method::HandoverStage>(HandoverStageParams {
-                move_id: move_id.to_owned(),
-                session_id: SessionId(record.session_id.clone()),
-                source_host_id: self.host_id.clone(),
-                manifest_digest: departing.manifest_digest.clone(),
-            })
-            .await
-            .map_err(call_error)?;
-        Ok(())
+        let staged = HandoverStageParams {
+            move_id: move_id.to_owned(),
+            session_id: SessionId(record.session_id.clone()),
+            source_host_id: self.host_id.clone(),
+            manifest_digest: departing.manifest_digest.clone(),
+        };
+        // An import is several git commands, each as long as one request here.
+        // A target that still answers is asked again: it goes on importing, and
+        // answers a finished import at once.
+        let mut asked = 1;
+        loop {
+            let Err(error) = target
+                .call::<method::HandoverStage>(staged.clone())
+                .await
+                .map_err(call_error)
+            else {
+                return Ok(());
+            };
+            if error.code != "move_peer_unreachable"
+                || asked == STAGE_ASKS
+                || !self.peers.answers(peer, limits.stream_idle_timeout).await
+            {
+                return Err(error);
+            }
+            asked += 1;
+            target = self.peers.connect(peer, limits.git_timeout).await?;
+        }
     }
 
     /// Sends what the target misses of `part`, continuing what it holds when
