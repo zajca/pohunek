@@ -857,7 +857,8 @@ impl SessionRegistry {
             .unwrap_or_else(|| id.0.clone());
         Err(ProtocolError::session_remove_newer_work(
             &name,
-            &record.peer.label,
+            id,
+            &record.peer,
             &age_of_capture(record.checkpoint_id.as_deref()),
         ))
     }

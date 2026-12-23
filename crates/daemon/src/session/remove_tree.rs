@@ -137,7 +137,8 @@ pub(crate) async fn remove_tree(
     }
     registry
         .ensure_custody(&params.session_id, CustodyUse::Relink)
-        .await?;
+        .await
+        .map_err(|error| removal_refusal(&params.session_id, error))?;
 
     let mut finished: BTreeMap<String, SessionTreeOutcome> = BTreeMap::new();
     let mut sessions: Vec<SessionTreeRemoval> = Vec::with_capacity(total);
@@ -309,9 +310,22 @@ async fn remove_descendant(
         .ensure_custody(&node.session_id, CustodyUse::Relink)
         .await
     {
-        return refused_removal(node, error);
+        return refused_removal(node, removal_refusal(&node.session_id, error));
     }
     run_removal(registry, node, cleanup).await
+}
+
+/// The refusal of a cascade for a copy another host owns. The general advice,
+/// the same command with `--host`, would remove the copy that host runs.
+fn removal_refusal(id: &protocol::SessionId, mut error: ProtocolError) -> ProtocolError {
+    if error.code == "session_moved" {
+        error.recover = Some(format!(
+            "another host owns this session; to delete only the copy here, run `pohunek \
+             session rm {}` without --with-children",
+            id.0
+        ));
+    }
+    error
 }
 
 /// Removes the named root after every descendant is gone.

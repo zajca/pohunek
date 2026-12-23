@@ -334,7 +334,13 @@ fn take_over_answer(script: &Script, request: &Request) -> Option<Result<Value, 
         {
             return Some(Err(ProtocolError::session_remove_newer_work(
                 "fix-login",
-                "mac-mini",
+                &protocol::SessionId(SESSION.to_owned()),
+                &protocol::HostRef {
+                    host_id: "host_target".to_owned(),
+                    overlay: "netbird".to_owned(),
+                    peer_id: "peer-b".to_owned(),
+                    label: TARGET.to_owned(),
+                },
                 "38 minutes ago",
             )))
         }
