@@ -234,6 +234,13 @@ commands are not listed in help.
 | `pohunek move allow-to <host> [--project <repository>]...` | Lets sessions of a repository, or of the one in this directory, move to `<host>`. Repositories already allowed stay. |
 | `pohunek move allow-from <host>` | Accepts sessions `<host>` moves here. Run it on the target once. |
 
+The uncommitted files of a moved session stay where they were: the worktree on
+the old host is not touched, and `pohunek session inspect <id>` there shows it
+as `cwd`. They travel with the move as well, so the copy on the target has them.
+The conversation put away on the old host is removed after `[move]
+max_age_days`, whatever the worktree holds. A terminal attached to a session
+that moves follows it.
+
 ### Working across hosts
 
 ```bash

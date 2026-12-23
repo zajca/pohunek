@@ -178,6 +178,10 @@ pub struct MoveRecord {
     /// Whether the conversation the source sent left the runtime's store.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// The record of a session that moved away and is gone here: only that it
+    /// left is still kept, not where to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forgotten: bool,
     /// On a target whose import made a new worktree, where its `post-create`
     /// stands; absent when it has none to run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -515,7 +519,9 @@ impl Store {
     /// more, and returns their ids.
     ///
     /// A record goes once it is settled, the other host of the move is known to
-    /// hold its outcome and `aged` says its last change is old enough. While
+    /// hold its outcome and `aged` says its last change is old enough. The
+    /// record of a session that moved away and is gone here is not removed
+    /// then: it is marked forgotten and keeps only that the session left. While
     /// more than `max_records` remain, the oldest of those whose loss changes
     /// no later answer go too, whatever their age: a revocation and an
     /// acknowledged rollback. Never gone: the move custody names, the latest
@@ -534,16 +540,34 @@ impl Store {
         let _guard = self.lock_writes();
         let snapshot = self.snapshot()?;
         let prunable = prunable_moves(&snapshot.records, keep);
+        let existing: BTreeSet<&str> = snapshot
+            .records
+            .sessions
+            .iter()
+            .map(|entry| entry.record.session_id.as_str())
+            .collect();
+        let departed = |record: &MoveRecord| {
+            record.role == MoveRole::Source
+                && record.step == MoveStep::Away
+                && !existing.contains(record.session_id.as_str())
+        };
         let mut gone: BTreeSet<String> = prunable
             .iter()
-            .filter(|record| aged(&record.updated_at))
+            .filter(|record| aged(&record.updated_at) && !departed(record))
+            .map(|record| record.move_id.clone())
+            .collect();
+        let forget: BTreeSet<String> = prunable
+            .iter()
+            .filter(|record| aged(&record.updated_at) && departed(record) && !record.forgotten)
             .map(|record| record.move_id.clone())
             .collect();
         let mut over = (snapshot.records.moves.len() - gone.len()).saturating_sub(max_records);
         let mut early: Vec<&MoveRecord> = prunable
             .iter()
             .copied()
-            .filter(|record| !gone.contains(&record.move_id) && same_answer_without(record))
+            .filter(|record| {
+                !gone.contains(&record.move_id) && (same_answer_without(record) || record.forgotten)
+            })
             .collect();
         early.sort_by(|left, right| left.updated_at.cmp(&right.updated_at));
         for record in early {
@@ -562,13 +586,30 @@ impl Store {
                 gone.remove(&record.move_id);
             }
         }
-        if gone.is_empty() {
+        if gone.is_empty() && forget.is_empty() {
             return Ok(StoreMutation::Synced(Vec::new()));
         }
         let mut records = snapshot.records.clone();
         records
             .moves
             .retain(|entry| !gone.contains(&entry.record.move_id));
+        let stripped: Vec<MoveRecord> = records
+            .moves
+            .iter()
+            .filter(|entry| forget.contains(&entry.record.move_id))
+            .map(|entry| {
+                let mut record = (*entry.record).clone();
+                record.forgotten = true;
+                record.sent = None;
+                record.request = None;
+                record.manifest_digest = None;
+                record.reason = None;
+                record
+            })
+            .collect();
+        for record in &stripped {
+            upsert_move(&mut records, record);
+        }
         Ok(self
             .write_entries(records, &snapshot)?
             .with_value(gone.into_iter().collect()))

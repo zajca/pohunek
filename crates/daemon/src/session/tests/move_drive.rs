@@ -348,6 +348,115 @@ async fn an_archived_conversation_expires_and_a_take_back_says_so() {
     stop.cancel();
 }
 
+/// Whether a sweep run a year from now would remove the session.
+async fn sweep_selects(host: &Target) -> bool {
+    let later = time::OffsetDateTime::now_utc() + time::Duration::days(365);
+    let swept = host
+        .registry
+        .sweep_retention_at(
+            &protocol::SessionRetentionParams {
+                dry_run: true,
+                ..protocol::SessionRetentionParams::default()
+            },
+            None,
+            later,
+        )
+        .await
+        .expect("a sweep");
+    swept
+        .sessions
+        .iter()
+        .any(|candidate| candidate.session_id == session())
+}
+
+/// What `host` answers its owner about the session.
+async fn asked_about(host: &Target) -> protocol::ProtocolError {
+    let state = DaemonState::new(
+        HealthInfo::new("test"),
+        host.registry.clone(),
+        Arc::new(HostGovernanceService::open_test()),
+        overlays("peer-b", CALLER, 18_722),
+        OverlaySource::Default,
+    );
+    let request = protocol::Request::new(
+        "1",
+        protocol::method::SESSION_INSPECT,
+        serde_json::json!(SESSION),
+    )
+    .expect("a request");
+    let answered = crate::api::handle_request(&request, &state).await;
+    answered.into_result().expect_err("not here")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_departed_session_is_swept_only_when_settled_and_still_redirects() {
+    let source = Target::new("drive-swept-source");
+    let target = Target::new("drive-swept-target");
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    source.registry.stop(&session()).await.expect("stop");
+    let driving = driver(&source, &target_id, port);
+    let moved = driving
+        .move_session(session(), &target_id, false, false, false)
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    assert_eq!(ended(&source, &moved).await, MoveStep::Away);
+    wait_until("the conversation to be archived", || async {
+        record_of(&source, &moved).archived.then_some(())
+    })
+    .await;
+    source.registry.wait_for_driver(&moved).await;
+    assert_eq!(started(&target, &moved).await, MoveStep::Running);
+    target.registry.stop(&session()).await.expect("stop");
+
+    // The target has not heard that the commit was recorded.
+    assert!(!sweep_selects(&source).await, "an unsettled move");
+    let settler = Settler::new(
+        source.registry.clone(),
+        driving.peers.clone(),
+        SOURCE.to_owned(),
+    );
+    wait_until("the receipt to arrive", || async {
+        (!Box::pin(settler.pass()).await).then_some(())
+    })
+    .await;
+    assert!(
+        !sweep_selects(&source).await,
+        "the conversation is still here"
+    );
+    let store = Store::new(source.root.join("metadata.jsonl"));
+    let back_date = || {
+        let mut record = record_of(&source, &moved);
+        "2026-01-01T00:00:00Z".clone_into(&mut record.updated_at);
+        store.record_move(&record).expect("back-dated");
+    };
+    back_date();
+    source.registry.expire_archives().await;
+    assert!(sweep_selects(&source).await, "settled and expired");
+
+    source.registry.remove(&session()).await.expect("removed");
+    let redirect = asked_about(&source).await;
+    assert_eq!(redirect.code, "session_moved");
+    assert_eq!(
+        redirect
+            .details
+            .and_then(|details| details.owner_host)
+            .map(|host| host.label),
+        Some("laptop".to_owned())
+    );
+
+    // Past its age the record keeps only that the session left.
+    source.registry.prune_move_records().await;
+    assert!(record_of(&source, &moved).forgotten);
+    let gone = asked_about(&source).await;
+    assert_eq!(gone.code, "session_moved");
+    assert!(gone.to_string().contains("no longer known here"), "{gone}");
+    stop.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn taking_a_session_back_restores_its_conversation() {
     let source = Target::new("drive-take-source");

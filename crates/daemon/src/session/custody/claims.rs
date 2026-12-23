@@ -375,6 +375,7 @@ impl SessionRegistry {
                 peer_acknowledged: false,
                 archived: false,
                 post_create: None,
+                forgotten: false,
             }),
         }
         // The conversation is back before the session can be resumed.

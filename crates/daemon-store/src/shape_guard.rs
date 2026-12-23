@@ -383,6 +383,7 @@ fn move_json() -> Value {
         "updated_at": "2026-01-01T00:00:01Z",
         "peer_acknowledged": true,
         "archived": true,
+        "forgotten": true,
         "post_create": "pending",
         "schema_version": STORE_SCHEMA_VERSION
     })
@@ -416,6 +417,7 @@ fn assert_every_move_field_is_reviewed(record: &MoveRecord) {
         updated_at: _,
         peer_acknowledged: _,
         archived: _,
+        forgotten: _,
         post_create,
     } = record;
     let _: &MoveRole = role;

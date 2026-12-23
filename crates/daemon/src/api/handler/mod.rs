@@ -450,6 +450,38 @@ pub(crate) async fn dispatch_control_line(
 /// dispatch without a live socket.
 #[must_use]
 pub async fn handle_request(request: &Request, state: &DaemonState) -> Response {
+    let response = route(request, state).await;
+    redirected(request, response, state).await
+}
+
+/// A request for a session this host has no record of, because it moved away,
+/// is answered with where it went.
+async fn redirected(request: &Request, response: Response, state: &DaemonState) -> Response {
+    if !matches!(response.result(), Err(error) if error.code == "session_not_found") {
+        return response;
+    }
+    // A session method names its session as the parameters or as `session_id`.
+    let params = request.params();
+    let Some(id) = params.as_str().or_else(|| params["session_id"].as_str()) else {
+        return response;
+    };
+    match state
+        .sessions
+        .departed_to(&protocol::SessionId(id.to_owned()))
+        .await
+    {
+        Ok(Some(moved)) => Response::err(response.version(), response.id(), moved)
+            .expect("the id of a response is valid for another"),
+        Ok(None) => response,
+        Err(error) => {
+            warn!(code = %error.code, "where a session went cannot be read");
+            response
+        }
+    }
+}
+
+/// The handler of the request's method, behind what every method shares.
+async fn route(request: &Request, state: &DaemonState) -> Response {
     debug!(id = %request.id(), method = %request.method(), "control request");
 
     // Version negotiation first: an incompatible client gets a typed error

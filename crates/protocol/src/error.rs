@@ -987,7 +987,10 @@ impl ProtocolError {
             ErrorClass::Runtime,
             "session_moved",
             "the session is not owned by this host",
-            Some("run the command on the host that owns the session".to_owned()),
+            Some(peer.map_or_else(
+                || "run the command on the host that owns the session".to_owned(),
+                |peer| format!("run the command with --host {}", peer.label),
+            )),
         );
         error.details = peer.map(|peer| {
             Box::new(ErrorDetails {
@@ -1022,6 +1025,18 @@ impl ProtocolError {
             "move_peer_not_allowed",
             format!("the host is not admitted for session moves (reason={reason})"),
             None,
+        )
+    }
+
+    /// `runtime/session_moved` of a session that moved away so long ago that
+    /// where to is no longer kept.
+    #[must_use]
+    pub fn session_departed() -> Self {
+        Self::new(
+            ErrorClass::Runtime,
+            "session_moved",
+            "the session moved away and is no longer known here",
+            Some("look for it with `pohunek session list --all-hosts`".to_owned()),
         )
     }
 

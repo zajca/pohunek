@@ -4,9 +4,10 @@
 // Rust guideline compliant 2026-06-26
 
 use pohunek_service_config::MoveLimits;
-use protocol::{HostRef, MoveStep, ProtocolError, SessionId};
+use protocol::{CustodyState, HostRef, MoveStep, ProtocolError, SessionId};
 
 use super::custody::custody_is_of;
+use super::move_archive::awaits_archive;
 use super::{timestamp_now, SessionRegistry};
 use crate::store::{BackgroundPolicy, MoveOutcome, MoveRecord, MoveRole};
 
@@ -103,6 +104,64 @@ impl SessionRegistry {
         }
         record.peer_acknowledged = true;
         self.commit_move_step(None, &record).await
+    }
+
+    /// Why `id`, which this host has no record of, is not here: it moved
+    /// away, by the latest move that says so. `None` when no move does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error.
+    pub(crate) async fn departed_to(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<ProtocolError>, ProtocolError> {
+        if self.inner.store.is_none() || self.inner.sessions.read().await.contains_key(id) {
+            return Ok(None);
+        }
+        let latest = self
+            .load_moves()
+            .await?
+            .into_iter()
+            .filter(|record| {
+                record.session_id == id.0
+                    && record.role == MoveRole::Source
+                    && record.step == MoveStep::Away
+            })
+            .max_by_key(|record| record.epoch_to);
+        Ok(latest.map(|record| {
+            if record.forgotten {
+                ProtocolError::session_departed()
+            } else {
+                ProtocolError::session_moved(Some(&record.peer))
+            }
+        }))
+    }
+
+    /// Whether the retention sweep may remove the session `id`: one that moved
+    /// away only once its move is settled and the conversation put away here
+    /// has expired.
+    pub(crate) async fn may_be_swept(&self, id: &SessionId) -> bool {
+        let custody = self
+            .inner
+            .sessions
+            .read()
+            .await
+            .get(id)
+            .and_then(|entry| entry.custody.as_deref().cloned());
+        let Some(custody) = custody.filter(|custody| custody.state == CustodyState::Away) else {
+            return true;
+        };
+        // What cannot be read is not proven settled.
+        let Some(move_id) = custody.move_id.as_deref() else {
+            return false;
+        };
+        let Ok(Some(record)) = self.find_move(move_id).await else {
+            return false;
+        };
+        record.peer_acknowledged
+            && !awaits_archive(Some(&custody), &record)
+            && !self.moves_with_an_archive().await.contains(move_id)
     }
 
     /// Removes what a move the settlement ended had staged here.

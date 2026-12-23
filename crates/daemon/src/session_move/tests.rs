@@ -222,6 +222,7 @@ fn incoming(move_id: &str, outcome: Option<MoveOutcome>) -> MoveRecord {
         peer_acknowledged: false,
         archived: false,
         post_create: None,
+        forgotten: false,
     }
 }
 

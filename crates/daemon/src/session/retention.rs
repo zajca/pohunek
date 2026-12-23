@@ -196,7 +196,12 @@ impl SessionRegistry {
         let sessions = self.list_raw().await;
         let selected = select_subset(&sessions, params, caller)?;
         let examined = count(selected.iter());
-        let mut candidates = select_candidates(&selected, &policy, now);
+        let mut candidates = Vec::new();
+        for candidate in select_candidates(&selected, &policy, now) {
+            if self.may_be_swept(&candidate.session_id).await {
+                candidates.push(candidate);
+            }
+        }
         self.apply_worktree_holds(&mut candidates).await;
         let held = count(
             candidates

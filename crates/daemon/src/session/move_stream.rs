@@ -385,6 +385,7 @@ impl SessionRegistry {
             peer_acknowledged: false,
             archived: false,
             post_create: None,
+            forgotten: false,
         };
         self.write_incoming(record.clone()).await?;
         Ok(record)

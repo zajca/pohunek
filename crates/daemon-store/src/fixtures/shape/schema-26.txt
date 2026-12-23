@@ -1,5 +1,6 @@
 move
 move.archived
+move.forgotten
 move.created_at
 move.epoch_from
 move.epoch_to

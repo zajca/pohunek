@@ -110,6 +110,7 @@ fn committed(session_id: &SessionId) -> MoveRecord {
         peer_acknowledged: false,
         archived: false,
         post_create: None,
+        forgotten: false,
     }
 }
 
