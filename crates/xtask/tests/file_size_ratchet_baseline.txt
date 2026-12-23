@@ -15,7 +15,7 @@
 # raised: crates/daemon/src/session/reconcile.rs 3456 #2929 the connect error classification covers the refused sandbox launch
 # raised: crates/daemon/src/session/reconcile/tests.rs 19252 #424 the prepared-recovery literal carries the lost snapshot; #2929 three worker launch literals name the sandbox launch
 # raised: crates/daemon/src/session/tests.rs 34332 #2917 the revalidation test launches the boundary release untested and keeps the other-major refusal
-# raised: crates/daemon/tests/package_methods.rs 7087 #2917 the forward-compatible and deny-listed scenarios drive the probe end to end
+# raised: crates/daemon/tests/package_methods.rs 7089 #2917 the forward-compatible and deny-listed scenarios drive the probe end to end; #2937 the resume helpers serve a hook scenario too
 # raised: crates/protocol/src/session.rs 5486 #423 SessionRuntime, the wire type that records a loss, gains the two loss stamp fields; #424 SessionInfo gains the note state and the resume params gain the opt-out, and the state documents the answer of an unusable template; #2917 SessionWarningKind gains the runtime_version_untested variant; #2937 the launch params carry the hook question
 # raised: crates/protocol/tests/roundtrip.rs 6952 #2917 the roundtrip fixture carries the untested warning kind; #2937 the error details literal names the hook review
 # raised: crates/daemon/src/session/mod.rs 11594 #2937 the create transaction carries the hook question to the target resolution
@@ -45,7 +45,7 @@ crates/daemon/src/session/tests.rs 34332
 crates/daemon/src/worktree/tests.rs 3343
 crates/daemon/tests/ensure_runtimes.rs 7636
 crates/daemon/tests/health_socket.rs 10797
-crates/daemon/tests/package_methods.rs 7087
+crates/daemon/tests/package_methods.rs 7089
 crates/daemon/tests/program_status_session.rs 3436
 crates/daemon/tests/remote_tcp.rs 3627
 crates/daemon/tests/upgrade_preflight.rs 3999
