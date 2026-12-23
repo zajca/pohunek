@@ -11,6 +11,8 @@
 
 // Rust guideline compliant 2026-06-26
 
+mod all;
+
 use std::collections::BTreeSet;
 use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
@@ -67,6 +69,9 @@ pub(crate) enum MoveCommand {
         to: String,
         /// The session, when it is not the one of this directory.
         session: Option<Target>,
+        /// Move every running session of this host.
+        #[arg(long, conflicts_with_all = ["session", "cancel"])]
+        all: bool,
         /// Show what the move would meet and change nothing.
         #[arg(long)]
         dry_run: bool,
@@ -134,6 +139,7 @@ impl MoveCommand {
             Self::Move {
                 to,
                 session,
+                all,
                 dry_run,
                 end_background,
                 no_wait,
@@ -145,6 +151,8 @@ impl MoveCommand {
                 let args = MoveArgs {
                     to,
                     session,
+                    all,
+                    unattended: all,
                     dry_run,
                     end_background,
                     no_wait,
@@ -163,7 +171,7 @@ impl MoveCommand {
 }
 
 /// What `session move` was asked.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each is a flag of the command line"
@@ -173,6 +181,11 @@ struct MoveArgs {
     to: String,
     /// The session; inferred when absent.
     session: Option<Target>,
+    /// Every running session of the host.
+    all: bool,
+    /// Whether the move must not count on a person to answer the agent, even
+    /// from a terminal.
+    unattended: bool,
     dry_run: bool,
     end_background: bool,
     no_wait: bool,
@@ -271,6 +284,7 @@ impl Watch {
 }
 
 /// Where the command runs and what it repeats in the commands it suggests.
+#[derive(Clone, Copy)]
 struct Run<'a> {
     host: &'a str,
     paths: &'a Paths,
@@ -334,11 +348,11 @@ async fn run_move(host: &str, paths: &Paths, args: MoveArgs) -> Result<ExitCode,
         paths,
         args: &args,
     };
+    if args.all {
+        return Box::pin(all::run(&run)).await;
+    }
     let ending = Box::pin(drive(&run)).await?;
-    let succeeded = matches!(
-        ending.outcome,
-        Outcome::Moved | Outcome::Planned | Outcome::Requested | Outcome::Cancelled
-    );
+    let succeeded = succeeded(ending.outcome);
     if args.json {
         eprintln!("{}", ending.message);
         print!("{}", crate::commands::render_json(&ending)?);
@@ -352,6 +366,14 @@ async fn run_move(host: &str, paths: &Paths, args: MoveArgs) -> Result<ExitCode,
         Outcome::Interrupted => ExitCode::from(INTERRUPTED),
         _ => ExitCode::FAILURE,
     })
+}
+
+/// Whether an ending is what the command was run for.
+fn succeeded(outcome: Outcome) -> bool {
+    matches!(
+        outcome,
+        Outcome::Moved | Outcome::Planned | Outcome::Requested | Outcome::Cancelled
+    )
 }
 
 async fn drive(run: &Run<'_>) -> Result<Ending, CliError> {
@@ -1041,6 +1063,12 @@ async fn subscribe_to(host: &str, paths: &Paths) -> Result<Subscription, CliErro
     Ok(client.subscribe(&request).await?)
 }
 
+/// A refusal of `session.move`: the daemon's code and what the person reads.
+struct Refusal {
+    code: String,
+    text: String,
+}
+
 /// Sends `session.move`. A refusal the person can act on is its text.
 async fn ask(
     client: &mut pohunek_client::Client,
@@ -1049,24 +1077,37 @@ async fn ask(
     plan_only: bool,
     end_background: bool,
 ) -> Result<Result<SessionMoveResult, String>, CliError> {
+    let answered = plan_or_start(client, run, id, plan_only, end_background).await?;
+    Ok(answered.map_err(|refused| refused.text))
+}
+
+/// [`ask`] that keeps the code of the refusal.
+async fn plan_or_start(
+    client: &mut pohunek_client::Client,
+    run: &Run<'_>,
+    id: &SessionId,
+    plan_only: bool,
+    end_background: bool,
+) -> Result<Result<SessionMoveResult, Refusal>, CliError> {
     let answered = client
         .call::<method::SessionMove>(SessionMoveParams {
             session_id: id.clone(),
             to: run.args.to.clone(),
             plan_only,
             end_background,
-            unattended: !run.interactive(),
+            unattended: run.args.unattended || !run.interactive(),
         })
         .await;
     let error = match answered {
         Ok(result) => return Ok(Ok(result)),
         Err(error) => map_client_error(error),
     };
-    match daemon_refusal(&error) {
-        Some(refused) => match refusal(run, refused).await {
-            Some(text) => Ok(Err(text)),
-            None => Err(error),
-        },
+    let Some(refused) = daemon_refusal(&error) else {
+        return Err(error);
+    };
+    let code = refused.code.clone();
+    match refusal(run, refused).await {
+        Some(text) => Ok(Err(Refusal { code, text })),
         None => Err(error),
     }
 }

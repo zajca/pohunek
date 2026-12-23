@@ -15,7 +15,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 
 use nix::sys::signal::{kill, Signal};
@@ -68,6 +69,163 @@ struct Script {
     streams: bool,
     /// What a started move waits on.
     awaits: Option<&'static str>,
+    /// Several sessions that answer each for itself.
+    herd: Option<Herd>,
+}
+
+/// One session of a [`Herd`].
+struct Member {
+    id: &'static str,
+    name: &'static str,
+    state: &'static str,
+    /// Extra fields of its `SessionInfo`.
+    extra: Value,
+    /// What stands in its way.
+    blockers: Vec<Value>,
+    /// The refusal every `session.move` of it answers.
+    refusal: Option<&'static str>,
+    /// How many plans after the first still find the agent working; each
+    /// reports the end of a turn afterwards. `usize::MAX` never ends.
+    busy: usize,
+    repository: &'static str,
+    planned: AtomicUsize,
+    started: AtomicBool,
+}
+
+impl Member {
+    fn new(id: &'static str, name: &'static str) -> Self {
+        Self {
+            id,
+            name,
+            state: "running",
+            extra: json!({}),
+            blockers: Vec::new(),
+            refusal: None,
+            busy: 0,
+            repository: "github.com/acme/app",
+            planned: AtomicUsize::new(0),
+            started: AtomicBool::new(false),
+        }
+    }
+
+    fn info(&self) -> Value {
+        let custody = if self.started.load(Ordering::SeqCst) {
+            custody("away", "away", None)
+        } else {
+            Value::Null
+        };
+        let mut info = session(&custody);
+        info["id"] = json!(self.id);
+        info["name"] = json!(self.name);
+        info["state"] = json!(self.state);
+        info["activity"] = json!("idle");
+        for (key, value) in self.extra.as_object().expect("extra fields") {
+            info[key] = value.clone();
+        }
+        info
+    }
+}
+
+#[derive(Default)]
+struct Herd {
+    members: Vec<Member>,
+    subscribers: Mutex<Vec<Sender<String>>>,
+    /// Repositories this host lets go to the target; `None` lets every one.
+    consented: Option<Mutex<Vec<String>>>,
+}
+
+impl Herd {
+    fn of(members: Vec<Member>) -> Self {
+        Self {
+            members,
+            ..Self::default()
+        }
+    }
+
+    fn publish(&self, event: &Value) {
+        for subscriber in self.subscribers.lock().expect("subscribers").iter() {
+            // A command that left has closed its end.
+            let _closed = subscriber.send(event.to_string());
+        }
+    }
+
+    fn member(&self, id: &Value) -> &Member {
+        self.members
+            .iter()
+            .find(|member| id == member.id)
+            .unwrap_or_else(|| panic!("a scripted session {id}"))
+    }
+
+    /// The answer about a session; `None` when the script answers.
+    fn answer(&self, script: &Script, request: &Request) -> Option<Result<Value, ProtocolError>> {
+        let params = request.params();
+        Some(match request.method() {
+            "session.list" => Ok(Value::Array(
+                self.members.iter().map(Member::info).collect(),
+            )),
+            "session.inspect" => Ok(self.member(params).info()),
+            "move.allow_target" => {
+                if let Some(consented) = &self.consented {
+                    let projects = params["projects"].as_array().expect("projects");
+                    consented.lock().expect("consented").extend(
+                        projects
+                            .iter()
+                            .map(|project| project.as_str().expect("a name").to_owned()),
+                    );
+                }
+                return None;
+            }
+            "session.move" => self.moving(script, params),
+            _ => return None,
+        })
+    }
+
+    fn moving(&self, script: &Script, params: &Value) -> Result<Value, ProtocolError> {
+        let member = self.member(&params["session_id"]);
+        if let Some(code) = member.refusal {
+            return refused(code);
+        }
+        if params["plan_only"] != json!(true) {
+            script
+                .written
+                .lock()
+                .expect("written")
+                .push(("session.move".to_owned(), params.clone()));
+            member.started.store(true, Ordering::SeqCst);
+            self.publish(&json!({
+                "v": PROTOCOL_VERSION.get(),
+                "event": "session_updated",
+                "session": member.info(),
+            }));
+            return Ok(json!({"move_id": "01K0MOVE", "blockers": [], "warnings": []}));
+        }
+        let call = member.planned.fetch_add(1, Ordering::SeqCst);
+        let mut blockers = member.blockers.clone();
+        let consented = self.consented.as_ref().is_none_or(|list| {
+            list.lock()
+                .expect("consented")
+                .iter()
+                .any(|name| name == member.repository)
+        });
+        if !consented {
+            blockers.push(finding("project_not_allowed", "not allowed to move there"));
+        }
+        if call < member.busy {
+            blockers.push(finding("session_not_idle", "the agent is working"));
+            if member.busy != usize::MAX {
+                self.publish(&json!({
+                    "v": PROTOCOL_VERSION.get(),
+                    "event": "agent_state",
+                    "session_id": member.id,
+                    "activity": "idle",
+                    "source": "screen_manifest",
+                }));
+            }
+        }
+        let mut plan = planned(&blockers, &[]);
+        plan["repository"] = json!(member.repository);
+        Ok(plan)
+    }
 }
 
 /// The stable id the daemon of the target reports.
@@ -130,6 +288,13 @@ fn session(custody: &Value) -> Value {
 }
 
 fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
+    if let Some(answered) = script
+        .herd
+        .as_ref()
+        .and_then(|herd| herd.answer(script, request))
+    {
+        return answered;
+    }
     Ok(match request.method() {
         "session.list" => json!([session(&script.before)]),
         "host.governance.inspect" => governance(),
@@ -220,6 +385,12 @@ fn serve_connection(connection: UnixStream, script: &Script) {
         }
         let request: Request = serde_json::from_value(first).expect("one request line");
         let subscribes = request.method() == protocol::method::SUBSCRIBE;
+        // Registered before the answer, so that no later event is missed.
+        let events = script.herd.as_ref().filter(|_| subscribes).map(|herd| {
+            let (sender, receiver) = channel();
+            herd.subscribers.lock().expect("subscribers").push(sender);
+            receiver
+        });
         let response = if subscribes {
             Response::ok(PROTOCOL_VERSION, request.id(), json!({"subscribed": true}))
         } else {
@@ -231,6 +402,14 @@ fn serve_connection(connection: UnixStream, script: &Script) {
         let response = serde_json::to_string(&response.expect("response")).expect("line");
         // The CLI may have left already.
         if writeln!(writer, "{response}").is_err() {
+            break;
+        }
+        if let Some(events) = events {
+            for event in events {
+                if writeln!(writer, "{event}").is_err() {
+                    break;
+                }
+            }
             break;
         }
         if subscribes {
@@ -930,7 +1109,14 @@ fn json_prints_one_result_and_asks_nothing() {
 /// Runs `machines`' command in a terminal, answers its one question and
 /// returns what the terminal showed.
 fn answered(machines: &Machines, answer: &str) -> (String, bool) {
-    let prepared = machines.command();
+    answered_to(machines, &machines.command(), answer)
+}
+
+fn answered_to(
+    machines: &Machines,
+    prepared: &std::process::Command,
+    answer: &str,
+) -> (String, bool) {
     let mut command = CommandBuilder::new(prepared.get_program());
     command.args(prepared.get_args());
     command.env_clear();
@@ -991,12 +1177,17 @@ fn unpaired(written: &Arc<Mutex<Vec<(String, Value)>>>) -> Machines {
             ..Script::default()
         },
     );
+    netbird(&machines);
+    machines
+}
+
+/// The overlay of this machine, which lists the target.
+fn netbird(machines: &Machines) {
     let bin = machines.here.root().join("bin");
     FakeNetbird::new(machines.here.root(), &bin).install(&NbStatus::new(
         "127.0.0.1",
         vec![NbPeer::new(TARGET, "key-mac", "127.0.0.2")],
     ));
-    machines
 }
 
 #[test]
@@ -1392,4 +1583,222 @@ fn a_waiting_move_is_withdrawn() {
     let (text, code) = screen(&output);
     assert_eq!(text, "Withdrawn: fix-login stays here.\n");
     assert_eq!(code, Some(0));
+}
+
+/// The command with `--all` in place of a session.
+fn all(machines: &Machines) -> std::process::Command {
+    let mut command = machines.command();
+    command.arg("--all");
+    command
+}
+
+/// The parameters of every write a scripted daemon received.
+type Written = Arc<Mutex<Vec<(String, Value)>>>;
+
+fn herd(herd: Herd) -> (Machines, Written) {
+    let written = Written::default();
+    let source = Script {
+        herd: Some(herd),
+        written: Arc::clone(&written),
+        ..Script::default()
+    };
+    // Every session that arrives there runs.
+    let target = Script {
+        before: custody("owner", "running", None),
+        after: custody("owner", "running", None),
+        ..Script::default()
+    };
+    (Machines::new(source, target), written)
+}
+
+/// The sessions whose move was started, in order.
+fn started(written: &Mutex<Vec<(String, Value)>>) -> Vec<String> {
+    written
+        .lock()
+        .expect("written")
+        .iter()
+        .filter(|(method, _)| method == "session.move")
+        .map(|(_, params)| params["session_id"].as_str().expect("id").to_owned())
+        .collect()
+}
+
+fn moved_lines(name: &str, id: &str) -> String {
+    format!(
+        "Moving {name} (claude) to mac-mini.\n\
+         Moved. The agent runs on mac-mini: pohunek attach mac-mini/{id}\n"
+    )
+}
+
+#[test]
+fn all_moves_what_can_move_and_names_what_cannot() {
+    let mut blocked = Member::new("s-2", "docs");
+    blocked.blockers = vec![finding("folder_trust_missing", "nobody can answer")];
+    let mut stopped = Member::new("s-3", "old");
+    stopped.state = "stopped";
+    let mut away = Member::new("s-4", "gone");
+    away.extra = json!({"custody": custody("away", "away", None)});
+    let mut observed = Member::new("s-5", "other");
+    observed.extra = json!({"external": true});
+    let (machines, written) = herd(Herd::of(vec![
+        Member::new("s-1", "fix-login"),
+        blocked,
+        stopped,
+        away,
+        observed,
+    ]));
+    let output = all(&machines).output().expect("run the CLI");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "Not moved, nothing changed: docs stays here.\n  - nobody can answer\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "{}1 of 2 sessions moved, 1 not (see above).\n\
+             Stopped sessions left here: 1. To move one: pohunek session move mac-mini <session>\n",
+            moved_lines("fix-login", "s-1")
+        )
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(started(&written), ["s-1"]);
+    let params = written.lock().expect("written")[0].1.clone();
+    assert_eq!(params["unattended"], json!(true));
+}
+
+#[test]
+fn a_working_agent_does_not_hold_the_idle_ones_back() {
+    let mut busy = Member::new("s-1", "long-turn");
+    busy.busy = 3;
+    let (machines, written) = herd(Herd::of(vec![busy, Member::new("s-2", "quick")]));
+    let (text, code) = screen(&all(&machines).output().expect("run the CLI"));
+    assert_eq!(
+        text,
+        format!(
+            "  waiting for the end of the turn of long-turn (Ctrl-C to stop waiting)\n\
+             {}{}2 of 2 sessions moved.\n",
+            moved_lines("quick", "s-2"),
+            moved_lines("long-turn", "s-1")
+        )
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(started(&written), ["s-2", "s-1"]);
+}
+
+#[test]
+fn ctrl_c_during_all_starts_nothing_more() {
+    let mut busy = Member::new("s-2", "long-turn");
+    busy.busy = usize::MAX;
+    let (machines, written) = herd(Herd::of(vec![Member::new("s-1", "quick"), busy]));
+    let mut child = all(&machines)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the CLI");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut seen = String::new();
+    while !seen.contains("waiting for the end of the turn") {
+        let read = reader.read_line(&mut seen).expect("read the CLI");
+        assert_ne!(read, 0, "the CLI ended early: {seen}");
+    }
+    kill(
+        Pid::from_raw(i32::try_from(child.id()).expect("pid")),
+        Signal::SIGINT,
+    )
+    .expect("interrupt the CLI");
+    let status = child.wait().expect("the CLI ends");
+    let mut errors = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut errors)
+        .expect("read the CLI");
+    assert_eq!(errors, "long-turn stays here: its move was not started.\n");
+    assert_eq!(status.code(), Some(130));
+    assert_eq!(started(&written), ["s-1"]);
+}
+
+#[test]
+fn what_concerns_the_target_is_said_once() {
+    let members = ["s-1", "s-2"].map(|id| {
+        let mut member = Member::new(id, id);
+        member.refusal = Some("move_peer_unreachable");
+        member
+    });
+    let (machines, written) = herd(Herd::of(members.into()));
+    let (text, code) = screen(&all(&machines).output().expect("run the CLI"));
+    assert_eq!(
+        text.matches("mac-mini does not answer").count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(code, Some(1));
+    assert!(started(&written).is_empty());
+}
+
+#[test]
+fn an_agent_cannot_move_every_session() {
+    let (machines, written) = herd(Herd::of(vec![Member::new("s-1", "fix-login")]));
+    let output = all(&machines)
+        .env("POHUNEK_SESSION_ID", "s-1")
+        .output()
+        .expect("run the CLI");
+    let (text, code) = screen(&output);
+    assert!(
+        text.starts_with("Not moved: `--all` is the owner's command."),
+        "{text}"
+    );
+    assert_eq!(code, Some(1));
+    assert!(started(&written).is_empty());
+}
+
+#[test]
+fn all_prints_one_json_document() {
+    let mut blocked = Member::new("s-2", "docs");
+    blocked.blockers = vec![finding("background_work", "a shell is still running")];
+    let (machines, _written) = herd(Herd::of(vec![Member::new("s-1", "fix-login"), blocked]));
+    let output = all(&machines).arg("--json").output().expect("run the CLI");
+    let document: Value = serde_json::from_slice(&output.stdout).expect("one document");
+    let document = &document["ok"];
+    assert_eq!(document["to"], "mac-mini");
+    assert_eq!(document["stopped_left"], 0);
+    let sessions = document["sessions"].as_array().expect("sessions");
+    let outcomes: Vec<(&str, &str)> = sessions
+        .iter()
+        .map(|session| {
+            (
+                session["session_id"].as_str().expect("id"),
+                session["outcome"].as_str().expect("outcome"),
+            )
+        })
+        .collect();
+    assert_eq!(outcomes, [("s-2", "refused"), ("s-1", "moved")]);
+    let message = sessions[0]["message"].as_str().expect("message");
+    assert!(
+        message.ends_with("pohunek session move mac-mini s-2 --end-background"),
+        "{message}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn all_asks_once_for_every_repository_before_anything_stops() {
+    let mut other = Member::new("s-2", "site");
+    other.repository = "github.com/acme/site";
+    let mut here = Herd::of(vec![Member::new("s-1", "fix-login"), other]);
+    here.consented = Some(Mutex::new(Vec::new()));
+    let (machines, written) = herd(here);
+    netbird(&machines);
+    let (text, success) = answered_to(&machines, &all(&machines), "y");
+    assert_eq!(
+        text.matches("[y/N]").count(),
+        1,
+        "one question for both repositories: {text}"
+    );
+    assert!(
+        text.contains("Allow sessions of github.com/acme/app, github.com/acme/site to move to"),
+        "{text}"
+    );
+    assert!(success, "{text}");
+    assert_eq!(started(&written), ["s-1", "s-2"]);
 }
