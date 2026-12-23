@@ -616,8 +616,8 @@ async fn handle_negotiated(
         method::SUBSCRIBE => subscribe::handle_subscribe(request, &state.sessions),
         method::SESSION_NEW => match attested_spawn_origin(request, state).await {
             Ok(spawned_by) => {
-                let caller = caller_class(state).await;
-                session::handle_session_new(request, &state.sessions, spawned_by, &caller).await
+                let may_answer = may_answer_hooks(state).await;
+                session::handle_session_new(request, &state.sessions, spawned_by, may_answer).await
             }
             Err(error) => Response::err(selected_version, request.id(), error)
                 .expect("deserialized request ids satisfy response validation"),
@@ -749,11 +749,12 @@ async fn handle_negotiated(
         method::PROJECT_ADD => project::handle_project_add(request, &state.sessions).await,
         method::PROJECT_SHOW => project::handle_project_show(request, &state.sessions).await,
         method::PROJECT_RENAME => project::handle_project_rename(request, &state.sessions).await,
-        method::PROJECT_ALLOW_HOOKS => {
-            project_hooks::handle_project_allow_hooks(request, &state.sessions).await
+        method::PROJECT_HOOK_SCRIPTS => {
+            let answerable = may_answer_hooks(state).await;
+            project_hooks::handle_project_hook_scripts(request, &state.sessions, answerable).await
         }
-        method::PROJECT_REVOKE_HOOKS => {
-            project_hooks::handle_project_revoke_hooks(request, &state.sessions).await
+        method::PROJECT_ANSWER_HOOKS => {
+            project_hooks::handle_project_answer_hooks(request, &state.sessions).await
         }
         method::PROJECT_REMOVE => project::handle_project_remove(request, state).await,
         method::PROJECT_PROMPT => project::handle_project_prompt(request, &state.sessions).await,
@@ -929,6 +930,13 @@ async fn rights_target(request: &Request, state: &DaemonState) -> Option<protoco
         return state.sessions.attach_session_id(&params.stream_id).await;
     }
     mutation_target(request).map(|id| protocol::SessionId(id.to_owned()))
+}
+
+/// Whether the caller may answer for repository hook scripts: the owner on the
+/// local control socket, outside every session.
+async fn may_answer_hooks(state: &DaemonState) -> bool {
+    state.transport == ControlTransport::Local
+        && matches!(caller_class(state).await, CallerClass::Owner)
 }
 
 /// The rights class of the caller of the connection `state` serves.

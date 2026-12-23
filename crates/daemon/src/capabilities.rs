@@ -438,7 +438,6 @@ fn capability_snapshot(
         session_loss_groups_supported: true,
         session_adopt_supported: true,
         session_screen_links_supported: true,
-        project_hooks_supported: true,
         session_claim_ownership_supported: true,
         // The recommended role for a first attach comes from service config;
         // the `host.inspect` handler fills it in.

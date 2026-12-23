@@ -7,48 +7,51 @@
 # raised: crates/cli-daemon-tests/tests/claude_package.rs 6306 #2762 moved unchanged from crates/cli/tests/claude_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 3.x as a different major than min and refuses it
 # raised: crates/cli-daemon-tests/tests/codex_package.rs 5535 #2762 moved unchanged from crates/cli/tests/codex_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 1.x and 2.x as different majors than min and refuses them
 # raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
-# raised: crates/cli/src/commands/session.rs 5035 #2917 the warning kind label gains the untested runtime version row
+# raised: crates/cli/src/commands/session.rs 5070 #2917 the warning kind label gains the untested runtime version row; #2937 the start and the resume ask about repository scripts and repeat the request
+# raised: crates/client/src/transport.rs 4425 #2937 the session start carries the hook question beside the typed parameters
 # raised: crates/cli/src/service/engine_tests.rs 13440 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439
 # raised: crates/daemon/src/runtime/client.rs 4179 #2929 the client negotiates the sandbox capability and refuses a sandbox launch an older worker would ignore
 # raised: crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252 #424 the scenario drives a note for a packaged agent
 # raised: crates/daemon/src/session/reconcile.rs 3456 #2929 the connect error classification covers the refused sandbox launch
 # raised: crates/daemon/src/session/reconcile/tests.rs 19252 #424 the prepared-recovery literal carries the lost snapshot; #2929 three worker launch literals name the sandbox launch
 # raised: crates/daemon/src/session/tests.rs 34332 #2917 the revalidation test launches the boundary release untested and keeps the other-major refusal
-# raised: crates/daemon/tests/package_methods.rs 7087 #2917 the forward-compatible and deny-listed scenarios drive the probe end to end
-# raised: crates/protocol/src/session.rs 5430 #423 SessionRuntime, the wire type that records a loss, gains the two loss stamp fields; #424 SessionInfo gains the note state and the resume params gain the opt-out, and the state documents the answer of an unusable template; #2917 SessionWarningKind gains the runtime_version_untested variant
-# raised: crates/protocol/tests/roundtrip.rs 6951 #2917 the roundtrip fixture carries the untested warning kind
+# raised: crates/daemon/tests/package_methods.rs 7089 #2917 the forward-compatible and deny-listed scenarios drive the probe end to end; #2937 the resume helpers serve a hook scenario too
+# raised: crates/protocol/src/session.rs 5486 #423 SessionRuntime, the wire type that records a loss, gains the two loss stamp fields; #424 SessionInfo gains the note state and the resume params gain the opt-out, and the state documents the answer of an unusable template; #2917 SessionWarningKind gains the runtime_version_untested variant; #2937 the launch params carry the hook question
+# raised: crates/protocol/tests/roundtrip.rs 6952 #2917 the roundtrip fixture carries the untested warning kind; #2937 the error details literal names the hook review
+# raised: crates/daemon/src/session/mod.rs 11594 #2937 the create transaction carries the hook question to the target resolution
+# raised: crates/daemon/src/worktree/tests.rs 3343 #2937 the request fixture names the hook question
 crates/cli-daemon-tests/tests/claude_package.rs 6306
 crates/cli-daemon-tests/tests/codex_package.rs 5535
 crates/cli-daemon-tests/tests/hermes_package.rs 3947
 crates/cli-daemon-tests/tests/pi_package.rs 3682
 crates/cli/src/commands/attach.rs 3824
-crates/cli/src/commands/session.rs 5035
+crates/cli/src/commands/session.rs 5070
 crates/cli/src/lib.rs 3139
 crates/cli/src/service/engine.rs 4799
 crates/cli/src/service/engine_tests.rs 13440
 crates/cli/tests/session_process_api.rs 3759
-crates/client/src/transport.rs 4393
+crates/client/src/transport.rs 4425
 crates/daemon/src/detect/mod.rs 3660
 crates/daemon/src/integration/mod.rs 7257
 crates/daemon/src/integration/removal_tests.rs 3471
 crates/daemon/src/integration/worker_hook_tests.rs 8571
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4179
-crates/daemon/src/session/mod.rs 11591
+crates/daemon/src/session/mod.rs 11594
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252
 crates/daemon/src/session/reconcile.rs 3456
 crates/daemon/src/session/reconcile/tests.rs 19252
 crates/daemon/src/session/tests.rs 34332
-crates/daemon/src/worktree/tests.rs 3342
+crates/daemon/src/worktree/tests.rs 3343
 crates/daemon/tests/ensure_runtimes.rs 7636
 crates/daemon/tests/health_socket.rs 10797
-crates/daemon/tests/package_methods.rs 7087
+crates/daemon/tests/package_methods.rs 7089
 crates/daemon/tests/program_status_session.rs 3436
 crates/daemon/tests/remote_tcp.rs 3627
 crates/daemon/tests/upgrade_preflight.rs 3999
 crates/platform/src/filesystem.rs 5810
-crates/protocol/src/session.rs 5430
-crates/protocol/tests/roundtrip.rs 6951
+crates/protocol/src/session.rs 5486
+crates/protocol/tests/roundtrip.rs 6952
 crates/service-config/src/lib.rs 4326
 crates/service-config/tests/service_config.rs 3538
 crates/session-worker/src/pty.rs 5341

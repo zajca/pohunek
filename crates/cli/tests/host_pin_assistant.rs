@@ -76,7 +76,6 @@ fn capabilities() -> HostCapabilities {
         session_loss_groups_supported: false,
         session_adopt_supported: false,
         session_screen_links_supported: false,
-        project_hooks_supported: false,
         subscribe_heartbeat: None,
         package_install_commands_supported: true,
         package_install_index_supported: false,

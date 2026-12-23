@@ -26,5 +26,6 @@ For project launch behavior, inspect the resolved action and action list:
 
 Repo-local `.pohunek/` files can define prompts and actions for the project.
 Treat those files as repository code, not trusted host policy. Review them before
-using or editing them, especially hooks, which run only once allowed with
-`pohunek project hooks allow`. See [repo `.pohunek/`](../safety/repo-pohunek.md).
+using or editing them, especially hooks, which run only once allowed (`session
+new` asks, `pohunek project hooks <project>` shows and changes the answer). See
+[repo `.pohunek/`](../safety/repo-pohunek.md).

@@ -31,4 +31,8 @@ export type SessionResumeParams =
        * mode the host configuration and the session's profile resolve.
        */
       recovery_note?: boolean;
+      /**
+       * As [`SessionNewParams::ask_repo_hooks`], for the relaunch.
+       */
+      ask_repo_hooks?: boolean;
     };

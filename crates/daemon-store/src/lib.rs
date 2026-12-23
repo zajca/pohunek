@@ -65,7 +65,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pohunek_platform::filesystem::{AtomicReplaceError, FsError, TrustedDir};
-use protocol::{AllowedHook, ProjectSource, RuntimeRef, RuntimeState, SessionInfo};
+use protocol::{ProjectSource, RepoHookScript, RuntimeRef, RuntimeState, SessionInfo};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -488,10 +488,14 @@ pub struct ProjectRecord {
     pub last_used_at: String,
     /// The repository hook scripts the owner allowed to run, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_hooks: Vec<AllowedHook>,
-    /// Digest of the set of scripts the last "hooks are off" notice named.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hooks_notice: Option<String>,
+    pub allowed_hooks: Vec<RepoHookScript>,
+    /// The repository hook scripts the owner declined, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declined_hooks: Vec<RepoHookScript>,
+    /// The daemon has yet to take over into `allowed_hooks` the scripts already
+    /// in use in this project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hooks_takeover: bool,
 }
 
 impl ProjectRecord {

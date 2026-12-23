@@ -284,7 +284,8 @@ fn project(common_dir: &str, repo_root: &str, custom_name: Option<&str>) -> Proj
         added_at: "2026-06-19T00:00:00Z".to_owned(),
         last_used_at: "2026-06-19T00:00:00Z".to_owned(),
         allowed_hooks: Vec::new(),
-        hooks_notice: None,
+        declined_hooks: Vec::new(),
+        hooks_takeover: false,
     }
 }
 

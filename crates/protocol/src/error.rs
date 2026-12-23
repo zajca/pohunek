@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     agent_options::AgentOptionUnavailable,
+    project::HookReview,
     runtime_id::{PackageId, RuntimeId},
     session::SessionId,
     version::{ProtocolVersion, ProtocolVersionRange},
@@ -41,6 +42,10 @@ pub const SESSION_NEW_SKIP_REPO_HOOKS_UNSUPPORTED_CODE: &str =
 /// Error code of a `session.new` with `skip_repo_hooks` whose `hooks.required`
 /// names an event that only the skipped in-repo layer could run.
 pub const HOOK_REQUIRED_SKIPPED_CODE: &str = "hook_required_skipped";
+/// Error code of a `session.new` or `session.resume` with `ask_repo_hooks` that
+/// a script without an answer stops before anything is made; the details carry
+/// the scripts in `hook_review`.
+pub const HOOK_ANSWER_NEEDED_CODE: &str = "hook_answer_needed";
 /// Error code of a create whose `hooks.required` names an event for which the
 /// checkout has a script the owner has not allowed.
 pub const HOOK_REQUIRED_NOT_ALLOWED_CODE: &str = "hook_required_not_allowed";
@@ -200,6 +205,10 @@ pub struct ErrorDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub holder: Option<PackageId>,
+    /// The repository hook scripts without an answer, on `hook_answer_needed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub hook_review: Option<HookReview>,
 }
 
 /// How a process ended abnormally: exactly one of the fields is set.

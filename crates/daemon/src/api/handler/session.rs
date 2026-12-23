@@ -9,15 +9,15 @@ use protocol::{
     ErrorClass, ProtocolError, Request, Response, SessionAdoptParams, SessionAttachParams,
     SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams,
     SessionDetectionParams, SessionDiffParams, SessionId, SessionInputParams, SessionListParams,
-    SessionLossGroupsParams, SessionNewParams, SessionNewResult, SessionOutputParams,
-    SessionReadParams, SessionReleaseAgentParams, SessionRemoveTreeParams, SessionRenameParams,
-    SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams,
-    SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams,
-    SessionSearchParams, SessionSetMetadataParams, SessionWaitParams, SessionWaitTurnParams,
+    SessionLossGroupsParams, SessionNewHookQuestion, SessionNewParams, SessionNewResult,
+    SessionOutputParams, SessionReadParams, SessionReleaseAgentParams, SessionRemoveTreeParams,
+    SessionRenameParams, SessionReportAgentParams, SessionReportNativeIdParams,
+    SessionResizeParams, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
+    SessionScreenParams, SessionSearchParams, SessionSetMetadataParams, SessionWaitParams,
+    SessionWaitTurnParams,
 };
 
 use super::caller_rule::tree_of;
-use super::project_hooks;
 use super::util::{error_value, ok_value, ok_value_bounded, parse_optional_params, parse_params};
 use super::{ControlTransport, DaemonState};
 use crate::session::{
@@ -29,24 +29,28 @@ pub(super) async fn handle_session_new(
     request: &Request,
     sessions: &SessionRegistry,
     spawned_by: Option<protocol::SpawnedBy>,
-    caller: &CallerClass,
+    may_answer_hooks: bool,
 ) -> Response {
     let params = match parse_params::<SessionNewParams>(request) {
         Ok(params) => params,
         Err(err) => return error_value(request, err),
     };
+    let question = match parse_params::<SessionNewHookQuestion>(request) {
+        Ok(question) => question,
+        Err(err) => return error_value(request, err),
+    };
+    // Only a caller that may answer is asked; every other start goes on.
+    let ask_repo_hooks = question.ask_repo_hooks && may_answer_hooks;
     // `create` only returns `Ok` after a requested initial input was injected
     // (it rolls back and errors otherwise), so a successful create with input
     // set means the input was applied. Echoing this lets a client detect an
     // older daemon that silently ignored `input` (which returns no flag).
     let requested_input = params.input.is_some();
-    match sessions.create_outcome_spawned_by(params, spawned_by).await {
-        Ok(mut outcome) => {
-            // A session's own start neither shows the notice nor uses it up,
-            // so the owner still sees it.
-            if !matches!(caller, CallerClass::Session(_)) {
-                project_hooks::add_off_notice(sessions, &mut outcome.session).await;
-            }
+    match sessions
+        .create_outcome_asking(params, spawned_by, ask_repo_hooks)
+        .await
+    {
+        Ok(outcome) => {
             let result = SessionNewResult {
                 session: outcome.session,
                 applied_input: requested_input.then_some(true),
@@ -217,9 +221,21 @@ pub(super) async fn handle_session_resume(request: &Request, state: &DaemonState
         Ok(change) => change,
         Err(err) => return error_value(request, err),
     };
+    // Judged before the relaunch, so a question leaves nothing to undo.
+    let ask = params.ask_repo_hooks() && super::may_answer_hooks(state).await;
+    let hooks_off =
+        match super::project_hooks::resume_check(&state.sessions, params.session_id(), ask).await {
+            Ok(warning) => warning,
+            Err(err) => return error_value(request, err),
+        };
     match state
         .sessions
-        .resume_configured(params.session_id(), change, params.recovery_note())
+        .resume_noting_scripts(
+            params.session_id(),
+            change,
+            params.recovery_note(),
+            hooks_off,
+        )
         .await
     {
         Ok(session) => ok_value(request, &SessionResumeResult { session }),

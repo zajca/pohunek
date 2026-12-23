@@ -110,7 +110,7 @@ pub use error::{
     official_package_id, official_package_install_only_step, official_package_install_step,
     ErrorClass, ErrorDetails, InputNotSubmittedReason, ProcessExit, ProtocolError,
     AGENT_OPTION_CHOICE_MISSING_CODE, GIT_HOOKS_ENV_CONFLICT_CODE, HEARTBEAT_OUT_OF_RANGE_CODE,
-    HOOK_REQUIRED_NOT_ALLOWED_CODE, HOOK_REQUIRED_SKIPPED_CODE,
+    HOOK_ANSWER_NEEDED_CODE, HOOK_REQUIRED_NOT_ALLOWED_CODE, HOOK_REQUIRED_SKIPPED_CODE,
     SESSION_ATTENTION_ISOLATION_UNSUPPORTED_CODE, SESSION_LIST_TREE_FILTERS_UNSUPPORTED_CODE,
     SESSION_LOSS_GROUPS_UNSUPPORTED_CODE, SESSION_NEW_AGENT_OPTIONS_UNSUPPORTED_CODE,
     SESSION_NEW_CONTEXT_PIN_UNSUPPORTED_CODE, SESSION_NEW_FETCH_REF_UNSUPPORTED_CODE,
@@ -189,14 +189,14 @@ pub use package::{
 };
 #[doc(inline)]
 pub use project::{
-    ActionSummary, AllowedHook, CandidateLimit, CandidateSessions, CandidateSource,
-    ProjectActionParams, ProjectActionResult, ProjectActionsParams, ProjectActionsResult,
-    ProjectAddParams, ProjectAllowHooksParams, ProjectCandidate, ProjectCandidatesParams,
-    ProjectCandidatesResult, ProjectInfo, ProjectListFilter, ProjectListParams,
-    ProjectPromptParams, ProjectPromptResult, ProjectRemoveParams, ProjectRemoveResult,
-    ProjectRenameParams, ProjectRevokeHooksParams, ProjectShowParams, ProjectShowResult,
-    ProjectSource, ProjectWorktree, PromptLayer, ProviderKind, RepoHookKind, WorktreeRemoveParams,
-    WorktreeRemoveResult,
+    ActionSummary, CandidateLimit, CandidateSessions, CandidateSource, HookReview,
+    HookReviewScript, ProjectActionParams, ProjectActionResult, ProjectActionsParams,
+    ProjectActionsResult, ProjectAddParams, ProjectAnswerHooksParams, ProjectCandidate,
+    ProjectCandidatesParams, ProjectCandidatesResult, ProjectHookScriptsParams, ProjectInfo,
+    ProjectListFilter, ProjectListParams, ProjectPromptParams, ProjectPromptResult,
+    ProjectRemoveParams, ProjectRemoveResult, ProjectRenameParams, ProjectShowParams,
+    ProjectShowResult, ProjectSource, ProjectWorktree, PromptLayer, ProviderKind, RepoHookKind,
+    RepoHookScript, RepoHookState, WorktreeRemoveParams, WorktreeRemoveResult,
 };
 #[doc(inline)]
 pub use recovery::{
@@ -233,10 +233,10 @@ pub use session::{
     SessionDetachResult, SessionDiffParams, SessionDiffResult, SessionEvent, SessionId,
     SessionInfo, SessionInitialInput, SessionInitialInputDrop, SessionInitialInputState,
     SessionInputParams, SessionInputResult, SessionInputWait, SessionListFilter, SessionListParams,
-    SessionNativeRecoveredEvent, SessionNewParams, SessionNewResult, SessionOutputGap,
-    SessionOutputParams, SessionOutputResult, SessionPlacement, SessionPlacementProcess,
-    SessionReadFormat, SessionReadParams, SessionReadResult, SessionReadSource,
-    SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
+    SessionNativeRecoveredEvent, SessionNewHookQuestion, SessionNewParams, SessionNewResult,
+    SessionOutputGap, SessionOutputParams, SessionOutputResult, SessionPlacement,
+    SessionPlacementProcess, SessionReadFormat, SessionReadParams, SessionReadResult,
+    SessionReadSource, SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
     SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult,
     SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
     SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,

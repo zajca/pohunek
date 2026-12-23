@@ -191,6 +191,7 @@ fn request(session: &str, repo: &Path, branch: &str) -> WorktreeRequest {
         on_diverged: None,
         fetch_ref: None,
         skip_repo_hooks: false,
+        ask_repo_hooks: false,
     }
 }
 

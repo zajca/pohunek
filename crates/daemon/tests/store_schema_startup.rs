@@ -17,15 +17,15 @@ const V0_33_0_STORE: &str = include_str!("../../daemon-store/src/fixtures/v0.33.
 /// Directory name the daemon uses below `XDG_DATA_HOME`.
 const DATA_APP_DIR: &str = "pohunek";
 
-struct Layout {
+pub(crate) struct Layout {
     runtime: PathBuf,
     state_home: PathBuf,
     data_home: PathBuf,
-    store: PathBuf,
+    pub(crate) store: PathBuf,
 }
 
 impl Layout {
-    fn new(env: &TestEnv, store_content: &str) -> Self {
+    pub(crate) fn new(env: &TestEnv, store_content: &str) -> Self {
         let data_home = env.root().join("data");
         let data_dir = data_home.join(DATA_APP_DIR);
         fs::create_dir_all(&data_dir).expect("create data dir");
@@ -42,7 +42,7 @@ impl Layout {
         }
     }
 
-    fn socket(&self) -> PathBuf {
+    pub(crate) fn socket(&self) -> PathBuf {
         self.runtime.join("pohunek/daemon.sock")
     }
 
@@ -52,7 +52,7 @@ impl Layout {
     }
 }
 
-fn daemon_command(env: &TestEnv, layout: &Layout) -> tokio::process::Command {
+pub(crate) fn daemon_command(env: &TestEnv, layout: &Layout) -> tokio::process::Command {
     let mut command = env.tokio_command(bin_exe("pohunekd"));
     command
         .env("XDG_RUNTIME_DIR", &layout.runtime)
@@ -67,7 +67,7 @@ fn daemon_command(env: &TestEnv, layout: &Layout) -> tokio::process::Command {
     command
 }
 
-async fn wait_until_ready(child: &mut tokio::process::Child, socket: &Path) {
+pub(crate) async fn wait_until_ready(child: &mut tokio::process::Child, socket: &Path) {
     let connected = wait_until("the daemon control socket accepts connections", || async {
         UnixStream::connect(socket).await.ok()
     });

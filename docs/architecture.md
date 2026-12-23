@@ -2862,8 +2862,8 @@ that remain are cheap, free-by-default, or inherited:
   | Session target | session lifecycle, input, resize, metadata and attach methods | descendants, plus input to the parent |
   | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with pruning | the sweep: X's descendants; worktrees: those of X and its descendants |
   | Spawn | `session.new` | parent attested as X, `spawn_profiles` applied |
-  | Owner only | `session.adopt`, the profile-file package methods, `package.setup_resolve` | `owner_only` |
-  | Owner terminal | `project.allow_hooks`, `project.revoke_hooks` | `owner_terminal_only`, `OwnerShell` included; a remote connection is refused with `local_only_method` |
+  | Owner only | `session.adopt`, the profile-file package methods, `package.setup_resolve`, `project.hook_scripts` | `owner_only` |
+  | Owner terminal | `project.answer_hooks` | `owner_terminal_only`, `OwnerShell` included; a remote connection is refused with `local_only_method` |
   | Host-mutating | `package.install`/`link`/`set_enabled`/`select`/`uninstall`, `plugin.index.apply`, `integration.install`/`uninstall`, `command.run`, `project.add`/`rename`/`remove`, `assistant.materialize` | `profile_limited` when X's profile sets `spawn_profiles` or cannot be read |
   | Open by design | `session.report_*`, `session.release_agent`, `notification.create` | allowed |
 
@@ -2910,8 +2910,8 @@ that remain are cheap, free-by-default, or inherited:
   `session_adopt_refused`. The package methods that write profile files
   (`package.create_profile`, `package.create_preset`,
   `package.remove_profile`, `package.bind_profile`) are owner only in the same
-  way, and so is `package.setup_resolve`. The repository hook permission
-  (`project.allow_hooks`, `project.revoke_hooks`) is stricter: only `Owner` on
+  way, and so is `package.setup_resolve`. The answer on repository hook scripts
+  (`project.answer_hooks`, and a start that asks) is stricter: only `Owner` on
   the local socket changes it. A session holds the `[rights]` its profile had at launch or resume,
   narrowed by the file as it reads now, so an edit never widens a running
   session. An `owner_equivalent` profile keeps its own `spawn_profiles` list.
