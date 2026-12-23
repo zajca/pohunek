@@ -13,10 +13,12 @@ use protocol::{
 };
 use time::OffsetDateTime;
 
+use super::super::hooks::SessionHookRequest;
 use super::super::tests::{
     hermetic_shell, temp_agent_that_exits_then_resumes, temp_dir, terminal_resumable_session,
 };
 use super::super::{SessionRegistry, SessionRegistryConfig, UnconfirmedCleanup};
+use crate::worktree::HookEvent;
 
 /// A finished session of a registry without a sandbox host, whose record says
 /// it has one; with the file the program of the session wrote its runs to.
@@ -31,6 +33,7 @@ async fn finished_sandboxed_session(tag: &str) -> (SessionRegistry, SessionId, P
         stop_grace: Duration::from_millis(50),
         agents_dir: Some(agents_dir),
         socket_path: Some("/run/pohunek/d.sock".into()),
+        config_dir: Some(temp_dir(&format!("{tag}-config"))),
         ..SessionRegistryConfig::default()
     });
     let done = terminal_resumable_session(&registry, &mut exit_gate, &claude_home).await;
@@ -112,4 +115,56 @@ async fn a_session_whose_sandbox_holds_work_is_kept() {
         registry.list().await.iter().any(|session| session.id == id),
         "the session stays"
     );
+}
+
+/// A directory the program of a sandbox names is one of its guest: the host
+/// neither looks it up nor moves the session there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_directory_a_sandboxed_program_names_does_not_move_the_session() {
+    let (registry, id, _marker) = finished_sandboxed_session("sandboxed-cwd").await;
+    let before = registry.inspect(&id).await.expect("the session").cwd;
+    let elsewhere = temp_dir("sandboxed-cwd-elsewhere");
+
+    registry
+        .record_cwd_hint(&id, elsewhere.display().to_string())
+        .await;
+
+    let after = registry.inspect(&id).await.expect("the session").cwd;
+    assert_eq!(after, before);
+}
+
+/// The owner's hooks of a sandboxed session run in the home, not where its
+/// directory in the guest would be on the host.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hook_of_a_sandboxed_session_runs_in_the_home() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (registry, id, _marker) = finished_sandboxed_session("sandboxed-hook").await;
+    let info = registry.inspect(&id).await.expect("the session");
+    let out = temp_dir("sandboxed-hook-out").join("cwd");
+    let hooks = registry.config_dir().expect("configured").join("hooks");
+    fs::create_dir_all(&hooks).expect("create the hooks directory");
+    let script = hooks.join("session-stop");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\npwd -P > '{0}.part' && mv '{0}.part' '{0}'\n",
+            out.display()
+        ),
+    )
+    .expect("write the hook");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("make it run");
+
+    registry.spawn_session_hook(SessionHookRequest::of(HookEvent::SessionStop, &info));
+
+    pohunek_test_support::wait::wait_until("the hook ran", || async {
+        out.is_file().then_some(())
+    })
+    .await;
+    let home = std::env::var_os("HOME").expect("a home");
+    let home = fs::canonicalize(home).expect("resolve the home");
+    let ran_in = fs::read_to_string(&out).expect("read the hook's directory");
+    assert_eq!(ran_in.trim_end(), home.display().to_string());
 }

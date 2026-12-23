@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pohunek_worker_protocol::SANDBOX_STOP_GRACE;
 
@@ -113,6 +113,33 @@ impl SessionRegistry {
             .is_ok()
         {
             self.follow_sandboxed_sessions();
+        }
+    }
+}
+
+impl SessionRegistry {
+    /// Whether evidence for `cwd` read at `observed_at` moves the session.
+    ///
+    /// None moves a sandboxed session: its directory is a path in the guest,
+    /// which the host never resolves.
+    pub(super) async fn cwd_update_needed(
+        &self,
+        id: &SessionId,
+        cwd: &Path,
+        observed_at: Instant,
+    ) -> bool {
+        let sessions = self.inner.sessions.write().await;
+        sessions.get(id).is_some_and(|entry| {
+            entry.info.sandbox.is_none() && super::cwd_evidence_moves(entry, cwd, observed_at)
+        })
+    }
+
+    /// Where the owner's own hooks of a sandboxed session run: the home, since
+    /// the session's directory is in its guest.
+    pub(super) fn home_of_host_hooks(&self) -> PathBuf {
+        match self.sandbox_host() {
+            Some(host) => host.home().to_path_buf(),
+            None => std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from),
         }
     }
 }

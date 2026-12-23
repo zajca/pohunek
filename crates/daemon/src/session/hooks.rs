@@ -26,6 +26,7 @@ pub(super) struct AgentStateHookSnapshot {
     agent: String,
     activity: AgentActivity,
     skip_repo_hooks: bool,
+    sandboxed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +40,9 @@ pub(super) struct SessionHookRequest {
     pub(super) activity: Option<&'static str>,
     /// The session's recorded [`protocol::SessionInfo::skip_repo_hooks`].
     pub(super) skip_repo_hooks: bool,
+    /// Whether the session runs in a sandbox. Its hooks are the owner's alone
+    /// and run in the home: no repository hook of such a session ever runs.
+    pub(super) sandboxed: bool,
     /// The search path of the operation that fires the hook; `None` takes the
     /// registry's cached snapshot when the hook starts.
     pub(super) search_path: Option<crate::runtime::SearchPath>,
@@ -57,6 +61,7 @@ impl SessionHookRequest {
             stop_reason: None,
             activity: None,
             skip_repo_hooks: info.skip_repo_hooks,
+            sandboxed: info.sandbox.is_some(),
             search_path: None,
         }
     }
@@ -147,6 +152,11 @@ impl SessionRegistry {
             .clone()
             .unwrap_or_else(|| self.search_path_snapshot());
         let permissions = self.inner.store.clone();
+        let (cwd, skip_repo_hooks) = if request.sandboxed {
+            (self.home_of_host_hooks(), true)
+        } else {
+            (request.cwd, request.skip_repo_hooks)
+        };
         tokio::task::spawn_blocking(move || {
             let ctx = HookContext {
                 session_id: request.session_id,
@@ -158,14 +168,14 @@ impl SessionRegistry {
                 base_branch: None,
                 stop_reason: request.stop_reason,
                 activity: request.activity,
-                repo_layer: RepoHookLayer::of_session(request.skip_repo_hooks),
+                repo_layer: RepoHookLayer::of_session(skip_repo_hooks),
                 permissions,
                 search_path,
             };
             let mut warnings = Vec::new();
             run_hook(
                 request.event,
-                &request.cwd,
+                &cwd,
                 &ctx,
                 timeout,
                 config_dir.as_deref(),
@@ -177,7 +187,7 @@ impl SessionRegistry {
                 warn!(
                     event = request.event.as_env(),
                     session_id = %ctx.session_id,
-                    cwd = %request.cwd.display(),
+                    cwd = %cwd.display(),
                     warning = %warning.message,
                     detail = ?warning.detail,
                     "session hook warning"
@@ -269,6 +279,7 @@ impl SessionRegistry {
             agent: entry.info.agent.clone(),
             activity: entry.info.activity?,
             skip_repo_hooks: entry.info.skip_repo_hooks,
+            sandboxed: entry.info.sandbox.is_some(),
         })
     }
 
@@ -285,6 +296,7 @@ impl SessionRegistry {
                     agent: entry.info.agent.clone(),
                     activity: entry.info.activity?,
                     skip_repo_hooks: entry.info.skip_repo_hooks,
+                    sandboxed: entry.info.sandbox.is_some(),
                 })
             })
             .collect()
@@ -521,6 +533,7 @@ fn fire_agent_state_hook(
         stop_reason: None,
         activity: Some(agent_activity_env(snapshot.activity)),
         skip_repo_hooks: snapshot.skip_repo_hooks,
+        sandboxed: snapshot.sandboxed,
         search_path: None,
     });
     let done_tx = done_tx.clone();

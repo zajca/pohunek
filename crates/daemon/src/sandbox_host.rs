@@ -439,6 +439,11 @@ impl SandboxHost {
         .map_err(|error| failed(error.to_string()))
     }
 
+    /// The home of the owner, whose tools a sandbox gets.
+    pub(crate) fn home(&self) -> &Path {
+        &self.config.home
+    }
+
     /// The `daemon.doctor` check of a host that was set up, or `None` for one
     /// that never was. Its text names no path.
     pub(crate) async fn doctor_check(&self) -> Option<DoctorCheck> {

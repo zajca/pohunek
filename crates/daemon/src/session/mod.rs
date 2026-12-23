@@ -6976,6 +6976,11 @@ impl SessionRegistry {
         path: String,
         expected: Option<&RuntimeWatchIdentity>,
     ) {
+        // A sandboxed program's directory is in its guest: nothing of it is
+        // looked for on the host.
+        if self.registered_with_sandbox(id).await == Some(true) {
+            return;
+        }
         let observed_at = crate::time::now();
         let cwd = PathBuf::from(path);
         if !cwd.is_absolute() {
@@ -7056,13 +7061,6 @@ impl SessionRegistry {
         if let Some(info) = updated {
             self.emit(event::SESSION_UPDATED, &info);
         }
-    }
-
-    async fn cwd_update_needed(&self, id: &SessionId, cwd: &Path, observed_at: Instant) -> bool {
-        let sessions = self.inner.sessions.write().await;
-        sessions
-            .get(id)
-            .is_some_and(|entry| cwd_evidence_moves(entry, cwd, observed_at))
     }
 
     /// The association an observed `cwd` resolves to and whether `cwd` provably
