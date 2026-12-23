@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use protocol::{
-    AgentActivity, DoctorCheck, DoctorStatus, ProtocolError, RuntimeState, SessionId, SessionInfo,
+    AgentActivity, AgentStateEvent, DoctorCheck, DoctorStatus, ProtocolError, RuntimeState,
+    SessionId, SessionInfo,
 };
 
 use super::super::SessionRegistry;
@@ -129,9 +130,9 @@ impl SessionRegistry {
                         if let Some(id) = ended_sandbox(&event) {
                             asked.remove(&id);
                             sessions.take_in(&id).await;
-                        } else if let Some(id) = idle_sandbox(&event) {
+                        } else if let Some(id) = gone_idle(&event) {
                             let due = asked.get(&id).is_none_or(|at| at.elapsed() >= interval);
-                            if due {
+                            if due && sessions.registered_with_sandbox(&id).await == Some(true) {
                                 asked.insert(id.clone(), Instant::now());
                                 let sessions = sessions.clone();
                                 // Imported when someone looks, or at the end.
@@ -196,15 +197,14 @@ impl SessionRegistry {
     }
 }
 
-/// The running sandboxed session `event` says waits for its next input.
-fn idle_sandbox(event: &protocol::Event) -> Option<SessionId> {
-    let session: SessionInfo =
-        serde_json::from_value(event.payload().get("session")?.clone()).ok()?;
-    let running = session.runtime.as_ref().is_some_and(|runtime| {
-        !matches!(runtime.state, RuntimeState::Lost | RuntimeState::Terminal)
-    });
-    let idle = session.activity == Some(AgentActivity::Idle);
-    (running && idle && session.sandbox.is_some()).then_some(session.id)
+/// The session `event` says started to wait for its next input. Activity is
+/// published only for a running session, without its snapshot.
+fn gone_idle(event: &protocol::Event) -> Option<SessionId> {
+    if event.event() != protocol::event::AGENT_STATE {
+        return None;
+    }
+    let state: AgentStateEvent = serde_json::from_value(event.payload().clone()).ok()?;
+    (state.activity == AgentActivity::Idle).then_some(state.session_id)
 }
 
 /// The sandboxed session `event` says has no program any more.
