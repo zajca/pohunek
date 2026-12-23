@@ -21,7 +21,7 @@ use super::super::diff::{session_diff_base_unresolved, DIFF_OUTPUT_FLAGS};
 use super::super::{runtime_error, session_not_found, SessionRegistry};
 use super::not_startable;
 use super::repository::owner_output;
-use super::repository::{shell_word, ResultRepository, UNFOLLOWED_NOTE};
+use super::repository::{shell_word, ResultRepository, OUTSIDE_NOTE, UNFOLLOWED_NOTE};
 use super::results::missing;
 use crate::sandbox_host::limit_result_git;
 use crate::worktree::{run_output_bounded, GitScope, RepoHookLayer, GIT_COMMAND_TIMEOUT};
@@ -242,7 +242,7 @@ fn parts(
 ) -> Result<Compared, ProtocolError> {
     let short = |id: &str| id.get(..SHORT_ID).unwrap_or(id).to_owned();
     let mut parts = Vec::new();
-    let (files, mut incomplete) = files(results, from, commit).map_err(failed)?;
+    let (files, mut unexamined) = files(results, from, commit).map_err(failed)?;
     let committed = !files.is_empty();
     let label = if committed {
         format!(
@@ -256,7 +256,8 @@ fn parts(
     parts.push(Part { label, files });
     if let Some(snapshot) = snapshot {
         let (files, unfollowed) = self::files(results, commit, snapshot).map_err(failed)?;
-        incomplete |= unfollowed;
+        unexamined.incomplete |= unfollowed.incomplete;
+        unexamined.outside |= unfollowed.outside;
         if !files.is_empty() {
             parts.push(Part {
                 label: format!(
@@ -278,8 +279,11 @@ fn parts(
         });
     }
     let mut compared = fitted(results, parts);
-    if incomplete {
+    if unexamined.incomplete {
         compared.left_out.push(UNFOLLOWED_NOTE.to_owned());
+    }
+    if unexamined.outside {
+        compared.left_out.push(OUTSIDE_NOTE.to_owned());
     }
     Ok(compared)
 }
@@ -354,9 +358,20 @@ fn fitted(results: &ResultRepository, mut parts: Vec<Part>) -> Compared {
     }
 }
 
-/// The diffs of the files between `from` and `to`, each with its path, and
-/// whether links were left unfollowed.
-fn files(results: &ResultRepository, from: &str, to: &str) -> Result<(Vec<File>, bool), String> {
+/// What of the links of a list of changes was not examined.
+struct Unexamined {
+    /// Not every link was followed.
+    incomplete: bool,
+    /// A link leads out of the repository or cannot be followed.
+    outside: bool,
+}
+
+/// The diffs of the files between `from` and `to`, each with its path.
+fn files(
+    results: &ResultRepository,
+    from: &str,
+    to: &str,
+) -> Result<(Vec<File>, Unexamined), String> {
     let changes = results.changes(from, to)?;
     let flagged = results.auto_run(&changes, to)?;
     let mut args = vec!["diff"];
@@ -367,7 +382,10 @@ fn files(results: &ResultRepository, from: &str, to: &str) -> Result<(Vec<File>,
     // the texts apart from the listed files.
     args.extend(["--ignore-submodules=none", "-O/dev/null"]);
     args.extend(["--end-of-options", from, to, "--"]);
-    let incomplete = flagged.incomplete;
+    let unexamined = Unexamined {
+        incomplete: flagged.incomplete,
+        outside: !flagged.outside.is_empty(),
+    };
     let flagged: std::collections::HashSet<Vec<u8>> = flagged.paths.into_iter().collect();
     let first: Vec<bool> = changes
         .iter()
@@ -390,7 +408,7 @@ fn files(results: &ResultRepository, from: &str, to: &str) -> Result<(Vec<File>,
             to: to.to_owned(),
         })
         .collect();
-    Ok((files, incomplete))
+    Ok((files, unexamined))
 }
 
 /// The output of `git diff` cut into the diffs of its files, the one at an

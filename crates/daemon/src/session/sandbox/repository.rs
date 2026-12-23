@@ -32,6 +32,10 @@ const MAX_LINKS_READ: usize = 256;
 const MAX_LISTED_BYTES: usize = 64 * 1024 * 1024;
 /// Most links followed one after another, as file systems bound them.
 const MAX_LINK_HOPS: usize = 40;
+/// Longest target a link can be made with on Linux (`PATH_MAX` with its NUL),
+/// and longest path a link is followed to. A tree can hold longer ones, which
+/// count as not followed and keep the walk's cost linear.
+const MAX_TARGET_BYTES: usize = 4095;
 
 const COMMIT_POINTER_MODE: &str = "160000";
 const SYMLINK_MODE: &str = "120000";
@@ -130,12 +134,20 @@ pub(super) fn owner_output(
 pub(super) const UNFOLLOWED_NOTE: &str =
     "not every link was followed, so every changed file counts as one that tools may run";
 
+/// Said where [`AutoRun::outside`] is not empty.
+pub(super) const OUTSIDE_NOTE: &str = "a link leads out of the repository or cannot be followed: \
+     what lies behind it was not examined";
+
 /// What of a list of changes something runs or follows by itself.
 #[derive(Debug)]
 pub(super) struct AutoRun {
     pub(super) paths: Vec<Vec<u8>>,
     /// The bound on links was reached: every change is in `paths`.
     pub(super) incomplete: bool,
+    /// Changed links that tools follow to what was not examined. What lies
+    /// behind them can differ at any take, so a branch that holds one already
+    /// does not settle it.
+    pub(super) outside: HashSet<Vec<u8>>,
 }
 
 /// One file that differs between two trees.
@@ -274,16 +286,22 @@ impl ResultRepository {
     pub(super) fn auto_run(&self, changes: &[Change], to: &str) -> Result<AutoRun, String> {
         let followed = self.followed(to)?;
         let mut flagged = Vec::new();
+        let mut outside = HashSet::new();
         let mut links_read = 0;
         for change in changes {
             let listed = is_listed(&change.path);
             let pointer =
                 change.old_mode == COMMIT_POINTER_MODE || change.new_mode == COMMIT_POINTER_MODE;
-            let leaves = !listed && !pointer && change.new_mode == SYMLINK_MODE && {
+            let link = change.new_mode == SYMLINK_MODE;
+            let leaves = !listed && !pointer && link && {
                 links_read += 1;
                 links_read > MAX_LINKS_READ
-                    || leaves_tree(&change.path, &self.blob(&change.new_id)?)
+                    || leaves_tree(&change.path, &self.target(&change.new_id)?)
             };
+            // Past the bound on links, which one leads where is not known.
+            if link && (followed.incomplete || followed.outside.contains(&change.path)) {
+                outside.insert(change.path.clone());
+            }
             if listed || pointer || leaves || followed.holds(&change.path) {
                 flagged.push(change.path.clone());
             }
@@ -291,15 +309,19 @@ impl ResultRepository {
         Ok(AutoRun {
             paths: flagged,
             incomplete: followed.incomplete,
+            outside,
         })
     }
 
-    fn blob(&self, id: &str) -> Result<Vec<u8>, String> {
-        let output = self.run(&["cat-file", "blob", id])?;
-        if !output.status.success() {
-            return Err("git cannot read a link".to_owned());
-        }
-        Ok(output.stdout)
+    /// The target of the link `id` as its bytes are. Of one that is longer
+    /// than [`MAX_TARGET_BYTES`], one byte more than that.
+    fn target(&self, id: &str) -> Result<Vec<u8>, String> {
+        let limit = u64::try_from(MAX_TARGET_BYTES).unwrap_or(u64::MAX) + 1;
+        self.stream(&["cat-file", "blob", id], |output| {
+            let mut target = Vec::new();
+            output.take(limit).read_to_end(&mut target)?;
+            Ok(target)
+        })
     }
 
     /// What the links with a listed name in the tree `tree` lead to inside it:
@@ -372,8 +394,8 @@ impl ResultRepository {
     }
 
     /// The path `link` leads to through the links of the tree, empty for its
-    /// root, and after how many of them; `None` when that is outside the tree. Each link passed goes into
-    /// `followed`.
+    /// root, and after how many of them; `None` when that is outside the tree
+    /// or cannot be followed. Each link passed goes into `followed`.
     fn resolve<'a>(
         &self,
         link: &[u8],
@@ -381,50 +403,76 @@ impl ResultRepository {
         targets: &mut HashMap<&'a String, Vec<u8>>,
         followed: &mut Followed,
     ) -> Result<Option<(Vec<u8>, usize)>, String> {
-        let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
-        let mut at: Vec<Vec<u8>> = components(link);
-        let first = at.pop();
-        pending.extend(first);
+        let slash = link.iter().rposition(|byte| *byte == b'/');
+        let (folder, name) = link.split_at(slash.map_or(0, |at| at + 1));
+        // The path walked so far, kept joined: joining it anew for each
+        // component would cost its square.
+        let mut at = folder.strip_suffix(b"/").unwrap_or(folder).to_vec();
+        let mut pending = VecDeque::from([name.to_vec()]);
+        let mut passed = Vec::new();
         let mut hops = 0;
-        while let Some(name) = pending.pop_front() {
+        let to_the_end = loop {
+            let Some(name) = pending.pop_front() else {
+                break true;
+            };
             match name.as_slice() {
                 b"" | b"." => continue,
                 b".." => {
                     // What lies outside the tree is nothing a change could name.
-                    if at.pop().is_none() {
-                        return Ok(None);
+                    if at.is_empty() {
+                        break false;
                     }
+                    pop(&mut at);
                     continue;
                 }
-                _ => at.push(name),
+                name => {
+                    if !at.is_empty() {
+                        at.push(b'/');
+                    }
+                    at.extend_from_slice(name);
+                }
             }
-            let path = at.join(&b'/');
-            let Some(id) = links.get(&path) else {
+            if at.len() > MAX_TARGET_BYTES {
+                break false;
+            }
+            let Some(id) = links.get(&at) else {
                 continue;
             };
+            passed.push(at.clone());
+            followed.paths.insert(at.clone());
             hops += 1;
             if hops > MAX_LINK_HOPS {
-                return Ok(None);
+                break false;
             }
-            followed.paths.insert(path);
             if !targets.contains_key(id) {
-                targets.insert(id, self.blob(id)?);
+                targets.insert(id, self.target(id)?);
             }
             // The system reads a target up to its first NUL.
             let target = targets[id]
                 .split(|byte| *byte == 0)
                 .next()
                 .unwrap_or_default();
-            at.pop();
-            if target.starts_with(b"/") {
-                return Ok(None);
+            if target.len() > MAX_TARGET_BYTES || target.starts_with(b"/") {
+                break false;
             }
+            pop(&mut at);
             for part in components(target).into_iter().rev() {
                 pending.push_front(part);
             }
+        };
+        if to_the_end {
+            Ok(Some((at, hops)))
+        } else {
+            followed.outside.extend(passed);
+            Ok(None)
         }
-        Ok(Some((at.join(&b'/'), hops)))
     }
+}
+
+/// Cuts the last component off `path`.
+fn pop(path: &mut Vec<u8>) {
+    let slash = path.iter().rposition(|byte| *byte == b'/');
+    path.truncate(slash.unwrap_or(0));
 }
 
 /// The files and folders that listed links lead to.
@@ -435,6 +483,8 @@ struct Followed {
     everything: bool,
     /// There are too many to read.
     incomplete: bool,
+    /// The links on a way that left the tree or could not be walked.
+    outside: HashSet<Vec<u8>>,
 }
 
 impl Followed {
@@ -510,7 +560,7 @@ fn parse_change(header: &[u8], path: Vec<u8>) -> Option<Change> {
 fn leaves_tree(path: &[u8], target: &[u8]) -> bool {
     // The system ends a target at a NUL, so what follows it hides where the
     // link leads.
-    if target.starts_with(b"/") || target.contains(&0) {
+    if target.len() > MAX_TARGET_BYTES || target.starts_with(b"/") || target.contains(&0) {
         return true;
     }
     let mut depth = path.split(|byte| *byte == b'/').count() - 1;

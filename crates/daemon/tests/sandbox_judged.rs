@@ -345,6 +345,9 @@ pub(crate) async fn judges_exports(
     says_when_not_every_link_was_followed(&mut asked).await;
     asks_once_about_a_file_that_runs(&mut asked).await;
     answers_within_one_line(&mut asked).await;
+    asks_at_every_take_about_what_lies_behind_a_link(&mut asked).await;
+    follows_no_target_longer_than_a_path(&mut asked).await;
+    shortens_a_long_name_and_lists_the_others(&mut asked).await;
     compares_with_the_commit_below_a_taken_snapshot(&mut asked).await;
     diffs_without_the_owners_repository(&mut asked).await;
     holds_up_nothing_else_while_it_imports(&mut asked, socket).await;
@@ -908,6 +911,130 @@ async fn answers_within_one_line(asked: &mut Asked<'_>) {
         assert!(names.omitted > 0, "{} names", names.names.len());
         assert_eq!(names.total(), FILES as u64);
     }
+}
+
+/// What a link that leads out of the repository opens is not compared, so a
+/// branch that holds the link does not settle the next take.
+async fn asks_at_every_take_about_what_lies_behind_a_link(asked: &mut Asked<'_>) {
+    const UNEXAMINED: &str = "what lies behind it was not examined";
+    let guest = &asked.guest;
+    guest.reset();
+    // The base holds a link out of the tree, which the session left as it is.
+    guest.write("ordinary", "x\n");
+    let commit = guest.commit();
+    guest.export(&commit, None, SystemTime::now());
+    let seen = asked
+        .take(json!({"preview": true, "branch": "outward"}))
+        .await;
+    assert!(
+        !seen.notes.iter().any(|note| note.contains(UNEXAMINED)),
+        "{seen:?}"
+    );
+
+    let guest = &asked.guest;
+    guest.git(&["add", "-A"]);
+    guest.index_link(".husky", b"far");
+    guest.index_link("far", b"/proc/self/cwd/scripts");
+    guest.write("scripts/pre-commit", "true\n");
+    guest.git(&["add", "scripts"]);
+    let commit = guest.commit_index();
+    guest.export(&commit, None, SystemTime::now());
+    let diff = asked.diff().await;
+    let note = diff.note.expect("a note");
+    assert!(note.contains(UNEXAMINED), "{note}");
+    let taken = asked
+        .take(json!({"branch": "outward", "accept_auto_run_files": true}))
+        .await;
+    assert_eq!(taken.outcome, SandboxTakeOutcome::Created, "{taken:?}");
+    assert!(
+        taken.notes.iter().any(|note| note.contains(UNEXAMINED)),
+        "{taken:?}"
+    );
+
+    // Only the script behind the two links changes.
+    let guest = &asked.guest;
+    let script = guest.run(&["hash-object", "-w", "--stdin"], b"echo changed\n");
+    let script = String::from_utf8_lossy(&script).trim().to_owned();
+    guest.git(&[
+        "update-index",
+        "--cacheinfo",
+        &format!("100644,{script},scripts/pre-commit"),
+    ]);
+    let commit = guest.commit_index();
+    guest.export(&commit, None, SystemTime::now());
+    let refused = asked.refusal(json!({"branch": "outward"})).await;
+    assert_eq!(
+        refused.code, "sandbox_take_needs_confirmation",
+        "{refused:?}"
+    );
+    for wanted in ["`.husky`", "`far`", UNEXAMINED] {
+        assert!(refused.msg.contains(wanted), "{wanted}: {refused:?}");
+    }
+}
+
+/// A target no system makes a link with is not walked, however long it is.
+async fn follows_no_target_longer_than_a_path(asked: &mut Asked<'_>) {
+    let guest = &asked.guest;
+    guest.reset();
+    // Several megabytes under a name tools follow, and just past a path under
+    // another.
+    guest.index_link(".windsurf", "a/".repeat(2_000_000).as_bytes());
+    guest.index_link("long-way", "a/".repeat(3000).as_bytes());
+    let commit = guest.commit_index();
+    guest.export(&commit, None, SystemTime::now());
+
+    let seen = tokio::time::timeout(
+        HELD_UP,
+        asked.take(json!({"preview": true, "branch": "long-target"})),
+    )
+    .await
+    .expect("a take that walks no such target");
+    let names = listed(&seen.auto_run);
+    for wanted in [".windsurf", "long-way"] {
+        assert!(names.contains(&wanted), "{wanted}: {names:?}");
+    }
+}
+
+/// A name that is above the room of a whole answer hides no other.
+async fn shortens_a_long_name_and_lists_the_others(asked: &mut Asked<'_>) {
+    let guest = &asked.guest;
+    guest.reset();
+    let blob = guest.run(&["hash-object", "-w", "--stdin"], b"x\n");
+    let blob = String::from_utf8_lossy(&blob).trim().to_owned();
+    // Deep, not long in one part, which git takes in no pack. It is longer than
+    // a command line takes, so git reads it from its input.
+    let deep = format!("{}/", "n".repeat(200)).repeat(1500);
+    let long = format!(".husky/{deep}the-end-of-it");
+    let entries = format!("100644 {blob}\t{long}\n100644 {blob}\t.husky/zz-after\n");
+    guest.run(&["update-index", "--index-info"], entries.as_bytes());
+    let commit = guest.commit_index();
+    guest.export(&commit, None, SystemTime::now());
+
+    let seen = asked
+        .take(json!({"preview": true, "branch": "long-name"}))
+        .await;
+    assert_eq!(seen.auto_run.omitted, 0, "{:?}", seen.notes);
+    let [shortened, after] = seen.auto_run.names.as_slice() else {
+        panic!("{:?}", seen.notes);
+    };
+    assert!(
+        shortened.name.starts_with(".husky/nnn"),
+        "{}",
+        shortened.name
+    );
+    assert!(
+        shortened.name.contains("bytes shortened") && shortened.name.ends_with("/the-end-of-it"),
+        "{}",
+        shortened.name
+    );
+    assert_eq!(shortened.bytes, "");
+    assert_eq!(after.name, ".husky/zz-after");
+    let refused = asked.refusal(json!({"branch": "long-name"})).await;
+    assert!(
+        refused.msg.contains("`.husky/zz-after`") && !refused.msg.contains("too long"),
+        "{}",
+        refused.msg
+    );
 }
 
 /// Against a branch that holds the taken snapshot, the uncommitted files are

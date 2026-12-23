@@ -26,7 +26,7 @@ use super::super::{runtime_error, session_not_found, SessionRegistry};
 use super::not_startable;
 use super::refuse_head_as_branch;
 use super::repository::{owner_command, owner_output};
-use super::repository::{shell_word, ResultRepository, UNFOLLOWED_NOTE};
+use super::repository::{shell_word, AutoRun, ResultRepository, OUTSIDE_NOTE, UNFOLLOWED_NOTE};
 use super::results::missing;
 use crate::sandbox_host::{limit_result_git, RESULT_REF, SNAPSHOT_REF};
 use crate::worktree::{run_output_bounded, validate_git_ref_arg, GitScope, RepoHookLayer};
@@ -37,6 +37,11 @@ const FETCH_TIMEOUT: Duration = Duration::from_mins(10);
 /// Most bytes one list of names takes in an answer. Its three lists, or the
 /// message of a refusal, stay within one line of the protocol.
 const MAX_NAMES_BYTES: usize = MAX_CONTROL_LINE_BYTES / 5;
+/// Bytes of the start and of the end of a name that is shown shortened, so
+/// that a file is still told apart from its folder. [`MAX_SANDBOX_TAKE_NAMES`]
+/// of the longest such forms fit in [`MAX_NAMES_BYTES`].
+const SHORT_HEAD_BYTES: usize = 32;
+const SHORT_TAIL_BYTES: usize = 64;
 
 /// What one take reads and writes.
 struct Take {
@@ -191,7 +196,7 @@ impl Take {
             branch_at: branch_at.clone(),
         };
         self.require_work(result)?;
-        self.describe(base, result, branch_at.as_deref(), &mut answer)?;
+        let behind = self.describe(base, result, branch_at.as_deref(), &mut answer)?;
         answer.state = Some(state.clone());
 
         let included = if params.uncommitted {
@@ -244,7 +249,8 @@ impl Take {
             &answer.auto_run
         };
         if flagged.total() > 0 && !params.accept_auto_run_files {
-            return Err(self.needs_confirmation(flagged, &state, included.is_some()));
+            let behind = behind[usize::from(included.is_some())];
+            return Err(self.needs_confirmation(flagged, &state, included.is_some(), behind));
         }
         self.write(included.is_some(), &tip)?;
         answer.outcome = if branch_at.is_some() {
@@ -290,6 +296,7 @@ impl Take {
         flagged: &SandboxNames,
         state: &SandboxTakeState,
         uncommitted: bool,
+        behind: bool,
     ) -> ProtocolError {
         let mut listed = flagged
             .names
@@ -298,10 +305,12 @@ impl Take {
             .collect::<Vec<_>>()
             .join(", ");
         let more = flagged.total() - flagged.names.len() as u64;
-        if flagged.names.is_empty() {
-            listed = format!("{more} with names too long to list here");
-        } else if more > 0 {
+        if more > 0 {
             listed = format!("{listed} and {more} more");
+        }
+        // The refusal carries no notes of its own.
+        if behind {
+            listed = format!("{listed}; {OUTSIDE_NOTE}");
         }
         let (what, parts) = if uncommitted {
             ("the commits and uncommitted changes hold", "both parts")
@@ -335,27 +344,35 @@ impl Take {
     }
 
     /// Fills in what came out: the counts and the files to be decided on.
+    /// Says of the commits alone, and with the uncommitted files, whether a
+    /// link of them leads to what was not examined.
     fn describe(
         &self,
         base: &str,
         result: &SandboxResult,
         branch_at: Option<&str>,
         answer: &mut SandboxTakeResult,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<[bool; 2], ProtocolError> {
         answer.commits = self.commits(base, &result.commit)?;
         // What ran by itself on the branch already. A commit the result
         // repository lacks is one the take does not build on, which is refused
         // later.
         let held = match branch_at {
-            Some(at) if self.has_commit(at)? => Some((at, self.auto_run(base, at)?.0)),
+            Some(at) if self.has_commit(at)? => {
+                let ran: BTreeSet<Vec<u8>> = self.auto_run(base, at)?.paths.into_iter().collect();
+                Some((at, ran))
+            }
             _ => None,
         };
         let mut incomplete = false;
-        let mut unheld = |to: &str| -> Result<BTreeSet<Vec<u8>>, ProtocolError> {
-            let (mut flagged, unfollowed) = self.auto_run(base, to)?;
-            incomplete |= unfollowed;
+        let mut unheld = |to: &str| -> Result<(BTreeSet<Vec<u8>>, bool), ProtocolError> {
+            let found = self.auto_run(base, to)?;
+            incomplete |= found.incomplete;
+            let outside = found.outside;
+            let mut flagged: BTreeSet<Vec<u8>> = found.paths.into_iter().collect();
             // A file that ran by itself on the branch, and is the same in
-            // content and mode, is not asked about again.
+            // content and mode, is not asked about again. A link to what was
+            // not examined is: the same link can lead to other content.
             if let Some((at, ran)) = &held {
                 let differing: BTreeSet<Vec<u8>> = self
                     .results
@@ -364,16 +381,21 @@ impl Take {
                     .into_iter()
                     .map(|change| change.path)
                     .collect();
-                flagged.retain(|path| differing.contains(path) || !ran.contains(path));
+                flagged.retain(|path| {
+                    outside.contains(path) || differing.contains(path) || !ran.contains(path)
+                });
             }
-            Ok(flagged)
+            Ok((flagged, !outside.is_empty()))
         };
-        let mut flagged = unheld(&result.commit)?;
+        let (mut flagged, committed_behind) = unheld(&result.commit)?;
+        let mut behind = committed_behind;
         answer.auto_run = names(flagged.iter().map(Vec::as_slice));
         if let Some(snapshot) = &result.snapshot {
             // The commits go with the snapshot, so a file the working tree no
             // longer has still lands in the branch.
-            flagged.extend(unheld(snapshot)?);
+            let (loose, loose_behind) = unheld(snapshot)?;
+            flagged.extend(loose);
+            behind |= loose_behind;
             let uncommitted = self
                 .results
                 .changes(&result.commit, snapshot)
@@ -384,6 +406,9 @@ impl Take {
         if incomplete {
             answer.notes.push(UNFOLLOWED_NOTE.to_owned());
         }
+        if behind {
+            answer.notes.push(OUTSIDE_NOTE.to_owned());
+        }
         if answer.commits > 1 || (answer.commits > 0 && result.snapshot.is_some()) {
             answer.notes.push(
                 "files are compared at the ends only: what the commits in between changed and \
@@ -391,7 +416,7 @@ impl Take {
                     .to_owned(),
             );
         }
-        Ok(())
+        Ok([committed_behind, behind])
     }
 
     /// Refuses a branch that is in use, or holds what `tip` does not build on.
@@ -614,12 +639,10 @@ impl Take {
             .map_err(|_error| failed("git counted no number".to_owned()))
     }
 
-    /// The changed files of `to` that something runs or follows by itself, and
-    /// whether links were left unfollowed.
-    fn auto_run(&self, base: &str, to: &str) -> Result<(BTreeSet<Vec<u8>>, bool), ProtocolError> {
+    /// The changed files of `to` that something runs or follows by itself.
+    fn auto_run(&self, base: &str, to: &str) -> Result<AutoRun, ProtocolError> {
         let changes = self.results.changes(base, to).map_err(failed)?;
-        let flagged = self.results.auto_run(&changes, to).map_err(failed)?;
-        Ok((flagged.paths.into_iter().collect(), flagged.incomplete))
+        self.results.auto_run(&changes, to).map_err(failed)
     }
 
     /// Fetches the result or the snapshot into the branch. git itself refuses
@@ -674,25 +697,68 @@ impl Take {
     }
 }
 
+/// The first [`MAX_SANDBOX_TAKE_NAMES`] of `paths` and how many follow. One
+/// that would leave no room for those after it is shown shortened.
 fn names<'a>(paths: impl Iterator<Item = &'a [u8]>) -> SandboxNames {
-    let mut listed = SandboxNames::default();
+    let mut paths: Vec<&[u8]> = paths.collect();
+    let omitted = paths.len().saturating_sub(MAX_SANDBOX_TAKE_NAMES);
+    paths.truncate(MAX_SANDBOX_TAKE_NAMES);
+    let short: Vec<(SandboxName, usize)> = paths.iter().map(|path| sized(short(path))).collect();
+    let mut reserved: usize = short.iter().map(|(_, length)| length).sum();
     let mut room = MAX_NAMES_BYTES;
-    for path in paths {
-        let name = SandboxName {
-            name: quoted_guest_name(path),
-            bytes: hex(path),
-        };
-        // Two strings always serialize.
-        let length = serde_json::to_string(&name).map_or(usize::MAX, |json| json.len());
-        // Once one is left out, so is every later one.
-        if listed.omitted == 0 && listed.names.len() < MAX_SANDBOX_TAKE_NAMES && length <= room {
-            room -= length;
-            listed.names.push(name);
-        } else {
-            listed.omitted = listed.omitted.saturating_add(1);
-        }
+    let names = paths
+        .iter()
+        .zip(short)
+        .map(|(path, (short, short_length))| {
+            reserved -= short_length;
+            let left = room.saturating_sub(reserved);
+            // The hexadecimal form alone takes twice the name's length.
+            let whole = (path.len() < left / 2).then(|| sized(whole(path)));
+            let (name, length) = whole
+                .filter(|(_, length)| *length <= left)
+                .unwrap_or((short, short_length));
+            room = room.saturating_sub(length);
+            name
+        })
+        .collect();
+    SandboxNames {
+        names,
+        omitted: u32::try_from(omitted).unwrap_or(u32::MAX),
     }
-    listed
+}
+
+/// `name` and the bytes it takes in an answer.
+fn sized(name: SandboxName) -> (SandboxName, usize) {
+    // Two strings always serialize.
+    let length = serde_json::to_string(&name).map_or(usize::MAX, |json| json.len());
+    (name, length)
+}
+
+fn whole(path: &[u8]) -> SandboxName {
+    SandboxName {
+        name: quoted_guest_name(path),
+        bytes: hex(path),
+    }
+}
+
+/// `path` with its middle left out and marked so. It carries no bytes: they
+/// would read as the whole name.
+fn short(path: &[u8]) -> SandboxName {
+    let Some(cut) = path
+        .len()
+        .checked_sub(SHORT_HEAD_BYTES + SHORT_TAIL_BYTES)
+        .filter(|cut| *cut > 0)
+    else {
+        return whole(path);
+    };
+    SandboxName {
+        name: format!(
+            "{}[... {cut} bytes shortened ...]{}",
+            quoted_guest_name(&path[..SHORT_HEAD_BYTES]),
+            quoted_guest_name(&path[path.len() - SHORT_TAIL_BYTES..])
+        ),
+        bytes: String::new(),
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
