@@ -4,9 +4,9 @@
 
 // Rust guideline compliant 2026-12-23
 
-use super::move_drive::{driver, idle, owner, serve, session, with_session};
-use super::move_preflight::{Target, JSON_TRUST};
-use super::*;
+use super::super::move_preflight::{Target, JSON_TRUST};
+use super::super::*;
+use super::{driver, ended, idle, owner, private, serve, session, with_session};
 use protocol::{MoveFinding, MoveStep, SessionMoveResult};
 use tokio_util::sync::CancellationToken;
 
@@ -277,10 +277,7 @@ async fn an_import_slower_than_one_request_still_moves_the_session() {
         .move_id
         .expect("a move");
 
-    assert_eq!(
-        super::move_drive::ended(&pair.source, &moved).await,
-        MoveStep::Away
-    );
+    assert_eq!(ended(&pair.source, &moved).await, MoveStep::Away);
     holder.join().expect("joined");
     pair.target.registry.stop(&session()).await.expect("stop");
     pair.stop.cancel();
@@ -292,7 +289,7 @@ async fn a_preparation_shows_why_it_stands_still_and_which_credential_files_it_s
         config.move_limits.turn_settle = std::time::Duration::ZERO;
     })
     .await;
-    super::move_drive::private(
+    private(
         &pair.source.root.join("move.toml"),
         &format!(
             "[[send]]\nhost_id = \"{}\"\npeer = \"netbird:peer-b\"\n\
@@ -351,10 +348,7 @@ async fn the_note_names_the_whole_paths_and_what_stayed() {
         .expect("move")
         .move_id
         .expect("a move");
-    assert_eq!(
-        super::move_drive::ended(&pair.source, &moved).await,
-        MoveStep::Away
-    );
+    assert_eq!(ended(&pair.source, &moved).await, MoveStep::Away);
     let told = wait_for_file_contains(&pair.target.root.join("typed"), "their instruction").await;
     let arrived = pair
         .target

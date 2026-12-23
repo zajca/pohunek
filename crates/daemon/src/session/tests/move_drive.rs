@@ -25,6 +25,8 @@ use crate::store::{MoveOutcome, MoveRequester, MoveRole, Store};
 const SOURCE: &str = "h-a";
 
 /// What the owner asks of a move.
+mod content_plan;
+
 pub(super) fn owner(end_background: bool, unattended: bool) -> Asked {
     Asked {
         end_background,
