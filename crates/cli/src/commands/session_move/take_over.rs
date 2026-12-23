@@ -9,8 +9,10 @@
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
+use std::time::Duration;
 
-use protocol::{method, PreparedSession, SessionId, SessionInfo, SessionTakeOverParams};
+use pohunek_client::SESSION_NEW_REQUEST_BUDGET_MS;
+use protocol::{method, PreparedSession, SessionInfo, SessionTakeOverParams};
 use serde::Serialize;
 
 use super::super::move_hosts::own_name;
@@ -151,7 +153,12 @@ async fn drive(
     yes: bool,
     json: bool,
 ) -> Result<Done, CliError> {
-    let mut client = Client::connect(host, paths).await?.into_sdk();
+    // Taking over imports the state and starts the agent: it is given as long
+    // as creating a session is.
+    let limit = Duration::from_millis(SESSION_NEW_REQUEST_BUDGET_MS.into());
+    let mut client = Client::connect_with_request_timeout(host, paths, limit)
+        .await?
+        .into_sdk();
     let prepared = client
         .call::<method::SessionPrepared>(())
         .await
@@ -179,7 +186,7 @@ async fn drive(
         Err(error) if reason_of(&error).as_deref() == Some("source_answers") => {
             return source_answers(&mut client, paths, one, interactive && !yes).await;
         }
-        Err(error) => return refusal(error, one).map(ended),
+        Err(error) => return refusal(error, one, &prepared, paths).await.map(ended),
     };
     let mut one = one.clone();
     one.captured_at = plan.captured_at;
@@ -244,7 +251,7 @@ async fn drive(
                 let session = inspect(&mut client, &id).await?;
                 return conflict(&one, &session, paths).await.map(ended);
             }
-            refusal(error, &one).map(ended)
+            refusal(error, &one, &prepared, paths).await.map(ended)
         }
     }
 }
@@ -428,7 +435,11 @@ async fn conflict(
         .about(one));
     };
     let mut ending = Ending::new(Outcome::Conflict, note.text()).about(one);
-    ending.commands.clone_from(&note.commands);
+    ending.commands = note
+        .choices
+        .iter()
+        .map(|choice| choice.command.clone())
+        .collect();
     Ok(ending)
 }
 
@@ -445,54 +456,64 @@ fn reason_of(error: &CliError) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The person's words for a take-over the daemon refused.
-fn refusal(error: CliError, one: &PreparedSession) -> Result<Ending, CliError> {
-    let Some(reason) = reason_of(&error) else {
+/// The person's words for a take-over the daemon refused or did not answer.
+async fn refusal(
+    error: CliError,
+    one: &PreparedSession,
+    prepared: &[PreparedSession],
+    paths: &Paths,
+) -> Result<Ending, CliError> {
+    let unanswered = matches!(
+        error,
+        CliError::Client(pohunek_client::ClientError::RequestTimeout { .. })
+    );
+    let reason = if unanswered {
+        "outcome_unknown".to_owned()
+    } else if let Some(reason) = reason_of(&error) {
+        reason
+    } else {
         return Err(error);
     };
-    Ok(refused_ending(reason, one))
+    let registered = called_in(&one.session_id.0, &sessions_of(LOCAL_HOST, paths).await);
+    Ok(refused_ending(
+        reason,
+        one,
+        &registered,
+        &argument(one, prepared),
+    ))
 }
 
-fn refused_ending(reason: String, one: &PreparedSession) -> Ending {
+/// `registered` names the session as this host lists it, `held` as what was
+/// sent ahead.
+fn refused_ending(reason: String, one: &PreparedSession, registered: &str, held: &str) -> Ending {
     let name = name_of(one);
     let peer = sanitize(&one.peer.label);
-    let SessionId(id) = &one.session_id;
+    let inspect = format!("pohunek session inspect {registered}");
+    let again = format!("pohunek session take-over {held}");
     let (message, command) = match reason.as_str() {
-        "owned_here" => {
-            let command = format!("pohunek session inspect {id}");
-            (
-                format!("{name} is already here.\n  see: {command}"),
-                command,
-            )
-        }
-        "move_running" => {
-            let command = format!("pohunek session inspect {id}");
-            (
-                format!("A move of {name} to this host is running.\n  see: {command}"),
-                command,
-            )
-        }
-        "preparation_changed" => {
-            let command = format!("pohunek session take-over {id}");
-            (
-                format!("{peer} sent a newer state while you were asked.\n  run again: {command}"),
-                command,
-            )
-        }
-        "outcome_unknown" => {
-            let command = format!("pohunek session inspect {id}");
-            (
-                format!("Not known yet whether {name} was stored here.\n  check: {command}"),
-                command,
-            )
-        }
-        _ => {
-            let command = format!("pohunek session take-over {id}");
-            (
-                format!("Not started here; nothing was changed.\n  run again: {command}"),
-                command,
-            )
-        }
+        "owned_here" => (
+            format!("{name} is already here.\n  see: {inspect}"),
+            inspect,
+        ),
+        "move_running" => (
+            format!("A move of {name} to this host is running.\n  see: {inspect}"),
+            inspect,
+        ),
+        "preparation_changed" => (
+            format!("{peer} sent a newer state while you were asked.\n  run again: {again}"),
+            again,
+        ),
+        "outcome_unknown" => (
+            format!(
+                "Not known yet whether {name} was started here; it may still be starting.\n  \
+                 check: {inspect}"
+            ),
+            inspect,
+        ),
+        _ => (
+            format!("Not started here; nothing was changed.\n  run again: {again}"),
+            again,
+        ),
     };
     let mut ending = Ending::new(Outcome::Refused, message)
         .about(one)

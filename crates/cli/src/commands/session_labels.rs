@@ -2,7 +2,7 @@
 
 // Rust guideline compliant 2026-06-26
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use time::format_description::well_known::Rfc3339;
@@ -81,8 +81,34 @@ pub(super) struct Note {
     pub(super) decision: bool,
     /// What happened.
     pub(super) sentence: String,
-    /// The choices, each a command and what it does.
-    pub(super) commands: Vec<String>,
+    /// What the person can do about it.
+    pub(super) choices: Vec<Choice>,
+}
+
+/// One thing to do about a [`Note`].
+#[derive(Debug)]
+pub(super) struct Choice {
+    /// What it is for.
+    label: String,
+    /// The command that does it, as it is typed.
+    pub(super) command: String,
+    /// What becomes of the copy that is not kept.
+    effect: Option<String>,
+}
+
+impl Choice {
+    fn new(label: impl Into<String>, command: String) -> Self {
+        Self {
+            label: label.into(),
+            command,
+            effect: None,
+        }
+    }
+
+    fn with_effect(mut self, effect: impl Into<String>) -> Self {
+        self.effect = Some(effect.into());
+        self
+    }
 }
 
 impl Note {
@@ -90,23 +116,26 @@ impl Note {
         Self {
             decision: false,
             sentence,
-            commands: Vec::new(),
+            choices: Vec::new(),
         }
     }
 
-    fn choice(sentence: String, commands: Vec<String>) -> Self {
+    fn choice(sentence: String, choices: Vec<Choice>) -> Self {
         Self {
             decision: true,
             sentence,
-            commands,
+            choices,
         }
     }
 
     /// The sentence with its choices below it.
     pub(super) fn text(&self) -> String {
         let mut text = self.sentence.clone();
-        for command in &self.commands {
-            let _ = write!(text, "\n  {command}");
+        for choice in &self.choices {
+            let _ = write!(text, "\n  {}: {}", choice.label, choice.command);
+            if let Some(effect) = &choice.effect {
+                let _ = write!(text, "   ({effect})");
+            }
         }
         text
     }
@@ -139,15 +168,14 @@ pub(super) fn moved_note(
                  {peer}, stopped and kept."
             ),
             vec![
-                format!("see it: {remote} session inspect {there}"),
-                format!(
-                    "go back to it: {remote} session take-back {there}   (the copy here is \
-                     stopped and kept)"
-                ),
-                format!(
-                    "keep this one: {remote} session rm {there}   (deletes the copy on {peer} \
-                     and its newer work)"
-                ),
+                Choice::new("see it", format!("{remote} session inspect {there}")),
+                Choice::new(
+                    "go back to it",
+                    format!("{remote} session take-back {there}"),
+                )
+                .with_effect("the copy here is stopped and kept"),
+                Choice::new("keep this one", format!("{remote} session rm {there}"))
+                    .with_effect(format!("deletes the copy on {peer} and its newer work")),
             ],
         ),
         CustodyState::Owner => match custody.move_step {
@@ -169,14 +197,13 @@ pub(super) fn moved_note(
                      and kept."
                 ),
                 vec![
-                    format!(
-                        "keep this one: {pohunek} session take-back {here}   (the copy on \
-                         {peer} is stopped and kept)"
-                    ),
-                    format!(
-                        "drop this one: {pohunek} session rm {here}   (deletes this copy and \
-                         its newer work)"
-                    ),
+                    Choice::new(
+                        "keep this one",
+                        format!("{pohunek} session take-back {here}"),
+                    )
+                    .with_effect(format!("the copy on {peer} is stopped and kept")),
+                    Choice::new("drop this one", format!("{pohunek} session rm {here}"))
+                        .with_effect("deletes this copy and its newer work"),
                 ],
             )
         }
@@ -191,14 +218,16 @@ pub(super) fn moved_note(
                 format!("{name} runs on two hosts, here and on {peer}.")
             },
             vec![
-                format!(
-                    "keep this one: {pohunek} session take-back {here}   (the copy on {peer} is \
-                     stopped and kept)"
-                ),
-                format!(
-                    "keep the one on {peer}: {remote} session take-back {there}   (the copy here \
-                     is stopped and kept)"
-                ),
+                Choice::new(
+                    "keep this one",
+                    format!("{pohunek} session take-back {here}"),
+                )
+                .with_effect(format!("the copy on {peer} is stopped and kept")),
+                Choice::new(
+                    format!("keep the one on {peer}"),
+                    format!("{remote} session take-back {there}"),
+                )
+                .with_effect("the copy here is stopped and kept"),
             ],
         ),
         CustodyState::Unknown => Note::line(format!(
@@ -228,26 +257,31 @@ async fn moved_report(
     } else {
         moved.len().min(EXPLAINED)
     };
+    let peer_of = |info: &SessionInfo| {
+        let custody = info.custody.as_ref()?;
+        Some(sanitize(&custody.peer.as_ref()?.label))
+    };
+    let peers: BTreeSet<String> = moved[..shown]
+        .iter()
+        .filter_map(|(info, _)| peer_of(info))
+        .collect();
+    // Asked together: hosts that do not answer cost one deadline, not one each.
+    let others: BTreeMap<String, Vec<SessionInfo>> =
+        futures::future::join_all(peers.into_iter().map(|peer| async move {
+            let theirs = sessions_of(&peer, paths).await;
+            (peer, theirs)
+        }))
+        .await
+        .into_iter()
+        .collect();
     let mut text = String::new();
-    let mut others: BTreeMap<String, Vec<SessionInfo>> = BTreeMap::new();
     for (info, _) in &moved[..shown] {
         let id = info.id.0.as_str();
-        let peer = info
-            .custody
-            .as_ref()
-            .and_then(|custody| custody.peer.as_ref());
         // A host that does not answer leaves the command with the id.
-        let there = match peer {
-            Some(peer) => {
-                let label = sanitize(&peer.label);
-                if !others.contains_key(&label) {
-                    let theirs = sessions_of(&label, paths).await;
-                    others.insert(label.clone(), theirs);
-                }
-                called_in(id, others.get(&label).map_or(&[][..], Vec::as_slice))
-            }
-            None => id.to_owned(),
-        };
+        let there = peer_of(info).map_or_else(
+            || id.to_owned(),
+            |peer| called_in(id, others.get(&peer).map_or(&[][..], Vec::as_slice)),
+        );
         if let Some(note) = moved_note(info, &called_in(id, sessions), &there, pohunek) {
             let _ = writeln!(text, "{}", note.text());
         }

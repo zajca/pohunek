@@ -165,10 +165,13 @@ impl SessionRegistry {
         cleanup: UnconfirmedCleanup,
     ) -> Result<SessionRemoveResult, ProtocolError> {
         self.refuse_losing_sandbox_work(id).await?;
+        let superseded = self.is_superseded(id).await;
         let removed = self
             .remove_with_unanswered(id, cleanup, UnansweredStop::Refuse)
             .await?;
-        self.note_newer_work_dropped(id).await;
+        if superseded {
+            self.note_newer_work_dropped(id).await;
+        }
         Ok(removed)
     }
 

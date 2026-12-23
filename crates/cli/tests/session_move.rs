@@ -2182,7 +2182,7 @@ fn a_source_that_answers_is_offered_a_move_that_brings_everything() {
     );
     assert!(
         text.ends_with(&format!(
-            "Moved. The agent runs on nb-self: pohunek attach nb-self/{SESSION}\n"
+            "Moved. It runs here now.\n  open it: pohunek attach {SESSION}\n"
         )),
         "{text}"
     );
@@ -2270,4 +2270,44 @@ fn a_list_of_many_moved_sessions_explains_three_and_counts_the_rest() {
         "{shown}"
     );
     assert_eq!(every.lines().count(), 5, "{every}");
+}
+
+#[test]
+fn a_contested_take_over_gives_agents_commands_that_run_as_they_are() {
+    let conflict = ProtocolError::new(
+        ErrorClass::Runtime,
+        "session_take_over_conflict",
+        "the session is stored here",
+        None,
+    );
+    let machines = Machines::new(
+        Script {
+            prepared: vec![held(SESSION, "fix-login")],
+            taken: Some(Err(conflict)),
+            listed: vec![moved("conflict", None, false, "running")],
+            ..Script::default()
+        },
+        Script {
+            listed: vec![moved("away", None, false, "stopped")],
+            ..Script::default()
+        },
+    );
+    netbird(&machines);
+
+    let output = take_over(&machines, &["--yes", "--json", "fix-login"])
+        .output()
+        .expect("run the CLI");
+
+    let (text, code) = screen(&output);
+    assert_eq!(code, Some(1), "{text}");
+    let printed: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
+    assert_eq!(printed["ok"]["outcome"], "conflict", "{text}");
+    assert_eq!(
+        printed["ok"]["commands"],
+        json!([
+            "pohunek session take-back fix-login",
+            "pohunek --host mac-mini session take-back fix-login",
+        ]),
+        "{text}"
+    );
 }

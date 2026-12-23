@@ -1469,6 +1469,13 @@ async fn arrived(run: &Run<'_>, id: &SessionId, live: bool) -> Ending {
         );
     }
     let (outcome, message) = match started_on(run, id).await {
+        Ok(Some(MoveStep::Running | MoveStep::Away)) if is_local_host(to) => (
+            Outcome::Moved,
+            format!(
+                "Moved. It runs here now.\n  open it: pohunek attach {}",
+                id.0
+            ),
+        ),
         Ok(Some(MoveStep::Running | MoveStep::Away)) => (
             Outcome::Moved,
             format!(

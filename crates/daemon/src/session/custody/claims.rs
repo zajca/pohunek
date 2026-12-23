@@ -613,6 +613,12 @@ impl SessionRegistry {
             }
             record.archived = false;
         }
+        // The copy with the newer work is the session again.
+        for record in &mut moves {
+            if record.reason.as_deref() == Some(protocol::MOVE_NEWER_WORK_HERE) {
+                record.reason = None;
+            }
+        }
         let claim = OwnerClaim {
             epoch,
             owner: own.clone(),
@@ -752,6 +758,14 @@ impl SessionRegistry {
             current => known_claim(Held::Registered(current), &moves, own),
         };
         Ok(ClaimAnswer::new(effect, known))
+    }
+
+    /// Whether another host owns `id` and the copy here was stopped for it.
+    pub(crate) async fn is_superseded(&self, id: &SessionId) -> bool {
+        matches!(
+            self.entry_custody(id).await,
+            Ok(Some(custody)) if custody.state == CustodyState::Superseded
+        )
     }
 
     /// Queues the word that the copy of `id` with newer work was removed here.

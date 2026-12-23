@@ -607,3 +607,51 @@ async fn a_claim_that_arrives_before_the_taken_session_starts_is_answered_at_onc
     third.registry.stop(&session()).await.expect("stop");
     pair.stop.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_after_a_take_back_leaves_the_claim_as_the_take_back_made_it() {
+    let pair = prepared("back-then-removed").await;
+    let left = worktree(&pair.source).await;
+    fs::write(left.join("later.txt"), "after the capture\n").expect("write");
+    take(&pair, &silent(), true).await.expect("take over");
+    let (_, port) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+    tell_the_source(&pair, port).await;
+    assert_eq!(custody(&pair.source), Some((CustodyState::Superseded, 2)));
+
+    // The other host is not told before the session is removed here.
+    pair.source
+        .registry
+        .take_back(
+            &protocol::SessionTakeBackParams {
+                session_id: session(),
+                confirm: true,
+            },
+            "h-a",
+        )
+        .await
+        .expect("take back");
+    let owed = owed_to(&pair.source, &pair.target_id).await;
+    pair.source
+        .registry
+        .remove(&session())
+        .await
+        .expect("remove");
+
+    assert_eq!(owed_to(&pair.source, &pair.target_id).await, owed);
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    assert_eq!(owed[0].claim.epoch, 3);
+    assert!(!owed[0].newer_work_dropped);
+    stop_taken(&pair).await;
+    pair.stop.cancel();
+}
+
+/// What `host` still has to tell the host `peer`.
+async fn owed_to(host: &Target, peer: &str) -> Vec<crate::session::custody::PendingNotice> {
+    host.registry
+        .pending_notices()
+        .await
+        .expect("notices")
+        .into_iter()
+        .filter(|notice| notice.peer.host_id == peer)
+        .collect()
+}
