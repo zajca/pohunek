@@ -10,7 +10,8 @@
 use std::time::Duration;
 
 use pohunek_client::protocol::{
-    self, Request, Response, SandboxTakeParams, SessionDiffParams, SessionId, PROTOCOL_VERSION,
+    self, ProtocolError, Request, Response, SandboxTakeParams, SessionDiffParams, SessionId,
+    PROTOCOL_VERSION,
 };
 use pohunek_client::{
     Client, ClientError, ClientOptions, OriginSource, DEFAULT_REQUEST_TIMEOUT,
@@ -20,7 +21,7 @@ use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::time::{AutoAdvanceInhibitor, TIMER_TICK};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
+use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::mpsc;
 
 /// A deadline a caller chooses, shorter than the default one.
@@ -175,4 +176,68 @@ async fn only_what_waits_for_an_export_gets_the_long_deadline() {
     gives_up_after(Call::Take, true, None, budget).await;
     gives_up_after(Call::Diff, true, Some(CHOSEN), CHOSEN).await;
     gives_up_after(Call::Take, true, Some(CHOSEN), CHOSEN).await;
+}
+
+/// A daemon on a remote host that answers the question about the session with
+/// an error does not take the diff with it.
+#[tokio::test]
+async fn a_diff_goes_on_when_a_remote_daemon_refuses_to_describe_the_session() {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind the fixture daemon");
+    let address = listener.local_addr().expect("fixture address");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _address)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: Request = serde_json::from_str(&line).expect("parse a request");
+                    let response = match request.method() {
+                        protocol::method::SESSION_INSPECT => Response::err(
+                            PROTOCOL_VERSION,
+                            request.id(),
+                            ProtocolError::bad_request("this daemon does not say"),
+                        ),
+                        protocol::method::SESSION_DIFF => Response::ok(
+                            PROTOCOL_VERSION,
+                            request.id(),
+                            json!({"diff": "changed", "base": "base", "truncated": false}),
+                        ),
+                        _ => Response::ok(
+                            PROTOCOL_VERSION,
+                            request.id(),
+                            json!({
+                                "status": "ok",
+                                "daemon_version": "fixture",
+                                "protocol_version": PROTOCOL_VERSION.get()
+                            }),
+                        ),
+                    }
+                    .expect("valid fixture response");
+                    let mut encoded = serde_json::to_vec(&response).expect("serialize response");
+                    encoded.push(b'\n');
+                    if write.write_all(&encoded).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let options = ClientOptions::default().with_origin_source(OriginSource::Omitted);
+    let mut client = Client::connect_trusted_tcp_addr_with_options("peer", address, options)
+        .await
+        .expect("connect fixture daemon");
+    let params: SessionDiffParams =
+        serde_json::from_value(json!({"session_id": "s-1"})).expect("params");
+
+    let diff = client
+        .call::<protocol::method::SessionDiff>(params)
+        .await
+        .expect("the diff is asked for all the same");
+
+    assert_eq!(diff.diff, "changed");
 }

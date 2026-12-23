@@ -462,7 +462,7 @@ const ALLOW_LIST: &[Entry] = &[
         "launch specs v0.33 compiled in, frozen for the store migration of v0.33 records",
     ),
     (
-        "crates/daemon/src/session/sandbox/take.rs",
+        "crates/daemon/src/session/sandbox/repository.rs",
         Approved::Lines(&[
     "\".claude\",",
     "\".codex\",",

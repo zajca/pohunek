@@ -27,6 +27,7 @@ pub const SNAPSHOT_REF: &str = "refs/pohunek/snapshot";
 
 /// Address space of each git the host runs on a result repository. The paths
 /// of an imported tree are limited, so only a defect gets near it.
+#[cfg(target_os = "linux")]
 const RESULT_GIT_ADDRESS_SPACE: u64 = 4 * 1024 * 1024 * 1024;
 /// Settings that keep such a git within that space on a large repository: by
 /// default it maps packs without limit and reserves room for a thread per

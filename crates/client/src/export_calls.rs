@@ -73,7 +73,7 @@ impl Client {
             .await
         {
             Ok(session) => Ok(session.sandbox.is_some()),
-            Err(ClientError::Protocol(_)) => Ok(false),
+            Err(ClientError::Protocol(_) | ClientError::RemoteProtocol { .. }) => Ok(false),
             Err(error) => Err(error),
         }
     }

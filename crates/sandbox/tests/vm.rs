@@ -406,8 +406,8 @@ fn a_checkout_from_the_seed_disk_takes_commits_that_survive_a_launch() {
          && git clone -q . mirror && git init -q vendor \
          && git -C vendor -c user.name=v -c user.email=v@example.invalid \
          commit -q --allow-empty -m only-here && git add mirror vendor && git commit -qm pointers \
-         && { setsid sh -c 'trap \"echo late > on-term; exit 0\" TERM; : > /tmp/trapped; sleep 60 & wait' \
-         </dev/null >/dev/null 2>&1 & } && while [ ! -e /tmp/trapped ]; do sleep 0.01; done",
+         && { setsid sh -c 'trap \"echo late > on-term; exit 0\" TERM; : > /home/owner/trapped; sleep 60 & wait' \
+         </dev/null >/dev/null 2>&1 & } && while [ ! -e /home/owner/trapped ]; do sleep 0.01; done",
         24,
         100,
     );
