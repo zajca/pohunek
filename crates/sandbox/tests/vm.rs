@@ -281,10 +281,14 @@ fn a_program_in_the_machine_gets_a_terminal_input_resizes_and_a_stop() {
         100,
     );
     session.expect("30 100");
-    // The session disk takes flushes, so what the guest syncs reaches the
-    // host's disk.
-    session.expect("cache:write-back");
     session.expect("ready");
+    // The session disk takes flushes, so what the guest syncs reaches the
+    // host's disk. The program prints this before it says it is ready.
+    assert!(
+        session.seen.contains("cache:write-back"),
+        "{:?}",
+        session.seen
+    );
     session.terminal.write_all(b"hello\r").expect("type");
     session.expect("got:hello");
     resize(&session.terminal, 40, 120);

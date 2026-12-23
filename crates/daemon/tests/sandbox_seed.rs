@@ -202,18 +202,22 @@ async fn history_inside(
     )
     .await;
     let session = created.session;
-    let wanted = [wanted];
     let _: serde_json::Value = call(
         local,
         method::SESSION_INPUT,
         json!({"session_id": session.id,
-               "text": "echo history:$(git log --format=%s 2>&1 | tr '\\n ' ',_')"}),
+               "text": "echo history:$(git log --format=%s 2>&1 | tr '\\n ' ',_'); echo lis\"\"ted"}),
     )
     .await;
-    pohunek_test_support::wait::wait_until("the history inside", || {
-        read_screen(socket, &session.id, &wanted)
+    // Printed after the history, whatever git said about it.
+    let screen = pohunek_test_support::wait::wait_until("the history inside", || {
+        read_screen(socket, &session.id, &["\nlisted"])
     })
     .await;
+    assert!(
+        screen.contains(wanted),
+        "the guest does not show {wanted:?}: {screen}"
+    );
     session
 }
 
