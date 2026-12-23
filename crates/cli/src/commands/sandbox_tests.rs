@@ -289,7 +289,7 @@ fn a_refused_connection_is_shown_quoted_on_its_own_row() {
         "base_commit": "0123456789abcdef",
         "branch": "sandbox/one",
         "refused": [
-            {"host": "a\\u001b[31m", "port": 443, "reason": "not a name or an address"},
+            {"host": "a\u{1b}[31m", "port": 443, "reason": "not a name or an address"},
             {"host": "b.example", "reason": "the name is not listed"},
         ],
     }))

@@ -1177,6 +1177,56 @@ fn what_cannot_be_ended_is_uncertain(host: &Host) {
 
 /// What the daemon asks `pohunek-sandbox host`, from a host without files to a
 /// reaped instance.
+/// A host without KVM or without bubblewrap is told apart before anything is
+/// installed or started, each with the one step that helps. The views are made
+/// by bubblewrap itself, so nothing of the real host changes.
+#[test]
+fn a_host_without_kvm_or_bubblewrap_says_which() {
+    let Some((_directory, provider)) = Host::unprepared(None) else {
+        return;
+    };
+    let request = Request {
+        state_directory: provider.state_directory.clone(),
+        images: provider.images.clone(),
+        action: Action::Preflight { needed_bytes: 1 },
+    };
+    let input = serde_json::to_vec(&request).expect("encode the request");
+    let ask = |view: &[&str]| -> (String, String) {
+        let mut child = Command::new("/usr/bin/bwrap")
+            .args(["--ro-bind", "/", "/", "--proc", "/proc"])
+            .args(view)
+            .arg("--")
+            .arg(&provider.supervisor)
+            .arg("host")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the host command in the view");
+        child
+            .stdin
+            .take()
+            .expect("its input")
+            .write_all(&input)
+            .expect("send the request");
+        let output = child.wait_with_output().expect("the host command ends");
+        assert!(output.status.success(), "{}", output.status);
+        match serde_json::from_slice(&output.stdout).expect("decode the reply") {
+            Reply::Unavailable { what, remedy } => (what, remedy),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // A `/dev` of its own has no KVM.
+    let (what, remedy) = ask(&["--dev", "/dev"]);
+    assert!(what.contains("/dev/kvm cannot be opened"), "{what}");
+    assert!(remedy.contains("join the group of /dev/kvm"), "{remedy}");
+
+    // Empty program folders have no bubblewrap.
+    let (what, remedy) = ask(&["--dev-bind", "/dev", "/dev", "--tmpfs", "/usr/bin"]);
+    assert_eq!(what, "bubblewrap is not installed", "{remedy}");
+    assert_eq!(remedy, "Install bubblewrap");
+}
+
 #[test]
 fn the_host_command_checks_sets_up_prepares_and_reaps() {
     let Some((directory, provider)) = Host::unprepared(None) else {
