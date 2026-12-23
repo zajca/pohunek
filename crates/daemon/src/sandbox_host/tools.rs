@@ -1022,7 +1022,7 @@ impl SandboxHost {
             notes.push(format!("no tool is inside: {error}"));
             return Ok(Vec::new());
         }
-        let excluded = Arc::new(excluded);
+        let excluded: Arc<[PathBuf]> = excluded.into();
         let mut disks = Vec::new();
         for source in sources {
             let source = Arc::new(source);
@@ -1043,7 +1043,7 @@ impl SandboxHost {
     async fn parts(
         &self,
         source: &Arc<Source>,
-        excluded: &Arc<Vec<PathBuf>>,
+        excluded: &Arc<[PathBuf]>,
         notes: &mut Vec<String>,
     ) -> Vec<Part> {
         let allowed = self.config.build_deadline;

@@ -129,40 +129,7 @@ async fn a_seed_is_built_within_a_deadline_under_any_setting_of_the_owner() {
         .expect_err("a build that does not end");
     assert!(refused.msg.contains("not built within"), "{refused:?}");
 
-    // A build that waits for the scenario holds up no status.
-    let gated = directory.path().join("gated");
-    repository_with_history(&gated);
-    git(&gated, &["commit", "-q", "--allow-empty", "-m", "gated"]);
-    let started = directory.path().join("started");
-    let open = directory.path().join("open");
-    let waits = git_that(
-        directory.path(),
-        "git-waits",
-        &format!(
-            "for argument; do if [ \"$argument\" = pack-objects ]; then touch {}; \
-             while [ ! -e {} ]; do sleep 0.05; done; fi; done\nexec /usr/bin/git \"$@\"",
-            started.display(),
-            open.display()
-        ),
-    );
-    let waiting = work(&waits, &gated);
-    let preparing = tokio::spawn({
-        let host = std::sync::Arc::clone(&host);
-        async move { host.prepare("s-01WAITING", &waiting).await }
-    });
-    pohunek_test_support::wait::wait_until("the waiting git", || async {
-        started.exists().then_some(())
-    })
-    .await;
-    let status = host.status().await.expect("a status during a build");
-    assert_eq!(status.state, SandboxSetupState::Ready, "{status:?}");
-    assert!(!preparing.is_finished(), "the build still runs");
-    std::fs::write(&open, "").expect("open the gate");
-    preparing
-        .await
-        .expect("the prepare ends")
-        .expect("a seed once the gate is open");
-
+    a_waiting_build_holds_up_no_status(&host, directory.path()).await;
     no_room_for_the_seed_is_named(&host, directory.path()).await;
 
     // Settings an owner can have, given here as git takes them from anywhere.
@@ -214,6 +181,42 @@ async fn a_seed_is_built_within_a_deadline_under_any_setting_of_the_owner() {
     host.prepare("s-01PARTIAL", &wanted)
         .await
         .expect("a seed after the remedy");
+}
+
+/// A build that waits for the scenario holds up no status.
+async fn a_waiting_build_holds_up_no_status(host: &std::sync::Arc<SandboxHost>, directory: &Path) {
+    let gated = directory.join("gated");
+    repository_with_history(&gated);
+    git(&gated, &["commit", "-q", "--allow-empty", "-m", "gated"]);
+    let started = directory.join("started");
+    let open = directory.join("open");
+    let waits = git_that(
+        directory,
+        "git-waits",
+        &format!(
+            "for argument; do if [ \"$argument\" = pack-objects ]; then touch {}; \
+             while [ ! -e {} ]; do sleep 0.05; done; fi; done\nexec /usr/bin/git \"$@\"",
+            started.display(),
+            open.display()
+        ),
+    );
+    let waiting = work(&waits, &gated);
+    let preparing = tokio::spawn({
+        let host = std::sync::Arc::clone(host);
+        async move { host.prepare("s-01WAITING", &waiting).await }
+    });
+    pohunek_test_support::wait::wait_until("the waiting git", || async {
+        started.exists().then_some(())
+    })
+    .await;
+    let status = host.status().await.expect("a status during a build");
+    assert_eq!(status.state, SandboxSetupState::Ready, "{status:?}");
+    assert!(!preparing.is_finished(), "the build still runs");
+    std::fs::write(&open, "").expect("open the gate");
+    preparing
+        .await
+        .expect("the prepare ends")
+        .expect("a seed once the gate is open");
 }
 
 /// A disk that fills while the seed is built: the refusal gives the error of

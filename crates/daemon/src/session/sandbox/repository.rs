@@ -343,60 +343,14 @@ impl ResultRepository {
                 followed.incomplete = true;
                 break;
             }
-            let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
-            let mut at: Vec<Vec<u8>> = components(link);
-            let first = at.pop();
-            pending.extend(first);
-            let mut hops = 0;
-            // What lies outside the tree is nothing a change could name.
-            let mut outside = false;
-            while let Some(name) = pending.pop_front() {
-                match name.as_slice() {
-                    b"" | b"." => continue,
-                    b".." => {
-                        if at.pop().is_none() {
-                            outside = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    _ => at.push(name),
-                }
-                let path = at.join(&b'/');
-                let Some(id) = links.get(&path) else {
-                    continue;
-                };
-                hops += 1;
-                if hops > MAX_LINK_HOPS {
-                    outside = true;
-                    break;
-                }
-                followed.paths.insert(path);
-                if !targets.contains_key(id) {
-                    targets.insert(id.clone(), self.blob(id)?);
-                }
-                // The system reads a target up to its first NUL.
-                let target = targets[id]
-                    .split(|byte| *byte == 0)
-                    .next()
-                    .unwrap_or_default();
-                at.pop();
-                if target.starts_with(b"/") {
-                    outside = true;
-                    break;
-                }
-                for part in components(target).into_iter().rev() {
-                    pending.push_front(part);
-                }
-            }
-            if outside {
+            let Some((reached, hops)) = self.resolve(link, &links, &mut targets, &mut followed)?
+            else {
                 continue;
-            }
-            if at.is_empty() {
+            };
+            if reached.is_empty() {
                 followed.everything |= hops > 0;
                 continue;
             }
-            let reached = at.join(&b'/');
             let below = [reached.as_slice(), b"/"].concat();
             let further = links
                 .get_key_value(&reached)
@@ -415,6 +369,61 @@ impl ResultRepository {
             followed.paths.insert(reached);
         }
         Ok(followed)
+    }
+
+    /// The path `link` leads to through the links of the tree, empty for its
+    /// root, and after how many of them; `None` when that is outside the tree. Each link passed goes into
+    /// `followed`.
+    fn resolve<'a>(
+        &self,
+        link: &[u8],
+        links: &'a BTreeMap<Vec<u8>, String>,
+        targets: &mut HashMap<&'a String, Vec<u8>>,
+        followed: &mut Followed,
+    ) -> Result<Option<(Vec<u8>, usize)>, String> {
+        let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut at: Vec<Vec<u8>> = components(link);
+        let first = at.pop();
+        pending.extend(first);
+        let mut hops = 0;
+        while let Some(name) = pending.pop_front() {
+            match name.as_slice() {
+                b"" | b"." => continue,
+                b".." => {
+                    // What lies outside the tree is nothing a change could name.
+                    if at.pop().is_none() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                _ => at.push(name),
+            }
+            let path = at.join(&b'/');
+            let Some(id) = links.get(&path) else {
+                continue;
+            };
+            hops += 1;
+            if hops > MAX_LINK_HOPS {
+                return Ok(None);
+            }
+            followed.paths.insert(path);
+            if !targets.contains_key(id) {
+                targets.insert(id, self.blob(id)?);
+            }
+            // The system reads a target up to its first NUL.
+            let target = targets[id]
+                .split(|byte| *byte == 0)
+                .next()
+                .unwrap_or_default();
+            at.pop();
+            if target.starts_with(b"/") {
+                return Ok(None);
+            }
+            for part in components(target).into_iter().rev() {
+                pending.push_front(part);
+            }
+        }
+        Ok(Some((at.join(&b'/'), hops)))
     }
 }
 
