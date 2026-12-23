@@ -165,8 +165,11 @@ impl SessionRegistry {
         cleanup: UnconfirmedCleanup,
     ) -> Result<SessionRemoveResult, ProtocolError> {
         self.refuse_losing_sandbox_work(id).await?;
-        self.remove_with_unanswered(id, cleanup, UnansweredStop::Refuse)
-            .await
+        let removed = self
+            .remove_with_unanswered(id, cleanup, UnansweredStop::Refuse)
+            .await?;
+        self.note_newer_work_dropped(id).await;
+        Ok(removed)
     }
 
     /// [`Self::remove_with`] that also deletes work of the session's sandbox

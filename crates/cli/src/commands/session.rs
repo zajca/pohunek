@@ -43,7 +43,9 @@ pub(crate) use remove::run_remove;
 use super::hooks_question;
 use super::plugin::sanitize;
 pub(crate) use super::session_detection::run_detection;
-use super::session_labels::{attach_ownership_label, custody_label, preparation_label};
+use super::session_labels::{
+    attach_ownership_label, preparation_label, print_inspect_note, print_list_notes,
+};
 use super::{host_fanout, sandbox};
 use crate::client::{Client, PinnedHost};
 #[cfg(test)]
@@ -1071,6 +1073,9 @@ pub(crate) async fn run_list(
     let sessions = client.session_list(params).await?;
 
     print!("{}", render_list_output(&sessions, filters, output_mode)?);
+    if matches!(output_mode, ListOutputMode::Human | ListOutputMode::Tree) {
+        print_list_notes(&mut client, paths, host, &sessions, !filters.is_empty()).await?;
+    }
 
     Ok(())
 }
@@ -1262,6 +1267,7 @@ pub(crate) async fn run_inspect(
         print!("{}", crate::commands::render_json(&info)?);
     } else {
         print!("{}", render_inspect_human(&info));
+        print_inspect_note(&mut client, paths, &info).await?;
     }
 
     Ok(())
@@ -3046,7 +3052,6 @@ fn render_inspect_human(info: &SessionInfo) -> String {
         ("rows", info.rows.to_string()),
         ("state", state_label(info.state).to_owned()),
         ("condition", info.condition().as_str().to_owned()),
-        ("custody", custody_label(info)),
         ("prepared", preparation_label(info, now_ms())),
         (
             "attach_ownership",

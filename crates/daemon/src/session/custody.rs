@@ -96,6 +96,9 @@ pub(super) fn view(custody: &Custody, moved: Option<&MoveRecord>) -> SessionCust
         move_step: moved.map(|record| record.step),
         since: Some(custody.since.clone()),
         reason: moved.and_then(|record| record.reason.clone()),
+        // The fact concerns the host that runs the session.
+        newer_work_on_peer: custody.state == CustodyState::Owner
+            && moved.is_some_and(|record| record.peer_newer_work),
     }
 }
 
@@ -120,6 +123,7 @@ fn show_request(entry: &mut SessionEntry, record: &MoveRecord) {
         move_step: Some(record.step),
         since: Some(record.created_at.clone()),
         reason: None,
+        newer_work_on_peer: false,
     }));
 }
 
@@ -495,6 +499,7 @@ impl SessionRegistry {
             archived: false,
             post_create: None,
             forgotten: false,
+            peer_newer_work: false,
             checkpoint_id: None,
         };
         self.commit_move_step(None, &record).await?;
@@ -792,6 +797,7 @@ impl SessionRegistry {
             archived: false,
             post_create: None,
             forgotten: false,
+            peer_newer_work: false,
             checkpoint_id: None,
         };
         let resolved = {

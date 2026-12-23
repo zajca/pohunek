@@ -20,4 +20,9 @@ export type HandoverSupersedeResult = {
    * The owner at that epoch.
    */
   owner: HostRef;
+  /**
+   * The receiver keeps work that is newer than what the caller took the
+   * session over from.
+   */
+  newer_work?: boolean;
 };

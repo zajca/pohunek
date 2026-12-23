@@ -2830,6 +2830,7 @@ fn arrived_by_move(fixture: &Installation, session: &str, step: MoveStep) {
         archived: false,
         post_create: None,
         forgotten: false,
+        peer_newer_work: false,
         checkpoint_id: None,
     };
     let custody = Custody {

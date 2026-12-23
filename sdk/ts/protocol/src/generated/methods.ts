@@ -118,6 +118,7 @@ import type {
   SessionNewResult,
   SessionOutputParams,
   SessionOutputResult,
+  SessionPreparedResult,
   SessionReadParams,
   SessionReadResult,
   SessionReleaseAgentParams,
@@ -229,6 +230,7 @@ export interface Methods {
   "session.move_cancel": { params: SessionMoveCancelParams; output: SessionMoveCancelResult };
   "session.new": { params: SessionNewParams; output: SessionNewResult };
   "session.output": { params: SessionOutputParams; output: SessionOutputResult };
+  "session.prepared": { params: null; output: SessionPreparedResult };
   "session.read": { params: SessionReadParams; output: SessionReadResult };
   "session.release_agent": { params: SessionReleaseAgentParams; output: SessionReleaseAgentResult };
   "session.remove": { params: SessionId; output: SessionRemoveResult };
@@ -324,6 +326,7 @@ export const METHOD_NAMES = [
   "session.move_cancel",
   "session.new",
   "session.output",
+  "session.prepared",
   "session.read",
   "session.release_agent",
   "session.remove",

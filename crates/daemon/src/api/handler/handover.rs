@@ -342,6 +342,12 @@ pub(super) async fn handle_handover_supersede(request: &Request, state: &DaemonS
             epoch: params.epoch,
             owner: params.owner,
         };
+        if params.newer_work_dropped {
+            state
+                .sessions
+                .forget_newer_work_of_peer(&params.session_id, &params.move_id, &source)
+                .await?;
+        }
         let answer = state
             .sessions
             .supersede_from_peer(
@@ -357,6 +363,7 @@ pub(super) async fn handle_handover_supersede(request: &Request, state: &DaemonS
             effect: answer.effect,
             epoch: answer.known.epoch,
             owner: answer.known.owner,
+            newer_work: answer.newer_work,
         })
     };
     respond(request, superseded.await)

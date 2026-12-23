@@ -676,6 +676,7 @@ async fn handle_negotiated(
             Box::pin(session::handle_session_take_over(request, state)).await
         }
         method::MOVE_PEERS => handover::handle_move_peers(request, state).await,
+        method::SESSION_PREPARED => session::handle_session_prepared(request, state).await,
         method::MOVE_ALLOW_TARGET => handover::handle_move_allow_target(request, state).await,
         method::MOVE_ALLOW_SOURCE => handover::handle_move_allow_source(request, state).await,
         method::HANDOVER_CHECK => handover::handle_handover_check(request, state).await,

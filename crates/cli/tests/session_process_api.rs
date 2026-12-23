@@ -730,19 +730,18 @@ fn handle_connection<S>(
                 return;
             }
             let request: Request = serde_json::from_str(line.trim_end()).expect("parse request");
-            if request.method() != protocol::method::DAEMON_HEALTH {
-                break request;
-            }
-            let health = Response::ok(
-                PROTOCOL_VERSION,
-                request.id(),
-                json!({
+            let answer = match request.method() {
+                protocol::method::DAEMON_HEALTH => json!({
                     "status": "ok",
                     "daemon_version": "fixture",
                     "protocol_version": PROTOCOL_VERSION.get()
                 }),
-            )
-            .expect("valid health response");
+                // What `session list` asks after its sessions.
+                protocol::method::SESSION_PREPARED => json!({"sessions": []}),
+                _ => break request,
+            };
+            let health = Response::ok(PROTOCOL_VERSION, request.id(), answer)
+                .expect("valid health response");
             writeln!(
                 reader.get_mut(),
                 "{}",

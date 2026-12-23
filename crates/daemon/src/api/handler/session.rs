@@ -12,7 +12,7 @@ use protocol::{
     SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams,
     SessionDetectionParams, SessionDiffParams, SessionId, SessionInputParams, SessionListParams,
     SessionLossGroupsParams, SessionNewHookQuestion, SessionNewParams, SessionNewResult,
-    SessionOutputParams, SessionReadParams, SessionReleaseAgentParams, SessionRemoveDiscardingWorkParams, SessionRemoveTreeParams, SessionRenameParams, SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams, SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams, SessionSearchParams, SessionSetMetadataParams, SessionTakeBackParams, SessionWaitParams, SessionWaitTurnParams, SessionTakeOverParams,
+    SessionOutputParams, SessionReadParams, SessionReleaseAgentParams, SessionRemoveDiscardingWorkParams, SessionRemoveTreeParams, SessionRenameParams, SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams, SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams, SessionSearchParams, SessionSetMetadataParams, SessionTakeBackParams, SessionWaitParams, SessionWaitTurnParams, SessionTakeOverParams, SessionPreparedResult,
 };
 
 use super::caller_rule::tree_of;
@@ -130,15 +130,7 @@ pub(super) async fn handle_session_take_back(request: &Request, state: &DaemonSt
 /// decides which host owns a session.
 pub(super) async fn handle_session_take_over(request: &Request, state: &DaemonState) -> Response {
     if state.transport != ControlTransport::Local {
-        return error_value(
-            request,
-            ProtocolError::new(
-                ErrorClass::Daemon,
-                "session_take_over_local_only",
-                "taking a session over is served on the local control socket only",
-                Some("run the command on the host that is to run the session".to_owned()),
-            ),
-        );
+        return error_value(request, take_over_local_only());
     }
     let taken = async {
         let params = parse_params::<SessionTakeOverParams>(request)?;
@@ -171,6 +163,26 @@ pub(super) async fn handle_session_take_over(request: &Request, state: &DaemonSt
         Ok(result) => ok_value(request, &result),
         Err(err) => error_value(request, err),
     }
+}
+
+/// `session.prepared`: local socket only, like the take-over it offers.
+pub(super) async fn handle_session_prepared(request: &Request, state: &DaemonState) -> Response {
+    if state.transport != ControlTransport::Local {
+        return error_value(request, take_over_local_only());
+    }
+    match state.sessions.prepared_sessions().await {
+        Ok(sessions) => ok_value(request, &SessionPreparedResult { sessions }),
+        Err(err) => error_value(request, err),
+    }
+}
+
+fn take_over_local_only() -> ProtocolError {
+    ProtocolError::new(
+        ErrorClass::Daemon,
+        "session_take_over_local_only",
+        "taking a session over is served on the local control socket only",
+        Some("run the command on the host that is to run the session".to_owned()),
+    )
 }
 
 /// `session.list`: the sessions matching the filters, ordered by id.

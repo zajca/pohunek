@@ -92,11 +92,11 @@ pub use command::{CommandErrorKind, CommandRunParams, CommandRunResult};
 pub use condition::{SessionCondition, SessionRecovery};
 #[doc(inline)]
 pub use custody::{
-    CustodyState, HostRef, MoveAwaits, MoveStep, SessionCustody, SessionMoveCancelParams,
-    SessionMoveCancelResult, SessionMoveParams, SessionMoveResult, SessionPreparation,
-    SessionTakeBackParams, SessionTakeBackResult, SessionTakeOverParams, SessionTakeOverResult,
-    MOVE_CLAIMED_ELSEWHERE, MOVE_COMMIT_UNANSWERED, MOVE_CONVERSATION_EXPIRED,
-    MOVE_NEWER_WORK_HERE,
+    CustodyState, HostRef, MoveAwaits, MoveStep, PreparedSession, SessionCustody,
+    SessionMoveCancelParams, SessionMoveCancelResult, SessionMoveParams, SessionMoveResult,
+    SessionPreparation, SessionPreparedResult, SessionTakeBackParams, SessionTakeBackResult,
+    SessionTakeOverParams, SessionTakeOverResult, MOVE_CLAIMED_ELSEWHERE, MOVE_COMMIT_UNANSWERED,
+    MOVE_CONVERSATION_EXPIRED, MOVE_NEWER_WORK_DROPPED, MOVE_NEWER_WORK_HERE,
 };
 #[doc(inline)]
 pub use decimal::{

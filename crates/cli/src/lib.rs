@@ -1156,6 +1156,17 @@ enum SessionAction {
         /// command. Conflicts with `--host`, `--tree` and `--quiet`.
         #[arg(long = "all-hosts", conflicts_with = "tree", conflicts_with = "quiet")]
         all_hosts: bool,
+        /// Say what there is to know about every session another host has a
+        /// part in, without the table.
+        #[arg(
+            long = "moved",
+            hide = true,
+            conflicts_with_all = [
+                "json", "quiet", "tree", "all_hosts", "filters", "metadata_eq",
+                "metadata_has", "spawned_by", "top_level",
+            ]
+        )]
+        moved: bool,
     },
 
     /// Inspect one session.
@@ -1907,6 +1918,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     top_level,
                     tree,
                     all_hosts,
+                    moved,
                 } => {
                     filters.extend(spawned_by.map(commands::session::ListFilter::SpawnedBy));
                     filters.extend(top_level.then_some(commands::session::ListFilter::TopLevel));
@@ -1928,8 +1940,18 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     } else {
                         commands::session::ListOutputMode::Human
                     };
-                    commands::session::run_list(&host, &paths, &filters, output_mode, all_hosts)
+                    if moved {
+                        commands::session_labels::run_list_moved(&host, &paths).await?;
+                    } else {
+                        commands::session::run_list(
+                            &host,
+                            &paths,
+                            &filters,
+                            output_mode,
+                            all_hosts,
+                        )
                         .await?;
+                    }
                 }
                 SessionAction::Inspect { target, json } => {
                     let host = effective_host(&global_host, Some(&target));

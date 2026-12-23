@@ -12,6 +12,7 @@
 // Rust guideline compliant 2026-06-26
 
 mod all;
+mod take_over;
 
 use std::collections::BTreeSet;
 use std::io::{IsTerminal as _, Write as _};
@@ -95,6 +96,21 @@ pub(crate) enum MoveCommand {
         cancel: bool,
     },
 
+    /// Start a session here from what its host sent ahead, when that host
+    /// does not answer.
+    #[command(hide = true)]
+    TakeOver {
+        /// The session's name or id; not needed when only one can be started.
+        session: Option<String>,
+        /// Accept without a question that newer work on the other host is not
+        /// included.
+        #[arg(long)]
+        yes: bool,
+        /// Ask nothing and print one machine-readable result.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Own a moved session again when its other host is gone.
     #[command(hide = true)]
     TakeBack {
@@ -113,7 +129,10 @@ fn parse_wait_limit(value: &str) -> Result<u32, String> {
 impl MoveCommand {
     /// Whether the command asked for `--json`.
     pub(crate) fn wants_json(&self) -> bool {
-        matches!(self, Self::Move { json: true, .. })
+        matches!(
+            self,
+            Self::Move { json: true, .. } | Self::TakeOver { json: true, .. }
+        )
     }
 
     /// The hosts the command selects: the named session's, or the global
@@ -121,11 +140,15 @@ impl MoveCommand {
     pub(crate) fn hosts<'a>(&'a self, global: &'a str) -> Vec<&'a str> {
         match self {
             Self::Move {
+                to,
                 session: Some(target),
                 ..
-            }
-            | Self::TakeBack { target, .. } => vec![target_host(target, global)],
-            Self::Move { session: None, .. } => vec![global],
+            } => vec![target_host(target, global), to],
+            Self::Move {
+                to, session: None, ..
+            } => vec![global, to],
+            Self::TakeBack { target, .. } => vec![target_host(target, global)],
+            Self::TakeOver { .. } => vec![global],
         }
     }
 
@@ -161,6 +184,9 @@ impl MoveCommand {
                     cancel,
                 };
                 run_move(&host, paths, args).await
+            }
+            Self::TakeOver { session, yes, json } => {
+                take_over::run(global, paths, session.as_deref(), yes, json).await
             }
             Self::TakeBack { target, yes } => {
                 let host = effective_host(global, Some(&target));

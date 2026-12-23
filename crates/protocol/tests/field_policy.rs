@@ -682,6 +682,7 @@ const ROWS: &[Row] = &[
     row!(SessionMoveResult, Lenient, LENIENT_RESULT),
     row!(SessionTakeBackResult, Lenient, LENIENT_RESULT),
     row!(SessionTakeOverResult, Lenient, LENIENT_RESULT),
+    row!(SessionPreparedResult, Lenient, LENIENT_RESULT),
     row!(HandoverTakenOver, Lenient, LENIENT_RESULT),
     row!(SubagentStateEvent, Lenient, LENIENT_EVENT),
     row!(WorktreeRemoveParams, Lenient, LENIENT_PARAMS),

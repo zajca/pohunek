@@ -183,6 +183,10 @@ pub struct MoveRecord {
     /// answer no longer names where to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forgotten: bool,
+    /// On the target of a take-over: the source keeps work newer than what the
+    /// session was taken over from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub peer_newer_work: bool,
     /// On both ends of a take-over, the checkpoint the session was taken over
     /// from.
     #[serde(default, skip_serializing_if = "Option::is_none")]

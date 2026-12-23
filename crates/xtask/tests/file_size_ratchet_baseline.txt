@@ -7,11 +7,12 @@
 # raised: crates/cli-daemon-tests/tests/claude_package.rs 6311 #2762 moved unchanged from crates/cli/tests/claude_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 3.x as a different major than min and refuses it; #1563 the parity check sets the package-only [transfer] table aside
 # raised: crates/cli-daemon-tests/tests/codex_package.rs 5540 #2762 moved unchanged from crates/cli/tests/codex_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 1.x and 2.x as different majors than min and refuses them; #1563 the parity check sets the package-only [transfer] table aside
 # raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
-# raised: crates/cli/src/commands/session.rs 5072 #1563 inspect and the list show what was sent ahead of a move
+# raised: crates/cli/src/commands/session.rs 5077 #1563 inspect and the list show what was sent ahead of a move; #1563 the list and inspect call the notes about moved sessions
+# raised: crates/cli/src/lib.rs 3090 #1563 the list takes the switch that says what there is to know about moved sessions
 # raised: crates/cli/src/service/engine_tests.rs 13442 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439; #1563 a session literal of a fixture carries custody; #1563 the session view fixture names the preparation
 # raised: crates/client/src/transport.rs 4425 #2937 the session start carries the hook question beside the typed parameters
 # raised: crates/daemon/src/runtime/client.rs 4179 #2929 the client negotiates the sandbox capability and refuses a sandbox launch an older worker would ignore
-# raised: crates/daemon/src/session/mod.rs 11717 #2937 the create transaction carries the hook question to the target resolution; #1563 the registry holds the custody of each session, the limits of a move, the streams of incoming parts and the directory of the move data; #1563 the registry signals each written move record to the settlement; #1563 wires the source of a move and its switch; #1563 the registry holds where the notices of requested moves go; #1563 declares the module of the note a move leaves the agent; #1563 declares the first-screen watch module; #1563 declares the preparation modules; #1563 the persisted record drops the preparation view and a rebuilt entry carries it; #1563 a test hold parks the start of a moved session
+# raised: crates/daemon/src/session/mod.rs 11720 #2937 the create transaction carries the hook question to the target resolution; #1563 the registry holds the custody of each session, the limits of a move, the streams of incoming parts and the directory of the move data; #1563 the registry signals each written move record to the settlement; #1563 wires the source of a move and its switch; #1563 the registry holds where the notices of requested moves go; #1563 declares the module of the note a move leaves the agent; #1563 declares the first-screen watch module; #1563 declares the preparation modules; #1563 the persisted record drops the preparation view and a rebuilt entry carries it; #1563 a test hold parks the start of a moved session; #1563 a removal notes that newer work of another host is gone
 # raised: crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252 #424 the scenario drives a note for a packaged agent
 # raised: crates/daemon/src/session/reconcile.rs 3477 #2929 the connect error classification covers the refused sandbox launch; #1563 the startup pass settles moves, stops the runtime of a copy that keeps no agent and keeps a moved session terminal
 # raised: crates/daemon/src/session/reconcile/tests.rs 19258 #424 the prepared-recovery literal carries the lost snapshot; #2929 three worker launch literals name the sandbox launch; #1563 the session literals of the fixtures carry custody; #1563 the session view fixtures name the preparation
@@ -27,19 +28,19 @@ crates/cli-daemon-tests/tests/codex_package.rs 5540
 crates/cli-daemon-tests/tests/hermes_package.rs 3947
 crates/cli-daemon-tests/tests/pi_package.rs 3682
 crates/cli/src/commands/attach.rs 3824
-crates/cli/src/commands/session.rs 5072
-crates/cli/src/lib.rs 3068
+crates/cli/src/commands/session.rs 5077
+crates/cli/src/lib.rs 3090
 crates/cli/src/service/engine.rs 4799
 crates/cli/src/service/engine_tests.rs 13442
 crates/cli/tests/session_process_api.rs 3759
-crates/client/src/transport.rs 4336
+crates/client/src/transport.rs 4425
 crates/daemon/src/detect/mod.rs 3660
 crates/daemon/src/integration/mod.rs 7257
 crates/daemon/src/integration/removal_tests.rs 3471
 crates/daemon/src/integration/worker_hook_tests.rs 8571
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4179
-crates/daemon/src/session/mod.rs 11717
+crates/daemon/src/session/mod.rs 11720
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252
 crates/daemon/src/session/reconcile.rs 3477
 crates/daemon/src/session/reconcile/tests.rs 19258

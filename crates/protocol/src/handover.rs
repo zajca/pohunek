@@ -173,6 +173,11 @@ pub struct HandoverSupersedeParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub checkpoint_id: Option<String>,
+    /// The caller removed the copy that held work newer than what the
+    /// receiver was started from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub newer_work_dropped: bool,
 }
 
 /// What a claim did to the receiver's copy.
@@ -201,6 +206,11 @@ pub struct HandoverSupersedeResult {
     pub epoch: u64,
     /// The owner at that epoch.
     pub owner: HostRef,
+    /// The receiver keeps work that is newer than what the caller took the
+    /// session over from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub newer_work: bool,
 }
 
 /// Who asked for a move.

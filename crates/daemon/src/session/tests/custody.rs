@@ -74,6 +74,7 @@ async fn arrived(rig: &mut Rig, move_id: &str, from: &str, epoch: u64) {
         archived: false,
         post_create: None,
         forgotten: false,
+        peer_newer_work: false,
         checkpoint_id: None,
     };
     let custody = Custody {
@@ -112,7 +113,12 @@ async fn deliver(from: (&Rig, &str), to: (&Rig, &str)) {
             .expect("the peer applies the claim");
         sender
             .registry
-            .apply_notice_answer(&notice, answer.known, &format!("h-{sender_name}"))
+            .apply_notice_answer(
+                &notice,
+                answer.known,
+                answer.newer_work,
+                &format!("h-{sender_name}"),
+            )
             .await
             .expect("the sender applies the answer");
     }

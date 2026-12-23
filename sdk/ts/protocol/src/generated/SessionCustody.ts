@@ -34,4 +34,9 @@ export type SessionCustody = {
    * Why the latest move stands where it does.
    */
   reason?: string;
+  /**
+   * The other host holds work of this session that is newer than what the
+   * answering host started it from.
+   */
+  newer_work_on_peer?: boolean;
 };

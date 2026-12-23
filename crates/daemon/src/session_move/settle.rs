@@ -269,6 +269,7 @@ impl Settler {
                     epoch: notice.claim.epoch,
                     owner: notice.claim.owner.clone(),
                     checkpoint_id: notice.checkpoint_id.clone(),
+                    newer_work_dropped: notice.newer_work_dropped,
                 })
                 .await
                 .map_err(call_error)?;
@@ -277,7 +278,7 @@ impl Settler {
                 owner: answer.owner,
             };
             self.sessions
-                .apply_notice_answer(notice, known, &self.host_id)
+                .apply_notice_answer(notice, known, answer.newer_work, &self.host_id)
                 .await
         };
         match told.await {

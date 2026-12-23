@@ -167,6 +167,33 @@ async fn tell_the_source(pair: &Pair, port: u16) {
     .await;
 }
 
+/// Delivers what the source owes the target.
+async fn tell_the_target(pair: &Pair) {
+    let (_, port) = serve_as(&pair.target, "peer-a", &pair.stop).await;
+    let settler = Settler::new(
+        pair.source.registry.clone(),
+        PeerLinks::new(super::move_drive::overlays(
+            "peer-b",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        )),
+        "h-a".to_owned(),
+    );
+    wait_until("the target to hear of the removal", || async {
+        Box::pin(settler.pass()).await;
+        pair.source
+            .registry
+            .pending_notices()
+            .await
+            .expect("notices")
+            .iter()
+            // The fixture session once moved here from a third host that is gone.
+            .all(|notice| notice.peer.host_id != pair.target_id)
+            .then_some(())
+    })
+    .await;
+}
+
 /// Ends the agent the take-over started.
 async fn stop_taken(pair: &Pair) {
     let record = take_over_record(&pair.target);
@@ -196,6 +223,22 @@ async fn a_take_over_is_planned_and_refused_while_the_source_answers() {
     assert_eq!(plan.peer.peer_id, "peer-a");
     assert_eq!(plan.session, None);
     assert_eq!(custody(&pair.target), None, "a plan changes nothing");
+    let offered = pair
+        .target
+        .registry
+        .prepared_sessions()
+        .await
+        .expect("offered");
+    assert_eq!(offered.len(), 1, "{offered:?}");
+    assert_eq!(offered[0].session_id, session());
+    assert_eq!(offered[0].captured_at, plan.captured_at);
+    assert_eq!(offered[0].name, plan.name);
+    assert_eq!(offered[0].peer.peer_id, "peer-a");
+    assert_eq!(
+        pair.source.registry.prepared_sessions().await.expect("own"),
+        Vec::new(),
+        "the owner offers nothing"
+    );
 
     pair.source.registry.stop(&session()).await.expect("stop");
     pair.stop.cancel();
@@ -216,6 +259,18 @@ async fn a_source_that_returns_is_superseded_and_keeps_its_newer_work() {
     );
     assert!(!Path::new(&here.cwd).join("later.txt").exists());
     assert_eq!(checkpoint(&pair.target, MoveRole::Target), None);
+    assert!(
+        !newer_work_shown(&pair.target).await,
+        "nothing is known yet"
+    );
+    assert_eq!(
+        pair.target
+            .registry
+            .prepared_sessions()
+            .await
+            .expect("offered"),
+        Vec::new()
+    );
 
     // The source lets go of what it had prepared and restarts before the word
     // reaches it; the trace of what it sent outlives both.
@@ -252,8 +307,80 @@ async fn a_source_that_returns_is_superseded_and_keeps_its_newer_work() {
     pair.source.restart().await;
     assert_eq!(custody(&pair.source), Some((CustodyState::Superseded, 2)));
     assert!(left.join("later.txt").exists());
+    assert!(newer_work_shown(&pair.target).await, "the new host says it");
     stop_taken(&pair).await;
+    pair.target.restart().await;
+    assert!(newer_work_shown(&pair.target).await, "and keeps saying it");
+
+    // Dropping the newer copy settles it on both hosts.
+    pair.source
+        .registry
+        .remove(&session())
+        .await
+        .expect("remove the superseded copy");
+    tell_the_target(&pair).await;
+    assert!(!newer_work_shown(&pair.target).await, "the work is gone");
+    pair.target.restart().await;
+    assert!(!newer_work_shown(&pair.target).await);
     pair.stop.cancel();
+}
+
+/// Whether the target's list says the other host has newer work.
+async fn newer_work_shown(host: &Target) -> bool {
+    host.registry
+        .list()
+        .await
+        .into_iter()
+        .find(|listed| listed.id == session())
+        .and_then(|listed| listed.custody)
+        .expect("a session with custody")
+        .newer_work_on_peer
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_claim_of_a_take_over_is_answered_as_the_first_one_was() {
+    for newer in [false, true] {
+        let pair = prepared(if newer { "repeat-newer" } else { "repeat-same" }).await;
+        if newer {
+            let left = worktree(&pair.source).await;
+            fs::write(left.join("later.txt"), "after the capture\n").expect("write");
+        }
+        take(&pair, &silent(), true).await.expect("take over");
+        let notice = pair
+            .target
+            .registry
+            .pending_notices()
+            .await
+            .expect("notices")
+            .pop()
+            .expect("the source is owed the claim");
+        let caller = checkpoint(&pair.source, MoveRole::Source)
+            .expect("prepared")
+            .peer;
+
+        // The source applies the claim and its answer never arrives.
+        let first = pair
+            .source
+            .registry
+            .supersede_from_peer(
+                &notice.session_id,
+                &notice.move_id,
+                notice.claim.clone(),
+                caller,
+                "h-a",
+                notice.checkpoint_id.as_deref(),
+            )
+            .await
+            .expect("claimed");
+        assert_eq!(first.newer_work, newer);
+
+        let (_, port) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+        tell_the_source(&pair, port).await;
+        assert_eq!(newer_work_shown(&pair.target).await, newer);
+
+        stop_taken(&pair).await;
+        pair.stop.cancel();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

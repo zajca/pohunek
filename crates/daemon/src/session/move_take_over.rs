@@ -6,10 +6,12 @@
 
 // Rust guideline compliant 2026-12-23
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use protocol::{
-    CustodyState, HandoverOutcome, HostRef, MoveStep, ProtocolError, SessionId, SessionInfo,
+    CustodyState, HandoverOutcome, HostRef, MoveStep, PreparedSession, ProtocolError, SessionId,
+    SessionInfo,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -119,6 +121,39 @@ impl SessionRegistry {
             epoch: slot.epoch,
             manifest_digest,
         })
+    }
+
+    /// What this host could take over, by session id. A preparation that cannot
+    /// be read is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error.
+    pub(crate) async fn prepared_sessions(&self) -> Result<Vec<PreparedSession>, ProtocolError> {
+        let ids: BTreeSet<String> = self
+            .checkpoint_records()
+            .await?
+            .into_iter()
+            .filter(|record| record.role == MoveRole::Target && record.complete.is_some())
+            .map(|record| record.session_id)
+            .collect();
+        let mut prepared = Vec::new();
+        for id in ids.into_iter().map(SessionId) {
+            match self.take_over_plan(&id).await {
+                Ok(held) => prepared.push(PreparedSession {
+                    age_seconds: held.age_seconds(),
+                    session_id: id,
+                    name: held.name,
+                    peer: held.peer,
+                    captured_at: held.captured_at,
+                }),
+                Err(error) if error.code == "session_take_over_refused" => {}
+                Err(error) => {
+                    tracing::warn!(session_id = %id.0, code = %error.code, "a preparation cannot be read");
+                }
+            }
+        }
+        Ok(prepared)
     }
 
     /// Starts `id` here from `held`. The work goes on when the caller's
@@ -265,6 +300,7 @@ impl SessionRegistry {
             archived: false,
             post_create: None,
             forgotten: false,
+            peer_newer_work: false,
             checkpoint_id: Some(held.checkpoint_id.clone()),
         })
         .await

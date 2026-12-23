@@ -126,6 +126,11 @@ pub struct SessionCustody {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub reason: Option<String>,
+    /// The other host holds work of this session that is newer than what the
+    /// answering host started it from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub newer_work_on_peer: bool,
 }
 
 /// What the answering host has sent ahead of a move of a session.
@@ -158,6 +163,10 @@ pub const MOVE_CONVERSATION_EXPIRED: &str = "conversation_expired";
 /// Why a superseded copy asks for a person: it holds work that is newer than
 /// what the other host took the session over from.
 pub const MOVE_NEWER_WORK_HERE: &str = "newer_work_here";
+
+/// [`SessionCustody::reason`] of a superseded copy that held newer work and was
+/// removed: the other host is told that the work is gone.
+pub const MOVE_NEWER_WORK_DROPPED: &str = "newer_work_dropped";
 
 /// Why a session that was brought here was not started: another host claims it.
 pub const MOVE_CLAIMED_ELSEWHERE: &str = "claimed_elsewhere";
@@ -222,6 +231,37 @@ pub struct SessionTakeOverResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub session: Option<SessionInfo>,
+}
+
+/// A session another host owns that this host could start from what that host
+/// sent ahead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "PreparedSession.ts"))]
+pub struct PreparedSession {
+    /// The session.
+    pub session_id: SessionId,
+    /// Its name on the host that owns it, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub name: Option<String>,
+    /// The host that owns it.
+    pub peer: HostRef,
+    /// When the state this host holds was captured (RFC 3339, that host's
+    /// clock).
+    pub captured_at: String,
+    /// How old that state is by this host's clock, in seconds.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub age_seconds: u64,
+}
+
+/// Result of `session.prepared`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionPreparedResult.ts"))]
+pub struct SessionPreparedResult {
+    /// What can be taken over here, by session id.
+    pub sessions: Vec<PreparedSession>,
 }
 
 /// Parameters of `session.move`.

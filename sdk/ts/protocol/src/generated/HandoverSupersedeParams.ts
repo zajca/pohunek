@@ -33,4 +33,9 @@ export type HandoverSupersedeParams = {
    * when no move of the receiver connects the two.
    */
   checkpoint_id?: string;
+  /**
+   * The caller removed the copy that held work newer than what the
+   * receiver was started from.
+   */
+  newer_work_dropped?: boolean;
 };

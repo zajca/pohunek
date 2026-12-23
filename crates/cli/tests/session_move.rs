@@ -73,6 +73,14 @@ struct Script {
     awaits: Option<&'static str>,
     /// Several sessions that answer each for itself.
     herd: Option<Herd>,
+    /// What `session.prepared` answers.
+    prepared: Vec<Value>,
+    /// What a confirmed `session.take_over` answers.
+    taken: Option<Result<Value, ProtocolError>>,
+    /// Overrides what `session.list` and `session.inspect` report.
+    listed: Vec<Value>,
+    /// The refusal a plan of `session.take_over` answers.
+    refused_plan: Option<ProtocolError>,
 }
 
 /// One session of a [`Herd`].
@@ -301,12 +309,36 @@ fn session(custody: &Value) -> Value {
     session
 }
 
+/// The answers a take-over and the list of moved sessions ask for.
+fn take_over_answer(script: &Script, request: &Request) -> Option<Result<Value, ProtocolError>> {
+    Some(Ok(match request.method() {
+        "session.list" if !script.listed.is_empty() => json!(script.listed),
+        "session.inspect" if !script.listed.is_empty() => script.listed[0].clone(),
+        "session.prepared" => json!({"sessions": script.prepared}),
+        "session.take_over" => {
+            if request.params()["confirm"] == json!(true) {
+                return Some(script.taken.clone().expect("a scripted take-over"));
+            }
+            if let Some(refusal) = &script.refused_plan {
+                return Some(Err(refusal.clone()));
+            }
+            let one = script.prepared.first().expect("something prepared");
+            json!({"peer": one["peer"], "name": one["name"],
+                   "captured_at": one["captured_at"], "age_seconds": one["age_seconds"]})
+        }
+        _ => return None,
+    }))
+}
+
 fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
     if let Some(answered) = script
         .herd
         .as_ref()
         .and_then(|herd| herd.answer(script, request))
     {
+        return answered;
+    }
+    if let Some(answered) = take_over_answer(script, request) {
         return answered;
     }
     Ok(match request.method() {
@@ -1273,7 +1305,7 @@ fn answered_to(
     let mut input = pty.master.take_writer().expect("the terminal's input");
     let mut seen = Vec::new();
     let mut byte = [0_u8];
-    while !seen.ends_with(b"[y/N] ") {
+    while !seen.ends_with(b"[y/N] ") && !seen.ends_with(b"[Y/n] ") {
         assert_ne!(
             output.read(&mut byte).expect("output"),
             0,
@@ -2000,4 +2032,242 @@ fn a_started_move_is_not_reported_as_one_that_did_not_happen() {
     );
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(started(&written), ["s-1"]);
+}
+
+/// A session of `mac-mini` that this machine could start.
+fn held(id: &str, name: &str) -> Value {
+    json!({
+        "session_id": id, "name": name, "captured_at": "2026-12-23T13:24:00Z",
+        "age_seconds": 2280,
+        "peer": {"host_id": "host_target", "overlay": "netbird",
+                 "peer_id": "peer-b", "label": TARGET},
+    })
+}
+
+/// This machine holding `fix-login`, and `mac-mini` answering as `there` does.
+fn holding(here: Script, there: Script) -> Machines {
+    let machines = Machines::new(
+        Script {
+            prepared: vec![held(SESSION, "fix-login")],
+            taken: Some(Ok(json!({
+                "peer": held(SESSION, "fix-login")["peer"],
+                "captured_at": "2026-12-23T13:24:00Z",
+                "age_seconds": 2280,
+            }))),
+            ..here
+        },
+        there,
+    );
+    netbird(&machines);
+    machines
+}
+
+fn take_over(machines: &Machines, arguments: &[&str]) -> std::process::Command {
+    let mut command = machines
+        .here
+        .command(pohunek_test_support::bin_exe("pohunek"));
+    command
+        .args(["session", "take-over"])
+        .args(arguments)
+        .env("PATH", machines.here.root().join("bin"))
+        .current_dir(machines.here.root())
+        .stdin(Stdio::null());
+    command
+}
+
+/// A session as `session list` reports it after another host took a part in it.
+fn moved(state: &str, reason: Option<&str>, newer: bool, running: &str) -> Value {
+    let mut info = session(&custody(state, "away", reason));
+    info["custody"]["newer_work_on_peer"] = json!(newer);
+    info["state"] = json!(running);
+    info
+}
+
+/// The lines below the table of `session list` for `listed`.
+fn notes(listed: Vec<Value>, arguments: &[&str]) -> String {
+    let there = Script {
+        listed: listed.clone(),
+        ..Script::default()
+    };
+    let machines = Machines::new(
+        Script {
+            listed,
+            ..Script::default()
+        },
+        there,
+    );
+    let output = machines
+        .here
+        .command(pohunek_test_support::bin_exe("pohunek"))
+        .args(["session", "list"])
+        .args(arguments)
+        .env("PATH", machines.here.root().join("bin"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the CLI");
+    let (text, code) = screen(&output);
+    assert_eq!(code, Some(0), "{text}");
+    text.lines()
+        .skip_while(|line| line.starts_with("ID ") || line.starts_with("s-01"))
+        .fold(String::new(), |all, line| all + line + "\n")
+}
+
+const QUESTION: &str = "Start fix-login here as it was 38 minutes ago on mac-mini? Anything done \
+                        there later is not included, but it is kept there.";
+
+#[test]
+fn a_take_over_asks_one_short_question_and_says_how_to_open_the_session() {
+    let machines = holding(Script::default(), Script::default());
+
+    let (text, succeeded) = answered_to(&machines, &take_over(&machines, &[]), "y");
+
+    assert!(succeeded, "{text}");
+    assert_eq!(
+        text,
+        format!(
+            "{QUESTION} [y/N] y\nfix-login runs here now.\n  open it: pohunek attach fix-login\n\
+             \x20 When mac-mini answers again, the copy there is stopped and kept.\n"
+        )
+    );
+}
+
+#[test]
+fn a_take_over_without_a_terminal_prints_the_command_that_agrees() {
+    let machines = holding(Script::default(), Script::default());
+
+    let (text, code) = screen(&take_over(&machines, &[]).output().expect("run the CLI"));
+
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        text,
+        format!("{QUESTION}\n  to agree: pohunek session take-over fix-login --yes\n")
+    );
+}
+
+/// `mac-mini` answering, so the plan of a take-over is refused.
+fn answering_again() -> (Script, Script) {
+    let refusal = ProtocolError::new(
+        ErrorClass::Runtime,
+        "session_take_over_refused",
+        "the session cannot be taken over (reason=source_answers)",
+        None,
+    );
+    let here = Script {
+        refused_plan: Some(refusal),
+        before: custody("owner", "running", None),
+        ..Script::default()
+    };
+    let there = Script {
+        plan: Some(Ok(planned(&[], &[]))),
+        after: custody("away", "away", None),
+        events: steps(),
+        ..Script::default()
+    };
+    (here, there)
+}
+
+#[test]
+fn a_source_that_answers_is_offered_a_move_that_brings_everything() {
+    let (here, there) = answering_again();
+    let machines = holding(here, there);
+
+    let (text, succeeded) = answered_to(&machines, &take_over(&machines, &[]), "");
+
+    assert!(succeeded, "{text}");
+    assert!(
+        text.starts_with(
+            "mac-mini is on again. Move fix-login here with everything it holds? [Y/n] "
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(&format!(
+            "Moved. The agent runs on nb-self: pohunek attach nb-self/{SESSION}\n"
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_source_that_answers_gets_a_command_that_works_as_printed() {
+    let (here, there) = answering_again();
+    let machines = holding(here, there);
+    let command = "pohunek --host mac-mini session move nb-self fix-login";
+
+    let (declined, succeeded) = answered_to(&machines, &take_over(&machines, &[]), "n");
+    let (unattended, code) = screen(&take_over(&machines, &[]).output().expect("run the CLI"));
+
+    assert!(!succeeded);
+    assert!(
+        declined.ends_with(&format!("to move it: {command}\n")),
+        "{declined}"
+    );
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        unattended,
+        format!(
+            "Not started here: mac-mini is on, so fix-login can be moved with everything it \
+             holds.\n  run: {command}\n"
+        )
+    );
+}
+
+#[test]
+fn a_list_gives_a_moved_session_one_line_and_an_open_choice_its_commands() {
+    assert_eq!(
+        notes(vec![moved("away", None, false, "stopped")], &[]),
+        "fix-login runs on mac-mini: pohunek attach mac-mini/fix-login\n"
+    );
+    assert_eq!(
+        notes(vec![moved("conflict", None, false, "running")], &[]),
+        "fix-login runs on two hosts, here and on mac-mini.\n\
+         \x20 keep this one: pohunek session take-back fix-login   (the copy on mac-mini is \
+         stopped and kept)\n\
+         \x20 keep the one on mac-mini: pohunek --host mac-mini session take-back fix-login   \
+         (the copy here is stopped and kept)\n"
+    );
+    let old = notes(
+        vec![moved(
+            "superseded",
+            Some("newer_work_here"),
+            false,
+            "stopped",
+        )],
+        &[],
+    );
+    assert!(
+        old.contains("The newer work is here, stopped and kept."),
+        "{old}"
+    );
+    assert!(old.contains("pohunek session rm fix-login"), "{old}");
+    let new = notes(vec![moved("owner", None, true, "running")], &[]);
+    assert!(new.contains("The newer work is on mac-mini"), "{new}");
+    assert!(
+        new.contains("pohunek --host mac-mini session rm fix-login"),
+        "{new}"
+    );
+}
+
+#[test]
+fn a_list_of_many_moved_sessions_explains_three_and_counts_the_rest() {
+    let many: Vec<Value> = ["one", "two", "three", "four", "five"]
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let mut info = moved("away", None, false, "stopped");
+            info["id"] = json!(format!("s-01K0MOVE000000000000000{index}ZZ"));
+            info["name"] = json!(name);
+            info
+        })
+        .collect();
+
+    let shown = notes(many.clone(), &[]);
+    let every = notes(many, &["--moved"]);
+
+    assert_eq!(shown.lines().count(), 4, "{shown}");
+    assert!(
+        shown.ends_with("and 2 more moved sessions: pohunek session list --moved\n"),
+        "{shown}"
+    );
+    assert_eq!(every.lines().count(), 5, "{every}");
 }

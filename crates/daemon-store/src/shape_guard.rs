@@ -497,6 +497,7 @@ fn assert_every_move_field_is_reviewed(record: &MoveRecord) {
         forgotten: _,
         checkpoint_id: _,
         post_create,
+        peer_newer_work: _,
     } = record;
     let _: &MoveRole = role;
     let _: &MoveStep = step;

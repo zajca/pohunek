@@ -85,7 +85,8 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         | method::PACKAGE_LIST
         | method::PACKAGE_INSPECT
         | method::PACKAGE_DOCTOR
-        | method::MOVE_PEERS => CallerRule::ReadOnly,
+        | method::MOVE_PEERS
+        | method::SESSION_PREPARED => CallerRule::ReadOnly,
         method::SESSION_STOP
         | method::SESSION_RESUME
         | method::SESSION_REMOVE

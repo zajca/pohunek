@@ -48,6 +48,20 @@ pub struct ClaimAnswer {
     pub effect: SupersedeEffect,
     /// The highest epoch and owner this host knows, for the caller to apply.
     pub known: OwnerClaim,
+    /// This host keeps work newer than what the caller took the session over
+    /// from.
+    pub newer_work: bool,
+}
+
+impl ClaimAnswer {
+    /// An answer that says nothing of newer work.
+    fn new(effect: SupersedeEffect, known: OwnerClaim) -> Self {
+        Self {
+            effect,
+            known,
+            newer_work: false,
+        }
+    }
 }
 
 /// A claim another host has not acknowledged yet.
@@ -63,6 +77,8 @@ pub struct PendingNotice {
     pub claim: OwnerClaim,
     /// The checkpoint the session was taken over from, for a take-over.
     pub checkpoint_id: Option<String>,
+    /// The copy with newer work was removed here.
+    pub newer_work_dropped: bool,
 }
 
 /// A take-over a peer claims of a checkpoint this host sent it.
@@ -150,7 +166,46 @@ fn taken_over_record(
         archived: false,
         post_create: None,
         forgotten: false,
+        peer_newer_work: false,
         checkpoint_id: Some(taken.checkpoint_id.to_owned()),
+    }
+}
+
+/// The record of a take-back of a session whose move has none here.
+fn taken_back_record(
+    session_id: &SessionId,
+    move_id: &str,
+    custody: &Custody,
+    peer: &HostRef,
+    now: &str,
+) -> MoveRecord {
+    MoveRecord {
+        schema_version: crate::store::STORE_SCHEMA_VERSION,
+        move_id: move_id.to_owned(),
+        session_id: session_id.0.clone(),
+        role: MoveRole::Source,
+        epoch_from: custody.epoch,
+        epoch_to: custody.epoch,
+        peer: peer.clone(),
+        step: MoveStep::TakenBack,
+        manifest_digest: None,
+        reason: None,
+        requested_by: MoveRequester::Owner,
+        outcome: None,
+        restart_on_rollback: false,
+        interrupted: false,
+        request: None,
+        sent: None,
+        notice_epoch: None,
+        notice_owner: None,
+        created_at: now.to_owned(),
+        updated_at: now.to_owned(),
+        peer_acknowledged: false,
+        archived: false,
+        post_create: None,
+        forgotten: false,
+        peer_newer_work: false,
+        checkpoint_id: None,
     }
 }
 
@@ -311,10 +366,10 @@ impl SessionRegistry {
                     "no_move_with_this_host",
                 ));
             }
-            return Ok(ClaimAnswer {
-                effect: SupersedeEffect::Unchanged,
-                known: known_claim(Held::Removed, &moves, &own),
-            });
+            return Ok(ClaimAnswer::new(
+                SupersedeEffect::Unchanged,
+                known_claim(Held::Removed, &moves, &own),
+            ));
         }
         // Also a move already settled is resolved, which makes its answer
         // durable.
@@ -337,8 +392,20 @@ impl SessionRegistry {
             return Err(not_durable_error("the move is not revoked yet"));
         }
         let claim = with_recorded_owner(claim, &source, &moves);
-        self.apply_claim_locked(session_id, claim, Some(&source), &own, arriving)
-            .await
+        let answer = self
+            .apply_claim_locked(session_id, claim, Some(&source), &own, arriving)
+            .await?;
+        // Read from the record of the take-over, so that a repeated claim gets
+        // the answer the first one did, whatever the stopped copy looks like
+        // by then.
+        let newer_work = self.find_move(move_id).await?.is_some_and(|record| {
+            record.role == MoveRole::Source
+                && record.reason.as_deref() == Some(protocol::MOVE_NEWER_WORK_HERE)
+        });
+        Ok(ClaimAnswer {
+            newer_work,
+            ..answer
+        })
     }
 
     /// What this host traces of the checkpoint `checkpoint_id` it sent `peer`.
@@ -421,8 +488,11 @@ impl SessionRegistry {
             .into_iter()
             .filter(|record| !record.peer_acknowledged)
             .filter_map(|record| {
+                let newer_work_dropped =
+                    record.reason.as_deref() == Some(protocol::MOVE_NEWER_WORK_DROPPED);
                 Some(PendingNotice {
-                    checkpoint_id: record.checkpoint_id,
+                    newer_work_dropped,
+                    checkpoint_id: record.checkpoint_id.filter(|_| !newer_work_dropped),
                     claim: OwnerClaim {
                         epoch: record.notice_epoch?,
                         owner: record.notice_owner?,
@@ -446,6 +516,7 @@ impl SessionRegistry {
         &self,
         notice: &PendingNotice,
         answer: OwnerClaim,
+        newer_work: bool,
         own_host_id: &str,
     ) -> Result<(), ProtocolError> {
         let own = own_host(own_host_id, &notice.peer.overlay);
@@ -459,14 +530,21 @@ impl SessionRegistry {
             return Ok(());
         };
         // A newer claim to the same peer stays pending.
-        if record.notice_epoch != Some(notice.claim.epoch)
-            || record.notice_owner.as_ref() != Some(&notice.claim.owner)
-        {
+        let delivered = record.notice_epoch == Some(notice.claim.epoch)
+            && record.notice_owner.as_ref() == Some(&notice.claim.owner);
+        if !delivered && !newer_work {
             return Ok(());
         }
-        record.peer_acknowledged = true;
+        record.peer_acknowledged |= delivered;
+        record.peer_newer_work |= newer_work;
         record.updated_at = timestamp_now();
-        self.write_claim(id, None, std::slice::from_ref(&record))
+        // The custody is written again so that clients see the new fact.
+        let custody = if newer_work {
+            self.entry_custody(id).await.ok().flatten()
+        } else {
+            None
+        };
+        self.write_claim(id, custody.as_ref(), std::slice::from_ref(&record))
             .await
     }
 
@@ -523,33 +601,7 @@ impl SessionRegistry {
                 record.restart_on_rollback = false;
             }
             Some(_) => {}
-            None => moves.push(MoveRecord {
-                schema_version: crate::store::STORE_SCHEMA_VERSION,
-                move_id: move_id.clone(),
-                session_id: id.0.clone(),
-                role: MoveRole::Source,
-                epoch_from: custody.epoch,
-                epoch_to: custody.epoch,
-                peer: peer.clone(),
-                step: MoveStep::TakenBack,
-                manifest_digest: None,
-                reason: None,
-                requested_by: MoveRequester::Owner,
-                outcome: None,
-                restart_on_rollback: false,
-                interrupted: false,
-                request: None,
-                sent: None,
-                notice_epoch: None,
-                notice_owner: None,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                peer_acknowledged: false,
-                archived: false,
-                post_create: None,
-                forgotten: false,
-                checkpoint_id: None,
-            }),
+            None => moves.push(taken_back_record(id, &move_id, &custody, &peer, &now)),
         }
         // The conversation is back before the session can be resumed.
         if let Some(record) = moves
@@ -608,7 +660,7 @@ impl SessionRegistry {
         let Some(custody) = registered else {
             let (effect, known) = (SupersedeEffect::Unchanged, known.clone());
             if !newer {
-                return Ok(ClaimAnswer { effect, known });
+                return Ok(ClaimAnswer::new(effect, known));
             }
             let records = notices(&moves, &claim, from, own);
             self.write_claim(id, None, &records).await?;
@@ -617,7 +669,7 @@ impl SessionRegistry {
             } else {
                 known
             };
-            return Ok(ClaimAnswer { effect, known });
+            return Ok(ClaimAnswer::new(effect, known));
         };
 
         let state = custody
@@ -699,7 +751,62 @@ impl SessionRegistry {
             },
             current => known_claim(Held::Registered(current), &moves, own),
         };
-        Ok(ClaimAnswer { effect, known })
+        Ok(ClaimAnswer::new(effect, known))
+    }
+
+    /// Queues the word that the copy of `id` with newer work was removed here.
+    /// The caller has removed the session.
+    pub(crate) async fn note_newer_work_dropped(&self, id: &SessionId) {
+        let _guard = self.lock_lifecycle(id).await;
+        let noted = async {
+            let Some(mut record) = self.session_moves(id).await?.into_iter().find(|record| {
+                record.role == MoveRole::Source
+                    && record.reason.as_deref() == Some(protocol::MOVE_NEWER_WORK_HERE)
+            }) else {
+                return Ok(());
+            };
+            record.reason = Some(protocol::MOVE_NEWER_WORK_DROPPED.to_owned());
+            record.step = MoveStep::Away;
+            record.notice_epoch = Some(record.epoch_to);
+            record.notice_owner = Some(record.peer.clone());
+            record.peer_acknowledged = false;
+            record.updated_at = timestamp_now();
+            self.write_claim(id, None, std::slice::from_ref(&record))
+                .await
+        };
+        // The removal stands; the other host keeps naming the newer work.
+        let noted: Result<(), ProtocolError> = noted.await;
+        if let Err(error) = noted {
+            warn!(session_id = %id.0, code = %error.code, "the removal of newer work is not noted");
+        }
+    }
+
+    /// Takes the word of `source` that the newer work it held of the take-over
+    /// `move_id` is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error or `session_store_failed`.
+    pub(crate) async fn forget_newer_work_of_peer(
+        &self,
+        id: &SessionId,
+        move_id: &str,
+        source: &HostRef,
+    ) -> Result<(), ProtocolError> {
+        let _guard = self.lock_lifecycle(id).await;
+        let Some(mut record) = self.find_move(move_id).await?.filter(|record| {
+            record.session_id == id.0
+                && record.role == MoveRole::Target
+                && record.peer_newer_work
+                && same_host(&record.peer, source)
+        }) else {
+            return Ok(());
+        };
+        record.peer_newer_work = false;
+        record.updated_at = timestamp_now();
+        let custody = self.entry_custody(id).await.ok().flatten();
+        self.write_claim(id, custody.as_ref(), std::slice::from_ref(&record))
+            .await
     }
 
     async fn session_moves(&self, id: &SessionId) -> Result<Vec<MoveRecord>, ProtocolError> {

@@ -53,6 +53,7 @@
       "custody": {
         "epoch": 2,
         "move_step": "away",
+        "newer_work_on_peer": true,
         "peer": {
           "host_id": "h-1",
           "label": "desk",

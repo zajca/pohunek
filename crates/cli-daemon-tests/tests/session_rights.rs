@@ -1322,6 +1322,7 @@ const OWNER_ONLY_METHODS: &[&str] = &[
 /// list, the reports of session hooks and the calls of a peer daemon.
 const OTHER_METHODS: &[&str] = &[
     "move.peers",
+    "session.prepared",
     "handover.check",
     "handover.open",
     "handover.prepare",
