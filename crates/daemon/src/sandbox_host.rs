@@ -170,13 +170,18 @@ impl SandboxHost {
         let _turn = self.turn.lock().await;
         let files = match self.files().await {
             Ok(files) => files,
-            Err(status) => return Ok(status),
+            Err(status) => return Ok(*status),
         };
         let mut missing = self.absent();
         let mut found = None;
         if missing.is_empty() {
             match self.ask(&files.images, Action::Probe).await? {
-                Reply::Ready { version } => return Ok(ready(version)),
+                Reply::Ready { version } => {
+                    return Ok(SandboxStatus {
+                        tools_left_out: self.left_out_tools(),
+                        ..ready(version)
+                    })
+                }
                 // A damaged file has to be fetched again.
                 reply => {
                     found = Some(reply);
@@ -200,6 +205,7 @@ impl SandboxHost {
             what: Some(what),
             remedy: Some("run `pohunek sandbox setup`".to_owned()),
             version: None,
+            tools_left_out: Vec::new(),
             downloads: missing,
         })
     }
@@ -212,7 +218,7 @@ impl SandboxHost {
     /// file that cannot be written.
     pub async fn prepare(&self, id: &str, work: &Work) -> Result<Prepared, ProtocolError> {
         let _turn = self.turn.lock().await;
-        let not_ready = |status: SandboxStatus| {
+        let not_ready = |status: Box<SandboxStatus>| {
             unavailable(
                 status.what.as_deref().unwrap_or("the sandbox is not ready"),
                 status
@@ -465,7 +471,7 @@ impl SandboxHost {
         let _turn = self.turn.lock().await;
         let files = match self.files().await {
             Ok(files) => files,
-            Err(status) => return Ok(status),
+            Err(status) => return Ok(*status),
         };
         let missing = self.broken().await?;
         let preflight = Action::Preflight {
@@ -500,10 +506,14 @@ impl SandboxHost {
             .await?;
         }
         let status = self.check(&files).await?;
-        if status.state == SandboxSetupState::Ready {
-            self.build_known_tools(&files.images).await;
+        if status.state != SandboxSetupState::Ready {
+            return Ok(status);
         }
-        Ok(status)
+        self.build_known_tools(&files.images).await;
+        Ok(SandboxStatus {
+            tools_left_out: self.left_out_tools(),
+            ..status
+        })
     }
 
     /// Writes the ramdisk and runs the provider's setup over the installed
@@ -530,22 +540,28 @@ impl SandboxHost {
 
     /// The files of this daemon, or the status of a host that lacks its sandbox
     /// programs.
-    async fn files(&self) -> Result<Files, SandboxStatus> {
+    async fn files(&self) -> Result<Files, Box<SandboxStatus>> {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            return Err(SandboxStatus {
+            return Err(Box::new(SandboxStatus {
                 state: SandboxSetupState::Unavailable,
                 what: Some("sandboxes run on Linux x86_64 only".to_owned()),
                 remedy: Some("start the session without a sandbox".to_owned()),
                 version: None,
+                tools_left_out: Vec::new(),
                 downloads: Vec::new(),
-            });
+            }));
         }
-        let absent = |program: &Path| SandboxStatus {
-            state: SandboxSetupState::Unavailable,
-            what: Some(format!("{} is not installed", program.display())),
-            remedy: Some("install a Pohunek release that ships the sandbox programs".to_owned()),
-            version: None,
-            downloads: Vec::new(),
+        let absent = |program: &Path| {
+            Box::new(SandboxStatus {
+                state: SandboxSetupState::Unavailable,
+                what: Some(format!("{} is not installed", program.display())),
+                remedy: Some(
+                    "install a Pohunek release that ships the sandbox programs".to_owned(),
+                ),
+                version: None,
+                tools_left_out: Vec::new(),
+                downloads: Vec::new(),
+            })
         };
         if !self.config.supervisor.is_file() {
             return Err(absent(&self.config.supervisor));
@@ -663,6 +679,7 @@ fn ready(version: String) -> SandboxStatus {
         what: None,
         remedy: None,
         version: Some(version),
+        tools_left_out: Vec::new(),
         downloads: Vec::new(),
     }
 }
@@ -702,6 +719,7 @@ fn stopped(reply: Reply) -> Result<SandboxStatus, ProtocolError> {
         what: Some(what),
         remedy: Some(remedy),
         version: None,
+        tools_left_out: Vec::new(),
         downloads: Vec::new(),
     })
 }

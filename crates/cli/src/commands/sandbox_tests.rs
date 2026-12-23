@@ -24,6 +24,7 @@ fn status(state: SandboxSetupState, downloads: Vec<SandboxDownload>) -> Value {
         remedy: (state == SandboxSetupState::Unavailable).then(|| "add the group".to_owned()),
         version: None,
         downloads,
+        tools_left_out: Vec::new(),
     })
     .expect("encode a status")
 }

@@ -279,6 +279,9 @@ fn report(status: &SandboxStatus, json: bool) -> Result<ExitCode, CliError> {
             "The sandbox is ready (Firecracker {}).",
             status.version.as_deref().unwrap_or("of an unknown version")
         );
+        for note in &status.tools_left_out {
+            println!("{}", sanitize(note));
+        }
     } else {
         println!(
             "The sandbox is not ready: {}.",

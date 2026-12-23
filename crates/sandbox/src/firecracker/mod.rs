@@ -60,6 +60,8 @@ const MKE2FS_LOCATIONS: [&str; 4] = [
 /// Where distributions install Git, which imports what a guest committed.
 const GIT_LOCATIONS: [&str; 3] = ["/usr/bin/git", "/bin/git", "/run/current-system/sw/bin/git"];
 const MIB: u64 = 1024 * 1024;
+/// Inodes an image with content gets beyond one for each of its files.
+const SPARE_INODES: u64 = 4096;
 /// Smallest seed image, which also holds the file system's tables.
 const MIN_SEED_MIB: u64 = 32;
 /// Block size of the images.
@@ -899,6 +901,22 @@ fn tree_bytes(root: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
+/// The files, directories and links below `root`.
+fn tree_entries(root: &Path) -> io::Result<u64> {
+    let mut total = 0_u64;
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            total = total.saturating_add(1);
+            if entry.file_type()?.is_dir() {
+                directories.push(entry.path());
+            }
+        }
+    }
+    Ok(total)
+}
+
 /// Creates the ext4 disk of `mib` MiB at `path`, holding the files of `content`
 /// when given.
 fn format_disk(path: &Path, mib: u32, content: Option<&Path>) -> Result<(), SandboxError> {
@@ -917,6 +935,10 @@ fn format_disk(path: &Path, mib: u32, content: Option<&Path>) -> Result<(), Sand
     let mut command = Command::new(formatter);
     command.args(["-q", "-F", "-t", "ext4"]);
     if let Some(content) = content {
+        // By size alone a tree of small files runs out of inodes.
+        let entries = tree_entries(content).map_err(|source| io_error(content, source))?;
+        let inodes = entries.saturating_add(SPARE_INODES);
+        command.arg("-N").arg(inodes.to_string());
         command.arg("-d").arg(content);
     }
     let status = command

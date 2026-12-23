@@ -27,4 +27,9 @@ export type SandboxStatus = {
    * What a setup still has to fetch; empty when nothing.
    */
   downloads?: Array<SandboxDownload>;
+  /**
+   * What of the owner's tools the last build of a ready host left out, one
+   * sentence each.
+   */
+  tools_left_out?: Array<string>;
 };

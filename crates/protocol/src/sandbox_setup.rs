@@ -108,6 +108,11 @@ pub struct SandboxStatus {
     /// What a setup still has to fetch; empty when nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub downloads: Vec<SandboxDownload>,
+    /// What of the owner's tools the last build of a ready host left out, one
+    /// sentence each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<String>>", optional))]
+    pub tools_left_out: Vec<String>,
 }
 
 /// Parameters of `sandbox.setup`.

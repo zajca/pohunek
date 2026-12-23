@@ -22,6 +22,8 @@ use sha2::{Digest as _, Sha256};
 
 use super::{create_private_directory, unavailable, SandboxHost, Work};
 
+/// What the last build of tool disks left out, in their directory.
+const NOTES: &str = "left-out.json";
 /// Directory of the tool disks, under the sandbox directory.
 const TOOLS: &str = "tools";
 /// Files of a project that pin its toolchain, in the order rustup reads them.
@@ -116,6 +118,7 @@ pub(super) fn sources(
     home: &Path,
     pinned: Option<&str>,
     read: &[PathBuf],
+    private: &[PathBuf],
     notes: &mut Vec<String>,
 ) -> Result<Vec<Source>, String> {
     let mut found = Vec::new();
@@ -132,7 +135,12 @@ pub(super) fn sources(
     found.extend(plain(home, "mise", ".local/share/mise", &["installs"], &[]));
     let mut added = Vec::new();
     for folder in read {
-        match added_folder(home, folder)? {
+        match added_folder(home, private, folder)? {
+            // 4. Two mounts over one path would share what is written there.
+            Some(folder) if mounted(&found, &folder) => notes.push(format!(
+                "`[sandbox] read` names {}, which a tool folder covers already",
+                folder.display()
+            )),
             Some(folder) => added.push(folder),
             // Not there on this host is no reason to start no session.
             None => notes.push(format!(
@@ -161,7 +169,11 @@ pub(super) fn sources(
 
 /// The folder `[sandbox] read` names, resolved, unless it holds or lies in one
 /// of the owner's secrets. `None` for one that is not there.
-fn added_folder(home: &Path, folder: &Path) -> Result<Option<PathBuf>, String> {
+fn added_folder(
+    home: &Path,
+    private: &[PathBuf],
+    folder: &Path,
+) -> Result<Option<PathBuf>, String> {
     let resolved = match fs::canonicalize(folder) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         resolved => resolved.map_err(|error| {
@@ -178,7 +190,12 @@ fn added_folder(home: &Path, folder: &Path) -> Result<Option<PathBuf>, String> {
         ));
     }
     let home = fs::canonicalize(home).unwrap_or_else(|_missing| home.to_path_buf());
-    let secret = SECRETS.iter().map(|name| home.join(name)).find(|secret| {
+    let secrets = SECRETS
+        .iter()
+        .map(|name| home.join(name))
+        .chain(private.iter().cloned())
+        .chain(moved_secrets());
+    let secret = secrets.into_iter().find(|secret| {
         let secret = fs::canonicalize(secret).unwrap_or_else(|_missing| secret.clone());
         resolved.starts_with(&secret) || secret.starts_with(&resolved)
     });
@@ -190,6 +207,44 @@ fn added_folder(home: &Path, folder: &Path) -> Result<Option<PathBuf>, String> {
         )),
         None => Ok(Some(resolved)),
     }
+}
+
+/// Whether `folder` is, holds or lies in a folder of `sources`.
+fn mounted(sources: &[Source], folder: &Path) -> bool {
+    sources
+        .iter()
+        .flat_map(|source| &source.folders)
+        .any(|(top, _)| {
+            let top = fs::canonicalize(top).unwrap_or_else(|_missing| top.clone());
+            folder.starts_with(&top) || top.starts_with(folder)
+        })
+}
+
+/// Where the environment moves agent homes and Pohunek's folders.
+fn moved_secrets() -> Vec<PathBuf> {
+    let agents = [
+        std::env::var_os("CLAUDE_CONFIG_DIR"),
+        std::env::var_os("CODEX_HOME"),
+        std::env::var_os("PI_CODING_AGENT_DIR"),
+    ];
+    let pohunek = [
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("XDG_DATA_HOME"),
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    ];
+    agents
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .chain(
+            pohunek
+                .into_iter()
+                .flatten()
+                .map(|base| PathBuf::from(base).join("pohunek")),
+        )
+        .filter(|path| path.is_absolute())
+        .collect()
 }
 
 /// A source of one folder of the home, with those of `entries` that are there.
@@ -239,9 +294,11 @@ fn rust(home: &Path, pinned: Option<&str>) -> Option<Source> {
         .filter(|name| {
             wanted.iter().any(|wanted| {
                 name == wanted
+                    // A target triple follows, not a date.
                     || name
                         .strip_prefix(wanted)
-                        .is_some_and(|rest| rest.starts_with('-'))
+                        .and_then(|rest| rest.strip_prefix('-'))
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic()))
             })
         })
         .map(|name| Path::new("toolchains").join(name))
@@ -336,7 +393,12 @@ fn children(directory: &Path) -> Vec<String> {
 }
 
 fn excluded(home: &Path, path: &Path) -> bool {
-    let Ok(below) = path.strip_prefix(home) else {
+    // An added folder is named by its resolved path, a known one by the home's.
+    let resolved = fs::canonicalize(home).ok();
+    let Some(below) = std::iter::once(home)
+        .chain(resolved.as_deref())
+        .find_map(|home| path.strip_prefix(home).ok())
+    else {
         return false;
     };
     EXCLUDED.iter().any(|pattern| {
@@ -571,10 +633,10 @@ impl SandboxHost {
 
     /// The sentence that refuses a folder of `[sandbox] read`, when one does.
     pub(super) fn refused_folder(&self) -> Option<String> {
-        self.config
-            .read
-            .iter()
-            .find_map(|folder| added_folder(&self.config.home, folder).err())
+        self.config.read.iter().find_map(|folder| {
+            let private = std::slice::from_ref(&self.config.directory);
+            added_folder(&self.config.home, private, folder).err()
+        })
     }
 
     /// The tool disks of a session, built where the host has none of what the
@@ -592,9 +654,10 @@ impl SandboxHost {
     ) -> Result<Vec<ToolDisk>, ProtocolError> {
         let home = self.config.home.clone();
         let read = self.config.read.clone();
+        let private = vec![self.config.directory.clone()];
         let found = tokio::task::spawn_blocking(move || {
             let mut notes = Vec::new();
-            let sources = sources(&home, pinned.as_deref(), &read, &mut notes)?;
+            let sources = sources(&home, pinned.as_deref(), &read, &private, &mut notes)?;
             let scanned: Vec<Scanned> = sources
                 .iter()
                 .filter_map(|source| scan(&home, source, &mut notes))
@@ -628,7 +691,16 @@ impl SandboxHost {
                 Err(reason) => notes.push(format!("{name} is left out: {reason}")),
             }
         }
+        keep_notes(&directory, notes);
         Ok(disks)
+    }
+
+    /// What of the owner's tools the last build left out.
+    pub(super) fn left_out_tools(&self) -> Vec<String> {
+        fs::read(self.config.directory.join(TOOLS).join(NOTES))
+            .ok()
+            .and_then(|notes| serde_json::from_slice(&notes).ok())
+            .unwrap_or_default()
     }
 
     async fn tool_disk(
@@ -730,6 +802,20 @@ fn free_bytes(directory: &Path) -> io::Result<u64> {
     Ok(space.f_bavail.saturating_mul(space.f_frsize))
 }
 
+/// A note that cannot be kept is missing from `sandbox status` only.
+fn keep_notes(directory: &Path, notes: &[String]) {
+    let said: Vec<String> = notes
+        .iter()
+        .map(|note| note.escape_debug().to_string())
+        .collect();
+    let kept = serde_json::to_vec(&said)
+        .map_err(io::Error::from)
+        .and_then(|said| fs::write(directory.join(NOTES), said));
+    if let Err(error) = kept {
+        tracing::warn!(error = %error, "what the tool disks leave out is not kept");
+    }
+}
+
 fn remove_tree(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -773,7 +859,7 @@ fn prune(directory: &Path, instances: &Path) -> io::Result<()> {
     }
     named.extend(newest.into_values().map(|(_, path)| path));
     for path in entries(directory)? {
-        if named.contains(&path) {
+        if named.contains(&path) || path.ends_with(NOTES) {
             continue;
         }
         if path.is_dir() {

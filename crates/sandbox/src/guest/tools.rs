@@ -11,6 +11,7 @@ use std::path::Path;
 use nix::mount::{mount, MsFlags};
 use pohunek_sandbox::control::GuestUser;
 use pohunek_sandbox::tools::ToolFolders;
+use sha2::{Digest as _, Sha256};
 
 use crate::user::create_for;
 
@@ -75,11 +76,12 @@ fn mounted(
         .map_err(|errno| io::Error::other(format!("mount {source} on {target}: {errno}")))
 }
 
-/// A directory name for `path`, the same at every launch.
+/// A directory name for `path`, the same at every launch and with every later
+/// helper: a resume finds its writes by it.
 fn hex(path: &str) -> String {
-    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
-
-    let mut hash = DefaultHasher::new();
-    path.hash(&mut hash);
-    format!("{:016x}", hash.finish())
+    Sha256::digest(path.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .concat()
 }

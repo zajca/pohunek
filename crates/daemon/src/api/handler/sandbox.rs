@@ -26,6 +26,7 @@ pub(super) async fn handle_status(request: &Request, sessions: &SessionRegistry)
                 remedy: None,
                 version: None,
                 downloads: Vec::new(),
+                tools_left_out: Vec::new(),
             },
         );
     };
