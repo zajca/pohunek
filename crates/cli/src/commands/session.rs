@@ -1288,7 +1288,7 @@ pub(crate) async fn ensure_lifecycle_allowed(
     paths: &Paths,
     target: &Target,
     operation: &'static str,
-) -> Result<(), CliError> {
+) -> Result<Option<SessionInfo>, CliError> {
     let mut sdk = Client::connect_pinned(host, paths).await?.into_sdk();
     let sessions = sdk
         .call::<protocol::method::SessionList>(SessionListParams {
@@ -1309,7 +1309,9 @@ pub(crate) async fn ensure_lifecycle_allowed(
             session_id: target.session_id.clone(),
         });
     }
-    Ok(())
+    Ok(sessions
+        .into_iter()
+        .find(|session| session.id.0 == target.session_id))
 }
 
 /// Run `session stop` against the daemon for `host`.

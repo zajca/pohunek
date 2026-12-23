@@ -1985,9 +1985,17 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     let host = client::PinnedHost::resolve(&host).await?;
                     let target =
                         commands::session::resolve_target_pinned(&host, &paths, &target).await?;
-                    commands::session::ensure_lifecycle_allowed(&host, &paths, &target, "remove")
-                        .await?;
-                    if !commands::session_labels::confirm_removal(&host, &paths, &target, yes, json)
+                    let listed = commands::session::ensure_lifecycle_allowed(
+                        &host, &paths, &target, "remove",
+                    )
+                    .await?;
+                    if !yes
+                        && !commands::session_labels::confirm_removal(
+                            &host,
+                            &paths,
+                            listed.as_ref(),
+                            json,
+                        )
                         .await?
                     {
                         return Ok(ExitCode::FAILURE);

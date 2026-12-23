@@ -1584,11 +1584,33 @@ pub(crate) async fn attach_following(
     take: bool,
     viewer: bool,
 ) -> Result<(), CliError> {
-    let id = SessionId(target.session_id.clone());
+    let mut id = SessionId(target.session_id.clone());
     let (mut host, mut target) = (host.to_owned(), target.clone());
     let mut epoch = 0;
+    let mut named = true;
     for _hop in 0..=MAX_REDIRECTS {
-        let attached = Box::pin(run_attach(&host, paths, &target, take, viewer)).await;
+        let mut attached = Box::pin(run_attach(&host, paths, &target, take, viewer)).await;
+        // What the daemon knows no session by may be the name of one. An id
+        // costs no lookup, and a name two sessions have is refused with both.
+        let unknown = attached.as_ref().is_err_and(|error| {
+            daemon_refusal(error).is_some_and(|refused| refused.code == "session_not_found")
+        });
+        if std::mem::take(&mut named) && unknown {
+            let resolved = async {
+                let pinned = PinnedHost::resolve(&host).await?;
+                resolve_target_pinned(&pinned, paths, &target).await
+            };
+            match resolved.await {
+                Ok(resolved) if resolved.session_id != target.session_id => {
+                    id = SessionId(resolved.session_id.clone());
+                    target = resolved;
+                    attached = Box::pin(run_attach(&host, paths, &target, take, viewer)).await;
+                }
+                Err(ambiguous @ CliError::AmbiguousSessionName { .. }) => return Err(ambiguous),
+                // The daemon's own refusal says more than a lookup that failed.
+                _ => {}
+            }
+        }
         let refused = match &attached {
             // The person left.
             Ok(AttachEnded::Left) => return Ok(()),

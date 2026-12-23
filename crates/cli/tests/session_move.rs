@@ -334,6 +334,14 @@ fn take_over_answer(script: &Script, request: &Request) -> Option<Result<Value, 
                 .push((request.method().to_owned(), request.params().clone()));
             json!({"removed": true, "stopped": false, "worktrees_removed": 0, "worktrees_failed": 0})
         }
+        "session.take_back" => {
+            script
+                .written
+                .lock()
+                .expect("written")
+                .push((request.method().to_owned(), request.params().clone()));
+            json!({"session": script.listed[0]})
+        }
         _ => return None,
     }))
 }
@@ -2503,4 +2511,109 @@ fn a_list_names_a_moved_session_without_asking_its_host() {
     }
 
     assert!(!asked.exists(), "the other host was asked");
+}
+
+/// A machine whose `fix-login` moved away, listed `copies` times under that
+/// name, and what its daemon was asked to change.
+fn moved_away(copies: usize, attach: Option<ProtocolError>) -> (Machines, Written) {
+    let written = Written::default();
+    let mut listed = vec![moved("away", None, false, "stopped")];
+    if copies > 1 {
+        let mut other = listed[0].clone();
+        other["id"] = json!("s-01K0MOVE0000000000000000BB");
+        listed.push(other);
+    }
+    let machines = Machines::new(
+        Script {
+            listed,
+            attach,
+            written: Arc::clone(&written),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    (machines, written)
+}
+
+fn ran(machines: &Machines, arguments: &[&str]) -> (String, Option<i32>) {
+    let output = machines
+        .here
+        .command(pohunek_test_support::bin_exe("pohunek"))
+        .args(arguments)
+        .env("PATH", machines.here.root().join("bin"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the CLI");
+    screen(&output)
+}
+
+fn unknown_session() -> ProtocolError {
+    ProtocolError::new(
+        ErrorClass::Runtime,
+        "session_not_found",
+        "no such session",
+        None,
+    )
+}
+
+#[test]
+fn a_take_back_names_the_session_in_its_hint_and_its_end() {
+    let (machines, written) = moved_away(1, None);
+
+    let (refused, code) = ran(&machines, &["session", "take-back", "fix-login"]);
+
+    assert_eq!(code, Some(1), "{refused}");
+    assert!(
+        refused.ends_with("run: pohunek session take-back fix-login --yes\n"),
+        "{refused}"
+    );
+    assert!(written.lock().expect("written").is_empty());
+
+    let (taken, code) = ran(&machines, &["session", "take-back", "fix-login", "--yes"]);
+
+    assert_eq!(code, Some(0), "{taken}");
+    assert!(
+        taken.contains("pohunek session resume fix-login"),
+        "{taken}"
+    );
+}
+
+#[test]
+fn an_attach_by_name_reaches_the_session_of_that_name() {
+    let (machines, written) = moved_away(1, Some(unknown_session()));
+
+    let (text, _code) = ran(&machines, &["attach", "fix-login"]);
+
+    let asked: Vec<Value> = written
+        .lock()
+        .expect("written")
+        .iter()
+        .map(|(_, params)| params["session_id"].clone())
+        .collect();
+    assert_eq!(asked, [json!("fix-login"), json!(SESSION)], "{text}");
+}
+
+#[test]
+fn a_name_two_sessions_have_is_refused_by_attach_and_take_back() {
+    for arguments in [
+        &["attach", "fix-login"][..],
+        &["session", "take-back", "fix-login", "--yes"][..],
+    ] {
+        let (machines, written) = moved_away(2, Some(unknown_session()));
+
+        let (refused, code) = ran(&machines, arguments);
+
+        assert_eq!(code, Some(1), "{refused}");
+        assert!(
+            refused.contains(SESSION) && refused.contains("s-01K0MOVE0000000000000000BB"),
+            "{refused}"
+        );
+        let asked = written.lock().expect("written");
+        assert!(
+            asked
+                .iter()
+                .all(|(_, params)| params["session_id"] == "fix-login"),
+            "{asked:?}"
+        );
+    }
 }

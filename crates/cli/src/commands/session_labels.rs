@@ -12,7 +12,7 @@ use super::session::format_age;
 use serde::Serialize;
 
 use protocol::{
-    method, CustodyState, MoveStep, PreparedSession, SessionId, SessionInfo, SessionListParams,
+    method, CustodyState, MoveStep, PreparedSession, SessionInfo, SessionListParams,
     MOVE_NEWER_WORK_HERE,
 };
 
@@ -20,7 +20,7 @@ use super::plugin::sanitize;
 use crate::client::{Client, PinnedHost};
 use crate::error::CliError;
 use crate::paths::Paths;
-use crate::target::{is_local_host, Target};
+use crate::target::is_local_host;
 
 /// The ownership row: the current owner's label and how many clients are
 /// attached to the session, as the daemon reported the view.
@@ -509,21 +509,16 @@ pub(crate) async fn run_list_moved(host: &str, paths: &Paths) -> Result<(), CliE
 
 /// Asks before `session rm` deletes work only this copy has. `false` when the
 /// removal must not go on; what to do has been said then. `host` is where the
-/// copy is, `yes` the person's consent given on the command line.
+/// copy is, `info` its record there.
 pub(crate) async fn confirm_removal(
     host: &PinnedHost,
     paths: &Paths,
-    target: &Target,
-    yes: bool,
+    info: Option<&SessionInfo>,
     json: bool,
 ) -> Result<bool, CliError> {
-    if yes {
+    let Some(info) = info else {
         return Ok(true);
-    }
-    let mut client = Client::connect_pinned(host, paths).await?;
-    let info = client
-        .call::<method::SessionInspect>(SessionId(target.session_id.clone()))
-        .await?;
+    };
     let Some(custody) = info.custody.as_ref().filter(|custody| {
         custody.state == CustodyState::Superseded
             && custody.reason.as_deref() == Some(MOVE_NEWER_WORK_HERE)
@@ -549,6 +544,7 @@ pub(crate) async fn confirm_removal(
         }
         return Ok(agreed);
     }
+    let mut client = Client::connect_pinned(host, paths).await?;
     let every = client.session_list(SessionListParams::default()).await?;
     let command = format!(
         "{} session rm {} --yes",
