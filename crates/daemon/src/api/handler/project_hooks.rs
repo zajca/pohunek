@@ -97,8 +97,9 @@ pub(super) async fn handle_project_answer_hooks(
 /// Judges the scripts the resume of `id` can fire: the line the answer carries,
 /// or `hook_answer_needed` when `ask` is set.
 ///
-/// A session without a project, one that skips the in-repo layer and one the
-/// resume itself refuses have nothing to judge.
+/// A session without a project, one that skips the in-repo layer and one that
+/// cannot be inspected have nothing to judge. The caller drops the question of
+/// a resume that would be refused.
 ///
 /// # Errors
 ///

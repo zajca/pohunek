@@ -48,8 +48,14 @@ pub(crate) const RESUMED_WORKTREE_EVENTS: [RepoHookKind; 5] = [
 
 /// The attributes that decide whether a checked-out file differs from its
 /// committed content.
-const CONVERSION_ATTRIBUTES: [&str; 5] =
-    ["filter", "ident", "working-tree-encoding", "eol", "text"];
+const CONVERSION_ATTRIBUTES: [&str; 6] = [
+    "filter",
+    "ident",
+    "working-tree-encoding",
+    "eol",
+    "text",
+    "crlf",
+];
 
 /// One script found for a start, with its path below what it was read from.
 #[derive(Debug)]
@@ -333,8 +339,12 @@ fn conversions(reader: &RepositoryReader) -> Result<HashMap<String, Conversion>,
             let found = attributes.get(path.as_bytes()).unwrap_or(&none);
             let value = |name: &str| found.get(name.as_bytes()).copied();
             let set = |name: &str| value(name).is_some_and(|value| value != b"unset");
-            let eol = value("eol");
-            let text = value("text");
+            // The legacy `crlf` attribute speaks only where `text` does not,
+            // and its `input` value asks for LF endings.
+            let legacy = value("text").is_none().then(|| value("crlf")).flatten();
+            let eol = value("eol")
+                .or_else(|| (legacy == Some(b"input".as_slice())).then_some(b"lf".as_slice()));
+            let text = value("text").or(legacy);
             let conversion = if set("filter") || set("ident") || set("working-tree-encoding") {
                 Conversion::Always
             } else if text == Some(b"unset".as_slice()) {
@@ -574,25 +584,25 @@ pub(crate) fn required_refusal(review: &HookReview, revision: &str) -> Option<Pr
     ))
 }
 
-/// Whether the commit of `branch` holds the `post-create` script that
-/// `checkout` holds, so `project hooks --commit` can answer it.
+/// Whether the commit of `branch` holds the script of `event` that `checkout`
+/// holds, so `project hooks --commit` can answer it.
 pub(super) fn held_by_branch(
     repository: &Path,
     branch: &str,
     checkout: &Path,
     search_path: &SearchPath,
+    event: RepoHookKind,
 ) -> bool {
     let digest = |script: &Script| match script {
         Script::Ready { sha256, .. } => Some(sha256.clone()),
         Script::Absent | Script::Unusable { .. } => None,
     };
-    let Some(run) = digest(&repo_hooks::read(checkout, RepoHookKind::PostCreate)) else {
+    let Some(run) = digest(&repo_hooks::read(checkout, event)) else {
         return false;
     };
     commit_candidates(repository, branch, search_path).is_ok_and(|candidates| {
         candidates.iter().any(|candidate| {
-            candidate.event == RepoHookKind::PostCreate
-                && digest(&candidate.script).as_ref() == Some(&run)
+            candidate.event == event && digest(&candidate.script).as_ref() == Some(&run)
         })
     })
 }

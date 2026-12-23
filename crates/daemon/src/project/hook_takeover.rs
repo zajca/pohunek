@@ -125,6 +125,16 @@ impl Records {
         })
     }
 
+    /// The root of every worktree a stored record names.
+    fn worktree_roots(&self) -> impl Iterator<Item = &Path> {
+        let bound = self.worktrees.iter().map(|binding| binding.path.as_path());
+        let sessions = self
+            .sessions
+            .iter()
+            .filter_map(|record| record.info.worktree_path.as_deref());
+        bound.chain(sessions)
+    }
+
     /// Every directory a session of `project` used, each with whether that
     /// session skips the in-repo hook layer.
     fn directories(&self, project: &str) -> Vec<(&Path, bool)> {
@@ -284,17 +294,21 @@ fn finish(
     let project_id = project.id();
     // Stable, so scripts of one source keep the order they were read in.
     scripts.sort_by_key(|(source, _)| *source);
-    let read = scripts.len();
     let scripts = scripts.into_iter().map(|(_, script)| script).collect();
-    if let Err(error) = projects.finish_takeover(&project.git_common_dir, scripts) {
-        warn!(%project_id, %error, "the hook scripts in use cannot be recorded");
-        return;
-    }
+    // The record holds each content once and drops its oldest past the limit,
+    // so it may keep fewer scripts than were read.
+    let kept = match projects.finish_takeover(&project.git_common_dir, scripts) {
+        Ok(kept) => kept,
+        Err(error) => {
+            warn!(%project_id, %error, "the hook scripts in use cannot be recorded");
+            return;
+        }
+    };
     match outcome {
-        Ok(()) => info!(%project_id, scripts = read, "took over the hook scripts in use"),
+        Ok(()) => info!(%project_id, scripts = kept, "took over the hook scripts in use"),
         Err(reason) => warn!(
             %project_id,
-            scripts = read,
+            scripts = kept,
             %reason,
             "took over only a part of the hook scripts in use; the rest is asked about"
         ),
@@ -321,8 +335,21 @@ fn read_project(
     // Checkout root -> whether any session in it runs the in-repo layer.
     let mut used: HashMap<PathBuf, bool> = HashMap::new();
     let mut stored: Vec<PathBuf> = Vec::new();
+    let removed: Vec<PathBuf> = records
+        .worktree_roots()
+        .map(canonical_or_original)
+        .filter(|root| !root.exists())
+        .collect();
     for (directory, skip) in records.directories(&project.id()) {
         let directory = canonical_or_original(directory);
+        // A removed directory has no checkout of its own to be judged by. It
+        // says nothing about the one around it when it was a worktree. Any
+        // other may have been part of that checkout, so there only its switch
+        // counts, which can leave a checkout out and never take it over.
+        let was_worktree = || removed.iter().any(|root| directory.starts_with(root));
+        if !directory.exists() && (!skip || was_worktree()) {
+            continue;
+        }
         *used.entry(checkout_root(&directory)).or_default() |= !skip;
         if !stored.contains(&directory) {
             stored.push(directory);

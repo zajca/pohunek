@@ -264,7 +264,14 @@ pub(super) async fn handle_session_resume(request: &Request, state: &DaemonState
     let hooks_off =
         match super::project_hooks::resume_check(&state.sessions, params.session_id(), ask).await {
             Ok(warning) => warning,
-            Err(err) => return error_value(request, err),
+            Err(question) => {
+                // A resume that is refused anyway says why instead of asking.
+                let refusal = state
+                    .sessions
+                    .resume_refusal(params.session_id(), change)
+                    .await;
+                return error_value(request, refusal.unwrap_or(question));
+            }
         };
     match state
         .sessions

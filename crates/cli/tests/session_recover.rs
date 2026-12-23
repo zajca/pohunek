@@ -405,10 +405,11 @@ fn targets_on_different_hosts_are_refused_before_any_request() {
 #[test]
 fn a_recovery_prints_the_line_of_each_recovered_session() {
     const LINE: &str = "Repository scripts are off until you allow them: session-start.";
+    const COMMAND: &str = "In a terminal: pohunek project hooks p --checkout '/workspace/project'";
     let (groups, members) = mixed_group();
     let (answer, _) = daemon(true, groups, members, |_, id| {
         let mut resumed = session(id);
-        resumed["warnings"] = json!([{ "kind": "hook", "message": LINE }]);
+        resumed["warnings"] = json!([{ "kind": "hook", "message": LINE, "detail": COMMAND }]);
         Ok(json!({ "session": resumed }))
     });
 
@@ -416,4 +417,5 @@ fn a_recovery_prints_the_line_of_each_recovered_session() {
 
     let text = stdout(&output);
     assert_eq!(text.matches(LINE).count(), 2, "{text}");
+    assert_eq!(text.matches(COMMAND).count(), 2, "{text}");
 }
