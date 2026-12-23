@@ -39,6 +39,10 @@ use tokio::io::AsyncWriteExt as _;
 
 use crate::runtime::lifecycle::SessionLocks;
 
+/// Longest `doctor` looks at the folders of `[sandbox] read`: well within what
+/// its client waits for the whole report.
+const DOCTOR_FOLDERS_WAIT: Duration = Duration::from_secs(4);
+
 /// Longest one request of the provider may take. A setup boots the template
 /// check and hashes the root image.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(600);
@@ -583,19 +587,19 @@ impl SandboxHost {
     }
 
     /// The `daemon.doctor` check of a host that was set up, or `None` for one
-    /// that never was. Its text names no path.
+    /// that never was. The only paths in its text are folders of
+    /// `[sandbox] read`.
     pub(crate) async fn doctor_check(&self) -> Option<DoctorCheck> {
         if !self.state_directory().join(SETUP_RECORD).is_file() {
             return None;
         }
         let (status, detail) = match self.status().await {
-            Ok(status) if status.state == SandboxSetupState::Ready => match self.refused_folder() {
-                None => (DoctorStatus::Ok, "sandboxed sessions can start".to_owned()),
-                Some(refusal) => (
-                    DoctorStatus::Warn,
-                    format!("sandboxed sessions do not start: {refusal}"),
-                ),
-            },
+            Ok(status) if status.state == SandboxSetupState::Ready => {
+                match self.read_folder_problem(DOCTOR_FOLDERS_WAIT).await {
+                    None => (DoctorStatus::Ok, "sandboxed sessions can start".to_owned()),
+                    Some(problem) => (DoctorStatus::Warn, problem),
+                }
+            }
             _ => (
                 DoctorStatus::Warn,
                 "the sandbox was set up and is not ready; run `pohunek sandbox status`".to_owned(),

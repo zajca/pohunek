@@ -102,7 +102,8 @@ crate::tolerant_enum!(SandboxTakeOutcome);
 pub struct SandboxName {
     /// The name with control characters quoted, fit for a terminal.
     pub name: String,
-    /// The exact bytes of the name, as hexadecimal digits.
+    /// The exact bytes of the name, as hexadecimal digits; empty for a name
+    /// that is shown shortened.
     pub bytes: String,
 }
 

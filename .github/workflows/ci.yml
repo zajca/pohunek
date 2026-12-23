@@ -2307,6 +2307,21 @@ jobs:
             sudo sh -c 'apt-get -o Acquire::http::Timeout=30 update && apt-get -o Acquire::http::Timeout=30 install -y bubblewrap'
           /usr/bin/bwrap --version
 
+      # A scenario mounts a file system that never answers.
+      - name: Install fusermount3
+        run: |
+          set -euo pipefail
+          "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label apt-fuse3 \
+            --attempts "${CI_RETRY_ATTEMPTS:?}" \
+            --attempt-timeout "${CI_RETRY_ATTEMPT_TIMEOUT_APT_SECONDS:?}" \
+            --backoff "${CI_RETRY_BACKOFF_SECONDS:?}" -- \
+            sudo sh -c 'apt-get -o Acquire::http::Timeout=30 update && apt-get -o Acquire::http::Timeout=30 install -y fuse3'
+          fusermount3 --version
+          if [ ! -r /dev/fuse ] || [ ! -w /dev/fuse ]; then
+            echo "::error::the runner user cannot open /dev/fuse, which a sandbox scenario mounts"
+            exit 1
+          fi
+
       # The pinned static libghostty of the host target (#2538); exports LIBGHOSTTY_VT_DIR.
       - name: Provide libghostty-vt
         uses: ./.github/actions/libghostty-vt

@@ -15,7 +15,10 @@ those below mise), pipx's metadata below mise, `pip.conf` in the prefix of
 every uv and mise interpreter and environment and in the home, git's
 `~/.config/git/credentials`, and `~/.config/mise`. The same places are left out
 where a variable such as `CARGO_HOME` moves their folder, where a link on the
-way to them leads, and below every folder of `[sandbox] read`. A folder of
+way to them leads, and below every folder of `[sandbox] read`, where a plain
+`config` or `config.toml` counts only in a Cargo home (one holding `registry` or
+`bin/cargo`). `doctor` looks at the folders under a bound and names one it
+cannot read. A folder of
 secrets below `.config`, `.local/share` or `.local/state` is refused where its
 XDG variable moves it too. Each folder of `[sandbox] read` is judged alone: one
 that does not answer, is too large or cannot be read or copied is left out and

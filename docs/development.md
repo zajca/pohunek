@@ -390,6 +390,8 @@ The jobs form one graph:
   restriction, then loads `crates/sandbox/apparmor/bwrap` and runs the
   provider's scenarios and those of every daemon module that boots a machine
   (an `xtask` scenario holds its filter to them) with `POHUNEK_SANDBOX_E2E=1`, so a scenario that cannot run fails.
+  One scenario mounts a file system that never answers, so the job installs
+  `fuse3` and checks `/dev/fuse`.
   Ubuntu 24.04 uses the way that binds an opened file: its security update of
   bubblewrap 0.9.0 has `--ro-bind-fd`. The jail scenarios also run the
   path-bound way, with the pinned package the release shipped with and an

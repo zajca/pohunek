@@ -34,6 +34,9 @@ const ARRIVES: &str = "arriving-marker";
 const NEARLY_A_FOLDER: u64 = 3900 * 1024 * 1024;
 /// Longest path the system opens, without its NUL.
 const PATH_LIMIT: usize = 4095;
+/// Longest `daemon.doctor` may take beside a folder that never answers: less
+/// than its client waits.
+const DOCTOR_ANSWERS: Duration = Duration::from_secs(20);
 
 /// Every place a credential can be, below the home. Written out here rather
 /// than taken from the daemon, so that a place it stops leaving out is seen.
@@ -195,6 +198,15 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
         write(&moved.join(file), WITHHELD);
     }
     write(&moved.join("bin/control"), ARRIVES);
+    // What makes it a Cargo home.
+    write(&moved.join("bin/cargo"), ARRIVES);
+    // A folder that is no tool's home: its settings are the owner's own, and
+    // a file named for credentials stays out of it too.
+    let settings = directory.path().join("settings");
+    for file in ["config", "config.toml"] {
+        write(&settings.join(file), ARRIVES);
+    }
+    write(&settings.join("credentials.toml"), WITHHELD);
     let mut environment = ProcessEnv::lock();
     environment.remove("CARGO_HOME");
     // A version that is a link to where it was installed.
@@ -218,6 +230,7 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
     .to_vec();
     read.push(moved.clone());
     read.push(linked.clone());
+    read.push(settings.clone());
 
     let marker = |text: &str| {
         let (first, rest) = text.split_at(4);
@@ -225,14 +238,16 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
         format!("{first}\"\"{rest}")
     };
     let script = format!(
-        "cd $HOME; echo withheld:$(grep -rl {} $HOME/.. {moved} {linked} 2>/dev/null | wc -l); \
-         m=0; for f in {} {moved}/bin/control {linked}/etc/control; do \
+        "cd $HOME; echo withheld:$(grep -rl {} $HOME/.. {moved} {linked} {settings} \
+         2>/dev/null | wc -l); m=0; for f in {} {moved}/bin/control {linked}/etc/control \
+         {settings}/config {settings}/config.toml; do \
          grep -q {} $f || {{ echo gone $f; m=$((m+1)); }}; done; echo missing:$m; echo look\"\"ed",
         marker(WITHHELD),
         TOOL_FILES.join(" "),
         marker(ARRIVES),
         moved = moved.display(),
         linked = linked.display(),
+        settings = settings.display(),
     );
     let _ = session_reading(
         "credentials",
@@ -347,6 +362,17 @@ async fn a_folder_that_does_not_answer_costs_no_other() {
 
     let mount = Unanswered::mount(&directory.path().join("mount"));
     let stalled = mount.at.join("folder");
+    // A daemon of the same host, set up above, which reads the folder.
+    let asked = spawn_servers_configured("unanswered-doctor", Some(""), |_config| {}).await;
+    let mut asking = connect_unix(&asked.socket).await;
+    let mut reading = config(directory.path(), supervisor.clone(), guest.clone());
+    reading.read = vec![stalled.clone()];
+    asked.registry.enable_sandbox(reading);
+    let report = tokio::time::timeout(
+        DOCTOR_ANSWERS,
+        call::<_, protocol::DaemonDoctorResult>(&mut asking, method::DAEMON_DOCTOR, json!(null)),
+    )
+    .await;
     let mut settings = config(directory.path(), supervisor, guest);
     settings.read = vec![stalled.clone(), good];
     // Ends the wait for the folder that never answers. What else this host
@@ -360,6 +386,14 @@ async fn a_folder_that_does_not_answer_costs_no_other() {
     let notes = prepared.expect("an instance beside the mount").notes;
     let named = format!("names {}, which is left out", stalled.display());
     assert!(notes.iter().any(|note| note.contains(&named)), "{notes:?}");
+    let report = report.expect("`doctor` answers beside the mount");
+    let check = report
+        .report
+        .checks
+        .iter()
+        .find(|check| check.name == "sandbox")
+        .expect("the check of the sandbox");
+    assert!(check.detail.contains(&named), "{}", check.detail);
     let disks = |id: &str| -> serde_json::Value {
         let record = directory
             .path()
@@ -400,6 +434,10 @@ struct Unanswered {
 
 impl Unanswered {
     fn mount(at: &Path) -> Self {
+        assert!(
+            Path::new("/dev/fuse").exists(),
+            "there is no /dev/fuse: load the fuse kernel module (`modprobe fuse`)"
+        );
         std::fs::create_dir(at).expect("create the mount point");
         let (watched, theirs) = UnixStream::pair().expect("a socket pair");
         rustix::io::fcntl_setfd(&theirs, rustix::io::FdFlags::empty()).expect("pass the socket on");
@@ -408,7 +446,9 @@ impl Unanswered {
             .arg(at)
             .env("_FUSE_COMMFD", theirs.as_raw_fd().to_string())
             .spawn()
-            .expect("run fusermount3");
+            .unwrap_or_else(|error| {
+                panic!("cannot run fusermount3: install the fuse3 package ({error})")
+            });
         drop(theirs);
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut control = RecvAncillaryBuffer::new(&mut space);

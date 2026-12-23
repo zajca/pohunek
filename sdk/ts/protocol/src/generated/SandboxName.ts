@@ -9,7 +9,8 @@ export type SandboxName = {
    */
   name: string;
   /**
-   * The exact bytes of the name, as hexadecimal digits.
+   * The exact bytes of the name, as hexadecimal digits; empty for a name
+   * that is shown shortened.
    */
   bytes: string;
 };

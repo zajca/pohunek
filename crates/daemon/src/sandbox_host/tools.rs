@@ -119,7 +119,8 @@ const EXCLUDED: &[&str] = &[
 
 /// Folders of [`EXCLUDED`] that hold a tool. An owner can keep one anywhere
 /// and name it in `[sandbox] read`, and what moved it there may be known to a
-/// shell alone: its places are left out below every folder of `read` too.
+/// shell alone: its places are left out below every folder of `read` too, but
+/// for [`CARGO_SETTINGS`].
 const TOOL_HOMES: &[&str] = &[
     ".cargo",
     ".nvm",
@@ -129,6 +130,14 @@ const TOOL_HOMES: &[&str] = &[
     ".local/share/uv/tools",
     ".local/share/mise",
 ];
+
+/// Settings of Cargo that may hold a token. A folder of any kind can hold a
+/// file of such a name, so below a folder of `[sandbox] read` they are left out
+/// only where it is a Cargo home, which [`CARGO_HOME_MARKS`] shows.
+const CARGO_SETTINGS: &[&str] = &["config", "config.toml"];
+
+/// What a folder holds that is a Cargo home; one of them is enough.
+const CARGO_HOME_MARKS: &[&str] = &["registry", "bin/cargo"];
 
 /// The folders of the home the XDG variables move.
 const XDG_ROOTS: &[(&str, &str)] = &[
@@ -160,6 +169,21 @@ struct Excluded {
     /// Those below a folder of `[sandbox] read`, which are named when one is
     /// left out, as the file may be nothing secret there.
     below: Arc<[PathBuf]>,
+}
+
+/// What one folder of `[sandbox] read` is found to be.
+#[derive(Debug)]
+enum Found {
+    /// Where it lies, and the places left out below it.
+    Folder(PathBuf, Vec<PathBuf>),
+    /// Not there on this host.
+    Absent,
+    /// The sentence that refuses it.
+    Refused(String),
+    /// It could not be looked at, with why.
+    Failed(String),
+    /// It was not looked at in time.
+    Unanswered,
 }
 
 /// One disk to be built: folders of the host, and of each the entries that go.
@@ -694,12 +718,17 @@ fn excluded_places(home: &Path) -> Vec<PathBuf> {
 
 /// The places of the tool homes as they would lie below `folder`.
 fn places_below(folder: &Path) -> Vec<PathBuf> {
+    let cargo_home = CARGO_HOME_MARKS
+        .iter()
+        .any(|mark| fs::symlink_metadata(folder.join(mark)).is_ok());
     let named = EXCLUDED
         .iter()
         .flat_map(|pattern| {
             TOOL_HOMES.iter().filter_map(move |home| {
                 let rest = Path::new(pattern).strip_prefix(home).ok()?;
-                (!rest.as_os_str().is_empty()).then(|| folder.join(rest))
+                let settings = CARGO_SETTINGS.iter().any(|name| rest == Path::new(name));
+                (!rest.as_os_str().is_empty() && (cargo_home || !settings))
+                    .then(|| folder.join(rest))
             })
         })
         .collect();
@@ -1068,12 +1097,69 @@ impl SandboxHost {
         }
     }
 
-    /// The sentence that refuses a folder of `[sandbox] read`, when one does.
-    pub(super) fn refused_folder(&self) -> Option<String> {
-        self.config.read.iter().find_map(|folder| {
-            let private = std::slice::from_ref(&self.config.directory);
-            added_folder(&self.config.home, private, folder).err()
+    /// What `doctor` says about the folders of `[sandbox] read`: the refusal
+    /// of one that keeps sessions from starting, else the ones a session would
+    /// start without. `None` when all of them go. It answers within `wait`.
+    pub(super) async fn read_folder_problem(&self, wait: Duration) -> Option<String> {
+        let mut without = Vec::new();
+        for (named, found) in self.look_at_read(wait).await {
+            match found {
+                Found::Folder(..) | Found::Absent => {}
+                Found::Refused(refusal) => {
+                    return Some(format!("sandboxed sessions do not start: {refusal}"));
+                }
+                Found::Failed(reason) => without.push(left_out(&named, &reason)),
+                Found::Unanswered => {
+                    let reason = format!("it was not read within {} s", wait.as_secs());
+                    without.push(left_out(&named, &reason));
+                }
+            }
+        }
+        (!without.is_empty()).then(|| {
+            format!(
+                "sandboxed sessions start without a folder: {}",
+                without.join("; ")
+            )
         })
+    }
+
+    /// The folders of `[sandbox] read` as they are now. Each is looked at in a
+    /// task of its own, all under one deadline of `wait`, so that one on a mount
+    /// that does not answer costs no other its place; its thread is left behind.
+    async fn look_at_read(&self, wait: Duration) -> Vec<(PathBuf, Found)> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let tasks: Vec<_> = self
+            .config
+            .read
+            .iter()
+            .map(|named| {
+                let home = self.config.home.clone();
+                let private = self.config.directory.clone();
+                let folder = named.clone();
+                let task = tokio::task::spawn_blocking(move || {
+                    let private = std::slice::from_ref(&private);
+                    match added_folder(&home, private, &folder) {
+                        Ok(Some(folder)) => {
+                            let below = places_below(&folder);
+                            Found::Folder(folder, below)
+                        }
+                        Ok(None) => Found::Absent,
+                        Err(refusal) => Found::Refused(refusal),
+                    }
+                });
+                (named.clone(), task)
+            })
+            .collect();
+        let mut found = Vec::new();
+        for (named, task) in tasks {
+            let looked = match tokio::time::timeout_at(deadline, task).await {
+                Ok(Ok(looked)) => looked,
+                Ok(Err(error)) => Found::Failed(error.to_string()),
+                Err(_elapsed) => Found::Unanswered,
+            };
+            found.push((named, looked));
+        }
+        found
     }
 
     /// The tool disks of a session, built where the host has none of what the
@@ -1141,52 +1227,30 @@ impl SandboxHost {
     }
 
     /// The folders of `[sandbox] read`, resolved, and the places left out below
-    /// them. Each is looked at in a task of its own under one deadline, so that
-    /// one on a mount that does not answer costs no other its place; it is
-    /// named and its thread left behind.
+    /// them; `notes` takes the ones that are not there or not read in time.
     async fn added_folders(
         &self,
         notes: &mut Vec<String>,
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ProtocolError> {
         let allowed = self.config.build_deadline;
-        let deadline = tokio::time::Instant::now() + allowed.saturating_mul(2);
-        let tasks: Vec<_> = self
-            .config
-            .read
-            .iter()
-            .map(|named| {
-                let home = self.config.home.clone();
-                let private = self.config.directory.clone();
-                let folder = named.clone();
-                let task = tokio::task::spawn_blocking(move || {
-                    let private = std::slice::from_ref(&private);
-                    let found = added_folder(&home, private, &folder)?;
-                    Ok::<_, String>(found.map(|folder| {
-                        let below = places_below(&folder);
-                        (folder, below)
-                    }))
-                });
-                (named, task)
-            })
-            .collect();
         let mut folders = Vec::new();
         let mut below = Vec::new();
-        for (named, task) in tasks {
-            match tokio::time::timeout_at(deadline, task).await {
-                Ok(Ok(Ok(Some((folder, places))))) => {
+        for (named, found) in self.look_at_read(allowed.saturating_mul(2)).await {
+            match found {
+                Found::Folder(folder, places) => {
                     folders.push(folder);
                     below.extend(places);
                 }
                 // Not there on this host is no reason to start no session.
-                Ok(Ok(Ok(None))) => notes.push(format!(
+                Found::Absent => notes.push(format!(
                     "`[sandbox] read` names {}, which is not there",
                     named.display()
                 )),
-                Ok(Ok(Err(refusal))) => return Err(refused_read(&refusal)),
-                Ok(Err(error)) => notes.push(left_out(named, &error.to_string())),
-                Err(_elapsed) => {
+                Found::Refused(refusal) => return Err(refused_read(&refusal)),
+                Found::Failed(reason) => notes.push(left_out(&named, &reason)),
+                Found::Unanswered => {
                     let reason = format!("it was not read within {} s", allowed.as_secs());
-                    notes.push(left_out(named, &reason));
+                    notes.push(left_out(&named, &reason));
                 }
             }
         }
