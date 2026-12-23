@@ -117,6 +117,26 @@ const EXCLUDED: &[&str] = &[
     ".config/git/credentials",
 ];
 
+/// Folders of [`EXCLUDED`] that hold a tool. An owner can keep one anywhere
+/// and name it in `[sandbox] read`, and what moved it there may be known to a
+/// shell alone: its places are left out below every folder of `read` too.
+const TOOL_HOMES: &[&str] = &[
+    ".cargo",
+    ".nvm",
+    ".bun",
+    ".local/share/uv",
+    ".local/share/uv/python",
+    ".local/share/uv/tools",
+    ".local/share/mise",
+];
+
+/// The folders of the home the XDG variables move.
+const XDG_ROOTS: &[(&str, &str)] = &[
+    ("XDG_CONFIG_HOME", ".config"),
+    ("XDG_DATA_HOME", ".local/share"),
+    ("XDG_STATE_HOME", ".local/state"),
+];
+
 /// Variables that move a folder of [`EXCLUDED`], with the folder each moves.
 /// The places below it are left out where it is moved to as well.
 const MOVED: &[(&str, &str)] = &[
@@ -131,6 +151,16 @@ const MOVED: &[(&str, &str)] = &[
     ("XDG_CONFIG_HOME", ".config"),
     ("XDG_DATA_HOME", ".local/share"),
 ];
+
+/// The places no walk takes.
+#[derive(Debug, Clone)]
+struct Excluded {
+    /// All of them.
+    all: Arc<[PathBuf]>,
+    /// Those below a folder of `[sandbox] read`, which are named when one is
+    /// left out, as the file may be nothing secret there.
+    below: Arc<[PathBuf]>,
+}
 
 /// One disk to be built: folders of the host, and of each the entries that go.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,7 +322,7 @@ fn needed(bytes: u64, spare: u64) -> u64 {
 }
 
 /// The sources under `home`: the known tools that are there, with the
-/// toolchain the project pins, and the folders of `read`.
+/// toolchain the project pins, and `folders`, those of `read` as resolved.
 ///
 /// # Errors
 ///
@@ -300,9 +330,7 @@ fn needed(bytes: u64, spare: u64) -> u64 {
 pub(super) fn sources(
     home: &Path,
     pinned: Option<&str>,
-    read: &[PathBuf],
-    private: &[PathBuf],
-    notes: &mut Vec<String>,
+    folders: Vec<PathBuf>,
 ) -> Result<Vec<Source>, String> {
     let mut found = Vec::new();
     found.extend(rust(home, pinned));
@@ -316,17 +344,6 @@ pub(super) fn sources(
     ));
     found.extend(uv(home));
     found.extend(plain(home, "mise", ".local/share/mise", &["installs"], &[]));
-    let mut folders = Vec::new();
-    for folder in read {
-        match added_folder(home, private, folder)? {
-            Some(folder) => folders.push(folder),
-            // Not there on this host is no reason to start no session.
-            None => notes.push(format!(
-                "`[sandbox] read` names {}, which is not there",
-                folder.display()
-            )),
-        }
-    }
     if folders.len() > MAX_TOOL_FOLDERS {
         return Err(format!(
             "`[sandbox] read` names more than {MAX_TOOL_FOLDERS} folders"
@@ -454,29 +471,25 @@ fn added_folder(
     }
 }
 
-/// Where the environment moves agent homes and Pohunek's folders.
+/// Where the environment moves agent homes, Pohunek's folders and the secrets
+/// below the XDG folders.
 fn moved_secrets() -> Vec<PathBuf> {
-    let agents = [
-        std::env::var_os("CLAUDE_CONFIG_DIR"),
-        std::env::var_os("CODEX_HOME"),
-        std::env::var_os("PI_CODING_AGENT_DIR"),
-    ];
-    let pohunek = [
-        std::env::var_os("XDG_CONFIG_HOME"),
-        std::env::var_os("XDG_DATA_HOME"),
-        std::env::var_os("XDG_STATE_HOME"),
-        std::env::var_os("XDG_RUNTIME_DIR"),
-    ];
-    agents
+    let set = |variable: &str| std::env::var_os(variable).map(PathBuf::from);
+    let agents = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"]
         .into_iter()
-        .flatten()
-        .map(PathBuf::from)
-        .chain(
-            pohunek
-                .into_iter()
-                .flatten()
-                .map(|base| PathBuf::from(base).join("pohunek")),
-        )
+        .filter_map(set);
+    let runtime = set("XDG_RUNTIME_DIR")
+        .into_iter()
+        .map(|base| base.join("pohunek"));
+    let below = SECRETS.iter().flat_map(|secret| {
+        XDG_ROOTS.iter().filter_map(move |(variable, folder)| {
+            let rest = Path::new(secret).strip_prefix(folder).ok()?;
+            Some(set(variable)?.join(rest))
+        })
+    });
+    agents
+        .chain(runtime)
+        .chain(below)
         .filter(|path| path.is_absolute())
         .collect()
 }
@@ -645,9 +658,7 @@ fn children(directory: &Path) -> Vec<String> {
     names
 }
 
-/// The places of [`EXCLUDED`] under `home` and where [`MOVED`] takes them,
-/// each as it is named and, where a folder on the way is a link, as it
-/// resolves.
+/// The places of [`EXCLUDED`] under `home` and where [`MOVED`] takes them.
 fn excluded_places(home: &Path) -> Vec<PathBuf> {
     let resolved = fs::canonicalize(home).ok();
     let moved: Vec<(&str, PathBuf)> = MOVED
@@ -672,30 +683,69 @@ fn excluded_places(home: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    let mut places = Vec::new();
-    for place in named {
-        let fixed: PathBuf = place
-            .components()
-            .take_while(|part| part.as_os_str() != "*")
-            .collect();
-        // Where a link leads is kept out too: `[sandbox] read` can name the
-        // target itself. The parent counts for a place that is not there yet.
-        for part in std::iter::once(fixed.as_path()).chain(fixed.parent()) {
-            let real = fs::canonicalize(part).ok();
-            let rest = place.strip_prefix(part).ok();
-            if let (Some(real), Some(rest)) = (real, rest) {
-                places.push(if rest.as_os_str().is_empty() {
-                    real
-                } else {
-                    real.join(rest)
-                });
+    with_link_targets(named)
+}
+
+/// The places of the tool homes as they would lie below `folder`.
+fn places_below(folder: &Path) -> Vec<PathBuf> {
+    let named = EXCLUDED
+        .iter()
+        .flat_map(|pattern| {
+            TOOL_HOMES.iter().filter_map(move |home| {
+                let rest = Path::new(pattern).strip_prefix(home).ok()?;
+                (!rest.as_os_str().is_empty()).then(|| folder.join(rest))
+            })
+        })
+        .collect();
+    with_link_targets(named)
+}
+
+/// `named` and, where a link is on the way to one of them as it is on this
+/// host, where it leads: `[sandbox] read` can name the target itself.
+fn with_link_targets(named: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    for place in named.iter().flat_map(|pattern| expanded(pattern)) {
+        // A parent counts for a place that is not there yet.
+        for part in place.ancestors() {
+            let (Ok(real), Ok(rest)) = (fs::canonicalize(part), place.strip_prefix(part)) else {
+                continue;
+            };
+            if real == part {
+                continue;
+            }
+            let target = if rest.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(rest)
+            };
+            if !excluded(&named, &target) {
+                targets.push(target);
             }
         }
-        places.push(place);
     }
+    let mut places = named;
+    places.append(&mut targets);
     places.sort();
     places.dedup();
     places
+}
+
+/// What `pattern` names on this host, each `*` standing for what is there.
+fn expanded(pattern: &Path) -> Vec<PathBuf> {
+    let mut found = vec![PathBuf::new()];
+    for part in pattern.components() {
+        if part.as_os_str() == "*" {
+            found = found
+                .iter()
+                .flat_map(|folder| entries(folder).unwrap_or_default())
+                .collect();
+        } else {
+            for path in &mut found {
+                path.push(part);
+            }
+        }
+    }
+    found
 }
 
 /// Whether `path` is one of `places` or lies in one.
@@ -714,7 +764,7 @@ fn excluded(places: &[PathBuf], path: &Path) -> bool {
 /// holds now.
 fn walk_part(
     home: &Path,
-    excluded: &[PathBuf],
+    excluded: &Excluded,
     source: &Source,
     added: Option<&Added>,
     deadline: Deadline,
@@ -756,7 +806,7 @@ fn walk_part(
 struct Walk<'a> {
     home: &'a Path,
     deadline: Deadline,
-    excluded: &'a [PathBuf],
+    excluded: &'a Excluded,
     tops: Vec<PathBuf>,
     hash: Sha256,
     bytes: u64,
@@ -771,7 +821,14 @@ impl Walk<'_> {
         // An empty entry leaves a separator at the end, so that a tool's folder
         // that is a link is walked as the folder it leads to.
         let path = top.join(entry);
-        if excluded(self.excluded, &path) || self.walked.contains(&(folder, entry.to_path_buf())) {
+        if self.walked.contains(&(folder, entry.to_path_buf())) {
+            return Ok(());
+        }
+        if excluded(&self.excluded.all, &path) {
+            if excluded(&self.excluded.below, &path) && fs::symlink_metadata(&path).is_ok() {
+                self.left_out
+                    .push(format!("{} (a place of credentials)", path.display()));
+            }
             return Ok(());
         }
         let named =
@@ -1025,17 +1082,16 @@ impl SandboxHost {
         notes: &mut Vec<String>,
     ) -> Result<Vec<ToolDisk>, ProtocolError> {
         let home = self.config.home.clone();
-        let read = self.config.read.clone();
-        let private = vec![self.config.directory.clone()];
         let allowed = self.config.build_deadline;
+        let (folders, below) = self.added_folders(notes).await?;
         let directory = self.config.directory.join(TOOLS);
         let leftovers = directory.clone();
         let found = tokio::task::spawn_blocking(move || {
             remove_leftovers(&leftovers);
-            let mut notes = Vec::new();
-            let sources = sources(&home, pinned.as_deref(), &read, &private, &mut notes)?;
-            let excluded = excluded_places(&home);
-            Ok::<_, String>((sources, excluded, notes))
+            let sources = sources(&home, pinned.as_deref(), folders)?;
+            let mut excluded = excluded_places(&home);
+            excluded.extend(below.iter().cloned());
+            Ok::<_, String>((sources, excluded, below))
         });
         // This bounds a call into a mount that does not answer, whose thread is
         // left behind.
@@ -1046,24 +1102,21 @@ impl SandboxHost {
             ));
             return Ok(Vec::new());
         };
-        let (sources, excluded, found_notes) = match found {
+        let (sources, excluded, below) = match found {
             Ok(Ok(found)) => found,
-            Ok(Err(refusal)) => {
-                return Err(unavailable(
-                    &refusal,
-                    "change `[sandbox] read` in the host configuration",
-                ))
-            }
+            Ok(Err(refusal)) => return Err(refused_read(&refusal)),
             Err(error) => {
                 return Err(unavailable(&error.to_string(), "run `pohunek doctor`"));
             }
         };
-        notes.extend(found_notes);
         if let Err(error) = create_private_directory(&directory) {
             notes.push(format!("no tool is inside: {error}"));
             return Ok(Vec::new());
         }
-        let excluded: Arc<[PathBuf]> = excluded.into();
+        let excluded = Excluded {
+            all: excluded.into(),
+            below: below.into(),
+        };
         let mut disks = Vec::new();
         for source in sources {
             let source = Arc::new(source);
@@ -1079,12 +1132,65 @@ impl SandboxHost {
         Ok(disks)
     }
 
+    /// The folders of `[sandbox] read`, resolved, and the places left out below
+    /// them. Each is looked at in a task of its own under one deadline, so that
+    /// one on a mount that does not answer costs no other its place; it is
+    /// named and its thread left behind.
+    async fn added_folders(
+        &self,
+        notes: &mut Vec<String>,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ProtocolError> {
+        let allowed = self.config.build_deadline;
+        let deadline = tokio::time::Instant::now() + allowed.saturating_mul(2);
+        let tasks: Vec<_> = self
+            .config
+            .read
+            .iter()
+            .map(|named| {
+                let home = self.config.home.clone();
+                let private = self.config.directory.clone();
+                let folder = named.clone();
+                let task = tokio::task::spawn_blocking(move || {
+                    let private = std::slice::from_ref(&private);
+                    let found = added_folder(&home, private, &folder)?;
+                    Ok::<_, String>(found.map(|folder| {
+                        let below = places_below(&folder);
+                        (folder, below)
+                    }))
+                });
+                (named, task)
+            })
+            .collect();
+        let mut folders = Vec::new();
+        let mut below = Vec::new();
+        for (named, task) in tasks {
+            match tokio::time::timeout_at(deadline, task).await {
+                Ok(Ok(Ok(Some((folder, places))))) => {
+                    folders.push(folder);
+                    below.extend(places);
+                }
+                // Not there on this host is no reason to start no session.
+                Ok(Ok(Ok(None))) => notes.push(format!(
+                    "`[sandbox] read` names {}, which is not there",
+                    named.display()
+                )),
+                Ok(Ok(Err(refusal))) => return Err(refused_read(&refusal)),
+                Ok(Err(error)) => notes.push(left_out(named, &error.to_string())),
+                Err(_elapsed) => {
+                    let reason = format!("it was not read within {} s", allowed.as_secs());
+                    notes.push(left_out(named, &reason));
+                }
+            }
+        }
+        Ok((folders, below))
+    }
+
     /// The tool of `source` and each folder added to it, as far as each can be
     /// read within its own deadline.
     async fn parts(
         &self,
         source: &Arc<Source>,
-        excluded: &Arc<[PathBuf]>,
+        excluded: &Excluded,
         notes: &mut Vec<String>,
     ) -> Vec<Part> {
         let allowed = self.config.build_deadline;
@@ -1099,7 +1205,7 @@ impl SandboxHost {
             let (home, source_of, excluded) = (
                 self.config.home.clone(),
                 Arc::clone(source),
-                Arc::clone(excluded),
+                excluded.clone(),
             );
             let walk = tokio::task::spawn_blocking(move || {
                 let added = added.map(|at| &source_of.added[at]);
@@ -1306,6 +1412,10 @@ fn remove_leftovers(directory: &Path) {
             drop(Staged(path));
         }
     }
+}
+
+fn refused_read(refusal: &str) -> ProtocolError {
+    unavailable(refusal, "change `[sandbox] read` in the host configuration")
 }
 
 /// The note about a folder of `[sandbox] read` that does not go.

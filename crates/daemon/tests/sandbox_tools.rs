@@ -9,14 +9,20 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use std::io::IoSliceMut;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use pohunek_daemon::sandbox_host::TOOL_SPARE_BYTES;
 use pohunek_test_support::process_env::{in_own_process, ProcessEnv};
 use protocol::{method, SessionNewResult, SessionWarningKind};
+use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
 use serde_json::json;
 
-use crate::package_methods::{call, connect_unix, spawn_servers_configured};
+use crate::package_methods::{call, connect_unix, refused, spawn_servers_configured};
 use crate::sandbox_setup::{config, host_repository, machine_files, read_screen, set_up};
 
 /// What a file holds that must not reach a guest.
@@ -94,6 +100,32 @@ async fn session_reading(
     script: &str,
     wanted: &[&str],
 ) -> (Vec<String>, Vec<String>) {
+    // Far above what any build of a scenario takes.
+    let deadline = Duration::from_mins(5);
+    session_reading_within(
+        deadline,
+        name,
+        directory,
+        read,
+        files,
+        tool_spare_bytes,
+        script,
+        wanted,
+    )
+    .await
+}
+
+/// [`session_reading`] on a host whose builds are given up after `deadline`.
+async fn session_reading_within(
+    deadline: Duration,
+    name: &str,
+    directory: &Path,
+    read: Vec<PathBuf>,
+    files: &[PathBuf; 6],
+    tool_spare_bytes: u64,
+    script: &str,
+    wanted: &[&str],
+) -> (Vec<String>, Vec<String>) {
     let [kernel, rootfs, monitor, helper, guest, supervisor] = files;
     let worktrees = directory.join("worktrees");
     let servers = spawn_servers_configured(name, Some(""), |config| {
@@ -104,6 +136,7 @@ async fn session_reading(
     let mut host = config(directory, supervisor.clone(), guest.clone());
     host.read = read;
     host.tool_spare_bytes = tool_spare_bytes;
+    host.build_deadline = deadline;
     servers.registry.enable_sandbox(host);
     set_up(&mut local, directory, [monitor, helper, rootfs, kernel]).await;
     let repository = host_repository(directory);
@@ -181,14 +214,21 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
     for file in TOOL_FILES {
         write(&home.join(file), ARRIVES);
     }
-    // A tool home the environment moved out of the home.
+    // A tool home that only a shell's settings moved out of the home: nothing
+    // names it to the daemon.
     let moved = directory.path().join("moved-cargo");
     for file in ["credentials.toml", "config.toml"] {
         write(&moved.join(file), WITHHELD);
     }
     write(&moved.join("bin/control"), ARRIVES);
     let mut environment = ProcessEnv::lock();
-    environment.set("CARGO_HOME", &moved);
+    environment.remove("CARGO_HOME");
+    // A version that is a link to where it was installed.
+    let linked = directory.path().join("opt-node");
+    write(&linked.join("etc/npmrc"), WITHHELD);
+    write(&linked.join("etc/control"), ARRIVES);
+    std::os::unix::fs::symlink(&linked, home.join(".local/share/mise/installs/node/20"))
+        .expect("link a version");
     let mut read = [
         ".config/git",
         ".config/pip",
@@ -203,6 +243,7 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
     .map(|folder| home.join(folder))
     .to_vec();
     read.push(moved.clone());
+    read.push(linked.clone());
 
     let marker = |text: &str| {
         let (first, rest) = text.split_at(4);
@@ -210,13 +251,14 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
         format!("{first}\"\"{rest}")
     };
     let script = format!(
-        "cd $HOME; echo withheld:$(grep -rl {} $HOME/.. {} 2>/dev/null | wc -l); \
-         for f in {} {}/bin/control; do grep -q {} $f || echo missing:$f; done; echo look\"\"ed",
+        "cd $HOME; echo withheld:$(grep -rl {} $HOME/.. {moved} {linked} 2>/dev/null | wc -l); \
+         m=0; for f in {} {moved}/bin/control {linked}/etc/control; do \
+         grep -q {} $f || {{ echo gone $f; m=$((m+1)); }}; done; echo missing:$m; echo look\"\"ed",
         marker(WITHHELD),
-        moved.display(),
         TOOL_FILES.join(" "),
-        moved.display(),
         marker(ARRIVES),
+        moved = moved.display(),
+        linked = linked.display(),
     );
     let _ = session_reading(
         "credentials",
@@ -225,9 +267,153 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
         &files,
         TOOL_SPARE_BYTES,
         &script,
-        &["withheld:0\n"],
+        &["withheld:0\n", "missing:0\n"],
     )
     .await;
+}
+
+/// A folder of secrets that an XDG variable moved is refused where it is now.
+#[tokio::test]
+async fn a_secret_folder_an_xdg_variable_moved_is_not_read() {
+    if !in_own_process() {
+        return;
+    }
+    let Some([kernel, rootfs, monitor, helper, guest, supervisor]) = machine_files() else {
+        return;
+    };
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let mut environment = ProcessEnv::lock();
+    environment.set("XDG_CONFIG_HOME", directory.path().join("config"));
+    environment.set("XDG_DATA_HOME", directory.path().join("data"));
+    for (number, secret) in [
+        "config/gh",
+        "config/gcloud",
+        "config/muse",
+        "config/opencode",
+        "data/opencode",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let secret = directory.path().join(secret);
+        write(&secret.join("token"), WITHHELD);
+        let fixture = directory.path().join(number.to_string());
+        std::fs::create_dir(&fixture).expect("create a folder");
+        let worktrees = fixture.join("worktrees");
+        let servers = spawn_servers_configured(&format!("moved-{number}"), Some(""), |config| {
+            config.worktree_root = Some(worktrees);
+        })
+        .await;
+        let mut local = connect_unix(&servers.socket).await;
+        let mut host = config(&fixture, supervisor.clone(), guest.clone());
+        host.read = vec![secret.clone()];
+        servers.registry.enable_sandbox(host);
+        set_up(&mut local, &fixture, [&monitor, &helper, &rootfs, &kernel]).await;
+        let repository = host_repository(&fixture);
+        let refusal = refused(
+            &mut local,
+            method::SESSION_NEW,
+            json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true,
+                   "repo": repository, "name": "moved"}),
+        )
+        .await;
+        assert_eq!(refusal.code, "sandbox_unavailable", "{refusal:?}");
+        assert!(
+            refusal.msg.contains(&secret.display().to_string()),
+            "{refusal:?}"
+        );
+    }
+}
+
+/// A folder on a mount that does not answer is left out and named: the tool and
+/// every other folder arrive.
+#[tokio::test]
+async fn a_folder_that_does_not_answer_costs_no_other() {
+    let Some(files) = machine_files() else {
+        return;
+    };
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let home = directory.path().join("home");
+    write(&home.join(".cargo/bin/tool"), "tool-arrived");
+    let shared = directory.path().join("shared");
+    write(&shared.join("good/note"), "good-arrived");
+    let mount = Unanswered::mount(&directory.path().join("mount"));
+    let stalled = mount.at.join("folder");
+    let script = format!(
+        "cat $HOME/.cargo/bin/tool; echo; cat {}/good/note; echo; echo look\"\"ed",
+        shared.display(),
+    );
+    // Only the folder that never answers can run out of this.
+    let (notes, _) = session_reading_within(
+        Duration::from_secs(15),
+        "unanswered",
+        directory.path(),
+        vec![stalled.clone(), shared.join("good")],
+        &files,
+        TOOL_SPARE_BYTES,
+        &script,
+        &["\ntool-arrived", "\ngood-arrived"],
+    )
+    .await;
+    // Ahead of the runtime, which waits for the threads held in the mount.
+    drop(mount);
+    let named = format!("names {}, which is left out", stalled.display());
+    assert!(notes.iter().any(|note| note.contains(&named)), "{notes:?}");
+}
+
+/// A mounted file system whose requests nobody answers, as one of a server that
+/// is gone: whatever looks into it waits until it is dropped.
+struct Unanswered {
+    at: PathBuf,
+    device: Option<OwnedFd>,
+    /// `fusermount3` unmounts when this closes.
+    watched: Option<UnixStream>,
+    helper: std::process::Child,
+}
+
+impl Unanswered {
+    fn mount(at: &Path) -> Self {
+        std::fs::create_dir(at).expect("create the mount point");
+        let (watched, theirs) = UnixStream::pair().expect("a socket pair");
+        rustix::io::fcntl_setfd(&theirs, rustix::io::FdFlags::empty()).expect("pass the socket on");
+        let helper = std::process::Command::new("fusermount3")
+            .args(["-o", "auto_unmount", "--"])
+            .arg(at)
+            .env("_FUSE_COMMFD", theirs.as_raw_fd().to_string())
+            .spawn()
+            .expect("run fusermount3");
+        drop(theirs);
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let mut byte = [0_u8; 1];
+        recvmsg(
+            &watched,
+            &mut [IoSliceMut::new(&mut byte)],
+            &mut control,
+            RecvFlags::CMSG_CLOEXEC,
+        )
+        .expect("receive the device of the mount");
+        let device = control.drain().find_map(|message| match message {
+            RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
+            _ => None,
+        });
+        assert!(device.is_some(), "fusermount3 mounted nothing");
+        Self {
+            at: at.to_path_buf(),
+            device,
+            watched: Some(watched),
+            helper,
+        }
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        // Ends every request that waits, then lets the helper unmount.
+        drop(self.device.take());
+        drop(self.watched.take());
+        let _ = self.helper.wait();
+    }
 }
 
 /// A folder `[sandbox] read` names arrives when it can: one inside a tool's
