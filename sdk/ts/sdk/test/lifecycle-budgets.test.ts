@@ -46,6 +46,7 @@ interface LifecycleCase {
     | "session.stop"
     | "session.remove"
     | "session.remove_accepting_unconfirmed"
+    | "session.remove_discarding_work"
     | "session.remove_tree";
   readonly params: unknown;
   readonly result: unknown;
@@ -78,6 +79,13 @@ const LIFECYCLE_CASES: readonly LifecycleCase[] = [
   {
     method: "session.remove_accepting_unconfirmed",
     params: "s-target",
+    result: { removed: true, stopped: true, worktrees_removed: 0, worktrees_failed: 0 },
+    kind: "sessionRemoveOutcomeUnknown",
+    code: "session_remove_outcome_unknown",
+  },
+  {
+    method: "session.remove_discarding_work",
+    params: { session_id: "s-target" },
     result: { removed: true, stopped: true, worktrees_removed: 0, worktrees_failed: 0 },
     kind: "sessionRemoveOutcomeUnknown",
     code: "session_remove_outcome_unknown",

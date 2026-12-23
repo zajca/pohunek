@@ -184,7 +184,11 @@ export class Client {
         SESSION_STOP_REQUEST_BUDGET_MS,
       );
     }
-    if (method === "session.remove" || method === "session.remove_accepting_unconfirmed") {
+    if (
+      method === "session.remove" ||
+      method === "session.remove_accepting_unconfirmed" ||
+      method === "session.remove_discarding_work"
+    ) {
       return this.callDedicated(
         method,
         params as Methods["session.remove"]["params"],
@@ -887,6 +891,7 @@ export class Client {
       | "session.stop"
       | "session.remove"
       | "session.remove_accepting_unconfirmed"
+      | "session.remove_discarding_work"
       | "session.remove_tree"
       | "session.input"
       | "session.output"
@@ -999,6 +1004,7 @@ const LIFECYCLE_OPERATIONS: ReadonlyMap<string, LifecycleOperation> = new Map([
   ["session.stop", "stop"],
   ["session.remove", "remove"],
   ["session.remove_accepting_unconfirmed", "remove"],
+  ["session.remove_discarding_work", "remove"],
   ["session.remove_tree", "remove_tree"],
 ]);
 

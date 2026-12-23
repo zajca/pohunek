@@ -75,8 +75,8 @@ export const WORKTREE_HOOK_TIMEOUT_MS = 5 * 60 * 1_000;
 /** Hook runs a removal waits for: `pre-remove` and `post-remove`, each with a
  * host layer and a repository layer. */
 const SESSION_REMOVE_HOOK_RUNS = 2 * 2;
-/** Budget for `session.remove` and `session.remove_accepting_unconfirmed`: the
- * stop the removal performs first plus every hook run at its timeout. */
+/** Budget for `session.remove`, `session.remove_accepting_unconfirmed` and
+ * `session.remove_discarding_work`: the stop the removal performs first plus every hook run at its timeout. */
 export const SESSION_REMOVE_REQUEST_BUDGET_MS =
   SESSION_STOP_REQUEST_BUDGET_MS + SESSION_REMOVE_HOOK_RUNS * WORKTREE_HOOK_TIMEOUT_MS;
 /** Budget for `session.remove_tree`: the per-remove budget times the tree
