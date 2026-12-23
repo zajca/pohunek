@@ -12,9 +12,11 @@ use protocol::{
     LaunchBinding, MoveFinding, SessionId, SessionState,
 };
 
+use super::arrival_note::{clear_move_directory, ended_work};
 use super::move_record::MovedRecord;
 use super::{is_terminal, timestamp_now, SessionRegistry};
 use crate::agent::profile::OptionRequest;
+use crate::checkpoint::LeftBehind;
 use crate::checkpoint::{
     export_conversation, inspect, locate_conversation, release_refs, sha256_hex, snapshot,
     ContentError, Context, HostRef as ManifestHost, Manifest, ManifestParts, RuntimeSection,
@@ -562,7 +564,7 @@ impl SessionRegistry {
             }
             let area = Staging::open(&root, context.limits)?.area(&move_id)?;
             release_refs(&context, &worktree, area.path(), &move_id)?;
-            area.remove()
+            clear_move_directory(area.path()).map_err(ContentError::io("remove a sent move"))
         })
         .await;
         if !matches!(removed, Ok(Ok(()))) {
@@ -696,6 +698,7 @@ fn capture(
         launch_rights: departure.record.launch_rights.clone(),
         base_branch: departure.worktree.base_branch.clone(),
         created_at: info.created_at.clone(),
+        worktree_path: departure.worktree.path.display().to_string(),
     };
     let Ok(serde_json::Value::Object(record)) = serde_json::to_value(moved) else {
         return Err(ContentError::refused(
@@ -714,7 +717,10 @@ fn capture(
         conversation,
         repository: departure.repository.clone(),
         code: captured.code,
-        left_behind: captured.left_behind,
+        left_behind: LeftBehind {
+            background: ended_work(area.path()),
+            ..captured.left_behind
+        },
     })?
     .encode()?;
     let path = area.path().join("outgoing-manifest");

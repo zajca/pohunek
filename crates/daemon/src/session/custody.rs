@@ -629,7 +629,11 @@ impl SessionRegistry {
             peer: Some(record.peer.clone()),
             since: record.updated_at.clone(),
         });
-        self.commit_move_step(custody, &record).await
+        self.commit_move_step(custody, &record).await?;
+        if record.restart_on_rollback {
+            self.keep_stayed_note(&record);
+        }
+        Ok(())
     }
 
     /// Resumes the agent a rolled-back move stopped, at most once: the flag is

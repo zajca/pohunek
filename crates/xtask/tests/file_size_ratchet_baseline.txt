@@ -10,7 +10,7 @@
 # raised: crates/cli/src/service/engine_tests.rs 13441 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439; #1563 a session literal of a fixture carries custody
 # raised: crates/client/src/transport.rs 4425 #2937 the session start carries the hook question beside the typed parameters
 # raised: crates/daemon/src/runtime/client.rs 4179 #2929 the client negotiates the sandbox capability and refuses a sandbox launch an older worker would ignore
-# raised: crates/daemon/src/session/mod.rs 11663 #2937 the create transaction carries the hook question to the target resolution; #1563 the registry holds the custody of each session, the limits of a move, the streams of incoming parts and the directory of the move data; #1563 the registry signals each written move record to the settlement; #1563 wires the source of a move and its switch; #1563 the registry holds where the notices of requested moves go
+# raised: crates/daemon/src/session/mod.rs 11664 #2937 the create transaction carries the hook question to the target resolution; #1563 the registry holds the custody of each session, the limits of a move, the streams of incoming parts and the directory of the move data; #1563 the registry signals each written move record to the settlement; #1563 wires the source of a move and its switch; #1563 the registry holds where the notices of requested moves go; #1563 declares the module of the note a move leaves the agent
 # raised: crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252 #424 the scenario drives a note for a packaged agent
 # raised: crates/daemon/src/session/reconcile.rs 3477 #2929 the connect error classification covers the refused sandbox launch; #1563 the startup pass settles moves, stops the runtime of a copy that keeps no agent and keeps a moved session terminal
 # raised: crates/daemon/src/session/reconcile/tests.rs 19256 #424 the prepared-recovery literal carries the lost snapshot; #2929 three worker launch literals name the sandbox launch; #1563 the session literals of the fixtures carry custody
@@ -38,7 +38,7 @@ crates/daemon/src/integration/removal_tests.rs 3471
 crates/daemon/src/integration/worker_hook_tests.rs 8571
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4179
-crates/daemon/src/session/mod.rs 11663
+crates/daemon/src/session/mod.rs 11664
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252
 crates/daemon/src/session/reconcile.rs 3477
 crates/daemon/src/session/reconcile/tests.rs 19256

@@ -172,6 +172,7 @@ pub(super) fn capture_with(
         launch_rights: None,
         base_branch: "main".to_owned(),
         created_at: "2026-12-22T00:00:00Z".to_owned(),
+        worktree_path: "/source/worktree".to_owned(),
     };
     adjust(&mut record);
     let serde_json::Value::Object(record) = serde_json::to_value(record).expect("record") else {
@@ -539,7 +540,7 @@ async fn a_target_ended_after_the_commit_keeps_the_import_and_starts_it() {
     target.restart().await;
     assert_eq!(started(&target, "move-0001").await, MoveStep::Running);
     assert_moved_in(&target);
-    assert!(!directory.exists());
+    cleared(&directory).await;
     target.registry.stop(&session()).await.expect("stop");
 }
 
@@ -575,7 +576,7 @@ async fn a_staged_move_commits_into_a_running_session_once() {
     assert_eq!(info.metadata.get("ticket").map(String::as_str), Some("1"));
     assert_eq!(info.custody.expect("custody").epoch, 1);
     assert_moved_in(&target);
-    assert!(!moves(&target).join("move-0001").exists());
+    cleared(&moves(&target).join("move-0001")).await;
 
     // A repeated or late answer changes nothing.
     assert_eq!(
@@ -860,4 +861,17 @@ async fn a_required_hook_script_that_arrived_and_is_off_refuses_the_stage() {
         Some(HandoverOutcome::Revoked)
     );
     assert_nothing_imported(&target, "move-0001");
+}
+
+/// Waits until nothing a move staged is left at `directory`. The note for the
+/// agent stays until an agent has read it.
+pub(super) async fn cleared(directory: &std::path::Path) {
+    wait_until("the staged files of the move to go", || async {
+        std::fs::read_dir(directory)
+            .map_or(true, |mut entries| {
+                entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == "note.json"))
+            })
+            .then_some(())
+    })
+    .await;
 }

@@ -146,6 +146,7 @@ use native_attestation::{attest_report_caller, unattested, NativeReportRefusal};
 use reconcile::LossClassification;
 
 mod agent_label;
+mod arrival_note;
 mod attach;
 pub(crate) mod attention_isolation;
 pub(crate) mod background;

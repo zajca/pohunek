@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use super::arrival_note::{asked_by_session, clear_move_directory, keep_note, MoveNote};
 use super::custody::same_host;
 use super::move_record::MovedRecord;
 use super::{
@@ -93,7 +94,7 @@ fn content(error: &ContentError) -> ProtocolError {
 
 /// Writes `value` to `directory/name` so that a restart finds all of it or the
 /// file as it was.
-fn write_durable<T: Serialize>(
+pub(super) fn write_durable<T: Serialize>(
     directory: &Path,
     name: &str,
     value: &T,
@@ -118,7 +119,10 @@ fn write_durable<T: Serialize>(
 }
 
 /// The content of `directory/name`; `None` when there is no such file.
-fn read_file<T: DeserializeOwned>(directory: &Path, name: &str) -> Result<Option<T>, ContentError> {
+pub(super) fn read_file<T: DeserializeOwned>(
+    directory: &Path,
+    name: &str,
+) -> Result<Option<T>, ContentError> {
     let bytes = match std::fs::read(directory.join(name)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -505,7 +509,17 @@ impl SessionRegistry {
             renamed: imported.renamed,
             new_worktree: !imported.in_place,
         };
-        blocking(move || write_durable(&directory, PREPARED_FILE, &prepared)).await?;
+        let note = MoveNote::Arrived {
+            from: record.peer.label.clone(),
+            old_worktree: moved.worktree_path.clone(),
+            left: (&manifest.left_behind).into(),
+            asked: asked_by_session(record),
+        };
+        blocking(move || {
+            write_durable(&directory, PREPARED_FILE, &prepared)?;
+            keep_note(&directory, &note)
+        })
+        .await?;
         Ok(staged)
     }
 
@@ -1024,7 +1038,8 @@ impl SessionRegistry {
                 if !root.join(&owned).exists() {
                     return Ok(());
                 }
-                Staging::open(&root, limits)?.area(&owned)?.remove()
+                let area = Staging::open(&root, limits)?.area(&owned)?;
+                clear_move_directory(area.path()).map_err(ContentError::io("remove a staged move"))
             })
             .await;
             if let Err(error) = removed {

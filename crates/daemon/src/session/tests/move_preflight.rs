@@ -230,19 +230,23 @@ impl Target {
         let login = root.join("logged-in");
         fs::write(&login, "").expect("login marker");
         let program = root.join("agent");
+        // A resumed agent says `ready`, which the detection manifest of this
+        // host reads as an idle prompt, and keeps what is typed into it.
         // While the `hang` pipe exists, the check reports in on it and then
         // never ends; the pipe stays open as long as any of its processes live.
         write_executable(
             &program,
             &format!(
                 "#!/bin/sh\n\
-                 case \" $* \" in *' resume '*) echo \"$*\" >>'{resumed}'; exec sleep 600;; esac\n\
+                 case \" $* \" in *' resume '*) echo \"$*\" >>'{resumed}'; \
+                 printf 'ready\\r\\n'; exec cat >>'{typed}';; esac\n\
                  [ \"$1 $2\" = \"auth status\" ] || exit 1\n\
                  if [ -p '{hang}' ]; then exec 3>'{hang}'; printf x >&3; sleep 600 & wait; fi\n\
                  [ -e '{login}' ]\n",
                 hang = root.join("hang").display(),
                 login = login.display(),
-                resumed = root.join("resumed").display()
+                resumed = root.join("resumed").display(),
+                typed = root.join("typed").display()
             ),
         );
         let host = movable_host(&program, trust);

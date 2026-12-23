@@ -2167,7 +2167,7 @@ Important fields:
   too. A daemon that predates the
   field omits it. Human `session show` prints it as an `initial_input` row.
 - `recovery_note`: optional state of the crash-recovery note of the last
-  `session.resume`, present only on the response of that call, on
+  `session.resume`, or of the note of a move (see "The note of a move"),, present only on the response of that call, on
   `session.list`, on `session.inspect` and on session events, and only while the
   resumed runtime is live. `pending` means the resume answered and the delivery
   is still running; `prefilled` and `submitted` say how the note reached the
@@ -4350,6 +4350,22 @@ recovering a crash and gets no note.
   at a time instead of stacking prompts. The wait never fails the member.
   `--no-recovery-note` on `session recover` and `session resume` sends the
   per-call opt-out.
+
+#### The note of a move
+
+The first start of a moved session writes one note into its agent: the host it
+came from, the new directory and branch, the old worktree path, what did not
+travel (ignored files, submodules, LFS files), the background work the move
+ended, and whether `post-create` ran. It ends with "continue if work remains"
+when the session asked for the move itself, and with "wait for their
+instruction" when the owner started it. A move that stopped the agent and then
+did not happen tells the restarted agent the same way, with the work that ended.
+
+The note follows the mode, the opt-out, the readiness wait and the states of the
+crash-recovery note, which it replaces on a start where both apply. Its text is
+fixed, one line. It stays owed until it is typed or switched off: a start that
+fails, or one whose agent shows no editable prompt in time, leaves it to the
+next start, and staged move data older than the `[move]` age limit drops it.
 
 ### Session and Project Filters
 

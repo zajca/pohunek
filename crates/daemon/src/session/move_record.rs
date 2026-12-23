@@ -40,6 +40,9 @@ pub(crate) struct MovedRecord {
     pub(crate) base_branch: String,
     /// When the session was created (RFC 3339).
     pub(crate) created_at: String,
+    /// Where the worktree was on the source, to tell the agent. Never used
+    /// as a path.
+    pub(crate) worktree_path: String,
 }
 
 impl MovedRecord {

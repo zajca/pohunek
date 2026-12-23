@@ -717,6 +717,8 @@ impl Driver {
                 None,
             ));
         }
+        // A stopped session reports no background work.
+        self.sessions.keep_ended_work(move_id, &id).await?;
         let record = self
             .step(
                 move_id,

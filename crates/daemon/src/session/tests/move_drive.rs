@@ -9,7 +9,9 @@ use overlay::{ConfiguredTransport, OverlayRegistry, OverlayTransport};
 use protocol::{CustodyState, MoveAwaits, MoveStep, SessionMoveResult};
 use tokio_util::sync::CancellationToken;
 
-use super::move_import::{capture, commit, record_of, send, stage, started, REFERENCE, SESSION};
+use super::move_import::{
+    capture, cleared, commit, record_of, send, stage, started, REFERENCE, SESSION,
+};
 use super::move_preflight::Target;
 use super::*;
 use crate::api::{ControlTransport, OverlaySource};
@@ -641,6 +643,7 @@ async fn a_failed_move_of_a_live_agent_resumes_it_once() {
     .await;
     assert_eq!(custody(&source), Some((CustodyState::Owner, 1)));
     assert!(!record_of(&source, &moved).restart_on_rollback);
+    wait_for_file_contains(&source.root.join("typed"), "did not move this session to").await;
     source.registry.stop(&session()).await.expect("stop");
     stop.cancel();
 }
@@ -715,10 +718,7 @@ async fn a_source_that_dies_at(halt: Halt, tag: &str) {
         })
         .await;
         assert!(launches(&source) <= 2, "{halt:?}: {}", launches(&source));
-        assert!(
-            !source.root.join("moves").join(&moved).exists(),
-            "{halt:?}: left behind"
-        );
+        cleared(&source.root.join("moves").join(&moved)).await;
         source.registry.stop(&session()).await.expect("stop");
     }
     stop.cancel();
@@ -1106,6 +1106,8 @@ async fn an_allowed_request_waits_for_the_turn_across_a_restart() {
     idle(&source).await;
     assert_eq!(ended(&source, &moved).await, MoveStep::Away);
     assert_eq!(started(&target, &moved).await, MoveStep::Running);
+    let told = wait_for_file_contains(&target.root.join("typed"), "have arrived").await;
+    assert!(told.contains("You asked for this move"), "{told}");
     target.registry.stop(&session()).await.expect("stop");
     stop.cancel();
 }
@@ -1251,5 +1253,56 @@ async fn a_request_nobody_answers_expires_and_leaves_the_session() {
     assert_eq!(custody(&source), Some((CustodyState::Owner, 1)));
     assert!(running(&source).await, "the session was touched");
     source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// The agent hears once where it is now and what the move ended, under names
+/// that cannot break the line it is typed as.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_of_a_moved_session_is_told_once_what_the_move_did() {
+    let source = Target::new("note-source");
+    let target = Target::new("note-target");
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    wait_for_file_contains(&source.root.join("resumed"), REFERENCE).await;
+    idle(&source).await;
+    left_running(&source, "dev\u{1b}server").await;
+
+    let moved = driver(&source, &target_id, port)
+        .move_session(session(), &target_id, false, owner(true, false))
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    assert_eq!(ended(&source, &moved).await, MoveStep::Away);
+    assert_eq!(started(&target, &moved).await, MoveStep::Running);
+    let told = wait_for_file_contains(&target.root.join("typed"), "their instruction").await;
+    assert!(
+        told.contains("Pohunek moved this session from host"),
+        "{told}"
+    );
+    assert!(told.contains("shell command `dev server`"), "{told}");
+    assert!(!told.contains("have arrived"), "{told}");
+
+    let cwd = target
+        .registry
+        .inspect(&session())
+        .await
+        .expect("inspect")
+        .cwd;
+    wait_until("the note to be paid", || async {
+        target
+            .registry
+            .owed_move_note(&session(), &cwd)
+            .await
+            .is_none()
+            .then_some(())
+    })
+    .await;
+    target.registry.stop(&session()).await.expect("stop");
+    target.registry.resume(&session()).await.expect("resume");
+    assert_eq!(target.registry.owed_move_note(&session(), &cwd).await, None);
+    target.registry.stop(&session()).await.expect("stop");
     stop.cancel();
 }

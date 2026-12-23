@@ -1209,15 +1209,20 @@ impl SessionRegistry {
         // open for the note's readiness wait, and a template that could never
         // render keeps it closed instead. A session resumed after a clean exit
         // is not recovering a crash, so it gets no note at all.
-        let note_plan = note.lost.clone().map(|lost| {
-            (
-                super::recovery_note::RecoveryNotePlan::resolve_with(
-                    &self.inner.config,
-                    &relaunch.profile.recovery_note,
-                    note.caller,
-                ),
-                lost,
-            )
+        // What a move did matters more to the agent than how its runtime
+        // was lost.
+        let owed = self.owed_move_note(&id, &binding.cwd).await;
+        let note_plan = (owed.is_some() || note.lost.is_some()).then(|| {
+            let plan = super::recovery_note::RecoveryNotePlan::resolve_with(
+                &self.inner.config,
+                &relaunch.profile.recovery_note,
+                note.caller,
+            );
+            let plan = match owed {
+                Some(owed) => plan.telling(owed),
+                None => plan,
+            };
+            (plan, note.lost.clone())
         });
         let note_pending = note_plan
             .as_ref()
@@ -1351,7 +1356,10 @@ impl SessionRegistry {
         // The note never fails a resume: the registration has answered, and the
         // state of its delivery travels back with the answer.
         if let Some((plan, lost)) = note_plan {
-            info.recovery_note = Some(self.begin_recovery_note(&info.id, plan, &lost).await);
+            info.recovery_note = Some(
+                self.begin_recovery_note(&info.id, plan, lost.as_ref())
+                    .await,
+            );
         }
         Ok(info)
     }
