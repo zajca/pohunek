@@ -23,6 +23,7 @@ use pohunek_sandbox::control::{
     MAX_HOST_MESSAGE_BYTES,
 };
 use pohunek_sandbox::gate::{report, Answer, CpuReport};
+use pohunek_sandbox::import::EXPORT_DEADLINE;
 use pohunek_sandbox::relay::MAX_HOOK_BYTES;
 use pohunek_sandbox::{Checkout, VsockPort};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
@@ -34,6 +35,8 @@ const HOST_CID: u32 = 2;
 const HOOK_SOCKET_VARIABLE: &str = "POHUNEK_WORKER_SOCKET_PATH";
 /// Argument with which the helper runs itself to become the program.
 const BECOME_PROGRAM: &str = "--become-program";
+/// The role that carries the work out of the guest.
+const EXPORT: &str = "--export";
 /// The first virtio disk is the root image; the last one is the session disk.
 const ROOT_DISK: &str = "/dev/vda";
 /// The second virtio disk of a machine with a checkout is its seed.
@@ -41,8 +44,8 @@ const SEED_DISK: &str = "/dev/vdb";
 /// Where the seed is mounted.
 const SEED_PATH: &str = "/run/seed";
 /// Git of the root image, and where it finds its own programs.
-const GIT: &str = "/usr/bin/git";
-const GUEST_PATH: &str = "/usr/bin:/bin";
+pub(crate) const GIT: &str = "/usr/bin/git";
+pub(crate) const GUEST_PATH: &str = "/usr/bin:/bin";
 /// Letters of the virtio disks in the order the host attaches them.
 const DISK_LETTERS: &str = "abcdefghij";
 /// Pause between two looks for the program's end.
@@ -55,6 +58,12 @@ const TERMINAL_BUFFER_BYTES: usize = 16 * 1024;
 
 pub(crate) fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|first| first == EXPORT)
+    {
+        return crate::export::run(std::env::args_os().skip(2));
+    }
     if arguments
         .next()
         .is_some_and(|first| first == BECOME_PROGRAM)
@@ -92,6 +101,11 @@ fn run() -> io::Result<()> {
         return Err(io::Error::other("the host sent no program to run"));
     };
     let outcome = serve(&mut control, &program, size, network, checkout.as_ref());
+    if let (Ok(_), Some(checkout)) = (&outcome, &checkout) {
+        // On the disk first: an export that overruns loses no write.
+        nix::unistd::sync();
+        export(checkout);
+    }
     let message = match outcome {
         Ok((status, output_bytes)) => GuestMessage::Exited {
             status,
@@ -108,6 +122,44 @@ fn run() -> io::Result<()> {
     let mut rest = [0];
     let _ = control.read(&mut rest);
     Ok(())
+}
+
+/// Runs the export of `checkout` and ends it at its deadline. What it could
+/// not send is missing on the host, which says so.
+fn export(checkout: &Checkout) {
+    let extra = checkout
+        .extra_ref
+        .as_ref()
+        .map_or("-", |extra| extra.commit.as_str());
+    let started = Command::new("/proc/self/exe")
+        .args([
+            EXPORT,
+            &checkout.path,
+            &checkout.commit,
+            extra,
+            &checkout.author_name,
+            &checkout.author_email,
+        ])
+        .env_clear()
+        .stdin(Stdio::null())
+        .process_group(0)
+        .spawn();
+    let Ok(mut export) = started else {
+        return;
+    };
+    let deadline = Instant::now() + EXPORT_DEADLINE;
+    while matches!(export.try_wait(), Ok(None)) {
+        if Instant::now() >= deadline {
+            let group = i32::try_from(export.id()).map(Pid::from_raw);
+            // Gone already is what this asks for.
+            if let Ok(group) = group {
+                let _ = killpg(group, Signal::SIGKILL);
+            }
+            let _ = export.wait();
+            break;
+        }
+        thread::sleep(WAIT_POLL);
+    }
 }
 
 fn mounted(

@@ -9,6 +9,7 @@
 mod git;
 mod host;
 mod measure;
+pub mod stream;
 pub mod worker;
 
 pub use git::GitProgram;
@@ -109,6 +110,9 @@ pub struct Limits {
     /// Time the whole import may take, in seconds.
     pub wall_seconds: u64,
 }
+
+/// How long a guest has for its export, and the host to store it.
+pub const EXPORT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// The limits of every import.
 pub const LIMITS: Limits = Limits {

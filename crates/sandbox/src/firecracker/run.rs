@@ -137,14 +137,7 @@ fn run_session(
     let (monitor, files) = checked_files(&prepared, &record)?;
 
     let sockets = directory.join(SOCKETS);
-    let [control, terminal] = listen(&sockets, [VsockPort::Control, VsockPort::Terminal])?;
-    // A port without a listener is reset, so a plan without one carries no
-    // report.
-    let hooks = plan
-        .vsock
-        .contains(&VsockPort::Hooks)
-        .then(|| listen_on(&sockets, VsockPort::Hooks))
-        .transpose()?;
+    let ports = Ports::listen(&sockets, plan)?;
     let config = directory.join("config.json");
     let template = directory.join("cpu.json");
     write_json(&config, &vmm::configuration(plan))?;
@@ -178,7 +171,7 @@ fn run_session(
         .map_err(|source| io_error(bubblewrap.path(), source))?;
 
     let mut report = None;
-    let passed = pass_gate(&directory, &control, &mut machine, &mut report);
+    let passed = pass_gate(&directory, &ports.control, &mut machine, &mut report);
     if let Err(error) = record_report(&directory, report) {
         let _ = machine.kill();
         let _ = machine.wait();
@@ -203,19 +196,25 @@ fn run_session(
         }
     }
     // A report has a way to the host only when the plan has the port.
-    let hook_socket = hook_socket.filter(|_| hooks.is_some());
+    let hook_socket = hook_socket.filter(|_| ports.hooks.is_some());
     let relay = relay_command(state, hook_socket.as_deref(), &bubblewrap, &claim)?;
     // The follower of the resolver file lives as long as the session.
     let (egress, _resolver) = egress_of(plan, &bubblewrap, &directory, &claim)?.unzip();
+    let export = ports
+        .export
+        .map(|port| super::export::Receiver::start(port, &directory))
+        .transpose()
+        .map_err(|source| io_error(&directory, source))?;
     let guest = session::Guest {
         control: guest,
+        export,
         egress,
-        hooks: hooks.filter(|_| hook_socket.is_some()),
+        hooks: ports.hooks.filter(|_| hook_socket.is_some()),
         relay,
         keeper: &keeper,
     };
     let connect_terminal =
-        |machine: &mut Child| accept(&terminal, machine, Instant::now() + GATE_DEADLINE);
+        |machine: &mut Child| accept(&ports.terminal, machine, Instant::now() + GATE_DEADLINE);
     let checkout = plan.checkout.clone();
     session::serve(
         guest,
@@ -226,6 +225,33 @@ fn run_session(
         stop_grace,
     )
     .map_err(|source| io_error(&directory, source))
+}
+
+/// The guest ports a launch listens on. A port without a listener is reset,
+/// so a plan without one carries nothing there.
+struct Ports {
+    control: UnixListener,
+    terminal: UnixListener,
+    hooks: Option<UnixListener>,
+    export: Option<UnixListener>,
+}
+
+impl Ports {
+    fn listen(sockets: &Path, plan: &Plan) -> Result<Self, SandboxError> {
+        let [control, terminal] = listen(sockets, [VsockPort::Control, VsockPort::Terminal])?;
+        let asked = |port: VsockPort| {
+            plan.vsock
+                .contains(&port)
+                .then(|| listen_on(sockets, port))
+                .transpose()
+        };
+        Ok(Self {
+            control,
+            terminal,
+            hooks: asked(VsockPort::Hooks)?,
+            export: asked(VsockPort::Git)?,
+        })
+    }
 }
 
 /// The jail of the relay of the instance `claim` holds, ready to start.

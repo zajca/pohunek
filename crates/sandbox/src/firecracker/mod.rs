@@ -4,6 +4,7 @@
 //! Its state directory holds the record of the setup check and one directory
 //! per instance.
 
+mod export;
 mod instance;
 mod processes;
 mod run;

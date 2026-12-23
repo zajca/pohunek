@@ -235,6 +235,7 @@ impl SandboxHost {
                 VsockPort::Terminal,
                 VsockPort::Hooks,
                 VsockPort::Net,
+                VsockPort::Git,
             ],
             cpus: size.cpus,
             memory_mib: size.memory_mib,

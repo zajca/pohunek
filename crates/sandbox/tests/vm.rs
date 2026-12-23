@@ -25,6 +25,7 @@ use pohunek_sandbox::control::Program;
 use pohunek_sandbox::egress::Policy;
 use pohunek_sandbox::firecracker::{run, Firecracker, Images, Session};
 use pohunek_sandbox::host_command::{Action, Reply, Request};
+use pohunek_sandbox::import::{import, GitProgram, Request as ImportRequest, Verdict, LIMITS};
 use pohunek_sandbox::{
     initrd, Artifact, Checkout, InstanceId, Plan, Readiness, ReapOutcome, SandboxError,
     StopOutcome, Vendor, VsockPort,
@@ -375,9 +376,10 @@ fn a_checkout_from_the_seed_disk_takes_commits_that_survive_a_launch() {
 
     let mut plan = host.plan("s-checkout");
     plan.read_only_disks.push(artifact(image));
+    plan.vsock.push(VsockPort::Git);
     plan.checkout = Some(Checkout {
         path: "/home/owner/work/project".to_owned(),
-        commit,
+        commit: commit.clone(),
         branch: "sandbox/scenario".to_owned(),
         author_name: "Inside".to_owned(),
         author_email: "inside@example.invalid".to_owned(),
@@ -386,7 +388,8 @@ fn a_checkout_from_the_seed_disk_takes_commits_that_survive_a_launch() {
     let mut session = host.start(
         &plan,
         "cd /home/owner/work/project && cat tracked && git rev-parse --abbrev-ref HEAD \
-         && echo change >> tracked && git commit -qam inside && echo made:$(git rev-list --count HEAD):$(git log -1 --format=%an)",
+         && echo change >> tracked && git commit -qam inside && echo made:$(git rev-list --count HEAD):$(git log -1 --format=%an) \
+         && echo loose > untracked && git init -q dep",
         24,
         100,
     );
@@ -395,6 +398,8 @@ fn a_checkout_from_the_seed_disk_takes_commits_that_survive_a_launch() {
     session.expect("made:2:Inside");
     let (code, output) = session.exit_code();
     assert_eq!(code, Some(0), "{output}");
+
+    taken_in(&host, "s-checkout", &seed, &commit);
 
     // The next launch leaves the work as it was.
     let mut session = host.start(
@@ -406,6 +411,64 @@ fn a_checkout_from_the_seed_disk_takes_commits_that_survive_a_launch() {
     session.expect("kept:2:change");
     let (code, output) = session.exit_code();
     assert_eq!(code, Some(0), "{output}");
+}
+
+/// What the guest sent as it ended passes the import jail: its commit, the
+/// uncommitted file on top of it, and the folder with its own repository named
+/// as left out.
+fn taken_in(host: &Host, instance: &str, seed: &Path, base: &str) {
+    let spool = host
+        .provider
+        .state_directory
+        .join("instances")
+        .join(instance)
+        .join("export");
+    let packs = host.directory.path().join("packs");
+    std::fs::create_dir(&packs).expect("create the pack directory");
+    let git = GitProgram::find(std::env::var_os("PATH").as_deref()).expect("a git");
+    let answer = import(&ImportRequest {
+        program: &host.provider.supervisor,
+        spool: &spool,
+        output: &host.directory.path().join("import"),
+        seed,
+        packs: &packs,
+        base,
+        known: &[],
+        git: &git,
+        limits: LIMITS,
+    })
+    .expect("import");
+    let (Verdict::Accepted { tip: head, .. }, Verdict::Accepted { tip: snapshot, .. }) =
+        (&answer.commits, &answer.snapshot)
+    else {
+        panic!("not accepted: {answer:?}");
+    };
+    assert_ne!(head, snapshot);
+    // "dep", in hex.
+    assert_eq!(answer.left_out, ["646570"], "{answer:?}");
+    assert!(!answer.unexported_refs, "{answer:?}");
+
+    // The accepted packs beside the seed hold exactly what was made.
+    let taken = host.directory.path().join("taken.git");
+    host_git(
+        host.directory.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--shared",
+            seed.to_str().expect("UTF-8 path"),
+            "taken.git",
+        ],
+    );
+    for entry in std::fs::read_dir(&packs).expect("read the packs") {
+        let path = entry.expect("a pack").path();
+        let name = path.file_name().expect("a name");
+        std::fs::copy(&path, taken.join("objects/pack").join(name)).expect("copy a pack");
+    }
+    let files = host_git(&taken, &["ls-tree", "--name-only", snapshot]);
+    assert_eq!(files, "tracked\nuntracked");
+    assert_eq!(host_git(&taken, &["rev-parse", &format!("{head}^")]), base);
 }
 
 #[test]

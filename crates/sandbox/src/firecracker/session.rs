@@ -9,15 +9,17 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver as Events, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{SigSet, Signal};
 use rustix::termios::{tcgetattr, tcgetwinsize, tcsetattr, OptionalActions, Termios};
 
+use super::export::Receiver;
 use crate::control::{send, HostMessage, Program, Size, MAX_HOST_MESSAGE_BYTES};
 use crate::egress;
+use crate::import::EXPORT_DEADLINE;
 use crate::jail::{JailCommand, JailKeeper};
 use crate::relay::{hand_over, Connections, Status};
 use crate::Checkout;
@@ -127,6 +129,8 @@ fn copy(from: &mut impl Read, to: &mut impl Write) {
 pub(super) struct Guest<'a> {
     /// The control connection that passed the gate.
     pub(super) control: UnixStream,
+    /// The thread that stores what the guest exports, when it does.
+    pub(super) export: Option<Receiver>,
     /// Listener of the guest's hook reports, when the session takes them.
     pub(super) hooks: Option<UnixListener>,
     /// The jailed egress and the guest port it serves, when the session has a
@@ -156,6 +160,7 @@ pub(super) fn serve(
 ) -> io::Result<u8> {
     let Guest {
         mut control,
+        export,
         hooks,
         egress,
         mut relay,
@@ -208,11 +213,16 @@ pub(super) fn serve(
         let _ = events.send(Event::Guest(Status::read(&mut status)));
     });
 
-    let exit = follow(&mut control, &incoming, machine, stop_grace);
+    // A stop leaves the guest the time of its export after the program's.
+    let exporting = export.as_ref().map_or(Duration::ZERO, |_| EXPORT_DEADLINE);
+    let exit = follow(&mut control, &incoming, machine, stop_grace, exporting);
     // Ends the guest's control connection for every holder, after which the
     // guest ends the machine.
     let _ = control.shutdown(std::net::Shutdown::Both);
     end(machine, POWER_OFF_DEADLINE)?;
+    if let Some(export) = export {
+        export.finish();
+    }
     // The machine is gone, so the relay reaches the end of the output.
     end(&mut relay, RELAY_DEADLINE)?;
     if let Some(mut egress) = egress {
@@ -250,9 +260,10 @@ fn watch_signals(events: Sender<Event>) {
 /// returns its exit status.
 fn follow(
     control: &mut UnixStream,
-    incoming: &Receiver<Event>,
+    incoming: &Events<Event>,
     machine: &mut Child,
     stop_grace: Duration,
+    exporting: Duration,
 ) -> io::Result<u8> {
     let mut kill_at: Option<Instant> = None;
     loop {
@@ -289,7 +300,7 @@ fn follow(
                 };
                 // A guest that no longer reads is killed at the deadline.
                 let _ = send(control, &message, MAX_HOST_MESSAGE_BYTES);
-                kill_at = Instant::now().checked_add(stop_grace + STOP_MARGIN);
+                kill_at = Instant::now().checked_add(stop_grace + exporting + STOP_MARGIN);
             }
             Ok(Event::Signal(_)) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
