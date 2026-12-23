@@ -1811,7 +1811,7 @@ jobs:
               - '.github/actions/libghostty-vt/**'
               - '.github/actions/pinned-cache/**'
             # The VM scenarios of the sandbox (#2929): the crate, the worker and its protocol,
-            # what they link, the daemon's sandbox scenario, and the job's own inputs. A change
+            # what they link, the daemon's sandbox code and scenarios, and the job's own inputs. A change
             # elsewhere in the daemon meets them on the push to `main`.
             sandbox_vm:
               - 'Cargo.toml'
@@ -1831,11 +1831,12 @@ jobs:
               - 'crates/daemon/Cargo.toml'
               - 'crates/daemon/src/runtime/**'
               - 'crates/daemon/tests/all.rs'
-              - 'crates/daemon/tests/sandbox_worker.rs'
-              - 'crates/daemon/tests/sandbox_setup.rs'
+              - 'crates/daemon/tests/sandbox_*.rs'
               - 'crates/daemon/src/sandbox_host.rs'
               - 'crates/daemon/src/sandbox_host/**'
-              - 'crates/daemon/src/session/sandbox.rs'
+              - 'crates/daemon/src/sandbox_policy.rs'
+              - 'crates/daemon/src/session/sandbox*.rs'
+              - 'crates/daemon/src/session/sandbox/**'
               - 'crates/daemon/src/api/handler/sandbox.rs'
               - 'scripts/sandbox-vm.pin.toml'
               - 'scripts/fetch-sandbox-vm'
@@ -2437,7 +2438,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo nextest run --locked --profile ci -p pohunek-sandbox -p pohunek-daemon \
-            -E 'package(=pohunek-sandbox) or (package(=pohunek-daemon) and test(/^sandbox_(worker|setup|restart)::/))'
+            -E 'package(=pohunek-sandbox) or (package(=pohunek-daemon) and test(/^sandbox_(worker|setup|restart|take)::/))'
       - name: Cancel the run (fail fast)
         if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
         uses: ./.github/actions/cancel-run
