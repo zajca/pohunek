@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::process::Output;
 use std::time::Duration;
 
+use protocol::RuntimeState;
 use protocol::{
     quoted_guest_name, ErrorClass, ProtocolError, SandboxName, SandboxNames, SandboxResult,
     SandboxSnapshotState, SandboxTakeOutcome, SandboxTakeParams, SandboxTakeResult,
@@ -21,15 +22,14 @@ use protocol::{
     SANDBOX_RESULT_CHANGED_CODE, SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
 };
 
-use super::super::diff::git_output;
 use super::super::{runtime_error, session_not_found, SessionRegistry};
 use super::not_startable;
+use super::refuse_head_as_branch;
+use super::repository::{owner_command, owner_output};
 use super::repository::{shell_word, ResultRepository};
 use super::results::missing;
 use crate::sandbox_host::{limit_result_git, RESULT_REF, SNAPSHOT_REF};
-use crate::worktree::{
-    git_command, run_output_bounded, validate_git_ref_arg, GitScope, RepoHookLayer,
-};
+use crate::worktree::{run_output_bounded, validate_git_ref_arg, GitScope, RepoHookLayer};
 
 /// Longest the fetch into the owner's repository takes: an export may carry
 /// hundreds of megabytes.
@@ -43,6 +43,8 @@ struct Take {
     session: SessionId,
     branch: String,
     sandbox: SessionSandbox,
+    /// Whether the session still has a runtime.
+    live: bool,
 }
 
 impl SessionRegistry {
@@ -86,7 +88,7 @@ impl SessionRegistry {
                 failed_import = Some(error);
             }
         }
-        let (sandbox, repository) = {
+        let (sandbox, repository, live) = {
             let sessions = self.inner.sessions.read().await;
             let entry = sessions.get(&id).ok_or_else(|| session_not_found(&id.0))?;
             let sandbox = entry.info.sandbox.as_deref().cloned().ok_or_else(|| {
@@ -95,7 +97,10 @@ impl SessionRegistry {
                     format!("session {} has no sandbox to take work from", id.0),
                 )
             })?;
-            (sandbox, entry.info.repo.clone())
+            let live = entry.info.runtime.as_ref().is_some_and(|runtime| {
+                !matches!(runtime.state, RuntimeState::Lost | RuntimeState::Terminal)
+            });
+            (sandbox, entry.info.repo.clone(), live)
         };
         let branch = params
             .branch
@@ -123,6 +128,7 @@ impl SessionRegistry {
             session: id.clone(),
             branch,
             sandbox,
+            live,
         };
         let (mut result, taken) = tokio::task::spawn_blocking(move || take.run(&params))
             .await
@@ -141,6 +147,7 @@ impl Take {
         &self,
         params: &SandboxTakeParams,
     ) -> Result<(SandboxTakeResult, Option<SandboxTaken>), ProtocolError> {
+        refuse_head_as_branch(&self.branch)?;
         let format = self.owner(&["check-ref-format", &self.full_branch()])?;
         if !format.status.success() {
             return Err(ProtocolError::new(
@@ -421,13 +428,18 @@ impl Take {
         };
         let mut notes = missing(result);
         if notes.is_empty() && !self.sandbox.fully_exported {
-            notes.push("not everything on the session's disk came out".to_owned());
+            let note = if self.live {
+                "the session still runs: what it does from now on is not included"
+            } else {
+                "not everything on the session's disk came out"
+            };
+            notes.push(note.to_owned());
         }
         notes
     }
 
     fn owner(&self, args: &[&str]) -> Result<Output, ProtocolError> {
-        git_output(&self.repository, &self.scope, args)
+        owner_output(&self.repository, &self.scope, args)
     }
 
     /// git in the result repository, which has to succeed: a list that is cut
@@ -579,7 +591,7 @@ impl Take {
             .directory
             .to_str()
             .ok_or_else(|| failed("the result repository's path is not UTF-8".to_owned()))?;
-        let mut command = git_command(&self.repository, &self.scope).map_err(failed)?;
+        let mut command = owner_command(&self.repository, &self.scope).map_err(failed)?;
         limit_result_git(&mut command);
         command.args([
             "-c",

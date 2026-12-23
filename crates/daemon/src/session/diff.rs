@@ -401,7 +401,7 @@ pub(super) fn session_diff_base_unresolved(base: &str, detail: &str) -> Protocol
 
 /// The canonical `runtime/session_diff_failed` error: a git subprocess used to
 /// compute the diff failed for a reason other than an unresolved base ref.
-fn session_diff_failed(detail: &str) -> ProtocolError {
+pub(super) fn session_diff_failed(detail: &str) -> ProtocolError {
     ProtocolError::new(
         ErrorClass::Runtime,
         "session_diff_failed",

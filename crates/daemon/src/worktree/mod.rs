@@ -2745,19 +2745,23 @@ impl GitScope {
 /// or overflows returns its message: the command does not run with a driver
 /// or hook left on.
 pub(crate) fn git_command(repo: &Path, git: &GitScope) -> Result<Command, String> {
-    scoped_git_command(repo, git, false)
+    scoped_git_command(repo, git, None)
 }
 
-/// [`git_command`]; `own_git_dir` pins the repository to the `.git` entry of
-/// `repo`, so a submodule whose entry is broken fails instead of answering
-/// with the repository around it.
-fn scoped_git_command(repo: &Path, git: &GitScope, own_git_dir: bool) -> Result<Command, String> {
+/// [`git_command`]; `git_dir` pins the repository below `repo`, so a submodule
+/// whose `.git` entry is broken fails instead of answering with the repository
+/// around it.
+pub(crate) fn scoped_git_command(
+    repo: &Path,
+    git: &GitScope,
+    git_dir: Option<&str>,
+) -> Result<Command, String> {
     let scoped = || -> Result<Command, String> {
         let mut cmd = crate::git::command(&git.search_path)?;
         cmd.args(git.layer.git_options());
         cmd.arg("-C").arg(repo);
-        if own_git_dir {
-            cmd.arg("--git-dir=.git");
+        if let Some(git_dir) = git_dir {
+            cmd.arg(format!("--git-dir={git_dir}"));
         }
         Ok(cmd)
     };

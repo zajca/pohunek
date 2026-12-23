@@ -14,12 +14,15 @@ use std::time::Duration;
 
 use pohunek_daemon::sandbox_host::{SandboxHost, Work};
 use pohunek_sandbox::Checkout;
+use pohunek_test_support::process_env::{in_own_process, ProcessEnv};
 use protocol::{method, SandboxSetupState, SandboxTakeOutcome, SandboxTakeResult};
 use serde_json::json;
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
-use crate::package_methods::{call, connect_unix, spawn_servers_configured, spawn_servers_over};
+use crate::package_methods::{
+    call, connect_unix, refused, spawn_servers_configured, spawn_servers_over,
+};
 use crate::sandbox_setup::{config, git, machine_files, read_screen, set_up};
 
 /// Longer than any build of these repositories and far shorter than the stall.
@@ -341,4 +344,126 @@ async fn a_shallow_clone_without_an_author_is_worked_on_and_taken() {
         json!({"session_id": session.id}),
     )
     .await;
+}
+
+/// `git log -1 --format=%s <branch>` of the bare repository `at`.
+fn subject_of(at: &Path, branch: &str) -> String {
+    let output = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(at)
+        .args(["log", "-1", "--format=%s", branch, "--"])
+        .output()
+        .expect("run git");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Under `safe.bareRepository=explicit` git opens a bare repository only where
+/// it is named as one. The diff and the take of a session of a bare project do
+/// so, `project add` says why git refuses another one, and no branch is called
+/// `HEAD`.
+#[tokio::test]
+async fn a_bare_project_is_diffed_and_taken_where_git_opens_named_bare_repositories_only() {
+    if !in_own_process() {
+        return;
+    }
+    let Some([kernel, rootfs, monitor, helper, guest, supervisor]) = machine_files() else {
+        return;
+    };
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let settings = directory.path().join("gitconfig");
+    std::fs::write(&settings, "").expect("write the settings");
+    let mut environment = ProcessEnv::lock();
+    environment.set("GIT_CONFIG_GLOBAL", &settings);
+
+    let worktrees = directory.path().join("worktrees");
+    let servers = spawn_servers_configured("sandbox-bare", Some(""), |config| {
+        config.worktree_root = Some(worktrees);
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    servers
+        .registry
+        .enable_sandbox(config(directory.path(), supervisor, guest));
+    set_up(
+        &mut local,
+        directory.path(),
+        [&monitor, &helper, &rootfs, &kernel],
+    )
+    .await;
+    let origin = directory.path().join("origin");
+    repository_with_history(&origin);
+    let bare = directory.path().join("bare.git");
+    let other = directory.path().join("other.git");
+    for clone in [&bare, &other] {
+        clone_of(&origin, clone, &["--bare"]);
+    }
+    let session = history_inside(
+        &mut local,
+        &servers.socket,
+        &bare,
+        "work",
+        "\nhistory:three,two,one,\n",
+    )
+    .await;
+    let _: serde_json::Value = call(
+        &mut local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id,
+               "text": "echo inside > made && git add made && \
+                        git -c user.name=G -c user.email=g@example.invalid commit -qm made && \
+                        echo wr\"\"ote"}),
+    )
+    .await;
+    pohunek_test_support::wait::wait_until("the work inside", || {
+        read_screen(&servers.socket, &session.id, &["\nwrote"])
+    })
+    .await;
+
+    // A session that still runs is not said to have lost anything.
+    let preview: SandboxTakeResult = call(
+        &mut local,
+        method::SANDBOX_TAKE,
+        json!({"session_id": session.id, "preview": true}),
+    )
+    .await;
+    let notes = preview.notes.join("\n");
+    assert!(notes.contains("the session still runs"), "{notes}");
+    assert!(!notes.contains("not everything"), "{notes}");
+    let refusal = refused(
+        &mut local,
+        method::SANDBOX_TAKE,
+        json!({"session_id": session.id, "branch": "HEAD"}),
+    )
+    .await;
+    assert_eq!(refusal.code, "invalid_branch", "{refusal:?}");
+    assert!(refusal.msg.contains("`HEAD`"), "{refusal:?}");
+    let _: serde_json::Value = call(&mut local, method::SESSION_STOP, json!(session.id)).await;
+
+    std::fs::write(&settings, "[safe]\n\tbareRepository = explicit\n").expect("set the setting");
+    let discovered = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&bare)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .expect("run git");
+    assert!(!discovered.status.success(), "the setting is not in effect");
+
+    let refusal = refused(&mut local, method::PROJECT_ADD, json!({"path": other})).await;
+    assert!(refusal.msg.contains("safe.bareRepository"), "{refusal:?}");
+
+    let diff: protocol::SessionDiffResult = call(
+        &mut local,
+        method::SESSION_DIFF,
+        json!({"session_id": session.id, "base": "main"}),
+    )
+    .await;
+    assert!(diff.diff.contains("+inside"), "{diff:?}");
+    let taken: SandboxTakeResult = call(
+        &mut local,
+        method::SANDBOX_TAKE,
+        json!({"session_id": session.id}),
+    )
+    .await;
+    assert_eq!(taken.outcome, SandboxTakeOutcome::Created, "{taken:?}");
+    assert_eq!(subject_of(&bare, "sandbox/work"), "made");
 }

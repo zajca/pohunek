@@ -16,6 +16,7 @@ use protocol::{
     SANDBOX_AGENT_UNSUPPORTED_CODE, SANDBOX_UNAVAILABLE_CODE,
 };
 
+use super::sandbox::refuse_head_as_branch;
 use super::target::TargetResolution;
 use super::{runtime_error, SessionRegistry};
 use crate::agent::ResolvedAgent;
@@ -261,6 +262,7 @@ impl SessionRegistry {
             .clone()
             .unwrap_or_else(|| derived_branch(params.name.as_deref(), &id.0));
         crate::worktree::validate_git_ref_arg(&branch, "branch")?;
+        refuse_head_as_branch(&branch)?;
         let checked_out = checked_out_at(&git, &repo, params).await?;
         let request = start_request(id, params, &repo, &branch, project.as_ref());
         let start = self

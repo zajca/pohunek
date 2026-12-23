@@ -17,9 +17,10 @@ use protocol::{
     SessionSandbox, MAX_SESSION_DIFF_BYTES,
 };
 
-use super::super::diff::{git_output, session_diff_base_unresolved, DIFF_OUTPUT_FLAGS};
+use super::super::diff::{session_diff_base_unresolved, DIFF_OUTPUT_FLAGS};
 use super::super::{runtime_error, session_not_found, SessionRegistry};
 use super::not_startable;
+use super::repository::owner_output;
 use super::repository::{shell_word, ResultRepository};
 use super::results::missing;
 use crate::sandbox_host::limit_result_git;
@@ -122,7 +123,7 @@ impl SessionRegistry {
 /// Where `branch` of the owner's repository stands, empty when there is none.
 fn branch_at(repository: &Path, scope: &GitScope, branch: &str) -> Result<String, ProtocolError> {
     let name = format!("refs/heads/{branch}");
-    let output = git_output(
+    let output = owner_output(
         repository,
         scope,
         &["rev-parse", "--verify", "--quiet", &name],
@@ -147,7 +148,7 @@ fn fork_point(
         session_diff_base_unresolved(base, &String::from_utf8_lossy(&output.stderr))
     };
     let commit = format!("{base}^{{commit}}");
-    let named = git_output(
+    let named = owner_output(
         repository,
         scope,
         &["rev-parse", "--verify", "--end-of-options", &commit],
@@ -157,7 +158,7 @@ fn fork_point(
     }
     let named = String::from_utf8_lossy(&named.stdout).trim().to_owned();
     // A commit made on the host after the seed is only in the host's objects.
-    let objects = git_output(
+    let objects = owner_output(
         repository,
         scope,
         &[

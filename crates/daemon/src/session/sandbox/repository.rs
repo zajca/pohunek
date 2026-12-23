@@ -7,14 +7,17 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use protocol::ProtocolError;
+
+use super::super::diff::session_diff_failed;
 use crate::sandbox_host::limit_result_git;
-use crate::worktree::{run_output_bounded, GIT_COMMAND_TIMEOUT};
+use crate::worktree::{run_output_bounded, scoped_git_command, GitScope, GIT_COMMAND_TIMEOUT};
 
 /// Longest a git that lists or compares whole trees may take.
 const LIST_TIMEOUT: Duration = Duration::from_mins(2);
@@ -101,6 +104,26 @@ const AUTO_RUN_NAMES: &[&str] = &[
     ".gitattributes",
     ".gitmodules",
 ];
+
+/// A git on the owner's repository, which can be a bare one: it is then named
+/// as one, which `safe.bareRepository=explicit` requires.
+pub(super) fn owner_command(repository: &Path, scope: &GitScope) -> Result<Command, String> {
+    let bare = !repository.join(".git").exists() && repository.join("HEAD").is_file();
+    scoped_git_command(repository, scope, bare.then_some("."))
+}
+
+/// Runs [`owner_command`] with `args`.
+pub(super) fn owner_output(
+    repository: &Path,
+    scope: &GitScope,
+    args: &[&str],
+) -> Result<Output, ProtocolError> {
+    let failed =
+        |message: String| session_diff_failed(&format!("git {}: {message}", args.join(" ")));
+    let mut command = owner_command(repository, scope).map_err(failed)?;
+    command.args(args);
+    run_output_bounded(command, GIT_COMMAND_TIMEOUT).map_err(failed)
+}
 
 /// One file that differs between two trees.
 #[derive(Debug)]

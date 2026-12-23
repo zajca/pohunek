@@ -179,6 +179,19 @@ fn starts_at(root: &Path) -> SessionWarning {
     }
 }
 
+/// `HEAD` names what is checked out; git takes no branch of that name.
+pub(super) fn refuse_head_as_branch(branch: &str) -> Result<(), ProtocolError> {
+    if branch != "HEAD" {
+        return Ok(());
+    }
+    Err(ProtocolError::new(
+        ErrorClass::Runtime,
+        "invalid_branch",
+        "`HEAD` names what is checked out, not a branch".to_owned(),
+        Some("give another name with `--branch`".to_owned()),
+    ))
+}
+
 pub(super) fn not_startable() -> ProtocolError {
     unavailable("this daemon cannot start a session in its sandbox".to_owned())
 }
