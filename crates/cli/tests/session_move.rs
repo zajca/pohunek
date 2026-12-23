@@ -53,6 +53,15 @@ struct Script {
     /// The `send` entry the list holds, and every write of the list.
     held_entry: Value,
     written: Arc<Mutex<Vec<(String, Value)>>>,
+    /// The answer to every plan from the given call on, counted from zero.
+    later_plan: Option<(usize, Value)>,
+    planned: AtomicUsize,
+    /// What the agent does at each `session.inspect`; the last one stays.
+    activities: Vec<&'static str>,
+    /// Sends an `agent_state` event before the others.
+    wakes: bool,
+    /// The `receive` list of this host.
+    receive: Vec<Value>,
 }
 
 /// The stable id the daemon of the target reports.
@@ -78,6 +87,7 @@ fn custody(state: &str, step: &str, reason: Option<&str>) -> Value {
         "state": state,
         "epoch": 1,
         "move_step": step,
+        "since": "2026-12-23T14:02:11Z",
         "peer": {
             "host_id": "host_target", "overlay": "netbird",
             "peer_id": "peer-b", "label": TARGET,
@@ -117,7 +127,13 @@ fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
     Ok(match request.method() {
         "session.list" => json!([session(&script.before)]),
         "host.governance.inspect" => governance(),
-        "move.peers" => json!({"send": [script.held_entry], "receive": []}),
+        "move.peers" => {
+            let send: Vec<&Value> = Some(&script.held_entry)
+                .filter(|entry| !entry.is_null())
+                .into_iter()
+                .collect();
+            json!({"send": send, "receive": script.receive})
+        }
         "move.allow_target" | "move.allow_source" => {
             script
                 .written
@@ -131,22 +147,32 @@ fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
             }
         }
         "session.inspect" => {
-            if script.inspected.fetch_add(1, Ordering::SeqCst) == 0 {
+            let asked = script.inspected.fetch_add(1, Ordering::SeqCst);
+            let mut inspected = if asked == 0 {
                 session(&script.before)
             } else {
                 session(&script.after)
+            };
+            if let Some(activity) = script.activities.get(asked).or(script.activities.last()) {
+                inspected["activity"] = json!(activity);
             }
+            inspected
         }
         "session.move" => {
             let ending = request.params()["end_background"] == json!(true);
-            let plan = match &script.plan_ending_background {
-                Some(plan) if ending => plan.clone(),
+            if request.params()["plan_only"] != json!(true) {
+                script
+                    .written
+                    .lock()
+                    .expect("written")
+                    .push((request.method().to_owned(), request.params().clone()));
+                return Ok(json!({"move_id": "01K0MOVE", "blockers": [], "warnings": []}));
+            }
+            let call = script.planned.fetch_add(1, Ordering::SeqCst);
+            match (&script.plan_ending_background, &script.later_plan) {
+                (Some(plan), _) if ending => plan.clone(),
+                (_, Some((from, plan))) if call >= *from => plan.clone(),
                 _ => script.plan.clone().expect("a scripted plan")?,
-            };
-            if request.params()["plan_only"] == json!(true) {
-                plan
-            } else {
-                json!({"move_id": "01K0MOVE", "blockers": [], "warnings": []})
             }
         }
         _ => json!({
@@ -177,6 +203,18 @@ fn serve_connection(connection: UnixStream, script: &Script) {
             break;
         }
         if subscribes {
+            if script.wakes {
+                let event = json!({
+                    "v": PROTOCOL_VERSION.get(),
+                    "event": "agent_state",
+                    "session_id": SESSION,
+                    "activity": "idle",
+                    "source": "screen_manifest",
+                });
+                if writeln!(writer, "{event}").is_err() {
+                    return;
+                }
+            }
             for custody in &script.events {
                 let event = json!({
                     "v": PROTOCOL_VERSION.get(),
@@ -279,7 +317,26 @@ fn finding(code: &str, detail: &str) -> Value {
 }
 
 fn planned(blockers: &[Value], warnings: &[Value]) -> Value {
-    json!({"blockers": blockers, "warnings": warnings})
+    json!({
+        "blockers": blockers,
+        "warnings": warnings,
+        "repository": "github.com/acme/app",
+        "retry_max_ms": 300_000,
+    })
+}
+
+/// The screen of a handover nobody answered.
+fn unknown_screen() -> String {
+    format!(
+        "Not known yet whether mac-mini took the session: it did not answer.\n\
+         \x20 This is not finished. Work here is paused since 2026-12-23 14:02 UTC; nothing is \
+         lost.\n\
+         \x20 It settles by itself: mac-mini is asked again within 5 min of being reachable. \
+         There is no time limit.\n\
+         \x20 Worry if mac-mini has been reachable longer than that and it is still paused: \
+         pohunek session inspect {SESSION}\n\
+         \x20 Only if mac-mini is gone for good: pohunek session take-back {SESSION}\n"
+    )
 }
 
 fn refused(code: &str) -> Result<Value, ProtocolError> {
@@ -440,11 +497,8 @@ fn a_handover_nobody_answered_says_that_it_settles_by_itself() {
             "Moving fix-login (claude) to mac-mini.\n\
              \x20 stopping the agent\n\
              \x20 sending\n\
-             \x20 handing over\n\
-             Not known yet whether mac-mini took the session: it did not answer.\n\
-             \x20 The session is paused here and settles by itself once mac-mini answers. \
-             Nothing to do.\n\
-             \x20 Only if mac-mini is gone for good: pohunek session take-back {SESSION}\n"
+             \x20 handing over\n{}",
+            unknown_screen()
         )
     );
     assert_eq!(code, Some(1));
@@ -455,6 +509,7 @@ fn a_command_run_again_reports_a_move_that_already_waits_for_its_answer() {
     let unknown = custody("releasing", "releasing", Some("commit_unanswered"));
     let machines = Machines::new(
         Script {
+            plan: Some(Ok(planned(&[], &[]))),
             before: unknown.clone(),
             after: unknown,
             // Nothing more happens, so no event comes.
@@ -467,11 +522,8 @@ fn a_command_run_again_reports_a_move_that_already_waits_for_its_answer() {
     assert_eq!(
         text,
         format!(
-            "A move of fix-login to mac-mini is running; following it.\n\
-             Not known yet whether mac-mini took the session: it did not answer.\n\
-             \x20 The session is paused here and settles by itself once mac-mini answers. \
-             Nothing to do.\n\
-             \x20 Only if mac-mini is gone for good: pohunek session take-back {SESSION}\n"
+            "A move of fix-login to mac-mini is running; following it.\n{}",
+            unknown_screen()
         )
     );
     assert_eq!(code, Some(1));
@@ -491,6 +543,7 @@ fn an_interrupted_watch_leaves_the_move_running() {
     let mut watching = machines
         .command()
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("run the CLI");
     let mut output = BufReader::new(watching.stdout.take().expect("stdout"));
@@ -501,6 +554,12 @@ fn an_interrupted_watch_leaves_the_move_running() {
     let pid = Pid::from_raw(i32::try_from(watching.id()).expect("pid"));
     kill(pid, Signal::SIGINT).expect("interrupt the CLI");
     output.read_to_string(&mut text).expect("the rest");
+    watching
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut text)
+        .expect("the result");
     assert_eq!(
         text,
         format!(
@@ -648,4 +707,335 @@ fn a_host_is_paired_by_the_name_the_host_list_shows() {
          \x20 see the names: pohunek host list\n"
     );
     assert_eq!(code, Some(1));
+}
+
+const WORKING: &str = "the agent is working; wait for the end of its turn, then run this again";
+
+/// A plan that finds the agent in its turn, then a clean one from `from` on.
+fn busy_until(from: usize) -> Script {
+    Script {
+        plan: Some(Ok(planned(&[finding("session_not_idle", WORKING)], &[]))),
+        later_plan: Some((from, planned(&[], &[]))),
+        ..Script::default()
+    }
+}
+
+#[test]
+fn a_working_agent_is_waited_for_and_then_moved() {
+    let machines = Machines::new(
+        Script {
+            after: custody("away", "away", None),
+            events: steps(),
+            activities: vec!["working", "working", "idle"],
+            wakes: true,
+            ..busy_until(2)
+        },
+        Script {
+            before: custody("owner", "running", None),
+            ..Script::default()
+        },
+    );
+    let (text, code) = screen(&machines.run());
+    assert_eq!(
+        text,
+        format!(
+            "Moving fix-login (claude) to mac-mini.\n\
+             \x20 waiting for the end of the turn (Ctrl-C to stop waiting, at most 30 min)\n\
+             \x20 stopping the agent\n\
+             \x20 sending\n\
+             \x20 handing over\n\
+             Moved. The agent runs on mac-mini: pohunek attach mac-mini/{SESSION}\n"
+        )
+    );
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn ctrl_c_while_waiting_stops_nothing() {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let machines = Machines::new(
+        Script {
+            activities: vec!["working"],
+            held: true,
+            written: Arc::clone(&written),
+            ..busy_until(usize::MAX)
+        },
+        Script::default(),
+    );
+    let mut waiting = machines
+        .command()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the CLI");
+    let mut output = BufReader::new(waiting.stdout.take().expect("stdout"));
+    let mut text = String::new();
+    while !text.ends_with("at most 30 min)\n") {
+        assert_ne!(output.read_line(&mut text).expect("a line"), 0, "{text}");
+    }
+    let pid = Pid::from_raw(i32::try_from(waiting.id()).expect("pid"));
+    kill(pid, Signal::SIGINT).expect("interrupt the CLI");
+    output.read_to_string(&mut text).expect("the rest");
+    waiting
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut text)
+        .expect("the result");
+    assert_eq!(
+        text,
+        "Moving fix-login (claude) to mac-mini.\n\
+         \x20 waiting for the end of the turn (Ctrl-C to stop waiting, at most 30 min)\n\
+         Stopped waiting; nothing was stopped. fix-login stays here.\n"
+    );
+    assert_eq!(waiting.wait().expect("the CLI ends").code(), Some(130));
+    assert!(
+        written.lock().expect("written").is_empty(),
+        "a move started"
+    );
+}
+
+#[test]
+fn a_wait_without_a_terminal_ends_at_its_limit() {
+    let machines = Machines::new(
+        Script {
+            activities: vec!["working"],
+            held: true,
+            ..busy_until(usize::MAX)
+        },
+        Script::default(),
+    );
+    let output = machines
+        .command()
+        .args(["--wait-limit", "1ms"])
+        .output()
+        .expect("run the CLI");
+    let (text, code) = screen(&output);
+    assert_eq!(
+        text,
+        "Moving fix-login (claude) to mac-mini.\n\
+         \x20 waiting for the end of the turn (Ctrl-C to stop waiting, at most 1 ms)\n\
+         Not moved, nothing was stopped: the agent of fix-login did not finish in time.\n\
+         \x20 run again when it has, or wait longer: pohunek session move mac-mini --wait-limit \
+         2h\n"
+    );
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn work_started_while_waiting_is_not_covered_by_the_command() {
+    let left = "shell command `npm run dev` is still running; wait for it, or end it with the \
+                move (it is not started again)";
+    let machines = Machines::new(
+        Script {
+            plan: Some(Ok(planned(&[finding("session_not_idle", WORKING)], &[]))),
+            later_plan: Some((
+                1,
+                planned(
+                    &[
+                        finding("session_not_idle", WORKING),
+                        finding("background_work", left),
+                    ],
+                    &[],
+                ),
+            )),
+            activities: vec!["working"],
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    let (text, code) = screen(&machines.run());
+    assert_eq!(
+        text,
+        format!(
+            "Moving fix-login (claude) to mac-mini.\n\
+             Not moved, nothing changed: fix-login stays here.\n\
+             \x20 - {WORKING}\n\
+             \x20 - {left}\n\
+             \x20 to end that work with the move: pohunek session move mac-mini --end-background\n"
+        )
+    );
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn json_prints_one_result_and_asks_nothing() {
+    let machines = Machines::new(
+        Script {
+            plan: Some(Ok(planned(&[], &[]))),
+            after: custody("away", "away", None),
+            events: steps(),
+            ..Script::default()
+        },
+        Script {
+            before: custody("owner", "running", None),
+            ..Script::default()
+        },
+    );
+    let output = machines
+        .command()
+        .arg("--json")
+        .output()
+        .expect("run the CLI");
+    let result: Value = serde_json::from_slice(&output.stdout).expect("one JSON document");
+    assert_eq!(result["ok"]["outcome"], "moved");
+    assert_eq!(result["ok"]["session_id"], SESSION);
+    assert_eq!(result["ok"]["to"], TARGET);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("handing over"));
+    assert_eq!(output.status.code(), Some(0));
+}
+
+/// Runs `machines`' command in a terminal, answers its one question and
+/// returns what the terminal showed.
+fn answered(machines: &Machines, answer: &str) -> (String, bool) {
+    let prepared = machines.command();
+    let mut command = CommandBuilder::new(prepared.get_program());
+    command.args(prepared.get_args());
+    command.env_clear();
+    for (name, value) in machines.here.command("true").get_envs() {
+        command.env(name, value.expect("a value"));
+    }
+    command.env("PATH", machines.here.root().join("bin"));
+    command.cwd(prepared.get_current_dir().expect("a directory"));
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 200,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("a terminal");
+    let mut asked = pty.slave.spawn_command(command).expect("run the CLI");
+    drop(pty.slave);
+    let mut output = pty
+        .master
+        .try_clone_reader()
+        .expect("the terminal's output");
+    let mut input = pty.master.take_writer().expect("the terminal's input");
+    let mut seen = Vec::new();
+    let mut byte = [0_u8];
+    while !seen.ends_with(b"[y/N] ") {
+        assert_ne!(
+            output.read(&mut byte).expect("output"),
+            0,
+            "no question: {}",
+            String::from_utf8_lossy(&seen)
+        );
+        seen.push(byte[0]);
+    }
+    writeln!(input, "{answer}").expect("answer");
+    // The terminal reports an error, not an end, once the CLI left.
+    while let Ok(1) = output.read(&mut byte) {
+        seen.push(byte[0]);
+    }
+    let succeeded = asked.wait().expect("the CLI ends").success();
+    (String::from_utf8_lossy(&seen).replace('\r', ""), succeeded)
+}
+
+/// This machine, which does not let sessions go to `mac-mini` yet.
+fn unpaired(written: &Arc<Mutex<Vec<(String, Value)>>>) -> Machines {
+    let unlisted = "mac-mini is not a move target yet";
+    let machines = Machines::new(
+        Script {
+            plan: Some(Ok(planned(&[finding("target_not_allowed", unlisted)], &[]))),
+            later_plan: Some((1, planned(&[], &[]))),
+            after: custody("away", "away", None),
+            events: steps(),
+            written: Arc::clone(written),
+            ..Script::default()
+        },
+        Script {
+            before: custody("owner", "running", None),
+            ..Script::default()
+        },
+    );
+    let bin = machines.here.root().join("bin");
+    FakeNetbird::new(machines.here.root(), &bin).install(&NbStatus::new(
+        "127.0.0.1",
+        vec![NbPeer::new(TARGET, "key-mac", "127.0.0.2")],
+    ));
+    machines
+}
+
+#[test]
+fn the_first_move_to_a_host_asks_once_and_goes_on() {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let (text, succeeded) = answered(&unpaired(&written), "y");
+    assert_eq!(
+        text,
+        format!(
+            "Allow sessions of github.com/acme/app to move to mac-mini? [y/N] y\n\
+             Moving fix-login (claude) to mac-mini.\n\
+             \x20 stopping the agent\n\
+             \x20 sending\n\
+             \x20 handing over\n\
+             Moved. The agent runs on mac-mini: pohunek attach mac-mini/{SESSION}\n"
+        )
+    );
+    assert!(succeeded);
+    let written = written.lock().expect("written");
+    assert_eq!(written[0].0, "move.allow_target");
+    assert_eq!(written[0].1["projects"], json!(["github.com/acme/app"]));
+}
+
+#[test]
+fn a_no_to_the_pairing_writes_nothing() {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let (text, succeeded) = answered(&unpaired(&written), "n");
+    assert_eq!(
+        text,
+        "Allow sessions of github.com/acme/app to move to mac-mini? [y/N] n\n\
+         Nothing changed: fix-login stays here.\n"
+    );
+    assert!(!succeeded);
+    assert!(written.lock().expect("written").is_empty());
+}
+
+#[test]
+fn the_consent_of_the_target_is_waited_for_in_a_terminal() {
+    let waiting = json!({
+        "code": "source_not_allowed",
+        "detail": "sessions from this host are not accepted yet",
+        "on_target": true,
+    });
+    let left = "shell command `npm run dev` is still running";
+    let machines = Machines::new(
+        Script {
+            plan: Some(Ok(planned(
+                &[waiting, finding("background_work", left)],
+                &[],
+            ))),
+            later_plan: Some((2, planned(&[], &[]))),
+            plan_ending_background: None,
+            after: custody("away", "away", None),
+            events: steps(),
+            ..Script::default()
+        },
+        Script {
+            before: custody("owner", "running", None),
+            // The person there ran the command: this host is listed now.
+            receive: vec![json!({
+                "host_id": target_host_id(), "overlay": "netbird", "peer_id": "key-here",
+            })],
+            ..Script::default()
+        },
+    );
+    let (text, succeeded) = answered(&machines, "y");
+    assert_eq!(
+        text,
+        format!(
+            "Work left running would be lost:\n\
+             \x20 - {left}\n\
+             End it and move? [y/N] y\n\
+             Moving fix-login (claude) to mac-mini.\n\
+             mac-mini does not accept sessions from this host yet.\n\
+             \x20 on mac-mini, run: pohunek move allow-from <this host>\n\
+             \x20 waiting for that (Ctrl-C to stop waiting)\n\
+             \x20 stopping the agent\n\
+             \x20 sending\n\
+             \x20 handing over\n\
+             Moved. The agent runs on mac-mini: pohunek attach mac-mini/{SESSION}\n"
+        )
+    );
+    assert!(succeeded);
 }

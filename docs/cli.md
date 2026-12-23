@@ -10,7 +10,7 @@ agent-facing operating guide for the same commands.
 Every command accepts `--host <name>` (default `local`), and nearly all of
 them `--json` for machine-readable output.
 
-The commands without `--json` are `attach`, `bridge`, `completions`, `daemon start`, `move allow-from`, `move allow-to`, `plugin run`, `prompt render`, `service lock`, `session move` and `session take-back`.
+The commands without `--json` are `attach`, `bridge`, `completions`, `daemon start`, `move allow-from`, `move allow-to`, `plugin run`, `prompt render`, `service lock` and `session take-back`.
 
 Session targets are `<session-id>` or
 `<host>/<session-id>`. A discovered route uses
@@ -229,7 +229,7 @@ commands are not listed in help.
 
 | Command | What it does |
 |---|---|
-| `pohunek session move <host> [<session>] [--dry-run] [--end-background]` | Moves a session to `<host>`, named as `pohunek host list` names it. Without `<session>` it is the session the command runs inside, else the one whose worktree holds the current directory; none or several is a refusal that lists them. It asks nothing unless the agent left work running, which a move ends; without a terminal that work is a refusal that names `--end-background`. A refusal says what to do next and changes nothing. The command follows the move until the session runs on the target; Ctrl-C stops the watching, not the move. |
+| `pohunek session move <host> [<session>] [--dry-run] [--end-background] [--no-wait] [--wait-limit <duration>] [--json]` | Moves a session to `<host>`, named as `pohunek host list` names it. Without `<session>` it is the session the command runs inside, else the one whose worktree holds the current directory; none or several is a refusal that lists them. Every question comes first, and only to a person at a terminal: whether sessions of the repository may move there, when this host does not allow it yet, and whether work the agent left running may end. Then it waits for what passes by itself: a `<host>` that does not accept this host yet (the command to run there is printed), and a working agent, until the end of its turn. Ctrl-C while it waits changes nothing. Without a terminal and with `--json` it asks nothing, waits for the agent at most 30 minutes or `--wait-limit`, and a missing folder trust on the target blocks the move; `--no-wait` refuses a working agent. After the move started, Ctrl-C stops the watching, not the move. A refusal says what to do next and changes nothing. `--json` prints one result with `outcome` (`moved`, `planned`, `refused`, `stayed`, `unknown`, `interrupted`, `start_failed`, `lost`). |
 | `pohunek session take-back <session> [--yes]` | Owns a moved session on this host again when the other host is gone. A copy there may keep running until that host is reached, and work done there is not included. |
 | `pohunek move allow-to <host> [--project <repository>]...` | Lets sessions of a repository, or of the one in this directory, move to `<host>`. Repositories already allowed stay. |
 | `pohunek move allow-from <host>` | Accepts sessions `<host>` moves here. Run it on the target once. |

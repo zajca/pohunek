@@ -19,6 +19,7 @@ use super::plugin::sanitize;
 use crate::client::{map_client_error, Client};
 use crate::error::CliError;
 use crate::paths::Paths;
+use crate::target::is_local_host;
 
 /// The `move` subcommands.
 #[derive(Debug, clap::Subcommand)]
@@ -47,7 +48,16 @@ impl MoveAction {
     /// # Errors
     ///
     /// Returns [`CliError`] when a daemon or an overlay cannot be asked.
-    pub(crate) async fn run(self, paths: &Paths) -> Result<ExitCode, CliError> {
+    pub(crate) async fn run(self, host: &str, paths: &Paths) -> Result<ExitCode, CliError> {
+        // Each list is this machine's own consent, so no other host's is
+        // written from here.
+        if !is_local_host(host) {
+            eprintln!(
+                "Nothing changed: who may move where is decided on the host itself.\n  run this on \
+                 {host}, without --host"
+            );
+            return Ok(ExitCode::FAILURE);
+        }
         match self {
             Self::AllowTo { to, projects } => run_allow_to(&to, paths, projects).await,
             Self::AllowFrom { from } => run_allow_from(&from, paths).await,
@@ -151,30 +161,40 @@ fn holds(root: &Path, directory: &Path) -> bool {
     directory.starts_with(root)
 }
 
-/// Lets sessions of `projects`, or of the repository here, move to `host`.
-async fn run_allow_to(
+/// What the list of this host holds for a target after it was widened.
+pub(crate) struct Allowed {
+    /// Every repository whose sessions may move there.
+    pub(crate) projects: Vec<String>,
+    /// This machine's name on the overlay the target is reached over.
+    pub(crate) own: String,
+}
+
+/// Adds `added` to the repositories whose sessions may move to `host`, keeping
+/// what the entry already holds.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when a daemon or an overlay cannot be asked; a refusal
+/// the person can act on is the inner error.
+pub(crate) async fn allow_to(
     host: &str,
     paths: &Paths,
-    projects: Vec<String>,
-) -> Result<ExitCode, CliError> {
+    added: Vec<String>,
+) -> Result<Result<Allowed, String>, CliError> {
     let peer = match pin(host, paths).await? {
         Ok(peer) => peer,
-        Err(refusal) => {
-            eprintln!("{refusal}");
-            return Ok(ExitCode::FAILURE);
-        }
+        Err(refusal) => return Ok(Err(refusal)),
     };
     let mut client = Client::connect(crate::target::LOCAL_HOST, paths)
         .await?
         .into_sdk();
-    let mut added = projects;
+    let mut added = added;
     if added.is_empty() {
         let Some(origin) = origin_here(&mut client).await? else {
-            eprintln!(
+            return Ok(Err(format!(
                 "Nothing changed: which repository is meant cannot be told from this \
                  directory.\n  name it: pohunek move allow-to {host} --project <host/owner/name>"
-            );
-            return Ok(ExitCode::FAILURE);
+            )));
         };
         added.push(origin);
     }
@@ -200,21 +220,41 @@ async fn run_allow_to(
         })
         .await
         .map_err(map_client_error)?;
-    let mut allowed: Vec<String> = written
+    let mut projects: Vec<String> = written
         .send
         .into_iter()
         .filter(|entry| entry.peer == peer)
         .flat_map(|entry| entry.projects)
         .map(|project| sanitize(&project))
         .collect();
-    allowed.sort();
-    allowed.dedup();
-    println!("Sessions may move to {host} from: {}", allowed.join(", "));
+    projects.sort();
+    projects.dedup();
     let own = own_name(Some(&peer.overlay))
         .await
         .unwrap_or_else(|| "<this host>".to_owned());
-    println!("  once, on {host}: pohunek move allow-from {own}");
-    Ok(ExitCode::SUCCESS)
+    Ok(Ok(Allowed { projects, own }))
+}
+
+/// Lets sessions of `projects`, or of the repository here, move to `host`.
+async fn run_allow_to(
+    host: &str,
+    paths: &Paths,
+    projects: Vec<String>,
+) -> Result<ExitCode, CliError> {
+    match allow_to(host, paths, projects).await? {
+        Ok(allowed) => {
+            println!(
+                "Sessions may move to {host} from: {}\n  once, on {host}: pohunek move allow-from {}",
+                allowed.projects.join(", "),
+                allowed.own
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(refusal) => {
+            eprintln!("{refusal}");
+            Ok(ExitCode::FAILURE)
+        }
+    }
 }
 
 /// Accepts sessions `host` moves here.

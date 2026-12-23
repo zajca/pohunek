@@ -1723,7 +1723,7 @@ impl SessionAction {
             | SessionAction::Diff { json, .. } => *json,
             SessionAction::Retention { action } => action.wants_json(),
             SessionAction::Recovery(action) => action.wants_json(),
-            SessionAction::Moving(_) => false,
+            SessionAction::Moving(action) => action.wants_json(),
         }
     }
 }
@@ -1837,7 +1837,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             commands::health::run(&host, &paths, json).await?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Move { action } => action.run(&Paths::resolve()?).await,
+        Commands::Move { action } => action.run(&global_host, &Paths::resolve()?).await,
         Commands::Session { action } => {
             let paths = Paths::resolve()?;
             // A retention sweep can complete with a partial failure, which only a

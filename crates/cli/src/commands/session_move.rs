@@ -1,25 +1,35 @@
 //! `pohunek session move` and `pohunek session take-back`.
 //!
 //! The daemon that owns the session carries a move out. This module asks what
-//! stands in its way, starts it and follows the session until it runs on the
-//! other host or is back here. Every refusal and every end says what to do
-//! next, and a question is asked only where work could be lost.
+//! stands in its way, puts every question first, waits for what passes by
+//! itself, starts the move and follows the session until it runs on the other
+//! host or is back here. Every refusal and every end says what to do next, and
+//! a question is asked only of a person at a terminal.
+//!
+//! Nothing is recorded before the move is started: a command that ends while it
+//! waits leaves the session as it is.
 
 // Rust guideline compliant 2026-06-26
 
+use std::collections::BTreeSet;
 use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use pohunek_client::Subscription;
 use protocol::{
-    event, method, CustodyState, Event, MoveFinding, MoveStep, ProtocolError, Request,
-    SessionEvent, SessionId, SessionInfo, SessionListParams, SessionMoveParams, SessionMoveResult,
-    SessionTakeBackParams, MOVE_COMMIT_UNANSWERED, MOVE_CONVERSATION_EXPIRED,
+    event, method, AgentActivity, CustodyState, Event, MoveFinding, MoveStep, ProtocolError,
+    Request, SessionEvent, SessionId, SessionInfo, SessionListParams, SessionMoveParams,
+    SessionMoveResult, SessionState, SessionTakeBackParams, MOVE_COMMIT_UNANSWERED,
+    MOVE_CONVERSATION_EXPIRED,
 };
+use serde::Serialize;
 use tokio::signal::unix::{signal, Signal, SignalKind};
+use tokio::time::Instant;
 
+use super::move_hosts;
 use super::plugin::sanitize;
-use super::session::resolve_target_pinned;
+use super::session::{parse_turn_timeout, resolve_target_pinned};
 use crate::client::{map_client_error, Client, PinnedHost};
 use crate::error::CliError;
 use crate::paths::Paths;
@@ -28,14 +38,23 @@ use crate::target::{effective_host, is_local_host, target_host, Target};
 /// Exit status of a move the person interrupted while watching it.
 const INTERRUPTED: u8 = 130;
 const BACKGROUND_WORK: &str = "background_work";
+const NOT_IDLE: &str = "session_not_idle";
+/// The target does not accept this host; only the person there changes that.
+const SOURCE_NOT_ALLOWED: &str = "source_not_allowed";
+/// This host does not let the session go to the target yet.
+const CONSENT_HERE: [&str; 2] = ["target_not_allowed", "project_not_allowed"];
 /// Set by the daemon in every session it starts.
 const SESSION_ID_ENV: &str = "POHUNEK_SESSION_ID";
+/// How long a move waits for the agent when nobody sits at a terminal.
+const UNATTENDED_WAIT: Duration = Duration::from_mins(30);
+/// How often the target is asked whether it accepts this host now.
+const CONSENT_POLL: Duration = Duration::from_secs(2);
 
 /// The `session` subcommands of a move.
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum MoveCommand {
     /// Move a session to another host. Inside a session or its worktree the
-    /// session need not be named.
+    /// session need not be named. A working agent is waited for.
     #[command(hide = true)]
     Move {
         /// Host the session moves to, as `pohunek host list` names it.
@@ -50,6 +69,17 @@ pub(crate) enum MoveCommand {
         /// is not started again.
         #[arg(long)]
         end_background: bool,
+        /// Refuse a working agent instead of waiting for the end of its turn.
+        #[arg(long)]
+        no_wait: bool,
+        /// Longest wait for the agent, such as `90s` or `2h`. Without it a
+        /// terminal waits as long as it takes and anything else 30 minutes.
+        #[arg(long, value_name = "DURATION", value_parser = parse_wait_limit, conflicts_with = "no_wait")]
+        wait_limit: Option<u32>,
+        /// Ask nothing, and print one machine-readable result; progress goes to
+        /// standard error.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Own a moved session again when its other host is gone.
@@ -63,7 +93,16 @@ pub(crate) enum MoveCommand {
     },
 }
 
+fn parse_wait_limit(value: &str) -> Result<u32, String> {
+    parse_turn_timeout(value).map_err(|message| message.replace("--timeout", "--wait-limit"))
+}
+
 impl MoveCommand {
+    /// Whether the command asked for `--json`.
+    pub(crate) fn wants_json(&self) -> bool {
+        matches!(self, Self::Move { json: true, .. })
+    }
+
     /// The hosts the command selects: the named session's, or the global
     /// `--host`.
     pub(crate) fn hosts<'a>(&'a self, global: &'a str) -> Vec<&'a str> {
@@ -89,6 +128,9 @@ impl MoveCommand {
                 session,
                 dry_run,
                 end_background,
+                no_wait,
+                wait_limit,
+                json,
             } => {
                 let host = effective_host(global, session.as_ref());
                 let args = MoveArgs {
@@ -96,6 +138,9 @@ impl MoveCommand {
                     session,
                     dry_run,
                     end_background,
+                    no_wait,
+                    wait_limit: wait_limit.map(|limit| Duration::from_millis(limit.into())),
+                    json,
                 };
                 run_move(&host, paths, args).await
             }
@@ -109,6 +154,10 @@ impl MoveCommand {
 
 /// What `session move` was asked.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a flag of the command line"
+)]
 struct MoveArgs {
     /// Host the session moves to.
     to: String,
@@ -116,6 +165,46 @@ struct MoveArgs {
     session: Option<Target>,
     dry_run: bool,
     end_background: bool,
+    no_wait: bool,
+    wait_limit: Option<Duration>,
+    json: bool,
+}
+
+/// How a `session move` ended, as `--json` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    /// The target owns the session and it runs there, or waits to be resumed.
+    Moved,
+    /// A dry run that found nothing in the way.
+    Planned,
+    /// Nothing was changed.
+    Refused,
+    /// The move failed and the session stayed here.
+    Stayed,
+    /// Only the target knows who owns the session.
+    Unknown,
+    /// The person stopped the waiting or the watching.
+    Interrupted,
+    /// The target owns the session and could not start it.
+    StartFailed,
+    /// The daemon that carries the move stopped reporting.
+    Lost,
+}
+
+/// The one result of a `session move`.
+#[derive(Debug, Serialize)]
+struct Ending {
+    outcome: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<SessionId>,
+    to: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    blockers: Vec<MoveFinding>,
+    /// What the person reads.
+    message: String,
 }
 
 /// How a watched move stands.
@@ -129,8 +218,26 @@ enum End {
     Unknown,
 }
 
-/// The events of the daemon and the person's Ctrl-C, both taken from before
-/// the move starts.
+/// How watching a started move ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Watched {
+    /// The move did; `None` when the daemon stopped reporting.
+    Ended(Option<End>),
+    /// The person stopped watching; the move goes on.
+    Left,
+}
+
+/// How a wait ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    Ready,
+    Interrupted,
+    TimedOut,
+    Lost,
+}
+
+/// The events of the daemon and the person's Ctrl-C, both taken after the last
+/// question and before anything waits.
 struct Watch {
     events: Subscription,
     interrupt: Signal,
@@ -138,7 +245,8 @@ struct Watch {
 
 impl Watch {
     async fn start(run: &Run<'_>) -> Result<Self, CliError> {
-        // Ctrl-C leaves the watching and not the move, which needs a sentence.
+        // From here on Ctrl-C leaves the waiting or the watching with a
+        // sentence that says what became of the session.
         let interrupt = signal(SignalKind::interrupt()).map_err(CliError::Io)?;
         Ok(Self {
             events: subscribe(run).await?,
@@ -155,6 +263,20 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    /// Whether a person can be asked.
+    fn interactive(&self) -> bool {
+        !self.args.json && std::io::stdin().is_terminal()
+    }
+
+    /// One line of progress.
+    fn say(&self, line: &str) {
+        if self.args.json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
+
     /// `pohunek` as the person has to call it to reach the same daemon.
     fn pohunek(&self) -> String {
         if is_local_host(self.host) {
@@ -174,6 +296,17 @@ impl Run<'_> {
         format!("{} session move {}{session}", self.pohunek(), self.args.to)
     }
 
+    fn ending(&self, outcome: Outcome, id: Option<&SessionId>, message: String) -> Ending {
+        Ending {
+            outcome,
+            session_id: id.cloned(),
+            to: self.args.to.clone(),
+            reason: None,
+            blockers: Vec::new(),
+            message,
+        }
+    }
+
     async fn connect(&self) -> Result<pohunek_client::Client, CliError> {
         Ok(Client::connect(self.host, self.paths).await?.into_sdk())
     }
@@ -186,70 +319,402 @@ async fn run_move(host: &str, paths: &Paths, args: MoveArgs) -> Result<ExitCode,
         paths,
         args: &args,
     };
+    let ending = Box::pin(drive(&run)).await?;
+    let succeeded = matches!(ending.outcome, Outcome::Moved | Outcome::Planned);
+    if args.json {
+        eprintln!("{}", ending.message);
+        print!("{}", crate::commands::render_json(&ending)?);
+    } else if succeeded {
+        println!("{}", ending.message);
+    } else {
+        eprintln!("{}", ending.message);
+    }
+    Ok(match ending.outcome {
+        _ if succeeded => ExitCode::SUCCESS,
+        Outcome::Interrupted => ExitCode::from(INTERRUPTED),
+        _ => ExitCode::FAILURE,
+    })
+}
+
+async fn drive(run: &Run<'_>) -> Result<Ending, CliError> {
     let mut client = run.connect().await?;
-    let id = match session_of(&run, &mut client).await? {
+    let id = match session_of(run, &mut client).await? {
         Ok(id) => id,
-        Err(refusal) => {
-            eprintln!("{refusal}");
-            return Ok(ExitCode::FAILURE);
-        }
+        Err(refusal) => return Ok(run.ending(Outcome::Refused, None, refusal)),
     };
     let session = inspect(&mut client, &id).await?;
     let name = display_name(&session);
+    let to = &run.args.to;
 
-    if moving_to(&session, &args.to) {
-        println!("A move of {name} to {} is running; following it.", args.to);
-        let watch = Watch::start(&run).await?;
+    if moving_to(&session, to) {
+        run.say(&format!(
+            "A move of {name} to {to} is running; following it."
+        ));
+        let retry = ask(&mut client, run, &id, true, false)
+            .await?
+            .ok()
+            .and_then(|plan| plan.retry_max_ms);
+        let mut watch = Watch::start(run).await?;
         // The move may have come to its end before the watch began.
         let settled = end_of(&inspect(&mut client, &id).await?);
         let live = !session.state.is_terminal();
-        return follow(&run, &mut client, watch, &id, live, settled).await;
+        let end = match settled {
+            Some(end) => Some(end),
+            None => match follow(run, &mut client, &mut watch, &id).await? {
+                Watched::Ended(end) => end,
+                Watched::Left => return Ok(left(run, &id)),
+            },
+        };
+        return finished(run, &mut client, &mut watch, &id, live, end, retry).await;
     }
 
-    let mut end_background = args.end_background;
-    let mut plan = match ask(&mut client, &run, &id, true, end_background).await? {
-        Ok(plan) => plan,
-        Err(refusal) => {
-            eprintln!("{refusal}");
-            return Ok(ExitCode::FAILURE);
-        }
+    let accepted = match questions(run, &mut client, &id, &session).await? {
+        Ok(accepted) => accepted,
+        Err(ending) => return Ok(ending),
     };
-    if !args.dry_run && !end_background && only_background(&plan.blockers) && asks(&plan, &args.to)?
-    {
-        end_background = true;
-        plan = match ask(&mut client, &run, &id, true, end_background).await? {
-            Ok(plan) => plan,
-            Err(refusal) => {
-                eprintln!("{refusal}");
-                return Ok(ExitCode::FAILURE);
-            }
+    carry_out(run, &mut client, &id, &session, accepted).await
+}
+
+/// Everything a person is asked, before anything is waited for. Returns the
+/// background work they agreed to end.
+async fn questions(
+    run: &Run<'_>,
+    client: &mut pohunek_client::Client,
+    id: &SessionId,
+    session: &SessionInfo,
+) -> Result<Result<BTreeSet<String>, Ending>, CliError> {
+    let name = display_name(session);
+    let to = &run.args.to;
+    let all = run.args.end_background;
+    let refuse = |blockers: &[MoveFinding]| {
+        let mut ending = run.ending(Outcome::Refused, Some(id), refused(run, &name, blockers));
+        ending.blockers = blockers.to_vec();
+        ending
+    };
+    let mut plan = match ask(client, run, id, true, all).await? {
+        Ok(plan) => plan,
+        Err(refusal) => return Ok(Err(run.ending(Outcome::Refused, Some(id), refusal))),
+    };
+    if run.args.dry_run {
+        return Ok(Err(dry_run(run, session, &plan, id)));
+    }
+    if has_hard_blocker(&plan) {
+        return Ok(Err(refuse(&plan.blockers)));
+    }
+    if plan.blockers.iter().any(needs_consent_here) {
+        let Some(repository) = plan.repository.clone() else {
+            return Ok(Err(refuse(&plan.blockers)));
         };
+        // Only a person at this host's terminal may widen where its sessions
+        // go.
+        if !run.interactive() || !is_local_host(run.host) {
+            return Ok(Err(refuse(&plan.blockers)));
+        }
+        let question = format!(
+            "Allow sessions of {} to move to {to}? [y/N] ",
+            sanitize(&repository)
+        );
+        if !confirmed(&question)? {
+            return Ok(Err(run.ending(
+                Outcome::Refused,
+                Some(id),
+                format!("Nothing changed: {name} stays here."),
+            )));
+        }
+        if let Err(refusal) = move_hosts::allow_to(to, run.paths, vec![repository]).await? {
+            return Ok(Err(run.ending(Outcome::Refused, Some(id), refusal)));
+        }
+        plan = match ask(client, run, id, true, all).await? {
+            Ok(plan) => plan,
+            Err(refusal) => return Ok(Err(run.ending(Outcome::Refused, Some(id), refusal))),
+        };
+        if has_hard_blocker(&plan) || plan.blockers.iter().any(needs_consent_here) {
+            return Ok(Err(refuse(&plan.blockers)));
+        }
     }
+    let left = background(&plan);
+    let mut accepted = BTreeSet::new();
+    if !left.is_empty() {
+        if !run.interactive() {
+            return Ok(Err(refuse(&plan.blockers)));
+        }
+        let mut question = String::from("Work left running would be lost:\n");
+        for blocker in &left {
+            question.push_str("  - ");
+            question.push_str(&text_of(run, blocker));
+            question.push('\n');
+        }
+        question.push_str("End it and move? [y/N] ");
+        if !confirmed(&question)? {
+            return Ok(Err(run.ending(
+                Outcome::Refused,
+                Some(id),
+                format!("Nothing changed: {name} stays here."),
+            )));
+        }
+        accepted = left.iter().map(|blocker| blocker.detail.clone()).collect();
+    }
+    run.say(&format!(
+        "Moving {name} ({}) to {to}.",
+        sanitize(&session.agent)
+    ));
+    for warning in &plan.warnings {
+        run.say(&format!("  note: {}", text_of(run, warning)));
+    }
+    Ok(Ok(accepted))
+}
+
+/// Waits for what passes by itself, then starts the move and follows it.
+async fn carry_out(
+    run: &Run<'_>,
+    client: &mut pohunek_client::Client,
+    id: &SessionId,
+    session: &SessionInfo,
+    accepted: BTreeSet<String>,
+) -> Result<Ending, CliError> {
+    let name = display_name(session);
+    let mut watch = Watch::start(run).await?;
+    let deadline = run
+        .args
+        .wait_limit
+        .or_else(|| (!run.interactive()).then_some(UNATTENDED_WAIT))
+        .map(|limit| Instant::now() + limit);
+    let stopped = |run: &Run<'_>| {
+        run.ending(
+            Outcome::Interrupted,
+            Some(id),
+            format!("Stopped waiting; nothing was stopped. {name} stays here."),
+        )
+    };
+    let (mut waited_for_turn, mut waited_for_consent) = (false, false);
+    loop {
+        // A fresh plan after every wait: what was true before may not be now.
+        let plan = match ask(client, run, id, true, run.args.end_background).await? {
+            Ok(plan) => plan,
+            Err(refusal) => return Ok(run.ending(Outcome::Refused, Some(id), refusal)),
+        };
+        let refuse = |message: String| {
+            let mut ending = run.ending(Outcome::Refused, Some(id), message);
+            ending.blockers.clone_from(&plan.blockers);
+            ending
+        };
+        let new_work = background(&plan)
+            .iter()
+            .any(|blocker| !accepted.contains(&blocker.detail));
+        if has_hard_blocker(&plan) || plan.blockers.iter().any(needs_consent_here) || new_work {
+            return Ok(refuse(refused(run, &name, &plan.blockers)));
+        }
+        if plan.blockers.iter().any(|b| b.code == SOURCE_NOT_ALLOWED) {
+            if !run.interactive() || waited_for_consent {
+                return Ok(refuse(refused(run, &name, &plan.blockers)));
+            }
+            waited_for_consent = true;
+            match wait_for_consent(run, client, &mut watch).await? {
+                Waited::Interrupted => return Ok(stopped(run)),
+                Waited::Ready | Waited::TimedOut | Waited::Lost => continue,
+            }
+        }
+        if plan.blockers.iter().any(|b| b.code == NOT_IDLE) {
+            if run.args.no_wait {
+                return Ok(refuse(refused(run, &name, &plan.blockers)));
+            }
+            match wait_for_turn(run, client, &mut watch, id, deadline, waited_for_turn).await? {
+                Waited::Ready => {
+                    waited_for_turn = true;
+                    continue;
+                }
+                Waited::Interrupted => return Ok(stopped(run)),
+                Waited::TimedOut => {
+                    return Ok(refuse(format!(
+                        "Not moved, nothing was stopped: the agent of {name} did not finish in \
+                         time.\n  run again when it has, or wait longer: {} --wait-limit 2h",
+                        run.again()
+                    )))
+                }
+                Waited::Lost => {
+                    return Ok(refuse(format!(
+                        "Not moved, nothing was stopped: this daemon stopped reporting.\n  run \
+                         again: {}",
+                        run.again()
+                    )))
+                }
+            }
+        }
+        let live = !session.state.is_terminal();
+        let end_background = run.args.end_background || !accepted.is_empty();
+        match ask(client, run, id, false, end_background).await? {
+            Ok(_started) => {}
+            Err(refusal) => return Ok(run.ending(Outcome::Refused, Some(id), refusal)),
+        }
+        let end = match follow(run, client, &mut watch, id).await? {
+            Watched::Ended(end) => end,
+            Watched::Left => return Ok(left(run, id)),
+        };
+        // A prompt that arrived before the stop sends the move back to waiting.
+        if end == Some(End::StayedHere(NOT_IDLE.to_owned())) && !run.args.no_wait {
+            waited_for_turn = false;
+            continue;
+        }
+        return finished(run, client, &mut watch, id, live, end, plan.retry_max_ms).await;
+    }
+}
+
+/// What a move would meet, changing nothing.
+fn dry_run(
+    run: &Run<'_>,
+    session: &SessionInfo,
+    plan: &SessionMoveResult,
+    id: &SessionId,
+) -> Ending {
+    let name = display_name(session);
     if !plan.blockers.is_empty() {
-        eprintln!("{}", refused(&run, &name, &plan.blockers));
-        return Ok(ExitCode::FAILURE);
+        let mut ending = run.ending(
+            Outcome::Refused,
+            Some(id),
+            refused(run, &name, &plan.blockers),
+        );
+        ending.blockers.clone_from(&plan.blockers);
+        return ending;
     }
-    let verb = if args.dry_run { "Would move" } else { "Moving" };
-    println!(
-        "{verb} {name} ({}) to {}.",
+    let mut message = format!(
+        "Would move {name} ({}) to {}.",
         sanitize(&session.agent),
-        args.to
+        run.args.to
     );
     for warning in &plan.warnings {
-        println!("  note: {}", line(warning, &args.to));
+        message.push_str("\n  note: ");
+        message.push_str(&text_of(run, warning));
     }
-    if args.dry_run {
-        return Ok(ExitCode::SUCCESS);
-    }
-    let live = !session.state.is_terminal();
-    // Watched first, so no step of the move and no interrupt is missed.
-    let watch = Watch::start(&run).await?;
-    match ask(&mut client, &run, &id, false, end_background).await? {
-        Ok(_started) => follow(&run, &mut client, watch, &id, live, None).await,
-        Err(refusal) => {
-            eprintln!("{refusal}");
-            Ok(ExitCode::FAILURE)
+    run.ending(Outcome::Planned, Some(id), message)
+}
+
+fn needs_consent_here(blocker: &MoveFinding) -> bool {
+    CONSENT_HERE.contains(&blocker.code.as_str())
+}
+
+/// Whether something stands in the way that neither a question nor waiting
+/// removes.
+fn has_hard_blocker(plan: &SessionMoveResult) -> bool {
+    plan.blockers.iter().any(|blocker| {
+        !needs_consent_here(blocker)
+            && ![BACKGROUND_WORK, NOT_IDLE, SOURCE_NOT_ALLOWED].contains(&blocker.code.as_str())
+    })
+}
+
+fn background(plan: &SessionMoveResult) -> Vec<&MoveFinding> {
+    plan.blockers
+        .iter()
+        .filter(|blocker| blocker.code == BACKGROUND_WORK)
+        .collect()
+}
+
+/// Waits until the agent is done with its turn. `seen_idle` says a wait already
+/// ended and the plan still found the agent busy, so only a change counts.
+async fn wait_for_turn(
+    run: &Run<'_>,
+    client: &mut pohunek_client::Client,
+    watch: &mut Watch,
+    id: &SessionId,
+    deadline: Option<Instant>,
+    mut seen_idle: bool,
+) -> Result<Waited, CliError> {
+    let mut said = None;
+    loop {
+        let session = inspect(client, id).await?;
+        let idle = session.state.is_terminal()
+            || (session.state == SessionState::Running
+                && session.activity == Some(AgentActivity::Idle));
+        if idle && !seen_idle {
+            return Ok(Waited::Ready);
         }
+        seen_idle = false;
+        let blocked = session.activity == Some(AgentActivity::Blocked);
+        if !idle && said != Some(blocked) {
+            said = Some(blocked);
+            let limit = run
+                .args
+                .wait_limit
+                .or_else(|| (!run.interactive()).then_some(UNATTENDED_WAIT))
+                .map_or_else(String::new, |limit| format!(", at most {}", spoken(limit)));
+            run.say(&if blocked {
+                format!(
+                    "  waiting: the agent waits for your answer; give it with `pohunek attach {}` \
+                     (Ctrl-C to stop waiting{limit})",
+                    id.0
+                )
+            } else {
+                format!("  waiting for the end of the turn (Ctrl-C to stop waiting{limit})")
+            });
+        }
+        loop {
+            let next = tokio::select! {
+                _interrupted = watch.interrupt.recv() => return Ok(Waited::Interrupted),
+                () = until(deadline) => return Ok(Waited::TimedOut),
+                next = watch.events.next_event() => next?,
+            };
+            let Some(received) = next else {
+                return Ok(Waited::Lost);
+            };
+            if may_have_missed(&received) || concerns(&received, id) {
+                break;
+            }
+        }
+    }
+}
+
+/// Waits until the person on the target accepts this host.
+async fn wait_for_consent(
+    run: &Run<'_>,
+    client: &mut pohunek_client::Client,
+    watch: &mut Watch,
+) -> Result<Waited, CliError> {
+    let to = &run.args.to;
+    let own_id = client
+        .call::<method::HostGovernanceInspect>(())
+        .await
+        .map_err(map_client_error)?
+        .host_id()
+        .to_string();
+    let own = move_hosts::own_name(None)
+        .await
+        .unwrap_or_else(|| "<this host>".to_owned());
+    run.say(&format!(
+        "{to} does not accept sessions from this host yet.\n  on {to}, run: pohunek move \
+         allow-from {own}\n  waiting for that (Ctrl-C to stop waiting)"
+    ));
+    loop {
+        // A target that cannot be asked right now is asked again.
+        if let Ok(target) = Client::connect(to, run.paths).await {
+            let listed = target.into_sdk().call::<method::MovePeers>(()).await;
+            if listed.is_ok_and(|list| list.receive.iter().any(|peer| peer.host_id == own_id)) {
+                return Ok(Waited::Ready);
+            }
+        }
+        tokio::select! {
+            _interrupted = watch.interrupt.recv() => return Ok(Waited::Interrupted),
+            () = tokio::time::sleep(CONSENT_POLL) => {}
+        }
+    }
+}
+
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// A duration in the largest unit that keeps it whole.
+fn spoken(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds >= 3600 && seconds.is_multiple_of(3600) {
+        format!("{} h", seconds / 3600)
+    } else if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{} min", seconds / 60)
+    } else if seconds > 0 {
+        format!("{seconds} s")
+    } else {
+        format!("{} ms", duration.as_millis())
     }
 }
 
@@ -423,6 +888,7 @@ async fn ask(
             to: run.args.to.clone(),
             plan_only,
             end_background,
+            unattended: !run.interactive(),
         })
         .await;
     match answered.map_err(map_client_error) {
@@ -439,7 +905,7 @@ async fn refusal(run: &Run<'_>, error: &ProtocolError) -> Option<String> {
     let (to, pohunek) = (&run.args.to, run.pohunek());
     let text = match error.code.as_str() {
         "move_peer_not_allowed" => {
-            let own = super::move_hosts::own_name(None)
+            let own = move_hosts::own_name(None)
                 .await
                 .unwrap_or_else(|| "<this host>".to_owned());
             format!(
@@ -466,29 +932,6 @@ async fn refusal(run: &Run<'_>, error: &ProtocolError) -> Option<String> {
     Some(text)
 }
 
-fn only_background(blockers: &[MoveFinding]) -> bool {
-    !blockers.is_empty()
-        && blockers
-            .iter()
-            .all(|blocker| blocker.code == BACKGROUND_WORK)
-}
-
-/// Asks whether the work left running may end. Without a terminal nobody can
-/// be asked, and the refusal names the option instead.
-fn asks(plan: &SessionMoveResult, to: &str) -> Result<bool, CliError> {
-    if !std::io::stdin().is_terminal() {
-        return Ok(false);
-    }
-    let mut question = String::from("Work left running would be lost:\n");
-    for blocker in &plan.blockers {
-        question.push_str("  - ");
-        question.push_str(&line(blocker, to));
-        question.push('\n');
-    }
-    question.push_str("End it and move? [y/N] ");
-    confirmed(&question)
-}
-
 fn confirmed(question: &str) -> Result<bool, CliError> {
     print!("{question}");
     std::io::stdout().flush().map_err(CliError::Io)?;
@@ -500,10 +943,14 @@ fn confirmed(question: &str) -> Result<bool, CliError> {
 }
 
 /// The text of a finding as this terminal reads it.
-fn line(finding: &MoveFinding, to: &str) -> String {
+fn text_of(run: &Run<'_>, finding: &MoveFinding) -> String {
+    let to = &run.args.to;
     let detail = sanitize(&finding.detail).replace("<host>", to);
     if finding.on_target {
         format!("on {to}: {detail}")
+    } else if CONSENT_HERE.contains(&finding.code.as_str()) && !is_local_host(run.host) {
+        // The list to widen is the one of the host that owns the session.
+        format!("on {}: {detail}", run.host)
     } else {
         detail
     }
@@ -513,7 +960,7 @@ fn refused(run: &Run<'_>, name: &str, blockers: &[MoveFinding]) -> String {
     let mut text = format!("Not moved, nothing changed: {name} stays here.");
     for blocker in blockers {
         text.push_str("\n  - ");
-        text.push_str(&line(blocker, &run.args.to));
+        text.push_str(&text_of(run, blocker));
     }
     if blockers
         .iter()
@@ -570,6 +1017,15 @@ fn may_have_missed(received: &Event) -> bool {
     )
 }
 
+/// Whether `received` can change what the agent of `id` does.
+fn concerns(received: &Event, id: &SessionId) -> bool {
+    updated(received, id).is_some()
+        || (matches!(
+            received.event(),
+            event::AGENT_STATE | event::BACKGROUND_STATE
+        ) && received.payload()["session_id"] == id.0.as_str())
+}
+
 /// The session `id` as `received` reports it.
 fn updated(received: &Event, id: &SessionId) -> Option<SessionEvent> {
     (received.event() == event::SESSION_UPDATED)
@@ -588,49 +1044,49 @@ fn step_line(session: &SessionInfo) -> Option<&'static str> {
     }
 }
 
-/// Watches the move until it ends. `live` says whether an agent ran when it
-/// started.
+/// What the person reads when they stop watching a move that goes on.
+fn left(run: &Run<'_>, id: &SessionId) -> Ending {
+    run.ending(
+        Outcome::Interrupted,
+        Some(id),
+        format!(
+            "\nThe move goes on without this terminal.\n  see how it ends: {} session inspect {}",
+            run.pohunek(),
+            id.0
+        ),
+    )
+}
+
+/// Watches the started move until it ends; `None` when the daemon stops
+/// reporting. A Ctrl-C ends the command here.
 async fn follow(
     run: &Run<'_>,
     client: &mut pohunek_client::Client,
-    mut watch: Watch,
+    watch: &mut Watch,
     id: &SessionId,
-    live: bool,
-    settled: Option<End>,
-) -> Result<ExitCode, CliError> {
+) -> Result<Watched, CliError> {
     let mut shown = None;
     let mut show = |session: &SessionInfo| {
         let step = step_line(session);
-        if step.is_some() && step != shown {
+        if let Some(line) = step.filter(|_| step != shown) {
             shown = step;
-            println!("  {}", step.unwrap_or_default());
+            run.say(&format!("  {line}"));
         }
     };
-    let end = loop {
-        if settled.is_some() {
-            break settled;
-        }
+    loop {
         let next = tokio::select! {
-            _interrupted = watch.interrupt.recv() => {
-                println!(
-                    "\nThe move goes on without this terminal.\n  see how it ends: {} session \
-                     inspect {}",
-                    run.pohunek(),
-                    id.0
-                );
-                return Ok(ExitCode::from(INTERRUPTED));
-            }
+            _interrupted = watch.interrupt.recv() => return Ok(Watched::Left),
             next = watch.events.next_event() => next?,
         };
         let Some(received) = next else {
             // The daemon ended the stream; its record says where the move is.
-            break end_of(&inspect(client, id).await?);
+            return Ok(Watched::Ended(end_of(&inspect(client, id).await?)));
         };
         // An event may have been dropped; the record still says where the
         // move is.
         if may_have_missed(&received) {
             if let Some(end) = end_of(&inspect(client, id).await?) {
-                break Some(end);
+                return Ok(Watched::Ended(Some(end)));
             }
             continue;
         }
@@ -641,106 +1097,154 @@ async fn follow(
         if end_of(&updated.session).is_some() {
             // An event can be older than the move; the record is not.
             if let Some(end) = end_of(&inspect(client, id).await?) {
-                break Some(end);
+                return Ok(Watched::Ended(Some(end)));
             }
-        }
-    };
-    let to = &run.args.to;
-    match end {
-        Some(End::Moved) => Ok(tokio::select! {
-            _interrupted = watch.interrupt.recv() => {
-                println!(
-                    "\n{to} owns the session.\n  see how its start ends: pohunek --host {to} \
-                     session inspect {}",
-                    id.0
-                );
-                ExitCode::from(INTERRUPTED)
-            }
-            code = arrived(run, id, live) => code,
-        }),
-        Some(End::StayedHere(reason)) => {
-            let why = match reason.as_str() {
-                "move_peer_unreachable" => format!("{to} stopped answering"),
-                "session_not_idle" => "the agent started working again".to_owned(),
-                "background_work" => "the agent started work in the background".to_owned(),
-                "move_staging_failed" => format!("{to} could not take the content"),
-                other => format!("it failed ({})", sanitize(other)),
-            };
-            let agent = if live {
-                " Its agent is being started again."
-            } else {
-                ""
-            };
-            eprintln!(
-                "Not moved: {why}. The session stays here.{agent}\n  run again: {}",
-                run.again()
-            );
-            Ok(ExitCode::FAILURE)
-        }
-        Some(End::Unknown) => {
-            eprintln!(
-                "Not known yet whether {to} took the session: it did not answer.\n  The session \
-                 is paused here and settles by itself once {to} answers. Nothing to do.\n  Only \
-                 if {to} is gone for good: {} session take-back {}",
-                run.pohunek(),
-                id.0
-            );
-            Ok(ExitCode::FAILURE)
-        }
-        None => {
-            eprintln!(
-                "The daemon stopped reporting; the move goes on there.\n  see how it ends: {} \
-                 session inspect {}",
-                run.pohunek(),
-                id.0
-            );
-            Ok(ExitCode::FAILURE)
         }
     }
 }
 
-/// Reports whether the session, now owned by the target, runs there.
-async fn arrived(run: &Run<'_>, id: &SessionId, live: bool) -> ExitCode {
+/// What a move that ended means for the person.
+async fn finished(
+    run: &Run<'_>,
+    client: &mut pohunek_client::Client,
+    watch: &mut Watch,
+    id: &SessionId,
+    live: bool,
+    end: Option<End>,
+    retry_max_ms: Option<u64>,
+) -> Result<Ending, CliError> {
+    let to = &run.args.to;
+    Ok(match end {
+        Some(End::Moved) => tokio::select! {
+            _interrupted = watch.interrupt.recv() => run.ending(
+                Outcome::Interrupted,
+                Some(id),
+                format!(
+                    "\n{to} owns the session.\n  see how its start ends: pohunek --host {to} \
+                     session inspect {}",
+                    id.0
+                ),
+            ),
+            arrived = arrived(run, id, live) => arrived,
+        },
+        Some(End::StayedHere(reason)) => {
+            let why = match reason.as_str() {
+                "move_peer_unreachable" => format!("{to} stopped answering"),
+                NOT_IDLE => "the agent started working again".to_owned(),
+                BACKGROUND_WORK => "the agent started work in the background".to_owned(),
+                "move_staging_failed" => format!("{to} could not take the content"),
+                "move_peer_not_allowed" => format!("{to} no longer accepts this host"),
+                other => format!("it failed ({})", sanitize(other)),
+            };
+            // Nothing is stopped when the agent turned out to be busy.
+            let agent = if live && reason != NOT_IDLE {
+                " Its agent is being started again."
+            } else {
+                ""
+            };
+            let mut ending = run.ending(
+                Outcome::Stayed,
+                Some(id),
+                format!(
+                    "Not moved: {why}. The session stays here.{agent}\n  run again: {}",
+                    run.again()
+                ),
+            );
+            ending.reason = Some(reason);
+            ending
+        }
+        Some(End::Unknown) => {
+            let since = inspect(client, id)
+                .await?
+                .custody
+                .and_then(|custody| custody.since);
+            run.ending(
+                Outcome::Unknown,
+                Some(id),
+                unknown(run, id, since.as_deref(), retry_max_ms),
+            )
+        }
+        None => run.ending(
+            Outcome::Lost,
+            Some(id),
+            format!(
+                "The daemon stopped reporting; the move goes on there.\n  see how it ends: {} \
+                 session inspect {}",
+                run.pohunek(),
+                id.0
+            ),
+        ),
+    })
+}
+
+/// The screen of a handover nobody answered. The design puts no end to it, so
+/// what is said is when the next question comes.
+fn unknown(run: &Run<'_>, id: &SessionId, since: Option<&str>, retry: Option<u64>) -> String {
+    let to = &run.args.to;
+    // The daemon writes UTC timestamps.
+    let since = since
+        .and_then(|at| Some(format!(" since {} {} UTC", at.get(..10)?, at.get(11..16)?)))
+        .unwrap_or_default();
+    let within = retry.map_or_else(String::new, |retry| {
+        format!(" within {}", spoken(Duration::from_millis(retry)))
+    });
+    format!(
+        "Not known yet whether {to} took the session: it did not answer.\n  This is not \
+         finished. Work here is paused{since}; nothing is lost.\n  It settles by itself: {to} is \
+         asked again{within} of being reachable. There is no time limit.\n  Worry if {to} has been \
+         reachable longer than that and it is still paused: {pohunek} session inspect {id}\n  \
+         Only if {to} is gone for good: {pohunek} session take-back {id}",
+        pohunek = run.pohunek(),
+        id = id.0
+    )
+}
+
+/// Whether the session, now owned by the target, runs there.
+async fn arrived(run: &Run<'_>, id: &SessionId, live: bool) -> Ending {
     let to = &run.args.to;
     let look = format!("pohunek --host {to} session inspect {}", id.0);
     if !live {
-        println!(
-            "Moved. {to} owns the session.\n  resume it there: pohunek --host {to} session resume \
-             {}",
-            id.0
+        return run.ending(
+            Outcome::Moved,
+            Some(id),
+            format!(
+                "Moved. {to} owns the session.\n  resume it there: pohunek --host {to} session \
+                 resume {}",
+                id.0
+            ),
         );
-        return ExitCode::SUCCESS;
     }
-    match started_on(run, id).await {
-        Ok(Some(MoveStep::Running)) => {
-            println!(
+    let (outcome, message) = match started_on(run, id).await {
+        Ok(Some(MoveStep::Running)) => (
+            Outcome::Moved,
+            format!(
                 "Moved. The agent runs on {to}: pohunek attach {to}/{}",
                 id.0
-            );
-            ExitCode::SUCCESS
-        }
-        Ok(Some(MoveStep::NeedsAttention)) => {
-            println!(
+            ),
+        ),
+        Ok(Some(MoveStep::NeedsAttention)) => (
+            Outcome::Moved,
+            format!(
                 "Moved. The agent on {to} waits for you: pohunek attach {to}/{}",
                 id.0
-            );
-            ExitCode::SUCCESS
-        }
-        Ok(Some(MoveStep::StartFailed)) => {
-            eprintln!(
+            ),
+        ),
+        Ok(Some(MoveStep::StartFailed)) => (
+            Outcome::StartFailed,
+            format!(
                 "Moved, but the agent did not start on {to}. The session is there.\n  see why: \
                  {look}"
-            );
-            ExitCode::FAILURE
-        }
-        Ok(_) | Err(_) => {
-            eprintln!(
+            ),
+        ),
+        Ok(_) | Err(_) => (
+            Outcome::Lost,
+            format!(
                 "Moved: {to} owns the session, but its start cannot be seen from here.\n  look: \
                  {look}"
-            );
-            ExitCode::FAILURE
-        }
-    }
+            ),
+        ),
+    };
+    run.ending(outcome, Some(id), message)
 }
 
 /// The step the start of the session ends at on the target.
