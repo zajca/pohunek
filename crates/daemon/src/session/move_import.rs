@@ -1065,6 +1065,12 @@ impl SessionRegistry {
             if !self.claim_start(&id, move_id).await? {
                 return Ok(());
             }
+            // A person's resume may have launched the agent before this start
+            // was written down; it gets no second one.
+            if self.has_live_runtime(&id).await {
+                self.await_first_screen(&id).await;
+                return Ok(());
+            }
             match Box::pin(self.resume(&id)).await {
                 // The resume watches the first screen and ends the start.
                 Ok(_) => Ok(()),

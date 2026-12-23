@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
 use pohunek_client::ClientError;
+use pohunek_daemon::store::{Custody, MoveOutcome, MoveRecord, MoveRequester, MoveRole, Store};
 use pohunek_platform::process::ProcessIdentity;
 #[cfg(target_os = "linux")]
 use pohunek_platform::process::{Error as ProcessError, HostInspector, ProcessInspector as _};
@@ -43,9 +44,9 @@ use pohunek_worker_protocol::{
     ResponseKind,
 };
 use protocol::{
-    method, RuntimeState, SessionId, SessionInfo, SessionInputParams, SessionResizeParams,
-    SessionState as ProtocolSessionState, SessionTurnEventKind, SessionWaitTurnParams,
-    SessionWaitTurnReason,
+    method, CustodyState, HostRef, MoveStep, RuntimeState, SessionId, SessionInfo,
+    SessionInputParams, SessionResizeParams, SessionState as ProtocolSessionState,
+    SessionTurnEventKind, SessionWaitTurnParams, SessionWaitTurnReason,
 };
 use supervised::{
     backend, contains, counters, eventually, explained, loss_reason, read_until, runtime_state,
@@ -2750,4 +2751,195 @@ async fn a_control_group_outside_any_user_manager_proves_nothing() {
         journal["worker_control_group"] = "/system.slice/fabricated.service".into();
     })
     .await;
+}
+
+/// Ownership epoch a session holds after one move.
+const ARRIVED_EPOCH: u64 = 2;
+
+/// Writes the fixture agent of a moved session: it asks a question, waits for
+/// one line in the pipe `probe/answer`, then shows its prompt. Every launch
+/// adds a line to `probe/launches`.
+fn write_asking_agent(fixture: &Installation) {
+    let answer = fixture.probe.join("answer");
+    nix::unistd::mkfifo(&answer, nix::sys::stat::Mode::S_IRWXU).expect("answer pipe");
+    let script = format!(
+        "echo launched >>'{launches}'; printf 'action required\\r\\n'; read -r line <'{answer}'; \
+         printf '\\033[2J\\033[3J\\033[H'; printf 'ready\\r\\n'; exec sleep 3600",
+        launches = fixture.probe.join("launches").display(),
+        answer = answer.display(),
+    );
+    let profile = format!(
+        "base = \"shell\"\nprogram = \"/bin/sh\"\nargs = [\"-c\", {}]\n",
+        toml::Value::String(script)
+    );
+    let path = fixture
+        .paths
+        .config_dir
+        .join("agents")
+        .join(format!("{}.toml", supervised::AGENT));
+    std::fs::write(&path, profile).expect("write the asking agent profile");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("keep the asking agent profile private");
+}
+
+fn launches(fixture: &Installation) -> usize {
+    std::fs::read_to_string(fixture.probe.join("launches")).map_or(0, |log| log.lines().count())
+}
+
+/// Waits until the agent has been launched once.
+async fn launched(fixture: &Installation) {
+    eventually("the agent launched", || async {
+        (launches(fixture) == 1).then_some(())
+    })
+    .await;
+}
+
+/// Leaves the store as a daemon leaves it that ended after the commit of a
+/// move to this host, with the start of the session at `step`. The daemon is
+/// stopped.
+fn arrived_by_move(fixture: &Installation, session: &str, step: MoveStep) {
+    let now = "2026-12-22T00:00:00Z".to_owned();
+    let peer = HostRef {
+        host_id: "h-source".to_owned(),
+        overlay: "netbird".to_owned(),
+        peer_id: "peer-source".to_owned(),
+        label: "laptop".to_owned(),
+    };
+    let record = MoveRecord {
+        schema_version: pohunek_daemon::store::STORE_SCHEMA_VERSION,
+        move_id: "move-0001".to_owned(),
+        session_id: session.to_owned(),
+        role: MoveRole::Target,
+        epoch_from: ARRIVED_EPOCH - 1,
+        epoch_to: ARRIVED_EPOCH,
+        peer: peer.clone(),
+        step,
+        manifest_digest: None,
+        reason: None,
+        requested_by: MoveRequester::Owner,
+        outcome: Some(MoveOutcome::Committed),
+        restart_on_rollback: false,
+        interrupted: false,
+        request: None,
+        sent: None,
+        notice_epoch: None,
+        notice_owner: None,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        peer_acknowledged: true,
+        archived: false,
+        post_create: None,
+        forgotten: false,
+    };
+    let custody = Custody {
+        epoch: ARRIVED_EPOCH,
+        state: CustodyState::Owner,
+        move_id: Some(record.move_id.clone()),
+        peer: Some(peer),
+        since: now,
+    };
+    Store::new(fixture.paths.data_dir.join("metadata.jsonl"))
+        .record_ownership(session, Some(&custody), &[record])
+        .expect("write the arrived session");
+}
+
+/// Waits until the daemon reports the start of the move at `step`, and checks
+/// that this host still owns the session.
+async fn start_reaches(fixture: &Installation, session: &str, step: MoveStep) -> SessionInfo {
+    let info = explained(&format!("the start of {session} at {step:?}"), || async {
+        let info = fixture.inspect(session).await;
+        match info.custody.as_ref().and_then(|custody| custody.move_step) {
+            Some(now) if now == step => Ok(info),
+            now => Err(format!("step {now:?}, activity {:?}", info.activity)),
+        }
+    })
+    .await;
+    let custody = info.custody.as_ref().expect("custody");
+    assert_eq!(custody.state, CustodyState::Owner);
+    assert_eq!(custody.epoch, ARRIVED_EPOCH);
+    info
+}
+
+/// Gives the waiting agent its answer.
+async fn answer(fixture: &Installation) {
+    let pipe = fixture.probe.join("answer");
+    tokio::task::spawn_blocking(move || std::fs::write(pipe, "yes\n"))
+        .await
+        .expect("join")
+        .expect("answer the agent");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires POHUNEK_SYSTEMD_E2E=1 and a systemd user manager"
+)]
+async fn a_restarted_daemon_reads_the_first_screen_of_a_moved_agent_it_adopts() {
+    let fixture = Installation::new(Settings::default()).await;
+    write_asking_agent(&fixture);
+    fixture.start_daemon().await;
+    let session = fixture.new_session("moved-asking").await.id.0;
+    launched(&fixture).await;
+    let before = fixture.snapshot(&session).await;
+
+    fixture.stop_daemon().await;
+    arrived_by_move(&fixture, &session, MoveStep::Starting);
+    fixture.start_daemon().await;
+    start_reaches(&fixture, &session, MoveStep::NeedsAttention).await;
+
+    // Answered while no daemon runs.
+    fixture.stop_daemon().await;
+    answer(&fixture).await;
+    fixture.start_daemon().await;
+    start_reaches(&fixture, &session, MoveStep::Running).await;
+
+    assert_eq!(fixture.snapshot(&session).await, before, "the same agent");
+    assert_eq!(launches(&fixture), 1, "a second agent was launched");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires POHUNEK_SYSTEMD_E2E=1 and a systemd user manager"
+)]
+async fn a_restarted_daemon_fails_a_start_whose_agent_is_gone() {
+    let fixture = Installation::new(Settings::default()).await;
+    write_asking_agent(&fixture);
+    fixture.start_daemon().await;
+    let session = fixture.new_session("moved-gone").await.id.0;
+    launched(&fixture).await;
+    fixture
+        .client()
+        .await
+        .call::<method::SessionStop>(SessionId(session.clone()))
+        .await
+        .expect("stop the session");
+
+    fixture.stop_daemon().await;
+    arrived_by_move(&fixture, &session, MoveStep::Starting);
+    fixture.start_daemon().await;
+    start_reaches(&fixture, &session, MoveStep::StartFailed).await;
+    assert_eq!(launches(&fixture), 1, "a second agent was launched");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "requires POHUNEK_SYSTEMD_E2E=1 and a systemd user manager"
+)]
+async fn a_start_whose_worker_does_not_answer_still_ends() {
+    let fixture = Installation::new(Settings::default()).await;
+    write_asking_agent(&fixture);
+    fixture.start_daemon().await;
+    let session = fixture.new_session("moved-frozen").await.id.0;
+    launched(&fixture).await;
+    let worker = fixture.snapshot(&session).await.worker;
+
+    fixture.stop_daemon().await;
+    arrived_by_move(&fixture, &session, MoveStep::Starting);
+    signal(worker.pid, Signal::SIGSTOP);
+    fixture.start_daemon().await;
+    start_reaches(&fixture, &session, MoveStep::StartFailed).await;
+    assert_eq!(launches(&fixture), 1, "a second agent was launched");
+    signal(worker.pid, Signal::SIGCONT);
 }

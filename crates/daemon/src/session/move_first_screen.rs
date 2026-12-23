@@ -4,7 +4,9 @@
 
 // Rust guideline compliant 2026-12-22
 
-use protocol::{AgentActivity, CustodyState, MoveStep, SessionId, SessionState, StateSource};
+use protocol::{
+    AgentActivity, CustodyState, MoveStep, RuntimeState, SessionId, SessionState, StateSource,
+};
 use tokio::sync::broadcast::error::RecvError;
 
 use super::{warn, RuntimeWatchIdentity, SessionRegistry};
@@ -12,6 +14,8 @@ use crate::worktree::latest_incoming;
 
 /// Why the start of a move whose agent ended before showing a screen failed.
 const AGENT_EXITED: &str = "agent_exited";
+/// Why the start of a move whose runtime the daemon cannot reach failed.
+const RUNTIME_UNAVAILABLE: &str = "runtime_unavailable";
 
 /// What the agent of a runtime shows.
 enum Screen {
@@ -86,7 +90,7 @@ impl SessionRegistry {
             .and_then(|entry| RuntimeWatchIdentity::from_info(&entry.info));
         let Some(runtime) = runtime else {
             // No runtime will ever show a screen.
-            self.end_moved_start(id, &move_id, MoveStep::Running, None)
+            self.fail_moved_start(id, &move_id, RUNTIME_UNAVAILABLE)
                 .await;
             return;
         };
@@ -133,7 +137,14 @@ impl SessionRegistry {
             tokio::select! {
                 () = shutdown.cancelled() => return,
                 // A question waits for its answer however long it takes.
-                () = tokio::time::sleep_until(deadline), if !asks => break,
+                () = tokio::time::sleep_until(deadline), if !asks => {
+                    if self.has_live_runtime(id).await {
+                        break;
+                    }
+                    self.fail_moved_start(id, move_id, RUNTIME_UNAVAILABLE)
+                        .await;
+                    return;
+                }
                 received = events.recv() => {
                     if matches!(received, Err(RecvError::Closed)) {
                         return;
@@ -143,6 +154,19 @@ impl SessionRegistry {
         }
         self.end_moved_start(id, move_id, MoveStep::Running, None)
             .await;
+    }
+
+    /// Whether the daemon holds a live runtime of `id`.
+    pub(super) async fn has_live_runtime(&self, id: &SessionId) -> bool {
+        let sessions = self.inner.sessions.read().await;
+        sessions.get(id).is_some_and(|entry| {
+            !entry.info.state.is_terminal()
+                && entry
+                    .info
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.state == RuntimeState::Live)
+        })
     }
 
     async fn first_screen(&self, id: &SessionId, runtime: &RuntimeWatchIdentity) -> Screen {
