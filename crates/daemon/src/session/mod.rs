@@ -5491,7 +5491,7 @@ impl SessionRegistry {
         }
         let mut env_extra = inputs.env;
         env_extra.append(secret_env);
-        if params.skip_repo_hooks {
+        if params.skip_repo_hooks && !params.sandbox {
             let base = self.launch_base_environment(search_path)?;
             launch_input::pin_git_hooks_off(&base, &mut env_extra, &launch_cwd, search_path)
                 .await?;

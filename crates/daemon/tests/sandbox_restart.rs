@@ -235,7 +235,7 @@ fn a_sandboxed_session_survives_a_shutdown_a_lost_worker_and_a_machine_left_over
             &mut daemon.local,
             method::SESSION_NEW,
             json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true,
-                   "repo": repository, "name": "restart"}),
+                   "repo": repository, "name": "restart", "skip_repo_hooks": true}),
         )
         .await;
         let id = created.session.id.clone();
