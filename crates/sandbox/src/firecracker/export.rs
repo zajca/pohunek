@@ -178,10 +178,16 @@ fn store(mut guest: UnixStream, spool: &Path, target: &str) -> io::Result<()> {
         File::create(staged.join(COMPLETE))?.sync_all()?;
     }
     publish(spool, target)?;
-    if snapshot.is_ok() {
-        stream::confirm(&mut guest)?;
+    match snapshot {
+        Ok(()) => stream::confirm(&mut guest),
+        // The commits are published, so who asked for them is told.
+        Err(error) => {
+            let _ = io::stderr().write_fmt(format_args!(
+                "the sandbox's snapshot was not stored: {error}\r\n"
+            ));
+            Ok(())
+        }
     }
-    snapshot
 }
 
 /// Writes a transfer that only says it was too large.
