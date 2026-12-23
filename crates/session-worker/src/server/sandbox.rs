@@ -3,11 +3,13 @@
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::signal::unix::{signal, SignalKind};
 
 use pohunek_worker_protocol::{
     ControlCode, ControlError, Initialize, SandboxConfirmation, SandboxLaunch,
-    MAX_SANDBOX_CONFIRMATION_BYTES, SANDBOX_CONFIRM_DEADLINE,
+    MAX_SANDBOX_CONFIRMATION_BYTES, SANDBOX_CONFIRM_DEADLINE, SANDBOX_STOP_GRACE,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
@@ -21,8 +23,8 @@ use crate::pty::PtyOwner;
 /// Working directory of the supervisor; the program's directory is a path in
 /// the guest.
 const SUPERVISOR_CWD: &str = "/";
-/// The largest part of the worker's stop grace the program in the guest gets,
-/// so that a short grace still leaves the guest time to sync.
+/// The part of a stop grace shorter than the guest's shutdown time that the
+/// program in the guest gets.
 const GUEST_GRACE_PERCENT: u64 = 75;
 /// Socket on which the supervisor confirms its launch, beside the control
 /// socket, where no jail of the sandbox can reach it. No longer than the
@@ -43,11 +45,13 @@ pub(super) fn supervise(
     hook_socket: &Path,
     confirm_socket: &Path,
 ) -> Command {
-    // The program gets no longer than one on the host; the rest of the grace
-    // is the guest's to sync and power off.
-    let host_grace =
-        u64::try_from(crate::config::DEFAULT_STOP_GRACE.as_millis()).unwrap_or(u64::MAX);
-    let guest_grace = (stop_grace_ms.saturating_mul(GUEST_GRACE_PERCENT) / 100).min(host_grace);
+    // The guest's time to sync and power off comes off the grace; a grace
+    // without room for it is split.
+    let shutdown = u64::try_from(SANDBOX_STOP_GRACE.as_millis()).unwrap_or(u64::MAX);
+    let guest_grace = stop_grace_ms
+        .checked_sub(shutdown)
+        .filter(|rest| *rest > 0)
+        .unwrap_or_else(|| stop_grace_ms.saturating_mul(GUEST_GRACE_PERCENT) / 100);
     let mut args = launch.arguments.clone();
     args.extend([
         "--stop-grace-ms".to_owned(),
@@ -110,15 +114,17 @@ pub(super) async fn attest_channel(shared: &Shared, report: &mut Value) {
 }
 
 /// The command to spawn for `initialize`: the program's own, or the sandbox
-/// supervisor's around it together with where it confirms.
+/// supervisor's around it together with where it confirms. A sandboxed one
+/// also gets the worker's answer to a stop of its job.
 pub(super) fn prepare(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     initialize: &Initialize,
     command: Command,
 ) -> Result<(Command, Option<Confirmations>), ControlError> {
     let Some(launch) = &initialize.sandbox else {
         return Ok((command, None));
     };
+    stop_with_the_service(shared)?;
     let confirmations = listen(&shared.socket_path)?;
     let command = supervise(
         command,
@@ -303,6 +309,65 @@ pub(super) fn earlier_outcome(shared: &Shared) -> Result<(), ControlError> {
             true,
         ))
     })
+}
+
+/// Ends the program of a sandbox when the service manager stops the worker's
+/// job, and then the worker: its unit signals the worker alone, so that the
+/// machine ends with its disk synced.
+///
+/// The handlers are in place when this returns, before anything is spawned.
+///
+/// # Errors
+///
+/// Returns [`ControlCode::SandboxUnavailable`] when the signals cannot be heard.
+fn stop_with_the_service(shared: &Arc<Shared>) -> Result<(), ControlError> {
+    let heard = |kind| {
+        signal(kind).map_err(|error| {
+            refusal(
+                ControlCode::SandboxUnavailable,
+                &format!("the worker cannot hear its service manager: {error}"),
+            )
+        })
+    };
+    let mut terminate = heard(SignalKind::terminate())?;
+    let mut hangup = heard(SignalKind::hangup())?;
+    let shared = Arc::clone(shared);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = hangup.recv() => {}
+        }
+        // A stop during the launch waits for the program to exist.
+        let mut initialized = shared.initialized_tx.subscribe();
+        let _ = tokio::time::timeout(
+            SANDBOX_CONFIRM_DEADLINE,
+            initialized.wait_for(|initialized| *initialized),
+        )
+        .await;
+        let (pty, grace, kill_reap) = {
+            let state = shared.state.lock().await;
+            (
+                state.pty.clone(),
+                state.stop_grace,
+                state.kill_reap_deadline,
+            )
+        };
+        if let Some(pty) = pty {
+            // No user asked, so the runtime ends as its program does.
+            if pty.stop("service-stop", grace, kill_reap).await.is_ok() {
+                let _ = tokio::time::timeout(
+                    shared.config.terminal_commit_wait_timeout,
+                    super::wait_for_terminal_commit(&shared),
+                )
+                .await;
+                // A daemon that still runs takes the outcome and
+                // acknowledges it, which ends the worker.
+                let _ = tokio::time::timeout(kill_reap, shared.shutdown.cancelled()).await;
+            }
+        }
+        shared.shutdown.cancel();
+    });
+    Ok(())
 }
 
 // The peer of a closed connection still has its process id on Linux only, and

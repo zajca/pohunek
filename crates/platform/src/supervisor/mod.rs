@@ -419,6 +419,7 @@ pub struct JobSpec {
 pub struct JobDefinition {
     spec: JobSpec,
     memory: MemoryLimits,
+    main_first: bool,
 }
 
 /// Memory bounds of one job or slice, in bytes.
@@ -524,6 +525,7 @@ impl JobDefinition {
         Ok(Self {
             spec,
             memory: MemoryLimits::NONE,
+            main_first: false,
         })
     }
 
@@ -537,6 +539,25 @@ impl JobDefinition {
         memory.validate()?;
         self.memory = memory;
         Ok(self)
+    }
+
+    /// Returns the definition of a job whose stop signals its main process
+    /// only, which ends the others itself, and waits at least `exit_timeout`
+    /// before the manager kills what is left. Without it a stop signals every
+    /// process of the job at once.
+    ///
+    /// Only systemd honors it.
+    #[must_use]
+    pub fn stopping_main_first(mut self, exit_timeout: Duration) -> Self {
+        self.main_first = true;
+        self.spec.exit_timeout = self.spec.exit_timeout.max(exit_timeout);
+        self
+    }
+
+    /// Whether a stop signals the main process of the job only.
+    #[must_use]
+    pub fn stops_main_first(&self) -> bool {
+        self.main_first
     }
 
     /// Returns the memory bounds; [`MemoryLimits::NONE`] unless set.

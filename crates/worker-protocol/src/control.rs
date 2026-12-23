@@ -852,9 +852,10 @@ pub struct Initialize {
 /// whoever sends one waits at least this much longer than for another request.
 pub const SANDBOX_CONFIRM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
 
-/// Shortest stop grace of a sandboxed generation: the supervisor ends the
-/// program, and the guest syncs its disk and powers off before the worker may
-/// kill the supervisor. A stop ends as soon as that is done.
+/// Part of the stop grace of a sandboxed generation that the guest has to sync
+/// its disk and power off after its program ended, before the worker may kill
+/// the supervisor. The rest of the grace is the program's. A stop ends as soon
+/// as the machine is gone.
 pub const SANDBOX_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Longest line a supervisor writes about its launch.

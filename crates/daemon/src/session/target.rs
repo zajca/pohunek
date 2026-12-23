@@ -1451,7 +1451,13 @@ impl SessionRegistry {
         self.prepare_session_tmpdir(id, &command.env)
             .await
             .map_err(LaunchFailure::Cleaned)?;
-        let worker = lifecycle.launch(generation).await?;
+        // The machine of a sandbox is ended by its worker, also when the service
+        // manager stops the job.
+        let main_first = command
+            .sandbox
+            .is_some()
+            .then(|| self.inner.config.sandbox_exit_timeout());
+        let worker = lifecycle.launch_stopping(generation, main_first).await?;
         // The worker forks the PTY child during initialization, so its identity
         // is recorded first: a process of the session can reach the control
         // socket before the entry exists, and it is placed below this worker.

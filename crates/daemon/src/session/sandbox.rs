@@ -27,14 +27,22 @@ pub(super) use remove::holds_work;
 pub(super) type Slot = OnceLock<Arc<SandboxHost>>;
 
 impl SessionRegistryConfig {
-    /// The stop grace of a generation: a sandboxed one is given at least the
-    /// time its machine needs to end with its disk synced.
+    /// The stop grace of a generation: the program of a sandboxed one gets the
+    /// configured grace too, and its machine the time to end with its disk
+    /// synced on top.
     pub(super) fn stop_grace_of(&self, sandboxed: bool) -> Duration {
         if sandboxed {
-            self.stop_grace.max(SANDBOX_STOP_GRACE)
+            self.stop_grace.saturating_add(SANDBOX_STOP_GRACE)
         } else {
             self.stop_grace
         }
+    }
+
+    /// How long the service manager leaves the worker of a sandbox to stop it:
+    /// the stop's grace and the wait for the root after a forced kill.
+    pub(super) fn sandbox_exit_timeout(&self) -> Duration {
+        let grace = self.stop_grace_of(true);
+        grace.saturating_add(self.kill_reap_deadline.max(grace))
     }
 
     /// Longest the daemon waits for a worker to answer a stop.

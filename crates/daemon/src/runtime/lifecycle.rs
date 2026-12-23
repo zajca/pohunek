@@ -712,14 +712,31 @@ impl Lifecycle<'_> {
     ///
     /// Returns [`LaunchFailure`] classifying what is left of the generation.
     pub async fn launch(&self, generation: &Generation) -> Result<Worker, LaunchFailure> {
+        self.launch_stopping(generation, None).await
+    }
+
+    /// [`Self::launch`] of a worker that has to stop its program itself when
+    /// the manager stops its job, which it is given `main_first` to do.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Self::launch`] errors.
+    pub async fn launch_stopping(
+        &self,
+        generation: &Generation,
+        main_first: Option<Duration>,
+    ) -> Result<Worker, LaunchFailure> {
         worker_socket(self.runtime_root, generation.session_id())
             .map_err(LaunchFailure::Cleaned)?;
-        let definition = job_definition(self.config, generation).map_err(|error| {
+        let mut definition = job_definition(self.config, generation).map_err(|error| {
             LaunchFailure::Cleaned(lifecycle_error(
                 "worker_definition_invalid",
                 error.to_string(),
             ))
         })?;
+        if let Some(exit_timeout) = main_first {
+            definition = definition.stopping_main_first(exit_timeout);
+        }
         let id = generation.service_id();
         let started = Instant::now();
         let failure = match self.supervisor.start(&id, &definition).await {

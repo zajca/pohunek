@@ -342,6 +342,13 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
 
     stop_keeps_the_last_writes(&mut local, &servers.socket, directory.path(), &session).await;
     resume_runs_on_the_same_disk(&mut local, &servers.socket, &session).await;
+    a_stop_of_the_job_ends_the_machine_first(
+        &mut local,
+        &servers.socket,
+        directory.path(),
+        &session,
+    )
+    .await;
     removal_deletes_the_disk_on_request(&mut local, directory.path(), &session).await;
 
     starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
@@ -394,6 +401,114 @@ async fn resume_runs_on_the_same_disk(
     })
     .await;
     let _: serde_json::Value = call(local, method::SESSION_STOP, json!(resumed.id)).await;
+}
+
+/// A service manager that stops the job signals the worker alone, which ends
+/// the machine with its disk synced before it exits.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn a_stop_of_the_job_ends_the_machine_first(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    directory: &Path,
+    session: &protocol::SessionInfo,
+) {
+    let _: protocol::SessionResumeResult =
+        call(local, method::SESSION_RESUME, json!(session.id)).await;
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id, "text": "printf %s-%s shut down > later; echo wr-ote"}),
+    )
+    .await;
+    pohunek_test_support::wait::wait_until("the file to be written", || {
+        read_screen(socket, &session.id, &["\nwr-ote"])
+    })
+    .await;
+
+    let worker = processes_naming(&session.id.0)
+        .into_iter()
+        .find(|(_, arguments)| arguments.iter().any(|argument| argument == "--session-id"))
+        .expect("the worker of the session")
+        .0;
+    // What systemd sends the main process of a unit with `SendSIGHUP`.
+    for signal in ["-TERM", "-HUP"] {
+        let status = std::process::Command::new("kill")
+            .args([signal, &worker.to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "{status}");
+    }
+    pohunek_test_support::wait::wait_until("the worker to exit", || async {
+        (!runs(worker)).then_some(())
+    })
+    .await;
+    // Looked at the moment the worker is gone: the manager would kill the rest
+    // of the job now.
+    let left = processes_naming(&session.id.0);
+    assert!(
+        left.is_empty(),
+        "processes of the sandbox outlived the worker: {left:?}"
+    );
+    assert_eq!(file_on_disk(directory, session, "later"), "shut-down");
+
+    // The daemon that still runs records the end the worker reported.
+    let shared = tokio::sync::Mutex::new(local);
+    let shared = &shared;
+    pohunek_test_support::wait::wait_until("the session to read as ended", || async move {
+        let mut local = shared.lock().await;
+        let info: protocol::SessionInfo =
+            call(&mut **local, method::SESSION_INSPECT, json!(session.id)).await;
+        info.runtime
+            .is_some_and(|runtime| runtime.state == protocol::RuntimeState::Terminal)
+            .then_some(())
+    })
+    .await;
+}
+
+/// The running processes whose arguments name `text`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn processes_naming(text: &str) -> Vec<(u32, Vec<String>)> {
+    std::fs::read_dir("/proc")
+        .expect("read /proc")
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|process| runs(*process))
+        .filter_map(|process| {
+            let line = std::fs::read(format!("/proc/{process}/cmdline")).ok()?;
+            let arguments: Vec<String> = line
+                .split(|byte| *byte == 0)
+                .map(|argument| String::from_utf8_lossy(argument).into_owned())
+                .collect();
+            arguments
+                .iter()
+                .any(|argument| argument.contains(text))
+                .then_some((process, arguments))
+        })
+        .collect()
+}
+
+/// Whether `process` runs; one that only waits to be collected does not.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn runs(process: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{process}/stat")).is_ok_and(|status| {
+        status
+            .rsplit_once(") ")
+            .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+    })
+}
+
+/// What the file `name` of the checkout holds on the session disk.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn file_on_disk(directory: &Path, session: &protocol::SessionInfo, name: &str) -> String {
+    let disk = directory
+        .join("sandbox/state/instances")
+        .join(&session.id.0)
+        .join("session.ext4");
+    let read = std::process::Command::new("debugfs")
+        .args(["-R", &format!("cat /upper{}/{name}", session.cwd.display())])
+        .arg(&disk)
+        .output()
+        .expect("run debugfs");
+    String::from_utf8_lossy(&read.stdout).into_owned()
 }
 
 /// The disk holds work nothing else has, so it goes only when the removal
@@ -450,21 +565,7 @@ async fn stop_keeps_the_last_writes(
     .await;
     let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session.id)).await;
 
-    let disk = directory
-        .join("sandbox/state/instances")
-        .join(&session.id.0)
-        .join("session.ext4");
-    let read = std::process::Command::new("debugfs")
-        .args(["-R", &format!("cat /upper{}/kept", session.cwd.display())])
-        .arg(&disk)
-        .output()
-        .expect("run debugfs");
-    assert_eq!(
-        String::from_utf8_lossy(&read.stdout),
-        "last-words",
-        "{}",
-        String::from_utf8_lossy(&read.stderr)
-    );
+    assert_eq!(file_on_disk(directory, session, "kept"), "last-words");
 }
 
 /// A session started with a directory alone takes what is checked out there,

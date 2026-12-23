@@ -407,7 +407,10 @@ error rather than falling back to unsafe defaults.
   On Linux that is a systemd transient unit
   `pohunek-<ns>-worker-<session-id>-<generation>.service` started through
   `StartTransientUnit` (`Type=notify`, `KillMode=control-group`,
-  `SendSIGHUP=yes`, `Restart=no`) in `pohunek-<ns>-sessions.slice`. On macOS it
+  `SendSIGHUP=yes`, `Restart=no`) in `pohunek-<ns>-sessions.slice`. The unit of
+  a sandboxed worker uses `KillMode=mixed`: a stop of the unit signals the worker
+  alone, which ends the program and lets the supervisor stop the machine with its
+  disk synced before the unit's stop timeout. On macOS it
   is a launchd job `io.github.zajca.pohunek.<ns>.worker.<session-id>.<generation>`
   bootstrapped into `gui/<uid>` from a private definition directory, with no
   `KeepAlive`. `<ns>` is derived from the user ID and the canonical state and
