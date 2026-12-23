@@ -79,7 +79,7 @@ impl Identity {
     /// The state is the first thread's: it can be a zombie while others still
     /// run and share the files. A zombie with no other thread holds no memory
     /// and no file.
-    fn runs(self) -> io::Result<bool> {
+    pub(super) fn runs(self) -> io::Result<bool> {
         Ok(status(self.pid)?.is_some_and(|status| {
             status.start == self.start
                 && !(matches!(status.state, 'Z' | 'X') && status.threads <= 1)

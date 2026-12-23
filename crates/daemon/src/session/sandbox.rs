@@ -20,6 +20,7 @@ use crate::sandbox_host::SandboxHost;
 
 mod remove;
 mod resume;
+mod survivors;
 
 pub(super) use remove::holds_work;
 

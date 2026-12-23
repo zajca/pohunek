@@ -607,6 +607,37 @@ impl Firecracker {
         })
     }
 
+    /// The instances of which a process runs, or may: one that cannot be
+    /// looked at counts. Nothing is signalled or changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::Io`] when the instances cannot be listed.
+    pub fn running(&self) -> Result<Vec<InstanceId>, SandboxError> {
+        let instances = self.state_directory.join(INSTANCES);
+        let entries = match fs::read_dir(&instances) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => return Err(io_error(&instances, source)),
+        };
+        let mut running = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|source| io_error(&instances, source))?;
+            let Some(instance) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| InstanceId::new(name).ok())
+            else {
+                continue;
+            };
+            if instance::runs(&entry.path()).unwrap_or(true) {
+                running.push(instance);
+            }
+        }
+        running.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        Ok(running)
+    }
+
     /// Ends what a lost worker left of an instance, and removes its run
     /// directory once nothing of it is left. The session disk stays.
     ///

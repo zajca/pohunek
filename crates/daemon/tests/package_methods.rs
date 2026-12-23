@@ -3426,7 +3426,7 @@ async fn a_removal_refused_for_an_unreadable_line_keeps_the_package() {
 }
 
 /// Connection tasks whose shutdown token nothing cancels.
-fn untracked(name: &'static str) -> pohunek_daemon::api::ConnectionTasks {
+pub(crate) fn untracked(name: &'static str) -> pohunek_daemon::api::ConnectionTasks {
     pohunek_daemon::api::ConnectionTasks::new(name, &tokio_util::sync::CancellationToken::new())
 }
 

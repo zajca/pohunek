@@ -103,6 +103,9 @@ mod resize_after_restart;
 mod runtime_drop_wedged_blocking;
 #[path = "sandbox_refusal.rs"]
 mod sandbox_refusal;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "sandbox_restart.rs"]
+mod sandbox_restart;
 #[path = "sandbox_setup.rs"]
 mod sandbox_setup;
 #[path = "sandbox_worker.rs"]

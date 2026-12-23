@@ -29,7 +29,7 @@ async fn doctor_sandbox(local: &mut Framed<UnixStream, LinesCodec>) -> Option<Do
         .map(|check| check.status)
 }
 
-fn config(directory: &Path, supervisor: PathBuf, guest: PathBuf) -> SandboxHostConfig {
+pub(crate) fn config(directory: &Path, supervisor: PathBuf, guest: PathBuf) -> SandboxHostConfig {
     SandboxHostConfig {
         directory: directory.join("sandbox"),
         supervisor,
@@ -467,7 +467,7 @@ async fn a_stop_of_the_job_ends_the_machine_first(
 
 /// The running processes whose arguments name `text`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn processes_naming(text: &str) -> Vec<(u32, Vec<String>)> {
+pub(crate) fn processes_naming(text: &str) -> Vec<(u32, Vec<String>)> {
     std::fs::read_dir("/proc")
         .expect("read /proc")
         .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
@@ -488,7 +488,7 @@ fn processes_naming(text: &str) -> Vec<(u32, Vec<String>)> {
 
 /// Whether `process` runs; one that only waits to be collected does not.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn runs(process: u32) -> bool {
+pub(crate) fn runs(process: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{process}/stat")).is_ok_and(|status| {
         status
             .rsplit_once(") ")
@@ -498,7 +498,11 @@ fn runs(process: u32) -> bool {
 
 /// What the file `name` of the checkout holds on the session disk.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn file_on_disk(directory: &Path, session: &protocol::SessionInfo, name: &str) -> String {
+pub(crate) fn file_on_disk(
+    directory: &Path,
+    session: &protocol::SessionInfo,
+    name: &str,
+) -> String {
     let disk = directory
         .join("sandbox/state/instances")
         .join(&session.id.0)
@@ -636,7 +640,7 @@ async fn offers_sandboxes(client: &mut Framed<UnixStream, LinesCodec>) {
 /// Sets the sandbox up from the released files, in the order monitor, helper,
 /// root image, kernel.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-async fn set_up(
+pub(crate) async fn set_up(
     local: &mut Framed<UnixStream, LinesCodec>,
     directory: &Path,
     files: [&PathBuf; 4],
@@ -659,7 +663,11 @@ async fn set_up(
 
 /// The recent text of session `id`, once it holds every one of `wanted`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-async fn read_screen(socket: &Path, id: &protocol::SessionId, wanted: &[&str]) -> Option<String> {
+pub(crate) async fn read_screen(
+    socket: &Path,
+    id: &protocol::SessionId,
+    wanted: &[&str],
+) -> Option<String> {
     let mut local = connect_unix(socket).await;
     let read: protocol::SessionReadResult = call(
         &mut local,
@@ -675,7 +683,7 @@ async fn read_screen(socket: &Path, id: &protocol::SessionId, wanted: &[&str]) -
 
 /// Runs the host's git over `repository`, without the owner's configuration.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn git(repository: &Path, arguments: &[&str]) {
+pub(crate) fn git(repository: &Path, arguments: &[&str]) {
     let status = std::process::Command::new("git")
         .arg("-C")
         .arg(repository)

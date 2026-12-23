@@ -62,6 +62,8 @@ pub enum Action {
         /// The instance.
         instance: InstanceId,
     },
+    /// Names the instances of which a process runs. Signals nothing.
+    Running,
     /// Ends what a lost worker left of an instance.
     Reap {
         /// The instance.
@@ -84,6 +86,11 @@ pub enum Reply {
     Prepared {
         /// The arguments of the supervisor that name it.
         arguments: Vec<String>,
+    },
+    /// The instances of which a process runs, or may.
+    Running {
+        /// Their names.
+        instances: Vec<String>,
     },
     /// Every process of the instance is gone.
     Gone,
@@ -168,6 +175,13 @@ fn answer(provider: &Firecracker, action: Action) -> Result<Reply, SandboxError>
             provider.resume(&instance)?;
             prepared(provider, &instance)?
         }
+        Action::Running => Reply::Running {
+            instances: provider
+                .running()?
+                .iter()
+                .map(|instance| instance.as_str().to_owned())
+                .collect(),
+        },
         Action::Remove { instance } => ended(provider.remove(&instance)?),
         Action::Reap { instance } => ended(provider.reap(&instance)?),
     })

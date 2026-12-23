@@ -1,0 +1,110 @@
+//! Machines that run although no worker owns them.
+//!
+//! A worker takes its machine with it, so one is left only when that failed.
+//! The daemon ends those after it started, and doctor names what still runs.
+
+// Rust guideline compliant 2026-12-23
+
+use protocol::{DoctorCheck, DoctorStatus, ProtocolError, RuntimeState, SessionId};
+
+use super::super::SessionRegistry;
+
+impl SessionRegistry {
+    /// The sessions whose sandbox machine runs although their runtime is over,
+    /// or that are not registered at all.
+    ///
+    /// A runtime that may still have its worker, reconnecting, incompatible or
+    /// in conflict, keeps its machine.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error when the host cannot be asked.
+    pub async fn unowned_sandboxes(&self) -> Result<Vec<SessionId>, ProtocolError> {
+        let Some(host) = self.sandbox_host() else {
+            return Ok(Vec::new());
+        };
+        let mut unowned = Vec::new();
+        for id in host.running().await?.into_iter().map(SessionId) {
+            if self.owns_no_sandbox(&id).await {
+                unowned.push(id);
+            }
+        }
+        Ok(unowned)
+    }
+
+    async fn owns_no_sandbox(&self, id: &SessionId) -> bool {
+        let sessions = self.inner.sessions.read().await;
+        sessions.get(id).is_none_or(|entry| {
+            entry.info.runtime.as_ref().is_some_and(|runtime| {
+                matches!(runtime.state, RuntimeState::Lost | RuntimeState::Terminal)
+            })
+        })
+    }
+
+    /// Ends the machines no worker owns. Their disks stay.
+    ///
+    /// For the daemon's start, after reconciliation settled which workers run.
+    pub async fn end_unowned_sandboxes(&self) {
+        let Some(host) = self.sandbox_host() else {
+            return;
+        };
+        let unowned = match self.unowned_sandboxes().await {
+            Ok(unowned) => unowned,
+            Err(error) => {
+                tracing::warn!(error = %error.msg, "running sandboxes cannot be listed");
+                return;
+            }
+        };
+        for id in unowned {
+            let _guard = self.lock_lifecycle(&id).await;
+            // A resume may have taken the session since it was listed.
+            if !self.owns_no_sandbox(&id).await {
+                continue;
+            }
+            if let Err(error) = host.reap(&id.0).await {
+                tracing::warn!(
+                    session.id = %id.0,
+                    error = %error.msg,
+                    "a sandbox left without a worker may still run",
+                );
+            } else {
+                tracing::warn!(session.id = %id.0, "ended a sandbox left without a worker");
+            }
+        }
+    }
+
+    /// Runs [`Self::end_unowned_sandboxes`] beside the daemon's start, which a
+    /// slow or missing helper must not delay.
+    pub fn spawn_sandbox_sweep_in(&self, tasks: &crate::shutdown::DaemonShutdown) {
+        let sweep = tokio::spawn({
+            let sessions = self.clone();
+            async move { sessions.end_unowned_sandboxes().await }
+        });
+        tasks.add_step(
+            "sandbox_sweep",
+            crate::shutdown::Stage::Consumer,
+            move || async move {
+                sweep.abort();
+            },
+        );
+    }
+
+    /// The `doctor` check of the sandbox, which also names every machine left
+    /// without a worker.
+    pub(crate) async fn sandbox_doctor_check(&self) -> Option<DoctorCheck> {
+        let check = self.sandbox_host()?.doctor_check().await?;
+        let unowned = self.unowned_sandboxes().await.unwrap_or_default();
+        if unowned.is_empty() {
+            return Some(check);
+        }
+        let names: Vec<&str> = unowned.iter().map(|id| id.0.as_str()).collect();
+        Some(DoctorCheck::new(
+            "sandbox",
+            DoctorStatus::Warn,
+            format!(
+                "a sandbox still runs without a worker ({}); restart the daemon to end it",
+                names.join(", ")
+            ),
+        ))
+    }
+}

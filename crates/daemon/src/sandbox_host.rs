@@ -270,6 +270,25 @@ impl SandboxHost {
         }
     }
 
+    /// The sessions whose machine runs, or may. A host that was never set up
+    /// has none. Signals nothing and changes no file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error when the host cannot be asked.
+    pub async fn running(&self) -> Result<Vec<String>, ProtocolError> {
+        if !self.state_directory().join(SETUP_RECORD).is_file() {
+            return Ok(Vec::new());
+        }
+        let Ok(files) = self.files().await else {
+            return Ok(Vec::new());
+        };
+        match self.ask(&files.images, Action::Running).await? {
+            Reply::Running { instances } => Ok(instances),
+            reply => Err(refused(reply)),
+        }
+    }
+
     /// Ends what a lost worker left of the instance of session `id`. Its disks
     /// stay.
     ///

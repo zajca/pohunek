@@ -769,6 +769,7 @@ async fn run() -> Result<(), DaemonError> {
     Box::pin(sessions.reconcile_workers())
         .await
         .map_err(DaemonError::Reconcile)?;
+    sessions.spawn_sandbox_sweep_in(&tasks);
     // Attention records the previous daemon left open for sessions that are
     // gone, ended, lost or working again must not surface at the first client.
     pohunek_daemon::notifications::resolve_stale_attention(&sessions, &notifications).await;

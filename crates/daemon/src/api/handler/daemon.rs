@@ -65,9 +65,7 @@ pub(super) async fn handle_daemon_doctor(
         Some(diagnostics) => diagnostics.checks().await,
         None => Vec::new(),
     };
-    if let Some(host) = sessions.sandbox_host() {
-        host_checks.extend(host.doctor_check().await);
-    }
+    host_checks.extend(sessions.sandbox_doctor_check().await);
     match crate::doctor::report_with_memory(
         &paths,
         governance,
