@@ -294,6 +294,9 @@ async fn a_sent_conversation_leaves_the_store_and_returns_with_the_session() {
         .expect("nothing to archive");
     assert_eq!(live_conversations(&source), 1);
     source.registry.stop(&session()).await.expect("stop");
+    // Removed here after it came back, it did not move to the other host.
+    source.registry.remove(&session()).await.expect("removed");
+    assert_eq!(asked_about(&source).await.code, "session_not_found");
     stop.cancel();
 }
 

@@ -119,16 +119,14 @@ impl SessionRegistry {
         if self.inner.store.is_none() || self.inner.sessions.read().await.contains_key(id) {
             return Ok(None);
         }
+        // A later move that brought the session back outdates the departure.
         let latest = self
             .load_moves()
             .await?
             .into_iter()
-            .filter(|record| {
-                record.session_id == id.0
-                    && record.role == MoveRole::Source
-                    && record.step == MoveStep::Away
-            })
-            .max_by_key(|record| record.epoch_to);
+            .filter(|record| record.session_id == id.0)
+            .max_by_key(|record| record.epoch_to)
+            .filter(|record| record.role == MoveRole::Source && record.step == MoveStep::Away);
         Ok(latest.map(|record| {
             if record.forgotten {
                 ProtocolError::session_departed()

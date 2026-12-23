@@ -273,26 +273,36 @@ fn serve(runtime: &Path, script: Script) {
     });
 }
 
-/// This machine, whose `mac-mini` is the machine `target`.
+/// This machine, whose `mac-mini` is the machine `target` and whose
+/// `desktop` is a third one.
 struct Machines {
     here: TestEnv,
     target: TestEnv,
+    third: TestEnv,
 }
 
 impl Machines {
     fn new(here: Script, target: Script) -> Self {
+        Self::of_three(here, target, Script::default())
+    }
+
+    fn of_three(here: Script, target: Script, third: Script) -> Self {
         let machines = Self {
             here: TestEnv::new().expect("this machine"),
             target: TestEnv::new().expect("the target"),
+            third: TestEnv::new().expect("the third machine"),
         };
         serve(machines.here.runtime_dir(), here);
         serve(machines.target.runtime_dir(), target);
+        serve(machines.third.runtime_dir(), third);
         let bin = machines.here.root().join("bin");
         std::fs::create_dir_all(&bin).expect("bin");
         write_executable(
             bin.join("ssh"),
             format!(
-                "#!/bin/sh\nexport XDG_RUNTIME_DIR='{}'\nexec '{}' bridge\n",
+                "#!/bin/sh\ncase \"$*\" in\n*desktop*) export XDG_RUNTIME_DIR='{}';;\n\
+                 *) export XDG_RUNTIME_DIR='{}';;\nesac\nexec '{}' bridge\n",
+                machines.third.runtime_dir().display(),
                 machines.target.runtime_dir().display(),
                 pohunek_test_support::bin_exe("pohunek").display(),
             ),
@@ -306,7 +316,8 @@ impl Machines {
         std::fs::write(
             &hosts,
             format!(
-                "[[host]]\nname = \"{TARGET}\"\ntransport = \"ssh\"\nssh_host = \"{TARGET}\"\n"
+                "[[host]]\nname = \"{TARGET}\"\ntransport = \"ssh\"\nssh_host = \"{TARGET}\"\n\
+                 [[host]]\nname = \"desktop\"\ntransport = \"ssh\"\nssh_host = \"desktop\"\n"
             ),
         )
         .expect("hosts.toml");
@@ -1205,9 +1216,59 @@ fn an_attached_terminal_follows_the_session_that_moves_away() {
     }
     let _status = attached.wait().expect("the CLI ends");
     let text = String::from_utf8_lossy(&seen).replace('\r', "");
-    assert!(
-        text.contains("[pohunek] the session moved to mac-mini; attaching there\n"),
+    let lines: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.find("[pohunek]").map(|at| &line[at..]))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            format!(
+                "[pohunek] attach stream closed; retrying session {SESSION} in 0.5s \
+                 (attempt 1 of 3, 20.0s window remaining)"
+            )
+            .as_str(),
+            "[pohunek] the session moved to mac-mini; attaching there",
+        ],
         "{text:?}"
     );
     assert!(text.contains("target_reached"), "{text:?}");
+}
+
+#[test]
+fn an_attach_follows_a_session_that_moved_twice() {
+    let mut onward = custody("away", "away", None);
+    onward["epoch"] = json!(2);
+    onward["peer"]["label"] = json!("desktop");
+    let mut there = custody("owner", "running", None);
+    there["epoch"] = json!(2);
+    let machines = Machines::of_three(
+        Script {
+            attach: Some(refusal_of("session_moved")),
+            before: custody("away", "away", None),
+            after: custody("away", "away", None),
+            ..Script::default()
+        },
+        Script {
+            attach: Some(refusal_of("session_moved")),
+            before: onward.clone(),
+            after: onward,
+            ..Script::default()
+        },
+        Script {
+            attach: Some(refusal_of("third_reached")),
+            before: there.clone(),
+            after: there,
+            ..Script::default()
+        },
+    );
+    let (text, _code) = attach(&machines);
+    assert!(
+        text.starts_with(
+            "[pohunek] the session moved to mac-mini; attaching there\n\
+             [pohunek] the session moved to desktop; attaching there\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("third_reached"), "{text}");
 }

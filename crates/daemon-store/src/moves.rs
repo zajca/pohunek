@@ -178,8 +178,9 @@ pub struct MoveRecord {
     /// Whether the conversation the source sent left the runtime's store.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
-    /// The record of a session that moved away and is gone here: only that it
-    /// left is still kept, not where to.
+    /// The record of a session that moved away and is gone here, past its
+    /// age: it is kept so that a request learns the session left, and the
+    /// answer no longer names where to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forgotten: bool,
     /// On a target whose import made a new worktree, where its `post-create`

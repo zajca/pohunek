@@ -899,13 +899,27 @@ async fn ask(
             unattended: !run.interactive(),
         })
         .await;
-    match answered.map_err(map_client_error) {
-        Ok(result) => Ok(Ok(result)),
-        Err(CliError::Protocol(error)) => match refusal(run, &error).await {
+    let error = match answered {
+        Ok(result) => return Ok(Ok(result)),
+        Err(error) => map_client_error(error),
+    };
+    match daemon_refusal(&error) {
+        Some(refused) => match refusal(run, refused).await {
             Some(text) => Ok(Err(text)),
-            None => Err(CliError::Protocol(error)),
+            None => Err(error),
         },
-        Err(other) => Err(other),
+        None => Err(error),
+    }
+}
+
+/// What a daemon answered, whichever machine it runs on.
+fn daemon_refusal(error: &CliError) -> Option<&ProtocolError> {
+    match error {
+        CliError::Protocol(refused)
+        | CliError::Client(pohunek_client::ClientError::RemoteProtocol {
+            source: refused, ..
+        }) => Some(refused),
+        _ => None,
     }
 }
 
@@ -1223,7 +1237,7 @@ async fn arrived(run: &Run<'_>, id: &SessionId, live: bool) -> Ending {
         );
     }
     let (outcome, message) = match started_on(run, id).await {
-        Ok(Some(MoveStep::Running)) => (
+        Ok(Some(MoveStep::Running | MoveStep::Away)) => (
             Outcome::Moved,
             format!(
                 "Moved. The agent runs on {to}: pohunek attach {to}/{}",
@@ -1260,7 +1274,8 @@ async fn started_on(run: &Run<'_>, id: &SessionId) -> Result<Option<MoveStep>, C
     start_step(&run.args.to, run.paths, id).await
 }
 
-/// The step the start of the session `id` ends at on `host`.
+/// The step the start of the session `id` ends at on `host`, or `Away` when
+/// that host no longer owns it.
 async fn start_step(
     host: &str,
     paths: &Paths,
@@ -1269,16 +1284,16 @@ async fn start_step(
     let mut subscription = subscribe_to(host, paths).await?;
     let mut client = Client::connect(host, paths).await?.into_sdk();
     let settled = |session: &SessionInfo| {
-        session
-            .custody
-            .as_ref()
-            .and_then(|custody| custody.move_step)
-            .filter(|step| {
-                matches!(
-                    step,
-                    MoveStep::Running | MoveStep::NeedsAttention | MoveStep::StartFailed
-                )
-            })
+        let custody = session.custody.as_ref()?;
+        if custody.state != CustodyState::Owner {
+            return Some(MoveStep::Away);
+        }
+        custody.move_step.filter(|step| {
+            matches!(
+                step,
+                MoveStep::Running | MoveStep::NeedsAttention | MoveStep::StartFailed
+            )
+        })
     };
     if let Some(step) = settled(&inspect(&mut client, id).await?) {
         return Ok(Some(step));
@@ -1302,7 +1317,7 @@ enum Left {
     /// A move was running and ended with the session still here.
     Stayed,
     /// Another host owns it, under the name this host knows it by.
-    Moved { to: String, epoch: u64 },
+    Moved { to: String, epoch: Option<u64> },
     /// Only the target knows who owns it.
     Unknown { to: String },
 }
@@ -1327,7 +1342,7 @@ pub(crate) async fn attach_following(
             // Only a terminal is taken along; a piped attach ends as it did.
             Ok(true) if !std::io::stdout().is_terminal() => return Ok(()),
             Ok(true) => None,
-            Err(error) => match error_code(error) {
+            Err(error) => match daemon_refusal(error).map(|refused| refused.code.as_str()) {
                 Some("session_moved" | "session_moving" | "session_not_running") => Some(()),
                 _ => return attached.map(drop),
             },
@@ -1347,13 +1362,17 @@ pub(crate) async fn attach_following(
             }
             Left::Moved { to, epoch: next } => {
                 // An epoch that does not grow is a loop of redirects.
-                if next <= epoch {
-                    return attached.map(drop);
+                if let Some(next) = next {
+                    if next <= epoch {
+                        return attached.map(drop);
+                    }
+                    epoch = next;
                 }
-                epoch = next;
                 if !matches!(
                     start_step(&to, paths, &id).await,
-                    Ok(Some(MoveStep::Running | MoveStep::NeedsAttention))
+                    Ok(Some(
+                        MoveStep::Running | MoveStep::NeedsAttention | MoveStep::Away
+                    ))
                 ) {
                     eprintln!(
                         "[pohunek] the session moved to {to}, which cannot be attached from here \
@@ -1374,16 +1393,6 @@ pub(crate) async fn attach_following(
     Ok(())
 }
 
-fn error_code(error: &CliError) -> Option<&str> {
-    match error {
-        CliError::Protocol(source)
-        | CliError::Client(pohunek_client::ClientError::RemoteProtocol { source, .. }) => {
-            Some(source.code.as_str())
-        }
-        _ => None,
-    }
-}
-
 /// Asks `host` where the session went, waiting out a move that is running.
 async fn whereabouts(host: &str, paths: &Paths, id: &SessionId) -> Result<Left, CliError> {
     // A host that cannot be asked explains nothing.
@@ -1398,17 +1407,14 @@ async fn whereabouts(host: &str, paths: &Paths, id: &SessionId) -> Result<Left, 
             Err(error) => {
                 // Where it went outlives the session's record on this host.
                 let gone = map_client_error(error);
-                return Ok(match &gone {
-                    CliError::Protocol(refused) if refused.code == "session_moved" => refused
-                        .details
-                        .as_ref()
-                        .and_then(|details| details.owner_host.as_ref())
-                        .map_or(Left::Nowhere, |owner| Left::Moved {
-                            to: sanitize(&owner.label),
-                            epoch: u64::MAX,
-                        }),
-                    _ => Left::Nowhere,
-                });
+                return Ok(daemon_refusal(&gone)
+                    .filter(|refused| refused.code == "session_moved")
+                    .and_then(|refused| refused.details.as_ref()?.owner_host.as_ref())
+                    .map_or(Left::Nowhere, |owner| Left::Moved {
+                        to: sanitize(&owner.label),
+                        // The record that held the epoch is gone.
+                        epoch: None,
+                    }));
             }
         };
         let Some(custody) = session.custody else {
@@ -1422,7 +1428,7 @@ async fn whereabouts(host: &str, paths: &Paths, id: &SessionId) -> Result<Left, 
             CustodyState::Away => {
                 return Ok(Left::Moved {
                     to,
-                    epoch: custody.epoch,
+                    epoch: Some(custody.epoch),
                 })
             }
             CustodyState::Releasing
