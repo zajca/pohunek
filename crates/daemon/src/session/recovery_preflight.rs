@@ -309,6 +309,7 @@ impl SessionRegistry {
         self.refuse_where_required(
             &prepared.binding.cwd,
             prepared.binding.project_id.as_deref(),
+            false,
             search_path,
         )
         .await?;

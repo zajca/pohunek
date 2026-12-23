@@ -942,7 +942,7 @@ impl SessionRegistry {
             sandbox,
         } = spec;
         if sandbox.is_none() {
-            self.refuse_where_required(&cwd, project_id.as_deref(), &search_path)
+            self.refuse_where_required(&cwd, project_id.as_deref(), true, &search_path)
                 .await
                 .map_err(LaunchFailure::Cleaned)?;
         }

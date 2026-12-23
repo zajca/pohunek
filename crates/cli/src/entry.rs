@@ -103,7 +103,11 @@ async fn run_async(cli: Cli, args: Vec<std::ffi::OsString>, json: bool) -> ExitC
         }
     }
     // Box the large dispatch future so this entrypoint future stays small.
-    let remote = Some(cli.host.clone()).filter(|host| !crate::target::is_local_host(host));
+    // The host of a `host:session` target counts like `--host`.
+    let remote = command_line_hosts(&cli)
+        .into_iter()
+        .find(|host| !crate::target::is_local_host(host))
+        .map(str::to_owned);
     let (outcome, notes) = pohunek_client::collect_resolution_notes(Box::pin(run(cli))).await;
     let outcome = match remote {
         Some(host) => outcome.map_err(|err| error::for_host(err, &host)),

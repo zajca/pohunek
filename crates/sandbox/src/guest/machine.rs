@@ -53,7 +53,8 @@ const DISK_LETTERS: &str = "abcdefghij";
 /// Pause between two looks for the program's end.
 const WAIT_POLL: Duration = Duration::from_millis(10);
 /// How long the processes a program left behind have to end before the final
-/// export.
+/// export. It comes out of the margin the host allows on top of the program's
+/// grace and the export's deadline.
 const END_GRACE: Duration = Duration::from_secs(2);
 /// How long the rest of the terminal output may take after the program ended.
 /// A process the program left behind keeps the terminal open for ever.

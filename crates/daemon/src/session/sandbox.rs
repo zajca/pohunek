@@ -208,11 +208,6 @@ impl SessionRegistry {
         if params.sandbox {
             return Ok(None);
         }
-        // Without a sandbox there is nothing to turn the start into, and an
-        // in-place start makes nothing before its launch asks the same.
-        if self.sandbox_host().is_none() && params.branch.is_none() {
-            return Ok(None);
-        }
         // Both reach git below as revisions.
         for (name, what) in [
             (&params.branch, "branch"),
@@ -247,7 +242,7 @@ impl SessionRegistry {
             params.branch.is_none() && (params.project.is_some() || params.repo.is_some())
         });
         let requiring = self
-            .policy_requires(directory, project.clone(), revisions, search_path)
+            .policy_requires(directory, project.clone(), revisions, true, search_path)
             .await?;
         if let Some(requirer) = requiring {
             self.refuse_unmeetable(&requirer).await?;
@@ -258,7 +253,7 @@ impl SessionRegistry {
             return Ok(None);
         };
         let Some(requirer) = self
-            .policy_requires(cwd.clone(), project, Vec::new(), search_path)
+            .policy_requires(cwd.clone(), project, Vec::new(), true, search_path)
             .await?
         else {
             return Ok(None);
@@ -343,6 +338,7 @@ impl SessionRegistry {
         &self,
         directory: &Path,
         project: Option<&str>,
+        record: bool,
         search_path: &crate::runtime::SearchPath,
     ) -> Result<(), ProtocolError> {
         let requiring = self
@@ -350,6 +346,7 @@ impl SessionRegistry {
                 directory.to_path_buf(),
                 project.map(str::to_owned),
                 Vec::new(),
+                record,
                 search_path,
             )
             .await?;
@@ -371,6 +368,7 @@ impl SessionRegistry {
         directory: PathBuf,
         project: Option<String>,
         revisions: Vec<String>,
+        record: bool,
         search_path: &crate::runtime::SearchPath,
     ) -> Result<Option<Requirer>, ProtocolError> {
         let projects = self.projects();
@@ -384,6 +382,7 @@ impl SessionRegistry {
                         directory: &directory,
                         project_id: project.as_deref(),
                         revisions: &revisions,
+                        record,
                     },
                     &search_path,
                 )

@@ -397,8 +397,8 @@ pub(super) async fn handle_project_set_sandbox(
                 protocol::SANDBOX_UNAVAILABLE_CODE,
                 "this daemon runs no sandboxed sessions, so no project can require one",
                 Some(
-                    "require it on a host whose daemon runs sandboxed sessions, with \
-                     `pohunek --host <host> project set`"
+                    "to keep its sessions off this computer, add `.pohunek/sandbox.toml` with \
+                     `required = true` to the repository"
                         .to_owned(),
                 ),
             ),

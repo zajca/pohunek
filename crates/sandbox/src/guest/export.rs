@@ -254,6 +254,8 @@ impl Work {
                 // Its objects are its own, not those of the clone around it.
                 .env_remove("GIT_OBJECT_DIRECTORY")
                 .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                // The program may still run and want the index.
+                .env("GIT_OPTIONAL_LOCKS", "0")
                 .arg("-C")
                 .arg(folder)
                 .args(arguments)

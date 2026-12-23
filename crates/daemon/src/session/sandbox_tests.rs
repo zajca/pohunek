@@ -125,6 +125,16 @@ async fn a_session_whose_sandbox_holds_work_is_kept() {
 async fn a_directory_a_sandboxed_program_names_does_not_move_the_session() {
     let (registry, id, _marker) = finished_sandboxed_session("sandboxed-cwd").await;
     let before = registry.inspect(&id).await.expect("the session").cwd;
+    // An ended session never moves; only a running one would.
+    registry
+        .inner
+        .sessions
+        .write()
+        .await
+        .get_mut(&id)
+        .expect("the session")
+        .info
+        .state = protocol::SessionState::Running;
     let elsewhere = temp_dir("sandboxed-cwd-elsewhere");
 
     registry

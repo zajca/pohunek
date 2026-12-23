@@ -61,6 +61,9 @@ pub(crate) struct Subject<'a> {
     pub(crate) project_id: Option<&'a str>,
     /// The branches and commits the launch may start from, beside `HEAD`.
     pub(crate) revisions: &'a [String],
+    /// Whether a repository whose file refuses is recorded as a project. Only
+    /// a refused launch records one; a question about it writes nothing.
+    pub(crate) record: bool,
 }
 
 /// Who requires a sandbox, which decides the step that sets it aside.
@@ -79,9 +82,9 @@ pub(crate) enum Requirer {
 /// The owner's `off` counts only for the project the directory belongs to. A
 /// project the caller names can add a requirement and never lifts one.
 ///
-/// Runs git and reads files; call it off the async runtime. A repository whose
-/// file refuses a launch is recorded as a project, as a start would record it,
-/// so the owner can name it.
+/// Runs git and reads files; call it off the async runtime. With
+/// [`Subject::record`], a repository whose file refuses is recorded as a
+/// project, as a start would record it, so the owner can name it.
 ///
 /// # Errors
 ///
@@ -122,7 +125,7 @@ pub(crate) fn requires(
         return Ok(None);
     }
     let recorded = match (projects, record) {
-        (Some(projects), None) => {
+        (Some(projects), None) if subject.record => {
             projects.register(&detected, false)?;
             true
         }
@@ -156,6 +159,7 @@ pub(crate) fn sets_hooks_aside(
         directory,
         project_id: project,
         revisions: &[],
+        record: false,
     };
     !matches!(requires(Some(&projects), &subject, search_path), Ok(None))
 }
