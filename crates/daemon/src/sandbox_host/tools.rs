@@ -237,6 +237,12 @@ struct Part {
     /// Changes with every path, size, time and link target.
     digest: Vec<u8>,
     left_out: Vec<String>,
+    /// The tool holds this added folder: while it stands on the disk, the
+    /// folder adds nothing to it.
+    covered: bool,
+    /// Why this covered folder was not read on its own, which counts only
+    /// without the tool.
+    unread: Option<String>,
 }
 
 impl Part {
@@ -800,6 +806,8 @@ fn walk_part(
         entries: walk.entries,
         digest: walk.hash.finalize().to_vec(),
         left_out: walk.left_out,
+        covered: false,
+        unread: None,
     })
 }
 
@@ -1226,7 +1234,7 @@ impl SandboxHost {
                 ))),
             };
             let added = added.map(|at| &source.added[at]);
-            let brought = added.is_some_and(|added| {
+            let covered = added.is_some_and(|added| {
                 parts.iter().any(|part| {
                     part.added.is_none()
                         && part.entries.iter().any(|entry| {
@@ -1235,11 +1243,16 @@ impl SandboxHost {
                 })
             });
             match (walked, added) {
-                (_, Some(added)) if brought => notes.push(format!(
-                    "`[sandbox] read` names {}, which a tool folder covers already",
-                    added.named.display()
-                )),
-                (Ok(part), _) => parts.push(part),
+                (Ok(part), _) => parts.push(Part { covered, ..part }),
+                (Err(error), Some(added)) if covered => parts.push(Part {
+                    added: Some(added.named.clone()),
+                    places: Vec::new(),
+                    entries: Vec::new(),
+                    digest: Vec::new(),
+                    left_out: Vec::new(),
+                    covered,
+                    unread: Some(error.to_string()),
+                }),
                 (Err(error), Some(added)) => notes.push(left_out(&added.named, &error.to_string())),
                 (Err(error), None) => notes.push(format!("{} is left out: {error}", source.name)),
             }
@@ -1258,6 +1271,16 @@ impl SandboxHost {
         notes: &mut Vec<String>,
     ) -> Option<ToolDisk> {
         loop {
+            let tool = parts.iter().any(|part| part.added.is_none());
+            if !tool {
+                parts.retain(|part| match (&part.added, &part.unread) {
+                    (Some(named), Some(reason)) => {
+                        notes.push(left_out(named, reason));
+                        false
+                    }
+                    _ => true,
+                });
+            }
             if parts.is_empty() {
                 return None;
             }
@@ -1273,19 +1296,25 @@ impl SandboxHost {
             };
             let Some((failed, reason)) = failure else {
                 say_left_out(source.name, &parts, notes);
+                // Said only now: the tool may have been dropped on the way.
+                let covered = parts.iter().filter(|part| tool && part.covered);
+                for named in covered.filter_map(|part| part.added.as_ref()) {
+                    notes.push(format!(
+                        "`[sandbox] read` names {}, which a tool folder covers already",
+                        named.display()
+                    ));
+                }
                 return Some(ToolDisk { path: disk, mounts });
             };
-            // The one that failed, else the largest added folder.
-            let dropped = failed.or_else(|| {
-                (0..parts.len())
-                    .filter(|at| parts[*at].added.is_some())
-                    .max_by_key(|at| parts[*at].bytes())
-            });
-            let Some(dropped) = dropped else {
-                let folders = mounts.folders.join(", ");
-                notes.push(format!("{} ({folders}) is left out: {reason}", source.name));
-                return None;
-            };
+            // The one that failed, else the largest added folder that takes
+            // room of its own, else the tool.
+            let dropped = failed
+                .or_else(|| {
+                    (0..parts.len())
+                        .filter(|at| parts[*at].added.is_some() && !(tool && parts[*at].covered))
+                        .max_by_key(|at| parts[*at].bytes())
+                })
+                .or_else(|| parts.iter().position(|part| part.added.is_none()))?;
             match parts.remove(dropped).added {
                 Some(named) => notes.push(left_out(&named, &reason)),
                 None => notes.push(format!("{} is left out: {reason}", source.name)),

@@ -695,3 +695,42 @@ async fn a_folder_that_became_a_link_is_not_written_through() {
         status.tools_left_out
     );
 }
+
+/// A tool that does not fit is dropped without the folder the owner names
+/// inside it: that folder arrives on its own, and nothing calls it covered.
+#[tokio::test]
+async fn a_folder_inside_a_tool_that_does_not_fit_arrives() {
+    let Some(files) = machine_files() else {
+        return;
+    };
+    // hermetic-allowed: #2933 the scenario measures the free room of its file system
+    let directory = tempfile::Builder::new()
+        .prefix("ph-inside-")
+        .tempdir_in("/dev/shm")
+        .expect("a fixture directory in memory");
+    let room = rustix::fs::statvfs(directory.path()).expect("the free space");
+    let spare = (room.f_bavail * room.f_frsize).saturating_sub(NEARLY_A_FOLDER);
+    let home = directory.path().join("home");
+    let kept = home.join(".cargo/bin/kept");
+    write(&kept.join("note"), "kept-arrived");
+    sparse(&home.join(".cargo/bin/zz-huge"), NEARLY_A_FOLDER);
+    let script = format!("cat {}/note; echo; echo look\"\"ed", kept.display());
+    let (notes, _) = session_reading(
+        "inside",
+        directory.path(),
+        vec![kept.clone()],
+        &files,
+        spare,
+        &script,
+        &["\nkept-arrived"],
+    )
+    .await;
+    assert!(
+        notes.iter().any(|note| note.starts_with("rust is left out")),
+        "{notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|note| note.contains("covers already")),
+        "{notes:?}"
+    );
+}
