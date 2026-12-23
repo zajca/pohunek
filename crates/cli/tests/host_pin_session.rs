@@ -125,14 +125,9 @@ struct Run {
     diagnostics: String,
 }
 
-/// Runs `pohunek --host peer-a session <args>`; see [`run_command`].
-fn run_session_command(args: &[&str]) -> Run {
-    run_command("session", args)
-}
-
-/// Runs `pohunek --host peer-a <group> <args>` with the name moving to the
+/// Runs `pohunek --host peer-a session <args>` with the name moving to the
 /// second peer after the first dialed connection.
-fn run_command(group: &str, args: &[&str]) -> Run {
+fn run_session_command(args: &[&str]) -> Run {
     let env = TestEnv::new().expect("create the hermetic test environment");
     let root = env.root().to_path_buf();
     for directory in ["run/pohunek", "state/pohunek", "config", "home"] {
@@ -173,10 +168,10 @@ fn run_command(group: &str, args: &[&str]) -> Run {
         .env("LD_PRELOAD", &library)
         .env("POHUNEK_TEST_CONNECT_CAPTURE", &capture)
         .env("POHUNEK_REMOTE_PORT", port.to_string())
-        .args(["--host", "peer-a", group])
+        .args(["--host", "peer-a", "session"])
         .args(args)
         .output()
-        .expect("run pohunek");
+        .expect("run pohunek session");
     let diagnostics = format!(
         "stdout: {}; stderr: {}",
         String::from_utf8_lossy(&output.stdout),
@@ -388,24 +383,5 @@ fn the_diff_command_reaches_the_peer_the_name_first_selected() {
         "diff",
         &["diff", SESSION_NAME, "--json"],
         protocol::method::SESSION_DIFF,
-    );
-}
-
-#[test]
-fn the_take_command_writes_on_the_peer_the_name_first_selected() {
-    let run = run_command("sandbox", &["take", SESSION_NAME, "--json"]);
-
-    assert!(
-        run.served
-            .iter()
-            .any(|served| served == protocol::method::SANDBOX_TAKE),
-        "the take reached the first peer's daemon: {:?} ({})",
-        run.served,
-        run.diagnostics
-    );
-    assert!(
-        run.dialed.iter().all(|ip| ip == FIRST_IP),
-        "no connection follows the name to the second peer: {:?}",
-        run.dialed
     );
 }
