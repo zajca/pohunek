@@ -23,6 +23,7 @@ use tracing::warn;
 
 use super::drive::{past_deadline, Driver};
 use super::peer::{call_error, PeerLinks};
+use super::prepare::Preparer;
 use crate::governance::{HostGovernanceError, HostGovernanceService};
 use crate::session::{Owed, OwnerClaim, PendingNotice, SessionRegistry, TurnState, UnsettledMove};
 use crate::shutdown::{DaemonShutdown, Stage};
@@ -54,6 +55,22 @@ pub fn spawn(
         move || stopping.cancel(),
         settler.run(stop),
     );
+    if sessions.session_move_enabled() {
+        let preparer = Preparer::new(
+            sessions.clone(),
+            PeerLinks::new(overlays.clone()),
+            governance.host_id()?.to_string(),
+            config_dir,
+        );
+        let stop = CancellationToken::new();
+        let stopping = stop.clone();
+        tasks.spawn(
+            "move_preparation",
+            Stage::Driver,
+            move || stopping.cancel(),
+            preparer.run(stop),
+        );
+    }
     Ok(())
 }
 

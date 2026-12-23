@@ -150,11 +150,10 @@ pub use handover::{
     HandoverCheckParams, HandoverCheckResult, HandoverHookScript, HandoverOpenParams,
     HandoverOpenResult, HandoverOutcome, HandoverPrepareCompleteParams,
     HandoverPrepareCompleteResult, HandoverPrepareDropParams, HandoverPrepareDropResult,
-    HandoverPrepareParams, HandoverResolveParams, HandoverResolveResult,
-    HandoverStageParams, HandoverStageResult, HandoverStreamReply, HandoverSupersedeParams,
-    HandoverSupersedeResult, MoveAllowSourceParams, MoveAllowTargetParams, MoveFinding, MovePeer,
-    MovePeersResult, MoveRequestedBy, MoveSendEntry, MoveTargetLimits, SessionMovePolicy,
-    SupersedeEffect,
+    HandoverPrepareParams, HandoverResolveParams, HandoverResolveResult, HandoverStageParams,
+    HandoverStageResult, HandoverStreamReply, HandoverSupersedeParams, HandoverSupersedeResult,
+    MoveAllowSourceParams, MoveAllowTargetParams, MoveFinding, MovePeer, MovePeersResult,
+    MoveRequestedBy, MoveSendEntry, MoveTargetLimits, SessionMovePolicy, SupersedeEffect,
 };
 #[doc(inline)]
 #[doc(inline)]

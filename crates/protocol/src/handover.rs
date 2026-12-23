@@ -292,7 +292,10 @@ pub struct HandoverPrepareParams {
 /// arrived.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverPrepareCompleteParams.ts"))]
+#[cfg_attr(
+    feature = "ts",
+    ts(export, export_to = "HandoverPrepareCompleteParams.ts")
+)]
 #[serde(deny_unknown_fields)]
 pub struct HandoverPrepareCompleteParams {
     /// The checkpoint.
@@ -308,7 +311,10 @@ pub struct HandoverPrepareCompleteParams {
 /// Result of `handover.prepare_complete`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverPrepareCompleteResult.ts"))]
+#[cfg_attr(
+    feature = "ts",
+    ts(export, export_to = "HandoverPrepareCompleteResult.ts")
+)]
 pub struct HandoverPrepareCompleteResult {
     /// The commit this host keeps, which a later capture may link to.
     pub prepared_commit: String,
@@ -497,4 +503,9 @@ pub struct HandoverCheckResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub branch: Option<String>,
+    /// The commit this host holds of the session from the caller, which a
+    /// capture may link to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub prepared_commit: Option<String>,
 }

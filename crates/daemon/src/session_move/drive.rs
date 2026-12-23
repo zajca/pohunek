@@ -15,9 +15,9 @@ use std::time::Instant;
 use pohunek_client::Client;
 use protocol::{
     method, ErrorClass, HandoverCheckParams, HandoverCheckResult, HandoverOpenParams,
-    HandoverOutcome, HandoverStageParams, HostRef, LaunchBinding, MoveAwaits, MoveFinding,
-    MoveRequestedBy, MoveSendEntry, MoveStep, ProtocolError, SessionId, SessionMovePolicy,
-    SessionMoveResult,
+    HandoverOpenResult, HandoverOutcome, HandoverPrepareParams, HandoverStageParams, HostRef,
+    LaunchBinding, MoveAwaits, MoveFinding, MoveRequestedBy, MoveSendEntry, MoveStep,
+    ProtocolError, SessionId, SessionMovePolicy, SessionMoveResult,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -28,8 +28,8 @@ use super::allow_list;
 use super::peer::{call_error, PeerLinks};
 use crate::checkpoint::HostRef as ManifestHost;
 use crate::session::{
-    prefix_digest, Departing, Departure, OutgoingPart, SessionRegistry, SourceMoveRequest,
-    SourceProgress, TurnState,
+    prefix_digest, CaptureRequest, Departing, Departure, OutgoingPart, SessionRegistry,
+    SourceMoveRequest, SourceProgress, TurnState,
 };
 use crate::store::{
     BackgroundPolicy, MoveOutcome, MoveRecord, MoveRequest, MoveRequester, MoveRole, MoveWhen,
@@ -114,6 +114,85 @@ struct Ready {
     check: HandoverCheckResult,
 }
 
+/// The place of the one upload of `id`, ahead of a move or in it.
+pub(super) fn upload_slot(id: &SessionId) -> String {
+    format!("upload-{}", id.0)
+}
+
+/// What the parts of one upload belong to.
+#[derive(Debug, Clone)]
+pub(super) enum Opener {
+    /// A move.
+    Move {
+        move_id: String,
+        session_id: SessionId,
+        source_host_id: String,
+        requested_by: MoveRequestedBy,
+        epoch_to: u64,
+    },
+    /// A preparation.
+    Preparation {
+        checkpoint_id: String,
+        session_id: SessionId,
+        source_host_id: String,
+        epoch: u64,
+    },
+}
+
+impl Opener {
+    /// Asks the target for a stream of `part`.
+    async fn open(
+        &self,
+        target: &mut Client,
+        part: &OutgoingPart,
+        restart: bool,
+    ) -> Result<HandoverOpenResult, ProtocolError> {
+        let opened = match self.clone() {
+            Self::Move {
+                move_id,
+                session_id,
+                source_host_id,
+                requested_by,
+                epoch_to,
+            } => {
+                target
+                    .call::<method::HandoverOpen>(HandoverOpenParams {
+                        move_id,
+                        session_id,
+                        source_host_id,
+                        requested_by,
+                        epoch_to,
+                        part: part.name.clone(),
+                        size: part.size,
+                        sha256: part.sha256.clone(),
+                        restart,
+                    })
+                    .await
+            }
+            Self::Preparation {
+                checkpoint_id,
+                session_id,
+                source_host_id,
+                epoch,
+            } => {
+                target
+                    .call::<method::HandoverPrepare>(HandoverPrepareParams {
+                        checkpoint_id,
+                        session_id,
+                        source_host_id,
+                        epoch,
+                        part: part.name.clone(),
+                        size: part.size,
+                        sha256: part.sha256.clone(),
+                        restart,
+                    })
+                    .await
+            }
+        };
+        opened.map_err(call_error)
+    }
+}
+
 fn finding(code: &str, detail: impl Into<String>) -> MoveFinding {
     MoveFinding {
         code: code.to_owned(),
@@ -129,7 +208,7 @@ fn on_target(found: &[MoveFinding]) -> impl Iterator<Item = MoveFinding> + '_ {
     })
 }
 
-fn requested_by(requester: MoveRequester) -> MoveRequestedBy {
+pub(super) fn requested_by(requester: MoveRequester) -> MoveRequestedBy {
     match requester {
         MoveRequester::Session => MoveRequestedBy::Session,
         _ => MoveRequestedBy::Owner,
@@ -568,7 +647,7 @@ impl Driver {
     }
 
     /// The host of `entry` under the name its overlay shows for it.
-    async fn host_of(&self, entry: &MoveSendEntry) -> HostRef {
+    pub(super) async fn host_of(&self, entry: &MoveSendEntry) -> HostRef {
         let name = self
             .peers
             .name(&entry.peer.overlay, &entry.peer.peer_id)
@@ -584,7 +663,7 @@ impl Driver {
         }
     }
 
-    async fn target_takes_moves(&self, peer: &HostRef) -> Result<bool, ProtocolError> {
+    pub(super) async fn target_takes_moves(&self, peer: &HostRef) -> Result<bool, ProtocolError> {
         let limits = self.sessions.move_limits();
         let mut target = self.peers.connect(peer, limits.git_timeout).await?;
         let capabilities = target
@@ -618,7 +697,7 @@ impl Driver {
         }
     }
 
-    async fn check(
+    pub(super) async fn check(
         &self,
         departure: &Departure,
         move_id: &str,
@@ -686,6 +765,30 @@ impl Driver {
         self.sessions.discard_departure(move_id, &worktree).await;
     }
 
+    /// The commits the capture may leave out, and the one it may link to: what
+    /// both hosts hold now. The check of the plan may be older than the last
+    /// upload, so a host that sent ahead asks again.
+    async fn linkable(
+        &self,
+        departure: &Departure,
+        move_id: &str,
+        peer: &HostRef,
+        requester: MoveRequester,
+        haves: Vec<String>,
+    ) -> (Vec<String>, Option<String>) {
+        let id = &departure.session_id;
+        let Some(sent) = self.sessions.sent_preparation(id, peer).await else {
+            return (haves, None);
+        };
+        match self.check(departure, move_id, peer, false, requester).await {
+            Ok(now) => (now.haves, now.prepared_commit.filter(|held| *held == sent)),
+            Err(error) => {
+                warn!(code = %error.code, "what the target holds is not known");
+                (haves, None)
+            }
+        }
+    }
+
     async fn carry(&self, move_id: &str, ready: Ready) -> Result<(), ProtocolError> {
         let Ready {
             departure,
@@ -693,6 +796,9 @@ impl Driver {
             check,
         } = ready;
         let id = departure.session_id.clone();
+        // An upload ahead of the move stops and no other starts, so that what
+        // both hosts hold stands still until the move has sent its content.
+        let (_cancel, _upload) = self.sessions.claim_writer(&upload_slot(&id)).await;
         self.step(move_id, MoveStep::Fenced, SourceProgress::default())
             .await?;
         self.reach(Halt::Fenced)?;
@@ -735,22 +841,24 @@ impl Driver {
         // The agent may have started another conversation since the check.
         let departure = self.sessions.reread_departure(departure).await?;
 
-        let departing = self
-            .sessions
-            .capture_departure(
-                &departure,
-                move_id,
-                record.epoch_from,
-                // A daemon does not know its own peer id.
-                ManifestHost {
-                    host_id: self.host_id.clone(),
-                    overlay: peer.overlay.clone(),
-                    peer_id: self.host_id.clone(),
-                    label: self.host_id.clone(),
-                },
-                check.haves,
-            )
-            .await?;
+        let (haves, link) = self
+            .linkable(&departure, move_id, &peer, record.requested_by, check.haves)
+            .await;
+        let request = CaptureRequest {
+            root: self.sessions.move_root()?,
+            move_id: move_id.to_owned(),
+            epoch: record.epoch_from,
+            // A daemon does not know its own peer id.
+            source: ManifestHost {
+                host_id: self.host_id.clone(),
+                overlay: peer.overlay.clone(),
+                peer_id: self.host_id.clone(),
+                label: self.host_id.clone(),
+            },
+            haves,
+            link,
+        };
+        let departing = self.sessions.capture_departure(&departure, request).await?;
         let within = |size: u64, limit: u64| size <= limit;
         let total: u64 = departing.parts.iter().map(|part| part.size).sum();
         if !within(total, check.limits.max_move_bytes)
@@ -811,8 +919,15 @@ impl Driver {
     ) -> Result<(), ProtocolError> {
         let limits = self.sessions.move_limits();
         let mut target = self.peers.connect(peer, limits.git_timeout).await?;
+        let opener = Opener::Move {
+            move_id: move_id.to_owned(),
+            session_id: SessionId(record.session_id.clone()),
+            source_host_id: self.host_id.clone(),
+            requested_by: requested_by(record.requested_by),
+            epoch_to: record.epoch_to,
+        };
         for part in &departing.parts {
-            self.send_part(&mut target, move_id, record, part).await?;
+            self.send_part(&mut target, &opener, part).await?;
         }
         target
             .call::<method::HandoverStage>(HandoverStageParams {
@@ -828,29 +943,14 @@ impl Driver {
 
     /// Sends what the target misses of `part`, continuing what it holds when
     /// that is the start of this part.
-    async fn send_part(
+    pub(super) async fn send_part(
         &self,
         target: &mut Client,
-        move_id: &str,
-        record: &MoveRecord,
+        upload: &Opener,
         part: &OutgoingPart,
     ) -> Result<(), ProtocolError> {
         let unreadable = || failed("move_staging_failed", "a staged part cannot be read");
-        let open = |restart: bool| HandoverOpenParams {
-            move_id: move_id.to_owned(),
-            session_id: SessionId(record.session_id.clone()),
-            source_host_id: self.host_id.clone(),
-            requested_by: requested_by(record.requested_by),
-            epoch_to: record.epoch_to,
-            part: part.name.clone(),
-            size: part.size,
-            sha256: part.sha256.clone(),
-            restart,
-        };
-        let mut opened = target
-            .call::<method::HandoverOpen>(open(false))
-            .await
-            .map_err(call_error)?;
+        let mut opened = upload.open(target, part, false).await?;
         if !opened.complete && opened.received > 0 {
             let (path, received) = (part.path.clone(), opened.received);
             let held = tokio::task::spawn_blocking(move || prefix_digest(&path, received))
@@ -858,10 +958,7 @@ impl Driver {
                 .map_err(|_joined| unreadable())?
                 .map_err(|_io| unreadable())?;
             if opened.sha256.as_deref() != Some(held.as_str()) {
-                opened = target
-                    .call::<method::HandoverOpen>(open(true))
-                    .await
-                    .map_err(call_error)?;
+                opened = upload.open(target, part, true).await?;
             }
         }
         if opened.complete {

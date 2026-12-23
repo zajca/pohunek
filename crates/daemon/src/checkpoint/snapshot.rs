@@ -190,7 +190,10 @@ pub fn snapshot(
     // dropped what it builds on.
     let linked = request
         .link
-        .filter(|link| git.run(&["rev-list", "--objects", "--quiet", link]).is_ok())
+        .filter(|link| {
+            git.run(&["rev-list", "--objects", "--quiet", link, "--not", "--all"])
+                .is_ok()
+        })
         .map(str::to_owned);
     let mut parents = vec![index_commit.as_str()];
     parents.extend(linked.as_deref());

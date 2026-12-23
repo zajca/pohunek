@@ -31,4 +31,9 @@ export type HandoverCheckResult = {
    * Branch the session would be on here, when the repository is known.
    */
   branch?: string;
+  /**
+   * The commit this host holds of the session from the caller, which a
+   * capture may link to.
+   */
+  prepared_commit?: string;
 };

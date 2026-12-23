@@ -99,7 +99,7 @@ login_check_conclusive = true
 }
 
 /// Trust recorded as JSON, beside the config home unless that is relocated.
-const JSON_TRUST: &str = r#"[transfer.trust]
+pub(super) const JSON_TRUST: &str = r#"[transfer.trust]
 file = "trust.json"
 default_file = ".agent-trust.json"
 path = ["projects", "{folder}", "trusted"]
@@ -243,7 +243,7 @@ impl Target {
         })
     }
 
-    fn configured(
+    pub(super) fn configured(
         tag: &str,
         trust: &str,
         configure: impl FnOnce(&mut SessionRegistryConfig),

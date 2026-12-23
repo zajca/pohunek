@@ -68,7 +68,9 @@
 
 use custody::CustodyUse;
 pub use custody::{ClaimAnswer, OwnerClaim, PendingNotice, SourceMoveRequest, SourceProgress};
-pub(crate) use move_departure::{prefix_digest, Departing, Departure, OutgoingPart};
+pub(crate) use move_departure::{
+    prefix_digest, CaptureRequest, Departing, Departure, OutgoingPart,
+};
 pub(crate) use move_source::TurnState;
 pub use move_source::{Owed, UnsettledMove};
 pub(crate) use move_stream::{content_error, OpenStream, MOVE_STREAM_PREFIX};

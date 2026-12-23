@@ -1,0 +1,391 @@
+//! Turn-end preparation: once the agent of a session has been idle for a
+//! while, its capture is sent to the host the `send` entry prepares its
+//! repository for.
+//!
+//! One capture is sent at a time. A session is looked at once per idle
+//! period: a turn that begins while its capture is taken discards it, and the
+//! end of that turn starts over.
+
+// Rust guideline compliant 2026-12-23
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use protocol::{
+    method, HandoverPrepareCompleteParams, HostRef, MoveFinding, MovePeersResult, MoveSendEntry,
+    ProtocolError, SessionId,
+};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+
+use super::allow_list;
+use super::drive::{upload_slot, Driver, Opener};
+use super::peer::{call_error, PeerLinks};
+use crate::checkpoint::{keep_captured, HostRef as ManifestHost, Preparation};
+use crate::session::{CaptureRequest, SessionRegistry, TurnState};
+use crate::store::MoveRequester;
+
+/// What the current idle period of a session still owes.
+#[derive(Debug, Clone, Copy)]
+struct Quiet {
+    due: Instant,
+    done: bool,
+    turn: Option<u64>,
+}
+
+/// Sends captures ahead of moves.
+#[derive(Debug)]
+pub(crate) struct Preparer {
+    sessions: SessionRegistry,
+    peers: PeerLinks,
+    host_id: String,
+    config_dir: Arc<Path>,
+    quiet: HashMap<String, Quiet>,
+}
+
+fn failed(code: &'static str, message: &str) -> ProtocolError {
+    ProtocolError::new(protocol::ErrorClass::Daemon, code, message.to_owned(), None)
+}
+
+/// A finding that stops the preparation; a running turn or background work
+/// only delays a move.
+fn codes(findings: &[MoveFinding]) -> String {
+    findings
+        .iter()
+        .map(|finding| finding.code.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl Preparer {
+    pub(crate) fn new(
+        sessions: SessionRegistry,
+        peers: PeerLinks,
+        host_id: String,
+        config_dir: &Path,
+    ) -> Self {
+        Self {
+            sessions,
+            peers,
+            host_id,
+            config_dir: Arc::from(config_dir),
+            quiet: HashMap::new(),
+        }
+    }
+
+    /// Prepares what is due, and again when a session changes or falls due.
+    pub(crate) async fn run(mut self, stop: CancellationToken) {
+        let mut events = self.sessions.subscribe();
+        loop {
+            let next = tokio::select! {
+                () = stop.cancelled() => break,
+                next = self.pass() => next,
+            };
+            let wait = next.map_or_else(
+                || self.sessions.move_limits().retry_max,
+                |due| due.saturating_duration_since(Instant::now()),
+            );
+            tokio::select! {
+                () = stop.cancelled() => break,
+                // A lagged or closed stream only means: look again.
+                _event = events.recv() => {}
+                () = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    /// Prepares every session that is due. Returns when the next one is.
+    pub(crate) async fn pass(&mut self) -> Option<Instant> {
+        if let Err(error) = self.sessions.release_obsolete_preparations().await {
+            warn!(code = %error.code, "an obsolete preparation stays kept");
+        }
+        let list = self.list().await?;
+        if list.send.iter().all(|entry| entry.prepare.is_empty()) {
+            self.quiet.clear();
+            return None;
+        }
+        let settle = self.sessions.move_limits().turn_settle;
+        let idle = self.sessions.idle_sessions().await;
+        self.quiet
+            .retain(|id, _| idle.iter().any(|session| session.0 == *id));
+        let mut next: Option<Instant> = None;
+        for id in idle {
+            let now = Instant::now();
+            let turn = self.sessions.turn_marker(&id);
+            let fresh = Quiet {
+                due: now + settle,
+                done: false,
+                turn,
+            };
+            let quiet = self.quiet.entry(id.0.clone()).or_insert(fresh);
+            if quiet.turn != turn {
+                *quiet = fresh;
+            }
+            let quiet = *quiet;
+            if quiet.done {
+                continue;
+            }
+            let due = if quiet.due > now {
+                quiet.due
+            } else {
+                match self.prepare(&id, &list).await {
+                    Ok(()) => {
+                        self.quiet.insert(
+                            id.0.clone(),
+                            Quiet {
+                                done: true,
+                                ..quiet
+                            },
+                        );
+                        continue;
+                    }
+                    Err(error) => {
+                        debug!(session_id = %id.0, code = %error.code, "a preparation waits");
+                        let due = now + self.sessions.move_limits().retry_max;
+                        self.quiet.insert(id.0.clone(), Quiet { due, ..quiet });
+                        due
+                    }
+                }
+            };
+            next = Some(next.map_or(due, |next| next.min(due)));
+        }
+        next
+    }
+
+    async fn list(&self) -> Option<MovePeersResult> {
+        let dir = Arc::clone(&self.config_dir);
+        if let Ok(Ok(list)) = tokio::task::spawn_blocking(move || allow_list::load(&dir)).await {
+            Some(list)
+        } else {
+            warn!("move.toml cannot be read");
+            None
+        }
+    }
+
+    /// The entry that prepares the repository `repository` now.
+    async fn entry_for(&self, repository: &str) -> Option<MoveSendEntry> {
+        self.list().await?.send.into_iter().find(|entry| {
+            entry.prepare.iter().any(|project| project == repository)
+                && entry.projects.iter().any(|project| project == repository)
+        })
+    }
+
+    /// Captures `id` and sends it to the host its repository is prepared for.
+    /// `Ok` also for a session nothing is prepared for.
+    async fn prepare(&self, id: &SessionId, list: &MovePeersResult) -> Result<(), ProtocolError> {
+        // A move of the session takes this place and stops the upload.
+        let (cancel, _upload) = self.sessions.claim_writer(&upload_slot(id)).await;
+        if self.sessions.has_outgoing_move(id).await {
+            return Ok(());
+        }
+        // Background work goes on; only what is on disk is captured.
+        let departure = match self.sessions.departure(id, true).await {
+            Ok(departure) => departure,
+            Err(findings) => {
+                debug!(
+                    session_id = %id.0,
+                    reasons = %codes(&findings),
+                    "a session cannot be prepared"
+                );
+                return Ok(());
+            }
+        };
+        if !departure.busy.is_empty() {
+            return Ok(());
+        }
+        let repository = departure.repository.clone();
+        let Some(entry) = list.send.iter().find(|entry| {
+            entry.prepare.contains(&repository) && entry.projects.contains(&repository)
+        }) else {
+            return Ok(());
+        };
+        let driver = Driver {
+            sessions: self.sessions.clone(),
+            peers: self.peers.clone(),
+            host_id: self.host_id.clone(),
+            config_dir: Arc::clone(&self.config_dir),
+            #[cfg(test)]
+            halt: None,
+        };
+        let peer = driver.host_of(entry).await;
+        if !driver.target_takes_moves(&peer).await? {
+            return Ok(());
+        }
+        let checkpoint_id = ulid::Ulid::new().to_string();
+        let check = driver
+            .check(
+                &departure,
+                &checkpoint_id,
+                &peer,
+                false,
+                MoveRequester::Owner,
+            )
+            .await?;
+        if check.host_id != peer.host_id || !check.blockers.is_empty() {
+            return Err(failed(
+                "prepare_blocked",
+                "the target would not take a move",
+            ));
+        }
+        let epoch = departure
+            .record
+            .custody
+            .as_ref()
+            .map_or(0, |custody| custody.epoch);
+        let ours = self
+            .sessions
+            .begin_sent_preparation(id, &peer, &checkpoint_id, epoch, &repository)
+            .await?;
+        // Linked only to what both hosts still hold.
+        let link = ours.filter(|ours| check.prepared_commit.as_ref() == Some(ours));
+        let sent = self
+            .send(
+                &driver,
+                &departure,
+                &peer,
+                &checkpoint_id,
+                epoch,
+                check.haves,
+                link,
+                &cancel,
+            )
+            .await;
+        if sent.is_err() {
+            if let Err(error) = self.sessions.abandon_sent_preparation(id, &peer).await {
+                warn!(session_id = %id.0, code = %error.code, "an unsent capture stays kept");
+            }
+        }
+        sent
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the steps of one upload share these"
+    )]
+    async fn send(
+        &self,
+        driver: &Driver,
+        departure: &crate::session::Departure,
+        peer: &HostRef,
+        checkpoint_id: &str,
+        epoch: u64,
+        haves: Vec<String>,
+        link: Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<(), ProtocolError> {
+        let id = &departure.session_id;
+        let root = self.sessions.prepared_root()?;
+        let request = CaptureRequest {
+            root,
+            move_id: checkpoint_id.to_owned(),
+            epoch,
+            source: ManifestHost {
+                host_id: self.host_id.clone(),
+                overlay: peer.overlay.clone(),
+                peer_id: self.host_id.clone(),
+                label: self.host_id.clone(),
+            },
+            haves,
+            link,
+        };
+        let departing = self.sessions.capture_departure(departure, request).await?;
+        // A turn that began while the capture was taken makes it a mixture.
+        let after = self.sessions.departure(id, true).await;
+        let unchanged = self.sessions.turn_state(id).await == TurnState::Idle
+            && after.is_ok_and(|after| {
+                after.state == departure.state
+                    && after.conversation_bytes == departure.conversation_bytes
+            });
+        if !unchanged {
+            return Err(failed("prepare_overtaken", "the session went on"));
+        }
+        // The person may have switched preparation off meanwhile.
+        if self
+            .entry_for(&departure.repository)
+            .await
+            .is_none_or(|entry| entry.peer.host_id != peer.host_id)
+        {
+            return Err(failed("prepare_off", "preparation was switched off"));
+        }
+        self.keep(departure, checkpoint_id, departing.code.clone())
+            .await?;
+        let limits = self.sessions.move_limits();
+        let mut target = self.peers.connect(peer, limits.git_timeout).await?;
+        let opener = Opener::Preparation {
+            checkpoint_id: checkpoint_id.to_owned(),
+            session_id: id.clone(),
+            source_host_id: self.host_id.clone(),
+            epoch,
+        };
+        let upload = async {
+            for part in &departing.parts {
+                driver.send_part(&mut target, &opener, part).await?;
+            }
+            Ok::<(), ProtocolError>(())
+        };
+        tokio::select! {
+            () = cancel.cancelled() => {
+                return Err(failed("prepare_overtaken", "a move takes the session"));
+            }
+            sent = upload => sent?,
+        }
+        // Not cancelled from here: what the target keeps is recorded here too.
+        let completed = target
+            .call::<method::HandoverPrepareComplete>(HandoverPrepareCompleteParams {
+                checkpoint_id: checkpoint_id.to_owned(),
+                session_id: id.clone(),
+                source_host_id: self.host_id.clone(),
+                manifest_digest: departing.manifest_digest.clone(),
+            })
+            .await
+            .map_err(call_error)?;
+        if completed.prepared_commit != departing.code.worktree_commit {
+            return Err(failed("prepare_differs", "the target kept another commit"));
+        }
+        let bytes = departing.parts.iter().map(|part| part.size).sum();
+        self.sessions
+            .finish_sent_preparation(
+                id,
+                peer,
+                checkpoint_id,
+                departing.manifest_digest,
+                completed.prepared_commit,
+                bytes,
+                departing.code.linked.is_some(),
+            )
+            .await
+    }
+
+    /// Holds the captured objects here too, for the next capture to build on.
+    async fn keep(
+        &self,
+        departure: &crate::session::Departure,
+        checkpoint_id: &str,
+        code: crate::checkpoint::CodeSection,
+    ) -> Result<(), ProtocolError> {
+        let context = self.sessions.move_context().await;
+        let root = self.sessions.prepared_root()?;
+        let (worktree, session_id, checkpoint_id) = (
+            departure.worktree.path.clone(),
+            departure.session_id.0.clone(),
+            checkpoint_id.to_owned(),
+        );
+        tokio::task::spawn_blocking(move || {
+            keep_captured(
+                &context,
+                &worktree,
+                &root,
+                Preparation {
+                    session_id: &session_id,
+                    checkpoint_id: &checkpoint_id,
+                },
+                &code,
+            )
+        })
+        .await
+        .map_err(|_joined| failed("move_staging_failed", "keeping the capture failed"))?
+        .map_err(|error| crate::session::content_error(&error))
+    }
+}

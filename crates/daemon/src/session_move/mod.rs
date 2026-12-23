@@ -9,6 +9,7 @@ pub mod admission;
 pub mod allow_list;
 pub(crate) mod drive;
 pub(crate) mod peer;
+pub(crate) mod prepare;
 pub mod repository;
 pub mod settle;
 #[cfg(test)]

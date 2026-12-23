@@ -215,6 +215,9 @@ impl SessionRegistry {
             },
             haves,
             branch,
+            prepared_commit: self
+                .held_preparation(&params.session_id, &params.source_host_id)
+                .await,
         })
     }
 

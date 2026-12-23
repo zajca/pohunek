@@ -19,8 +19,8 @@ use crate::agent::profile::OptionRequest;
 use crate::checkpoint::LeftBehind;
 use crate::checkpoint::{
     export_conversation, inspect, locate_conversation, release_refs, sha256_hex, snapshot,
-    ContentError, Context, HostRef as ManifestHost, Manifest, ManifestParts, RuntimeSection,
-    SnapshotRequest, Staging, TreeState, BUNDLE_PART,
+    CodeSection, ContentError, Context, HostRef as ManifestHost, Manifest, ManifestParts,
+    RuntimeSection, SnapshotRequest, Staging, TreeState, BUNDLE_PART,
 };
 use crate::runtime::environment::effective_variable;
 use crate::session_move::repository;
@@ -56,6 +56,23 @@ pub(crate) struct Departure {
     pub(crate) busy: Vec<MoveFinding>,
 }
 
+/// What one capture is taken for.
+#[derive(Debug, Clone)]
+pub(crate) struct CaptureRequest {
+    /// Where its parts are written.
+    pub(crate) root: PathBuf,
+    /// The move or checkpoint it belongs to.
+    pub(crate) move_id: String,
+    /// Custody epoch of this host.
+    pub(crate) epoch: u64,
+    /// This host, as the manifest names it.
+    pub(crate) source: ManifestHost,
+    /// Commits the target has.
+    pub(crate) haves: Vec<String>,
+    /// The prepared commit both hosts hold.
+    pub(crate) link: Option<String>,
+}
+
 /// One part to send: its name, size, digest and file.
 #[derive(Debug, Clone)]
 pub(crate) struct OutgoingPart {
@@ -68,6 +85,7 @@ pub(crate) struct OutgoingPart {
 /// The checkpoint of a stopped session, staged on this host.
 #[derive(Debug, Clone)]
 pub(crate) struct Departing {
+    pub(crate) code: CodeSection,
     pub(crate) manifest_digest: String,
     /// The manifest first.
     pub(crate) parts: Vec<OutgoingPart>,
@@ -451,25 +469,19 @@ impl SessionRegistry {
     pub(crate) async fn capture_departure(
         &self,
         departure: &Departure,
-        move_id: &str,
-        epoch: u64,
-        source: ManifestHost,
-        haves: Vec<String>,
+        request: CaptureRequest,
     ) -> Result<Departing, protocol::ProtocolError> {
         let context = self.content_context().await;
-        let root = self.move_root()?;
-        let (departure, move_id) = (departure.clone(), move_id.to_owned());
-        tokio::task::spawn_blocking(move || {
-            capture(&context, &root, &departure, &move_id, epoch, source, &haves)
-        })
-        .await
-        .map_err(|_joined| {
-            super::move_stream::content_error(&ContentError::refused(
-                "source_unreadable",
-                "the capture failed",
-            ))
-        })?
-        .map_err(|error| super::move_stream::content_error(&error))
+        let departure = departure.clone();
+        tokio::task::spawn_blocking(move || capture(&context, &departure, &request))
+            .await
+            .map_err(|_joined| {
+                super::move_stream::content_error(&ContentError::refused(
+                    "source_unreadable",
+                    "the capture failed",
+                ))
+            })?
+            .map_err(|error| super::move_stream::content_error(&error))
     }
 
     /// `departure` as the stopped agent left its record.
@@ -633,13 +645,17 @@ fn record_blockers(record: &SessionRecord, recovery: &ResumeBinding) -> Vec<Move
 
 fn capture(
     context: &Context,
-    root: &Path,
     departure: &Departure,
-    move_id: &str,
-    epoch: u64,
-    source: ManifestHost,
-    haves: &[String],
+    request: &CaptureRequest,
 ) -> Result<Departing, ContentError> {
+    let CaptureRequest {
+        root,
+        move_id,
+        epoch,
+        source,
+        haves,
+        link,
+    } = request;
     let area = Staging::open(root, context.limits)?.area(move_id)?;
     let captured = snapshot(
         context,
@@ -647,7 +663,7 @@ fn capture(
             worktree: &departure.worktree.path,
             move_id,
             target_has: haves,
-            link: None,
+            link: link.as_deref(),
             area: &area,
         },
     )?;
@@ -685,33 +701,13 @@ fn capture(
         });
     }
 
-    let recovery = &departure.recovery;
-    let info = &departure.record.info;
-    let moved = MovedRecord {
-        name: recovery.name.clone(),
-        agent: recovery.agent.clone(),
-        agent_options: recovery.agent_options.clone(),
-        metadata: recovery.metadata.clone(),
-        spawned_by: recovery.spawned_by.clone(),
-        cols: recovery.cols,
-        rows: recovery.rows,
-        skip_repo_hooks: recovery.skip_repo_hooks,
-        launch_rights: departure.record.launch_rights.clone(),
-        base_branch: departure.worktree.base_branch.clone(),
-        created_at: info.created_at.clone(),
-        worktree_path: departure.worktree.path.display().to_string(),
-    };
-    let Ok(serde_json::Value::Object(record)) = serde_json::to_value(moved) else {
-        return Err(ContentError::refused(
-            "invalid_manifest",
-            "the session record cannot be encoded",
-        ));
-    };
+    let record = travelled_record(departure)?;
+    let captured_code = captured.code.clone();
     let (manifest, manifest_digest) = Manifest::new(ManifestParts {
-        checkpoint_id: move_id.to_owned(),
+        checkpoint_id: move_id.clone(),
         session_id: departure.session_id.0.clone(),
-        epoch,
-        source,
+        epoch: *epoch,
+        source: source.clone(),
         created_at: timestamp_now(),
         record,
         runtime: runtime_section(departure),
@@ -736,10 +732,40 @@ fn capture(
         },
     );
     Ok(Departing {
+        code: captured_code,
         manifest_digest,
         parts,
         sent,
     })
+}
+
+/// The fields of the session record that travel with it.
+fn travelled_record(
+    departure: &Departure,
+) -> Result<serde_json::Map<String, serde_json::Value>, ContentError> {
+    let recovery = &departure.recovery;
+    let info = &departure.record.info;
+    let moved = MovedRecord {
+        name: recovery.name.clone(),
+        agent: recovery.agent.clone(),
+        agent_options: recovery.agent_options.clone(),
+        metadata: recovery.metadata.clone(),
+        spawned_by: recovery.spawned_by.clone(),
+        cols: recovery.cols,
+        rows: recovery.rows,
+        skip_repo_hooks: recovery.skip_repo_hooks,
+        launch_rights: departure.record.launch_rights.clone(),
+        base_branch: departure.worktree.base_branch.clone(),
+        created_at: info.created_at.clone(),
+        worktree_path: departure.worktree.path.display().to_string(),
+    };
+    let Ok(serde_json::Value::Object(record)) = serde_json::to_value(moved) else {
+        return Err(ContentError::refused(
+            "invalid_manifest",
+            "the session record cannot be encoded",
+        ));
+    };
+    Ok(record)
 }
 
 /// The runtime the manifest names, from the binding the session was launched

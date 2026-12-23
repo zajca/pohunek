@@ -14,7 +14,7 @@ use time::OffsetDateTime;
 use super::custody::{custody_is_of, is_pending};
 use super::move_archive::awaits_archive;
 use super::{timestamp_now, SessionRegistry};
-use crate::store::{BackgroundPolicy, MoveOutcome, MoveRecord, MoveRequester, MoveRole};
+use crate::store::{BackgroundPolicy, Custody, MoveOutcome, MoveRecord, MoveRequester, MoveRole};
 
 /// What the agent of a session that asked to move is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +61,26 @@ fn owes_receipt(record: &MoveRecord) -> bool {
         && record.notice_epoch.is_none()
 }
 
+/// Whether custody lets this host run its copy: none recorded, or its own.
+pub(super) fn owns(custody: Option<&Custody>) -> bool {
+    custody.is_none_or(|custody| custody.state == CustodyState::Owner)
+}
+
+/// Whether custody says this host gave its copy up to another.
+pub(super) fn gave_up(custody: Option<&Custody>) -> bool {
+    custody.is_some_and(|custody| {
+        matches!(custody.state, CustodyState::Away | CustodyState::Superseded)
+    })
+}
+
 impl SessionRegistry {
+    /// A value that changes with every turn the agent of `id` starts.
+    pub(crate) fn turn_marker(&self, id: &SessionId) -> Option<u64> {
+        self.turn_events()
+            .existing_progress(id)
+            .and_then(|progress| progress.turn_started_nanos())
+    }
+
     /// The source moves to ask their targets about.
     ///
     /// # Errors
@@ -248,6 +267,22 @@ impl SessionRegistry {
             .map_err(|_started| not_cancellable())?;
         self.clear_move_notice(id);
         Ok(record.move_id)
+    }
+
+    /// The running sessions this host owns whose agent is idle.
+    pub(crate) async fn idle_sessions(&self) -> Vec<SessionId> {
+        self.inner
+            .sessions
+            .read()
+            .await
+            .iter()
+            .filter(|(_, entry)| {
+                owns(entry.custody.as_deref())
+                    && entry.info.state == SessionState::Running
+                    && entry.info.activity == Some(AgentActivity::Idle)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     pub(crate) async fn turn_state(&self, id: &SessionId) -> TurnState {

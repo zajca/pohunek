@@ -3,11 +3,19 @@
 
 // Rust guideline compliant 2026-12-23
 
+use std::fs;
+use std::path::Path;
+
+use tokio_util::sync::CancellationToken;
+
+use super::move_drive::{driver, ended, idle, owner, private, serve, with_session};
 use super::move_import::{
     capture, capture_again, commit, send, session, source_host, stage, Checkpoint, SESSION,
 };
-use super::move_preflight::Target;
+use super::move_preflight::{Target, JSON_TRUST};
 use crate::checkpoint::sha256_hex;
+use crate::session::{TurnActivity, TurnOwner};
+use crate::session_move::prepare::Preparer;
 use crate::store::{CheckpointRecord, MoveRole, Store};
 use protocol::{HandoverPrepareCompleteParams, HandoverPrepareParams};
 
@@ -312,4 +320,263 @@ async fn a_newer_preparation_and_the_completion_of_the_older_one_do_not_block_ea
         completed.await.expect("task"),
         Err("prepare_superseded".to_owned())
     );
+}
+
+/// Says the agent of `host` is in a turn.
+async fn busy(host: &Target) {
+    host.registry
+        .inner
+        .sessions
+        .write()
+        .await
+        .get_mut(&session())
+        .expect("a session")
+        .info
+        .activity = Some(protocol::AgentActivity::Working);
+}
+
+/// A source with an idle session, a target that serves it, and a `send` entry
+/// that prepares its repository when `prepare` says so.
+async fn paired(
+    tag: &str,
+    prepare: bool,
+    stop: &CancellationToken,
+) -> (Target, Target, Preparer, String, u16) {
+    let source = Target::configured(&format!("{tag}-source"), JSON_TRUST, |config| {
+        config.move_limits.turn_settle = std::time::Duration::ZERO;
+    });
+    let target = Target::new(&format!("{tag}-target"));
+    let (target_id, port) = serve(&target, stop).await;
+    with_session(&source).await;
+    idle(&source).await;
+    let peers = driver(&source, &target_id, port).peers;
+    if prepare {
+        private(
+            &source.root.join("move.toml"),
+            &format!(
+                "[[send]]\nhost_id = \"{target_id}\"\npeer = \"netbird:peer-b\"\n\
+                 projects = [\"github.com/acme/app\"]\nprepare = [\"github.com/acme/app\"]\n"
+            ),
+        );
+    }
+    let preparer = Preparer::new(
+        source.registry.clone(),
+        peers,
+        "h-a".to_owned(),
+        &source.root,
+    );
+    (source, target, preparer, target_id, port)
+}
+
+fn held(host: &Target, role: MoveRole) -> Option<crate::store::CheckpointSlot> {
+    Store::new(host.root.join("metadata.jsonl"))
+        .load_checkpoints()
+        .expect("checkpoints")
+        .into_iter()
+        .find(|record| record.role == role)
+        .and_then(|record| {
+            assert!(record.pending.is_none(), "a capture is left on its way");
+            record.complete
+        })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_session_is_sent_ahead_once_and_a_later_turn_sends_what_changed() {
+    let stop = CancellationToken::new();
+    let (source, target, mut preparer, ..) = paired("turn-end", true, &stop).await;
+
+    preparer.pass().await;
+
+    let first = held(&source, MoveRole::Source).expect("prepared");
+    let there = held(&target, MoveRole::Target).expect("received");
+    assert_eq!(first.checkpoint_id, there.checkpoint_id);
+    assert_eq!(first.prepared_commit, there.prepared_commit);
+    let commit = first.prepared_commit.clone().expect("a commit");
+    collect(&source);
+    collect(&target);
+    assert!(holds(&source, &commit) && holds(&target, &commit));
+    target
+        .registry
+        .inspect(&session())
+        .await
+        .expect_err("no session appears there");
+    assert!(!source
+        .root
+        .join("prepared")
+        .join(&first.checkpoint_id)
+        .exists());
+
+    // The same idle period owes nothing more.
+    preparer.pass().await;
+    assert_eq!(held(&source, MoveRole::Source), Some(first.clone()));
+
+    // A turn ran in between, so the session is looked at again.
+    let worktree = source
+        .registry
+        .inspect(&session())
+        .await
+        .expect("session")
+        .cwd;
+    fs::write(Path::new(&worktree).join("later.txt"), "a later turn\n").expect("write");
+    busy(&source).await;
+    preparer.pass().await;
+    idle(&source).await;
+    preparer.pass().await;
+
+    let second = held(&source, MoveRole::Source).expect("prepared");
+    assert_ne!(second.checkpoint_id, first.checkpoint_id);
+    assert_eq!(
+        second.kept,
+        vec![second.checkpoint_id.clone(), first.checkpoint_id.clone()],
+        "the later capture builds on the first"
+    );
+    // A whole turn between two looks counts too.
+    source.registry.turn_events().note_activity(
+        &session(),
+        TurnActivity {
+            owner: TurnOwner { entry: 1, agent: 1 },
+            previous: Some(protocol::AgentActivity::Idle),
+            next: protocol::AgentActivity::Working,
+            metadata: &std::collections::BTreeMap::new(),
+            detector_observed: false,
+            error: None,
+        },
+    );
+    fs::write(Path::new(&worktree).join("later.txt"), "a third turn\n").expect("write");
+    preparer.pass().await;
+    let third = held(&source, MoveRole::Source).expect("prepared");
+    assert_ne!(third.checkpoint_id, second.checkpoint_id);
+
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// The parents of the work tree commit the move `move_id` brought to `host`,
+/// which no ref names once it is imported.
+fn parents_of_arrived(host: &Target, move_id: &str) -> String {
+    let git = |args: &[&str]| {
+        let out = pohunek_test_support::git::command()
+            .arg("-C")
+            .arg(&host.repo)
+            .args(args)
+            .output()
+            .expect("git runs");
+        String::from_utf8(out.stdout).expect("utf-8")
+    };
+    let message = format!("pohunek move: work tree {move_id}");
+    git(&["fsck", "--unreachable", "--no-reflogs"])
+        .lines()
+        .filter_map(|line| line.strip_prefix("unreachable commit "))
+        .find(|commit| git(&["log", "--format=%s", "-n1", commit]).trim() == message)
+        .map(|commit| git(&["log", "--format=%P", "-n1", commit]))
+        .expect("the arrived commit")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_builds_on_what_was_sent_ahead_and_both_hosts_release_it() {
+    let stop = CancellationToken::new();
+    let (source, target, mut preparer, target_id, port) = paired("moved", true, &stop).await;
+    preparer.pass().await;
+    let sent = held(&source, MoveRole::Source)
+        .and_then(|slot| slot.prepared_commit)
+        .expect("prepared");
+    let worktree = source
+        .registry
+        .inspect(&session())
+        .await
+        .expect("session")
+        .cwd;
+    fs::write(Path::new(&worktree).join("later.txt"), "after it\n").expect("write");
+
+    let driving = driver(&source, &target_id, port);
+    let moved = driving
+        .move_session(session(), &target_id, false, owner(false, false))
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    driving.sessions.wait_for_driver(&moved).await;
+
+    assert_eq!(ended(&source, &moved).await, protocol::MoveStep::Away);
+    assert!(
+        parents_of_arrived(&target, &moved).contains(&sent),
+        "the capture of the move builds on the one sent ahead"
+    );
+    let arrived = target
+        .registry
+        .inspect(&session())
+        .await
+        .expect("session")
+        .cwd;
+    assert_eq!(
+        fs::read_to_string(Path::new(&arrived).join("later.txt")).expect("arrived"),
+        "after it\n"
+    );
+    assert_eq!(held(&target, MoveRole::Target), None);
+    preparer.pass().await;
+    assert_eq!(held(&source, MoveRole::Source), None);
+    collect(&source);
+    assert!(!holds(&source, &sent), "the source still keeps it");
+
+    target.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_sent_ahead_unless_the_entry_prepares_the_repository() {
+    let stop = CancellationToken::new();
+    let (source, target, mut preparer, ..) = paired("unprepared", false, &stop).await;
+
+    preparer.pass().await;
+
+    assert_eq!(held(&source, MoveRole::Source), None);
+    assert_eq!(held(&target, MoveRole::Target), None);
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// A session that never moved has no epoch yet, and a host that gave a session
+/// away takes it from the owner at that epoch.
+#[tokio::test]
+async fn a_first_preparation_and_one_from_the_next_owner_are_taken() {
+    let target = Target::new("prepared-epochs");
+    let fresh = capture(&target, FIRST, 0);
+    assert_eq!(
+        target
+            .registry
+            .open_prepared_part(
+                &params(FIRST, "manifest", &fresh.manifest, 0),
+                source_host()
+            )
+            .await
+            .map(drop)
+            .map_err(|error| error.code),
+        Ok(())
+    );
+
+    let moved = capture(&target, "01MOVE000000000000000001", 0);
+    send(&target, "01MOVE000000000000000001", &moved).await;
+    stage(&target, "01MOVE000000000000000001", &moved.digest)
+        .await
+        .expect("stage");
+    commit(&target, "01MOVE000000000000000001", &moved.digest)
+        .await
+        .expect("commit");
+    target
+        .registry
+        .inner
+        .sessions
+        .write()
+        .await
+        .get_mut(&session())
+        .expect("a session")
+        .custody
+        .as_mut()
+        .expect("custody")
+        .state = protocol::CustodyState::Away;
+
+    let back = capture(&target, SECOND, 1);
+    send_part(&target, SECOND, "manifest", &back.manifest)
+        .await
+        .expect("the next owner is at the same epoch");
 }

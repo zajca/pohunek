@@ -167,6 +167,8 @@ struct Import {
     kept: Option<KeptWorktree>,
     transfer: host::Transfer,
     config_home: PathBuf,
+    /// The commit of an earlier capture this host keeps for the session.
+    prepared: Option<String>,
 }
 
 /// Imports the code and the conversation; reverts both when either fails.
@@ -185,7 +187,7 @@ fn import(
         move_id: &work.move_id,
         code: &work.manifest.code,
         area,
-        prepared: None,
+        prepared: work.prepared.as_deref(),
         destination: Destination {
             new_worktree: &new_worktree,
             kept: work.kept.clone(),
@@ -228,7 +230,7 @@ impl SessionRegistry {
         })
     }
 
-    pub(super) async fn move_context(&self) -> Context {
+    pub(crate) async fn move_context(&self) -> Context {
         let search_path = self.refreshed_search_path().await;
         Context {
             search_path,
@@ -480,6 +482,12 @@ impl SessionRegistry {
             kept: self.kept_worktree(&session_id).await?,
             transfer: target.transfer.clone(),
             config_home: target.config_home.clone(),
+            // The caller holds the lifecycle lock, so the record stands.
+            prepared: self
+                .prepared_record(&session_id, MoveRole::Target, &record.peer)
+                .await?
+                .and_then(|record| record.complete)
+                .and_then(|slot| slot.prepared_commit),
         };
         let staging = root.to_path_buf();
         let limits = self.inner.config.move_limits;
@@ -860,9 +868,16 @@ impl SessionRegistry {
     ) -> Result<Option<HandoverOutcome>, ProtocolError> {
         let registry = self.clone();
         tokio::spawn(async move {
-            registry
+            let outcome = registry
                 .commit_locked(&session_id, &move_id, &manifest_digest, &source)
-                .await
+                .await?;
+            // The session is here: what was sent ahead of it has served.
+            if outcome == Some(HandoverOutcome::Committed) {
+                if let Err(error) = registry.drop_preparation(&session_id, &source).await {
+                    tracing::warn!(code = %error.code, "a used preparation stays kept");
+                }
+            }
+            Ok(outcome)
         })
         .await
         .map_err(|_joined| refused("move_commit_failed", "the commit task failed"))?

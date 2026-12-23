@@ -69,7 +69,7 @@ pub use import::{
     ImportRequest, Imported, KeptWorktree,
 };
 #[doc(inline)]
-pub use keep::{keep_bundle, keep_captured, release_kept, Preparation};
+pub use keep::{holds_commit, keep_bundle, keep_captured, release_kept, Preparation};
 #[doc(inline)]
 pub use manifest::{
     BundlePart, CodeSection, ConversationPart, ConversationSection, HostRef, LeftBehind, Manifest,

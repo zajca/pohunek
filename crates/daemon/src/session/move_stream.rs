@@ -503,7 +503,7 @@ impl SessionRegistry {
 
     /// Stops the stream writing the move and waits until its writer is gone,
     /// then holds the writer's place.
-    pub(super) async fn claim_writer(
+    pub(crate) async fn claim_writer(
         &self,
         move_id: &str,
     ) -> (CancellationToken, OwnedMutexGuard<()>) {

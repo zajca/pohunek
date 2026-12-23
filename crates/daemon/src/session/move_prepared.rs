@@ -1,14 +1,14 @@
-//! The target side of a preparation: a capture another host sends ahead of any
-//! move, so that a later move sends less.
+//! Preparations: captures sent ahead of any move, so that a later move sends
+//! less. Both ends hold one, the source to link the next capture to it.
 //!
-//! Its parts arrive like those of a move, below their own root and keyed by
-//! the checkpoint id. A preparation changes nothing a person sees: the code
+//! On the target its parts arrive like those of a move, below their own root
+//! and keyed by the checkpoint id. A preparation changes nothing a person sees: the code
 //! is kept as a pack without a ref and the conversation stays as files.
 //!
 //! The record names a checkpoint as `pending` before its first byte and as
 //! `complete` once everything is kept, so a daemon that restarts in between
 //! knows what to release. One `complete` checkpoint is held per session and
-//! source; a new one replaces it.
+//! other host; a new one replaces it.
 
 // Rust guideline compliant 2026-12-23
 
@@ -22,13 +22,14 @@ use protocol::{
 use tokio::time::Instant;
 
 use super::custody::same_host;
+use super::move_source::{gave_up, owns};
 use super::move_stream::{
     blocking, check_part, content_error, stored_manifest_in, PendingStream, MANIFEST_PART,
 };
 use super::{timestamp_now, SessionRegistry};
 use crate::checkpoint::{
-    keep_bundle, release_kept, Area, ContentError, Manifest, Preparation, Staging, BUNDLE_PART,
-    MAX_MANIFEST_BYTES,
+    holds_commit, keep_bundle, release_kept, Area, ContentError, Manifest, Preparation, Staging,
+    BUNDLE_PART, MAX_MANIFEST_BYTES,
 };
 use crate::store::{CheckpointRecord, CheckpointSlot, MoveRole, StoreMutation};
 
@@ -86,6 +87,36 @@ fn admit(
     Ok(manifest)
 }
 
+/// The record of a preparation that holds nothing yet.
+fn new_record(session_id: &SessionId, role: MoveRole, peer: &HostRef) -> CheckpointRecord {
+    CheckpointRecord {
+        schema_version: crate::store::STORE_SCHEMA_VERSION,
+        session_id: session_id.0.clone(),
+        role,
+        peer: peer.clone(),
+        complete: None,
+        pending: None,
+        paused: None,
+        updated_at: timestamp_now(),
+    }
+}
+
+/// A checkpoint that has brought nothing yet. It names its own pack before
+/// anything is kept, so that a release after a crash finds it.
+fn new_slot(checkpoint_id: &str, epoch: u64) -> CheckpointSlot {
+    CheckpointSlot {
+        checkpoint_id: checkpoint_id.to_owned(),
+        epoch,
+        captured_at: timestamp_now(),
+        manifest_digest: None,
+        prepared_commit: None,
+        repository: None,
+        kept: vec![checkpoint_id.to_owned()],
+        bytes: 0,
+        chain_bytes: 0,
+    }
+}
+
 /// Every conversation part is here as the manifest names it. The bundle is
 /// checked where it is taken in.
 fn check_conversation_parts(area: &Area, manifest: &Manifest) -> Result<(), ContentError> {
@@ -141,18 +172,9 @@ impl SessionRegistry {
         self.refuse_preparation(&params.session_id, params.epoch)
             .await?;
         let mut record = self
-            .prepared_record(&params.session_id, &source)
+            .prepared_record(&params.session_id, MoveRole::Target, &source)
             .await?
-            .unwrap_or_else(|| CheckpointRecord {
-                schema_version: crate::store::STORE_SCHEMA_VERSION,
-                session_id: params.session_id.0.clone(),
-                role: MoveRole::Target,
-                peer: source.clone(),
-                complete: None,
-                pending: None,
-                paused: None,
-                updated_at: timestamp_now(),
-            });
+            .unwrap_or_else(|| new_record(&params.session_id, MoveRole::Target, &source));
         if record
             .complete
             .as_ref()
@@ -176,18 +198,7 @@ impl SessionRegistry {
                 return Err(superseded());
             }
             self.discard_pending(&mut record, &root).await?;
-            record.pending = Some(CheckpointSlot {
-                checkpoint_id: params.checkpoint_id.clone(),
-                epoch: params.epoch,
-                captured_at: timestamp_now(),
-                manifest_digest: None,
-                prepared_commit: None,
-                repository: None,
-                // Named before anything is kept, so that it can be released.
-                kept: vec![params.checkpoint_id.clone()],
-                bytes: 0,
-                chain_bytes: 0,
-            });
+            record.pending = Some(new_slot(&params.checkpoint_id, params.epoch));
             self.write_prepared(record.clone()).await?;
         }
         let admitted = record
@@ -232,13 +243,14 @@ impl SessionRegistry {
         let owned = self
             .with_store(move |store| store.highest_owned_epoch(&id))
             .await?;
+        // Only a copy this host gave up leaves it free to be prepared.
         let here = self
             .inner
             .sessions
             .read()
             .await
             .get(session_id)
-            .is_some_and(|entry| entry.custody.is_none());
+            .is_some_and(|entry| !gave_up(entry.custody.as_deref()));
         let arriving = self.load_moves().await?.into_iter().any(|record| {
             record.session_id == session_id.0
                 && record.role == MoveRole::Target
@@ -252,7 +264,7 @@ impl SessionRegistry {
             .filter(|record| record.session_id == id && record.role == MoveRole::Target)
             .flat_map(|record| record.complete.iter().chain(&record.pending))
             .any(|slot| slot.epoch > epoch);
-        if epoch == 0 || owned >= epoch || here || arriving || announced {
+        if owned > epoch || here || arriving || announced {
             return Err(refused(
                 "prepare_refused",
                 "this host owns the session, has a newer copy of it or is receiving it",
@@ -282,23 +294,24 @@ impl SessionRegistry {
             .map(|record| record.peer))
     }
 
-    /// What this host holds of `session_id` from `source`.
-    async fn prepared_record(
+    /// What this host holds of `session_id` with `peer` in the given role.
+    pub(crate) async fn prepared_record(
         &self,
         session_id: &SessionId,
-        source: &HostRef,
+        role: MoveRole,
+        peer: &HostRef,
     ) -> Result<Option<CheckpointRecord>, ProtocolError> {
-        let (id, host) = (session_id.0.clone(), source.host_id.clone());
+        let (id, host) = (session_id.0.clone(), peer.host_id.clone());
         let record = self
             .with_store(move |store| {
                 Ok(store
                     .load_checkpoints()?
                     .into_iter()
-                    .find(|record| record.same_key(&id, MoveRole::Target, &host)))
+                    .find(|record| record.same_key(&id, role, &host)))
             })
             .await?;
         match record {
-            Some(record) if !same_host(&record.peer, source) => {
+            Some(record) if !same_host(&record.peer, peer) => {
                 Err(ProtocolError::move_peer_not_allowed("another_peer"))
             }
             record => Ok(record),
@@ -342,7 +355,7 @@ impl SessionRegistry {
         slot: &CheckpointSlot,
         root: &Path,
     ) -> Result<(), ProtocolError> {
-        self.release_prepared(&record.session_id, slot, slot.kept.clone())
+        self.release_prepared(record, slot, slot.kept.clone())
             .await?;
         let directory = root.join(&slot.checkpoint_id);
         blocking(move || remove_directory(&directory)).await
@@ -352,7 +365,7 @@ impl SessionRegistry {
     /// of `slot`.
     async fn release_prepared(
         &self,
-        session_id: &str,
+        record: &CheckpointRecord,
         slot: &CheckpointSlot,
         released: Vec<String>,
     ) -> Result<(), ProtocolError> {
@@ -360,21 +373,75 @@ impl SessionRegistry {
         let Some(repository) = slot.repository.as_deref() else {
             return Ok(());
         };
-        let project = self
-            .project_of(repository)
-            .await
-            .map_err(|(code, detail)| refused(code, detail))?;
+        let repo = self.repository_of(record, repository).await?;
         let context = self.move_context().await;
         let root = self.prepared_root()?;
-        let session_id = session_id.to_owned();
+        let session_id = record.session_id.clone();
         blocking(move || {
             // The directory of the first preparation may be gone by now.
             std::fs::create_dir_all(&root).map_err(ContentError::io("open the preparations"))?;
-            release_kept(&context, &project.repo_root, &root, &session_id, |id| {
+            release_kept(&context, &repo, &root, &session_id, |id| {
                 released.iter().any(|released| released == id)
             })
         })
         .await
+    }
+
+    /// Where the kept packs of `record` are.
+    async fn repository_of(
+        &self,
+        record: &CheckpointRecord,
+        repository: &str,
+    ) -> Result<PathBuf, ProtocolError> {
+        if record.role == MoveRole::Source {
+            let id = record.session_id.clone();
+            let worktree = self
+                .with_store(move |store| store.find_worktree_for_session(&id))
+                .await?
+                .map(|binding| binding.path)
+                .filter(|path| path.join(".git").exists());
+            if let Some(worktree) = worktree {
+                return Ok(worktree);
+            }
+        }
+        self.project_of(repository)
+            .await
+            .map(|project| project.repo_root)
+            .map_err(|(code, detail)| refused(code, detail))
+    }
+
+    /// Releases what no later move can use: what this host sent of a session it
+    /// no longer owns, and what it was sent of one it now does.
+    pub(crate) async fn release_obsolete_preparations(&self) -> Result<(), ProtocolError> {
+        let records = self
+            .with_store(crate::store::Store::load_checkpoints)
+            .await?;
+        for record in records {
+            let id = SessionId(record.session_id.clone());
+            let owned = self
+                .inner
+                .sessions
+                .read()
+                .await
+                .get(&id)
+                .map(|entry| owns(entry.custody.as_deref()));
+            let gone = owned.is_none()
+                || self
+                    .inner
+                    .sessions
+                    .read()
+                    .await
+                    .get(&id)
+                    .is_some_and(|entry| gave_up(entry.custody.as_deref()));
+            let obsolete = match record.role {
+                MoveRole::Source => gone,
+                MoveRole::Target => owned == Some(true),
+            };
+            if obsolete {
+                self.drop_record(&id, record.role, &record.peer).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Keeps a received preparation manifest, and records what it names; a
@@ -384,7 +451,7 @@ impl SessionRegistry {
         pending: &PendingStream,
     ) -> Result<(), ProtocolError> {
         let mut record = self
-            .prepared_record(&pending.session_id, &pending.source)
+            .prepared_record(&pending.session_id, MoveRole::Target, &pending.source)
             .await?
             .ok_or_else(superseded)?;
         let linkable = record
@@ -439,7 +506,7 @@ impl SessionRegistry {
         &self,
         pending: &PendingStream,
     ) -> Result<(), ProtocolError> {
-        self.prepared_record(&pending.session_id, &pending.source)
+        self.prepared_record(&pending.session_id, MoveRole::Target, &pending.source)
             .await?
             .and_then(|record| record.pending)
             .filter(|slot| slot.checkpoint_id == pending.move_id)
@@ -476,7 +543,7 @@ impl SessionRegistry {
         let _guard = self.lock_lifecycle(&params.session_id).await;
         let (_cancel, _writer) = self.claim_writer(&params.checkpoint_id).await;
         let mut record = self
-            .prepared_record(&params.session_id, source)
+            .prepared_record(&params.session_id, MoveRole::Target, source)
             .await?
             .ok_or_else(superseded)?;
         let named = |slot: &CheckpointSlot| {
@@ -488,7 +555,7 @@ impl SessionRegistry {
                 prepared_commit: held.prepared_commit.clone().unwrap_or_default(),
             });
         }
-        let Some(mut slot) = record.pending.take_if(|slot| named(slot)) else {
+        let Some(slot) = record.pending.take_if(|slot| named(slot)) else {
             return Err(superseded());
         };
         self.refuse_preparation(&params.session_id, slot.epoch)
@@ -527,7 +594,33 @@ impl SessionRegistry {
             Ok(())
         })
         .await?;
+        let prepared_commit = manifest.code.worktree_commit.clone();
         let linked = manifest.code.linked.is_some();
+        self.promote(record, slot, linked).await?;
+        self.forget_writer(&params.checkpoint_id);
+        // The code is in the repository now.
+        let bundle = directory.join(BUNDLE_PART);
+        blocking(move || match std::fs::remove_file(bundle) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(ContentError::io("remove a kept bundle")(error))
+            }
+            _ => Ok(()),
+        })
+        .await?;
+        Ok(HandoverPrepareCompleteResult { prepared_commit })
+    }
+
+    /// Makes `slot` the checkpoint the record holds and releases what it
+    /// replaces. `linked` says it builds on the one held before. The caller
+    /// holds the lifecycle lock.
+    async fn promote(
+        &self,
+        mut record: CheckpointRecord,
+        mut slot: CheckpointSlot,
+        linked: bool,
+    ) -> Result<(), ProtocolError> {
+        let held = record.complete.take();
+        record.pending = None;
         slot.chain_bytes = slot.bytes.saturating_add(match &held {
             Some(held) if linked => held.chain_bytes,
             _ => 0,
@@ -535,35 +628,164 @@ impl SessionRegistry {
         // The replaced checkpoints stay named until they are released.
         let replaced = held.as_ref().map_or(Vec::new(), |held| held.kept.clone());
         slot.kept.extend(replaced.iter().cloned());
-        let prepared_commit = manifest.code.worktree_commit.clone();
         record.complete = Some(slot.clone());
         self.write_prepared(record.clone()).await?;
-        self.forget_writer(&params.checkpoint_id);
-        // The code is in the repository now.
-        let mut finished = vec![directory.join(BUNDLE_PART)];
-        finished.extend(held.map(|held| root.join(held.checkpoint_id)));
-        blocking(move || {
-            for path in &finished {
-                if path.is_dir() {
-                    remove_directory(path)?;
-                } else if let Err(error) = std::fs::remove_file(path) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        return Err(ContentError::io("remove a kept bundle")(error));
-                    }
-                }
-            }
-            Ok(())
-        })
-        .await?;
+        if let Some(held) = held {
+            let directory = self.prepared_root()?.join(held.checkpoint_id);
+            blocking(move || remove_directory(&directory)).await?;
+        }
         // A full capture builds on no earlier one.
         if !linked && !replaced.is_empty() {
-            self.release_prepared(&params.session_id.0, &slot, replaced)
-                .await?;
-            slot.kept = vec![params.checkpoint_id.clone()];
+            self.release_prepared(&record, &slot, replaced).await?;
+            slot.kept = vec![slot.checkpoint_id.clone()];
             record.complete = Some(slot);
             self.write_prepared(record).await?;
         }
-        Ok(HandoverPrepareCompleteResult { prepared_commit })
+        Ok(())
+    }
+
+    /// Records the capture `checkpoint_id` this host is about to keep and send
+    /// to `peer`, dropping one that never arrived. Returns the commit the
+    /// capture may link to.
+    pub(crate) async fn begin_sent_preparation(
+        &self,
+        session_id: &SessionId,
+        peer: &HostRef,
+        checkpoint_id: &str,
+        epoch: u64,
+        repository: &str,
+    ) -> Result<Option<String>, ProtocolError> {
+        let root = self.prepared_root()?;
+        let _guard = self.lock_lifecycle(session_id).await;
+        let mut record = self
+            .prepared_record(session_id, MoveRole::Source, peer)
+            .await?
+            .unwrap_or_else(|| new_record(session_id, MoveRole::Source, peer));
+        self.discard_pending(&mut record, &root).await?;
+        let mut slot = new_slot(checkpoint_id, epoch);
+        slot.repository = Some(repository.to_owned());
+        record.pending = Some(slot);
+        let linkable = record
+            .complete
+            .as_ref()
+            .and_then(|slot| slot.prepared_commit.clone());
+        self.write_prepared(record).await?;
+        Ok(linkable)
+    }
+
+    /// The capture `checkpoint_id` arrived at `peer`: it becomes the one this
+    /// host links the next capture to. Its files are not needed here.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields of one arrived capture"
+    )]
+    pub(crate) async fn finish_sent_preparation(
+        &self,
+        session_id: &SessionId,
+        peer: &HostRef,
+        checkpoint_id: &str,
+        manifest_digest: String,
+        prepared_commit: String,
+        bytes: u64,
+        linked: bool,
+    ) -> Result<(), ProtocolError> {
+        let directory = self.prepared_root()?.join(checkpoint_id);
+        let _guard = self.lock_lifecycle(session_id).await;
+        let mut record = self
+            .prepared_record(session_id, MoveRole::Source, peer)
+            .await?
+            .ok_or_else(superseded)?;
+        let mut slot = record
+            .pending
+            .take_if(|slot| slot.checkpoint_id == checkpoint_id)
+            .ok_or_else(superseded)?;
+        slot.manifest_digest = Some(manifest_digest);
+        slot.prepared_commit = Some(prepared_commit);
+        slot.bytes = bytes;
+        self.promote(record, slot, linked).await?;
+        blocking(move || remove_directory(&directory)).await
+    }
+
+    /// Releases a capture that did not arrive.
+    pub(crate) async fn abandon_sent_preparation(
+        &self,
+        session_id: &SessionId,
+        peer: &HostRef,
+    ) -> Result<(), ProtocolError> {
+        let root = self.prepared_root()?;
+        let _guard = self.lock_lifecycle(session_id).await;
+        let Some(mut record) = self
+            .prepared_record(session_id, MoveRole::Source, peer)
+            .await?
+        else {
+            return Ok(());
+        };
+        self.discard_pending(&mut record, &root).await?;
+        self.write_prepared(record).await
+    }
+
+    /// The commit `source` may link a capture of `session_id` to: the one this
+    /// host holds, with everything it builds on still here. What cannot be read
+    /// is not linked to.
+    pub(crate) async fn held_preparation(
+        &self,
+        session_id: &SessionId,
+        source_host_id: &str,
+    ) -> Option<String> {
+        match self.read_held(session_id, source_host_id).await {
+            Ok(held) => held,
+            Err(error) => {
+                tracing::warn!(code = %error.code, "what is prepared cannot be read");
+                None
+            }
+        }
+    }
+
+    async fn read_held(
+        &self,
+        session_id: &SessionId,
+        source_host_id: &str,
+    ) -> Result<Option<String>, ProtocolError> {
+        let (id, host) = (session_id.0.clone(), source_host_id.to_owned());
+        let slot = self
+            .with_store(move |store| {
+                Ok(store
+                    .load_checkpoints()?
+                    .into_iter()
+                    .find(|record| record.same_key(&id, MoveRole::Target, &host))
+                    .and_then(|record| record.complete))
+            })
+            .await?;
+        let Some((repository, commit)) =
+            slot.and_then(|slot| Some((slot.repository?, slot.prepared_commit?)))
+        else {
+            return Ok(None);
+        };
+        let project = self
+            .project_of(&repository)
+            .await
+            .map_err(|(code, detail)| refused(code, detail))?;
+        let context = self.move_context().await;
+        let root = self.prepared_root()?;
+        blocking(move || {
+            std::fs::create_dir_all(&root).map_err(ContentError::io("open the preparations"))?;
+            Ok(holds_commit(&context, &project.repo_root, &root, &commit)?.then_some(commit))
+        })
+        .await
+    }
+
+    /// The commit this host last sent ahead of `session_id` to `peer`.
+    pub(crate) async fn sent_preparation(
+        &self,
+        session_id: &SessionId,
+        peer: &HostRef,
+    ) -> Option<String> {
+        self.prepared_record(session_id, MoveRole::Source, peer)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|record| record.complete)
+            .and_then(|slot| slot.prepared_commit)
     }
 
     /// Drops everything this host holds of `session_id` from `source`. Returns
@@ -577,18 +799,28 @@ impl SessionRegistry {
         session_id: &SessionId,
         source: &HostRef,
     ) -> Result<bool, ProtocolError> {
+        self.drop_record(session_id, MoveRole::Target, source).await
+    }
+
+    /// Releases and forgets what this host holds with `peer` in `role`.
+    async fn drop_record(
+        &self,
+        session_id: &SessionId,
+        role: MoveRole,
+        peer: &HostRef,
+    ) -> Result<bool, ProtocolError> {
         let root = self.prepared_root()?;
         let _guard = self.lock_lifecycle(session_id).await;
-        let Some(mut record) = self.prepared_record(session_id, source).await? else {
+        let Some(mut record) = self.prepared_record(session_id, role, peer).await? else {
             return Ok(false);
         };
         self.discard_pending(&mut record, &root).await?;
         if let Some(held) = record.complete.take() {
             self.drop_checkpoint(&record, &held, &root).await?;
         }
-        let (id, host) = (session_id.0.clone(), source.host_id.clone());
+        let (id, host) = (session_id.0.clone(), peer.host_id.clone());
         let _persist = self.inner.persist_lock.lock().await;
-        self.with_store(move |store| store.remove_checkpoint(&id, MoveRole::Target, &host))
+        self.with_store(move |store| store.remove_checkpoint(&id, role, &host))
             .await?;
         Ok(true)
     }

@@ -117,6 +117,25 @@ pub fn keep_bundle(
     complete
 }
 
+/// Whether `repo` holds `commit` with everything it reaches. A person may have
+/// dropped what a kept pack builds on.
+///
+/// # Errors
+///
+/// A failure to run git.
+pub fn holds_commit(
+    context: &Context,
+    repo: &Path,
+    scratch_parent: &Path,
+    commit: &str,
+) -> Result<bool, ContentError> {
+    let scratch = Scratch::create(scratch_parent)?;
+    Ok(Git::new(context, repo, scratch.path())
+        // What a ref reaches is whole already.
+        .run(&["rev-list", "--objects", "--quiet", commit, "--not", "--all"])
+        .is_ok())
+}
+
 /// Releases the kept packs of `session_id` whose checkpoint `released` names.
 ///
 /// # Errors

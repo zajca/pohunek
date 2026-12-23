@@ -37,7 +37,7 @@ pub(super) fn session() -> SessionId {
     SessionId(SESSION.to_owned())
 }
 
-fn private(path: &Path, text: &str) {
+pub(super) fn private(path: &Path, text: &str) {
     use std::os::unix::fs::PermissionsExt as _;
     fs::write(path, text).expect("write");
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("private file");
@@ -522,7 +522,7 @@ async fn taking_a_session_back_restores_its_conversation() {
 }
 
 /// Says the running agent of `host` waits for input, as its detector would.
-async fn idle(host: &Target) {
+pub(super) async fn idle(host: &Target) {
     host.registry
         .inner
         .sessions
