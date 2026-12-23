@@ -11,6 +11,7 @@ use protocol::{
     method, SessionMoveParams, SessionMoveResult, SessionTakeBackParams, SessionTakeBackResult,
     SessionTakeOverParams, SessionTakeOverResult,
 };
+use serde_json::Value;
 
 use crate::budgets::{
     SESSION_MOVE_REQUEST_BUDGET_MS, SESSION_TAKE_BACK_REQUEST_BUDGET_MS,
@@ -18,11 +19,43 @@ use crate::budgets::{
 };
 use crate::{Client, ClientError};
 
+/// Whether the generic call of `name` goes through one of these.
+pub(crate) fn is_move_call(name: &str) -> bool {
+    [
+        method::SESSION_MOVE,
+        method::SESSION_TAKE_BACK,
+        method::SESSION_TAKE_OVER,
+    ]
+    .contains(&name)
+}
+
 /// How an elapsed deadline of a call that changes nothing is reported.
 const UNCHANGED: fn(Option<String>, Duration) -> ClientError =
     |host, timeout| ClientError::RequestTimeout { host, timeout };
 
 impl Client {
+    /// Carries out the generic call of a method [`is_move_call`] names.
+    pub(crate) async fn route_move_call(
+        &mut self,
+        name: &str,
+        params: Value,
+    ) -> Result<Value, ClientError> {
+        Ok(match name {
+            method::SESSION_MOVE => {
+                let params = serde_json::from_value(params)?;
+                serde_json::to_value(self.session_move(params).await?)?
+            }
+            method::SESSION_TAKE_BACK => {
+                let params = serde_json::from_value(params)?;
+                serde_json::to_value(self.session_take_back(params).await?)?
+            }
+            _ => {
+                let params = serde_json::from_value(params)?;
+                serde_json::to_value(self.session_take_over(params).await?)?
+            }
+        })
+    }
+
     /// Move a session to another host, or, with `plan_only`, answer what a move
     /// would meet.
     ///

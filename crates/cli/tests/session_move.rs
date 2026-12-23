@@ -466,9 +466,10 @@ fn serve_connection(connection: UnixStream, script: &Script) {
         }
         let request: Request = serde_json::from_value(first).expect("one request line");
         let subscribes = request.method() == protocol::method::SUBSCRIBE;
-        let down = script.herd.as_ref().is_some_and(|herd| {
-            herd.down.load(Ordering::SeqCst) && request.method() != "session.move"
-        });
+        let down = script
+            .herd
+            .as_ref()
+            .is_some_and(|herd| herd.down.load(Ordering::SeqCst));
         if down {
             return;
         }

@@ -15,15 +15,14 @@ use protocol::{
     AttachHeader, DoctorReport, Event, HostGovernanceStatus, Method, ProtocolError,
     ProtocolVersion, ProtocolVersionRange, Request, Response, SessionDetectionParams,
     SessionDetectionResult, SessionId, SessionInputParams, SessionInputResult, SessionListParams,
-    SessionMoveParams, SessionNewParams, SessionNewResult, SessionOutputParams,
-    SessionOutputResult, SessionReadParams, SessionReadResult, SessionRemoveParams,
-    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionResizeParams,
-    SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
-    SessionScreenParams, SessionScreenResult, SessionSearchParams, SessionSearchResult,
-    SessionSetMetadataParams, SessionSetMetadataResult, SessionStopResult, SessionTakeBackParams,
-    SessionTakeOverParams, SessionWaitParams, SessionWaitResult, SessionWaitTurnParams,
-    SessionWaitTurnResult, ATTENTION_CHILDREN_METADATA_KEY, ENV_DAEMON_ID, ENV_SESSION_ID,
-    MAX_CONTROL_LINE_BYTES, PROTOCOL_VERSION,
+    SessionNewParams, SessionNewResult, SessionOutputParams, SessionOutputResult,
+    SessionReadParams, SessionReadResult, SessionRemoveParams, SessionRemoveResult,
+    SessionRemoveTreeParams, SessionRemoveTreeResult, SessionResizeParams, SessionResizeResult,
+    SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams,
+    SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams,
+    SessionSetMetadataResult, SessionStopResult, SessionWaitParams, SessionWaitResult,
+    SessionWaitTurnParams, SessionWaitTurnResult, ATTENTION_CHILDREN_METADATA_KEY, ENV_DAEMON_ID,
+    ENV_SESSION_ID, MAX_CONTROL_LINE_BYTES, PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -35,7 +34,7 @@ use crate::{session_new_gate, ClientError};
 use crate::budgets::{
     SESSION_NEW_REQUEST_BUDGET_MS, SESSION_REMOVE_REQUEST_BUDGET_MS,
     SESSION_REMOVE_TREE_REQUEST_BUDGET_MS, SESSION_RESUME_REQUEST_BUDGET_MS,
-    SESSION_STOP_REQUEST_BUDGET_MS, SESSION_TAKE_OVER_REQUEST_BUDGET_MS,
+    SESSION_STOP_REQUEST_BUDGET_MS,
 };
 use crate::ClientError;
 
@@ -987,23 +986,9 @@ impl Client {
             let result = self.session_stop(session_id).await?;
             return Ok(CallGate::Routed(serde_json::to_value(result)?));
         }
-        if name == protocol::method::SESSION_MOVE {
-            let params =
-                serde_json::from_value::<SessionMoveParams>(serde_json::to_value(params)?)?;
-            let result = self.session_move(params).await?;
-            return Ok(CallGate::Routed(serde_json::to_value(result)?));
-        }
-        if name == protocol::method::SESSION_TAKE_BACK {
-            let params =
-                serde_json::from_value::<SessionTakeBackParams>(serde_json::to_value(params)?)?;
-            let result = self.session_take_back(params).await?;
-            return Ok(CallGate::Routed(serde_json::to_value(result)?));
-        }
-        if name == protocol::method::SESSION_TAKE_OVER {
-            let params =
-                serde_json::from_value::<SessionTakeOverParams>(serde_json::to_value(params)?)?;
-            let result = self.session_take_over(params).await?;
-            return Ok(CallGate::Routed(serde_json::to_value(result)?));
+        if crate::move_calls::is_move_call(name) {
+            let params = serde_json::to_value(params)?;
+            return Ok(CallGate::Routed(self.route_move_call(name, params).await?));
         }
         if name == protocol::method::SESSION_REMOVE {
             let params =
