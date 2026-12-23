@@ -50,7 +50,7 @@ fn disk_path(index: usize) -> String {
 /// order, the writable one last, a vsock device, the CPU template and no
 /// network card.
 pub(super) fn configuration(plan: &Plan) -> Value {
-    let read_only = plan.read_only_disks.len();
+    let read_only = plan.read_only_disks.len() + plan.tool_disks.len();
     let drives: Vec<Value> = (0..=read_only)
         .map(|index| {
             json!({

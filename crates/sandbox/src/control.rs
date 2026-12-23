@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::checkout::{Checkout, MAX_CHECKOUT_MESSAGE_BYTES};
+use crate::tools::ToolFolders;
 use crate::PlanError;
 
 /// Longest message of the host: a program's arguments and environment.
@@ -78,6 +79,7 @@ impl Program {
                 gid: u32::MAX,
                 home: "a".repeat(MAX_HOME_BYTES),
             }),
+            tools: Vec::new(),
         };
         serde_json::to_vec(&start).is_ok_and(|message| {
             message.len() <= MAX_HOST_MESSAGE_BYTES - MAX_CHECKOUT_MESSAGE_BYTES
@@ -180,6 +182,8 @@ pub enum HostMessage {
         checkout: Option<Checkout>,
         /// Who it runs as; absent for the guest's root.
         user: Option<GuestUser>,
+        /// What it mounts from each tool disk, in their order.
+        tools: Vec<ToolFolders>,
     },
     /// The terminal changed size.
     Resize {

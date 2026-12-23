@@ -14,6 +14,7 @@ pub(crate) fn warning_kind_label(kind: SessionWarningKind) -> &'static str {
         SessionWarningKind::BranchAheadOfRemote => "branch_ahead_of_remote",
         SessionWarningKind::RuntimeVersionUntested => "runtime_version_untested",
         SessionWarningKind::UncommittedOutside => "uncommitted_outside",
+        SessionWarningKind::SandboxToolLeftOut => "sandbox_tool_left_out",
         SessionWarningKind::Unknown => "unknown",
     }
 }

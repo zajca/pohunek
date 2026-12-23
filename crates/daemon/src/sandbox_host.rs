@@ -9,6 +9,7 @@
 mod pins;
 mod results;
 mod seed;
+mod tools;
 
 pub use results::{Imported, RESULT_REF, SNAPSHOT_REF};
 
@@ -74,6 +75,8 @@ pub struct SandboxHostConfig {
     /// The owner's home directory: the program has the same path inside, and
     /// the tool folders are read from below it.
     pub home: PathBuf,
+    /// Folders the owner adds to what a session sees, read only.
+    pub read: Vec<PathBuf>,
 }
 
 /// What a session's machine is given.
@@ -101,6 +104,8 @@ pub struct Work {
 /// An instance ready for its worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
+    /// What of the owner's tools is not inside, one sentence each.
+    pub notes: Vec<String>,
     /// What the worker launches.
     pub launch: SandboxLaunch,
     /// SHA-256 of the root image it boots.
@@ -248,6 +253,9 @@ impl SandboxHost {
             reply => return Err(refused(reply)),
         }
         let seed = self.hashed(disk).await?;
+        let mut notes = Vec::new();
+        let pinned = self.pinned_toolchain(work).await;
+        let tool_disks = self.tool_disks(&files.images, pinned, &mut notes).await?;
         let image = files.images.root_disk.sha256.as_str().to_owned();
         let size = self.config.machine;
         let plan = Plan {
@@ -263,6 +271,7 @@ impl SandboxHost {
             session_disk_mib: size.disk_mib,
             checkout: Some(work.checkout.clone()),
             user: self.guest_user(),
+            tool_disks,
             network: Some(Policy::default()),
             vsock: vec![
                 VsockPort::Control,
@@ -285,6 +294,7 @@ impl SandboxHost {
                     arguments,
                 },
                 image,
+                notes,
             }),
             reply => Err(refused(reply)),
         }
@@ -371,6 +381,7 @@ impl SandboxHost {
             Ok(Err(error)) => tracing::warn!(error = %error, "unused sandbox seeds are kept"),
             Err(error) => tracing::warn!(error = %error, "unused sandbox seeds are kept"),
         }
+        self.prune_tools().await;
         Ok(())
     }
 

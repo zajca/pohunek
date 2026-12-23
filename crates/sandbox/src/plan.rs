@@ -5,6 +5,7 @@
 //! refused when a plan is read.
 
 use crate::control::GuestUser;
+use crate::tools::{ToolDisk, MAX_TOOL_DISKS};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -193,6 +194,9 @@ pub struct Plan {
     /// The repository the guest works in; without it there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout: Option<Checkout>,
+    /// Folders of the host the guest sees, after the read-only disks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_disks: Vec<ToolDisk>,
     /// Who the program runs as; without it, the guest's root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<GuestUser>,
@@ -245,6 +249,18 @@ impl Plan {
             }
         }
         check_path(&self.session_disk)?;
+        if self.tool_disks.len() > MAX_TOOL_DISKS {
+            return Err(PlanError::DiskCount(self.tool_disks.len()));
+        }
+        for disk in &self.tool_disks {
+            check_path(&disk.path)?;
+            if disk.path == self.session_disk {
+                return Err(PlanError::SharedDisk);
+            }
+            if !disk.mounts.is_well_formed() {
+                return Err(PlanError::Path(disk.path.clone()));
+            }
+        }
         if !self.vsock.contains(&VsockPort::Control) {
             return Err(PlanError::NoControlPort);
         }

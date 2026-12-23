@@ -281,6 +281,11 @@ impl SessionRegistry {
             message: "uncommitted files of the checkout are not inside the sandbox".to_owned(),
             detail: None,
         }));
+        warnings.extend(prepared.notes.iter().map(|note| SessionWarning {
+            kind: SessionWarningKind::SandboxToolLeftOut,
+            message: note.escape_debug().to_string(),
+            detail: None,
+        }));
         let fetched_ref = start.fetched_ref.clone();
         // Dropping it deletes the temporary refs, which runs git.
         self.inner

@@ -375,6 +375,7 @@ impl Firecracker {
             session_disk_mib: 1,
             checkout: None,
             user: None,
+            tool_disks: Vec::new(),
             network: None,
             vsock: vec![crate::VsockPort::Control, crate::VsockPort::Terminal],
             cpus: CHECK_CPUS,
@@ -505,6 +506,11 @@ impl Firecracker {
             .read_only_disks
             .iter()
             .all(|disk| disk.path.is_file())
+            || !existing
+                .plan
+                .tool_disks
+                .iter()
+                .all(|disk| disk.path.is_file())
         {
             return Err(gone(
                 "the image the session was created with is gone",

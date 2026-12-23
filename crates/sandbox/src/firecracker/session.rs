@@ -22,6 +22,7 @@ use crate::egress;
 use crate::import::EXPORT_DEADLINE;
 use crate::jail::{JailCommand, JailKeeper};
 use crate::relay::{hand_over, Connections, Status};
+use crate::tools::ToolFolders;
 use crate::Checkout;
 
 /// Size the program's terminal gets when the supervisor has none.
@@ -167,10 +168,10 @@ pub(super) fn serve(
     terminal: impl FnOnce(&mut Child) -> Result<UnixStream, String>,
     machine: &mut Child,
     program: Program,
-    work: (Option<Checkout>, Option<GuestUser>),
+    work: (Option<Checkout>, Option<GuestUser>, Vec<ToolFolders>),
     stop_grace: Duration,
 ) -> io::Result<u8> {
-    let (checkout, user) = work;
+    let (checkout, user, tools) = work;
     let Guest {
         mut control,
         export,
@@ -195,6 +196,7 @@ pub(super) fn serve(
             network,
             checkout,
             user,
+            tools,
         },
         MAX_HOST_MESSAGE_BYTES,
     )?;

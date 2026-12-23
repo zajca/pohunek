@@ -21,12 +21,14 @@ use super::{
     SetupRecord, INSTANCES, INSTANCE_RECORD, REQUESTS, SETUP_RECORD,
 };
 use crate::artifact::{io_error, verify};
-use crate::control::Program;
+use crate::control::{GuestUser, Program};
 use crate::egress;
 use crate::egress::resolver::{self, Follower};
 use crate::gate::{judge, CpuReport};
 use crate::jail::{Access, Bubblewrap, Jail, JailCommand, JailKeeper, OpenedFile};
 use crate::relay;
+use crate::tools::ToolFolders;
+use crate::Checkout;
 use crate::{InstanceId, Plan, SandboxError, VsockPort};
 use pohunek_worker_protocol::{SandboxConfirmation, MAX_SANDBOX_CONFIRMATION_BYTES};
 
@@ -216,16 +218,25 @@ fn run_session(
     };
     let connect_terminal =
         |machine: &mut Child| accept(&ports.terminal, machine, Instant::now() + GATE_DEADLINE);
-    let work = (plan.checkout.clone(), plan.user.clone());
     session::serve(
         guest,
         connect_terminal,
         &mut machine,
         program,
-        work,
+        work_of(plan),
         stop_grace,
     )
     .map_err(|source| io_error(&directory, source))
+}
+
+/// What of `plan` the guest is told with its program.
+fn work_of(plan: &Plan) -> (Option<Checkout>, Option<GuestUser>, Vec<ToolFolders>) {
+    let tools = plan
+        .tool_disks
+        .iter()
+        .map(|disk| disk.mounts.clone())
+        .collect();
+    (plan.checkout.clone(), plan.user.clone(), tools)
 }
 
 /// What stores the guest's exports on `port` and where they are asked for.
@@ -305,6 +316,12 @@ fn checked_files(
         .iter()
         .map(|disk| verify(disk, record.stamp(disk)).map(|(file, _)| file))
         .collect::<Result<Vec<_>, _>>()?;
+    // Built on this host, so there is no digest to hold them against.
+    let mut read_only_disks = read_only_disks;
+    for disk in &plan.tool_disks {
+        let opened = OpenedFile::open(&disk.path).map_err(|source| io_error(&disk.path, source))?;
+        read_only_disks.push(Arc::new(opened));
+    }
     let session_disk = OpenedFile::open(&plan.session_disk)
         .map_err(|source| io_error(&plan.session_disk, source))?;
     let files = vmm::MachineFiles {

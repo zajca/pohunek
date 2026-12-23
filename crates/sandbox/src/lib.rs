@@ -26,6 +26,7 @@ pub mod initrd;
 pub mod jail;
 mod plan;
 pub mod relay;
+pub mod tools;
 
 pub use artifact::{verify, Stamp};
 pub use checkout::{Checkout, ExtraRef};

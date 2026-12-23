@@ -33,6 +33,7 @@ pub(crate) fn config(directory: &Path, supervisor: PathBuf, guest: PathBuf) -> S
     SandboxHostConfig {
         // Never the home of whoever runs the scenarios.
         home: directory.join("home"),
+        read: vec![directory.join("shared")],
         // Long enough that a scenario sees one idle export of a session.
         idle_export_interval: std::time::Duration::from_mins(10),
         directory: directory.join("sandbox"),
@@ -292,6 +293,7 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     offers_sandboxes(&mut local).await;
 
     let repository = host_repository(directory.path());
+    tool_folders(directory.path());
 
     refuses_a_host_profile(&mut local, &servers.agents, &repository).await;
 
@@ -317,7 +319,21 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     );
 
     let home = directory.path().join("home");
+    assert!(
+        session.warnings.iter().any(|warning| {
+            warning.kind == protocol::SessionWarningKind::SandboxToolLeftOut
+                && warning.message.contains("shared/key")
+        }),
+        "{:?}",
+        session.warnings
+    );
     the_guest_answers(&mut local, &servers.socket, &home, &session).await;
+    // What the host has now is not what the session was created with.
+    std::fs::write(
+        home.join(".cargo/bin/hello-tool"),
+        "#!/bin/sh\necho tool:changed\n",
+    )
+    .expect("change the tool");
 
     stop_keeps_the_last_writes(&mut local, &servers.socket, directory.path(), &session).await;
     resume_runs_on_the_same_disk(&mut local, &servers.socket, &session).await;
@@ -338,6 +354,7 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     )
     .await;
 
+    refuses_a_secret_folder(&mut local, directory.path(), &repository).await;
     starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
     starts_from_what_origin_holds(&mut local, &servers.socket, directory.path(), &repository).await;
 }
@@ -353,7 +370,11 @@ async fn the_guest_answers(
 ) {
     let script = "git log -1 --format=seen:%s:%an; test -e uncommitted || echo absent:yes; \
                   echo where:$(pwd); echo who:$(id -u):$HOME; sudo -n true && echo sudo:ok; \
-                  touch ~/made && echo home:ok; echo leaked:$(env | grep -c -e '^XDG' -e '^POHUNEK_SOCKET')";
+                  touch ~/made && echo home:ok; hello-tool; \
+                  touch ~/.cargo/bin/added && echo tools:writable; \
+                  test -e ~/.cargo/credentials.toml || echo credential:absent; \
+                  cat $HOME/../shared/note; test -e $HOME/../shared/key || echo key:absent; \
+                  echo leaked:$(env | grep -c -e '^XDG' -e '^POHUNEK_SOCKET')";
     let _: serde_json::Value = call(
         local,
         method::SESSION_INPUT,
@@ -372,6 +393,11 @@ async fn the_guest_answers(
         &who,
         "\nsudo:ok",
         "\nhome:ok",
+        "\ntool:ran",
+        "\ntools:writable",
+        "\ncredential:absent",
+        "\nnote:shared",
+        "\nkey:absent",
     ];
     let shown = pohunek_test_support::wait::wait_until("the guest's answers", || {
         read_screen(socket, &session.id, &wanted)
@@ -381,6 +407,50 @@ async fn the_guest_answers(
         shown.contains(&format!("where:{}", session.cwd.display())),
         "{shown}"
     );
+}
+
+/// An added folder that turns out to be a secret refuses the create, naming it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn refuses_a_secret_folder(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    directory: &Path,
+    repository: &Path,
+) {
+    let shared = directory.join("shared");
+    let aside = directory.join("shared.aside");
+    std::fs::rename(&shared, &aside).expect("move the folder aside");
+    std::os::unix::fs::symlink(directory.join("home/.ssh"), &shared).expect("make a link");
+    let refusal = refused(
+        local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true, "repo": repository,
+               "name": "secret"}),
+    )
+    .await;
+    assert_eq!(refusal.code, "sandbox_unavailable", "{refusal:?}");
+    assert!(refusal.msg.contains(".ssh"), "{refusal:?}");
+    std::fs::remove_file(&shared).expect("remove the link");
+    std::fs::rename(&aside, &shared).expect("put the folder back");
+}
+
+/// The home of the scenarios and the folder the owner adds: a tool, beside it a
+/// file that holds a credential, and in the added folder a link to a secret.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn tool_folders(directory: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = directory.join("home");
+    let shared = directory.join("shared");
+    for folder in [home.join(".cargo/bin"), home.join(".ssh"), shared.clone()] {
+        std::fs::create_dir_all(folder).expect("create a folder");
+    }
+    let tool = home.join(".cargo/bin/hello-tool");
+    std::fs::write(&tool, "#!/bin/sh\necho tool:ran\n").expect("write the tool");
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
+        .expect("make the tool runnable");
+    std::fs::write(home.join(".cargo/credentials.toml"), "synthetic").expect("write a file");
+    std::fs::write(home.join(".ssh/key"), "synthetic").expect("write a file");
+    std::fs::write(shared.join("note"), "note:shared\n").expect("write a file");
+    std::os::unix::fs::symlink(home.join(".ssh/key"), shared.join("key")).expect("make a link");
 }
 
 /// A repository of the host with one commit and one file that is not committed.
@@ -586,11 +656,17 @@ async fn resume_runs_on_the_same_disk(
     let _: serde_json::Value = call(
         local,
         method::SESSION_INPUT,
-        json!({"session_id": resumed.id, "text": "echo back:$(cat kept):$(git log -1 --format=%s | tr ' ' _)"}),
+        json!({"session_id": resumed.id, "text": "echo back:$(cat kept):$(git log -1 --format=%s | tr ' ' _); test -e ~/.cargo/bin/added && hello-tool"}),
     )
     .await;
+    // What the session wrote to a tool folder is still there, over the same
+    // disk as before.
     pohunek_test_support::wait::wait_until("the file of before the stop", || {
-        read_screen(socket, &resumed.id, &["back:last-words:from_the_host"])
+        read_screen(
+            socket,
+            &resumed.id,
+            &["back:last-words:from_the_host", "\ntool:ran"],
+        )
     })
     .await;
     let _: serde_json::Value = call(local, method::SESSION_STOP, json!(resumed.id)).await;
@@ -814,7 +890,14 @@ async fn starts_from_the_named_checkout(
         session.sandbox.expect("a sandboxed session").base_commit,
         String::from_utf8_lossy(&head.stdout).trim()
     );
-    assert!(session.warnings.is_empty(), "{:?}", session.warnings);
+    assert!(
+        session
+            .warnings
+            .iter()
+            .all(|warning| warning.kind == protocol::SessionWarningKind::SandboxToolLeftOut),
+        "{:?}",
+        session.warnings
+    );
     let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session.id)).await;
     let _: protocol::SessionRemoveResult =
         call(local, method::SESSION_REMOVE, json!(session.id)).await;

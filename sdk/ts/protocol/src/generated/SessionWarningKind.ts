@@ -16,4 +16,5 @@ export type SessionWarningKind =
   | "native_recovery"
   | "branch_ahead_of_remote"
   | "runtime_version_untested"
-  | "uncommitted_outside";
+  | "uncommitted_outside"
+  | "sandbox_tool_left_out";

@@ -51,6 +51,8 @@ pub enum SessionWarningKind {
     /// The checkout of a sandboxed session holds uncommitted files, which are
     /// not inside the sandbox.
     UncommittedOutside,
+    /// A tool folder of the host, or a part of one, is not inside the sandbox.
+    SandboxToolLeftOut,
     /// A kind this build does not know, sent by a newer daemon. Decoding a
     /// [`SessionInfo`] drops warnings of this kind, and serializing it fails,
     /// so it never reaches a display or a re-emitted document.

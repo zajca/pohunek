@@ -850,7 +850,8 @@ fn persisted_enums() -> Vec<EnumEntry> {
         own("session.info.warnings[].kind"),
         unit_values!(
             SessionWarningKind: Fetch, BaseBranchFallback, SetupScript, Hook, NativeRecovery,
-            BranchAheadOfRemote, RuntimeVersionUntested, UncommittedOutside; skip Unknown
+            BranchAheadOfRemote, RuntimeVersionUntested, UncommittedOutside,
+            SandboxToolLeftOut; skip Unknown
         ),
     );
     add(

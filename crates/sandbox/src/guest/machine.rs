@@ -26,6 +26,7 @@ use pohunek_sandbox::control::{
 use pohunek_sandbox::gate::{report, Answer, CpuReport};
 use pohunek_sandbox::import::EXPORT_DEADLINE;
 use pohunek_sandbox::relay::MAX_HOOK_BYTES;
+use pohunek_sandbox::tools::ToolFolders;
 use pohunek_sandbox::{Checkout, VsockPort};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcsetwinsize, Winsize};
@@ -98,6 +99,7 @@ fn run() -> io::Result<()> {
         network,
         checkout,
         user,
+        tools,
     } = started
     else {
         return Err(io::Error::other("the host sent no program to run"));
@@ -109,6 +111,7 @@ fn run() -> io::Result<()> {
         network,
         checkout.as_ref(),
         user.as_ref(),
+        &tools,
     );
     if let (Ok(_), Some(checkout)) = (&outcome, &checkout) {
         // On the disk first: an export that overruns loses no write.
@@ -200,7 +203,7 @@ fn early_mounts() -> io::Result<()> {
 
 /// Puts the writable overlay of the session disk on the root image and makes it
 /// this process's root, with the seed disk mounted when there is a checkout.
-fn enter_root(seeded: bool) -> io::Result<()> {
+fn enter_root(seeded: bool, tools: bool) -> io::Result<()> {
     let session_disk = DISK_LETTERS
         .chars()
         .map(|letter| format!("/dev/vd{letter}"))
@@ -260,6 +263,20 @@ fn enter_root(seeded: bool) -> io::Result<()> {
             MsFlags::MS_RDONLY,
             Some("noload"),
         )?;
+    }
+    if tools {
+        // The session disk is out of reach inside; its directory for what is
+        // written to tool folders is not.
+        fs::create_dir_all("/session/tools")?;
+        fs::create_dir_all(format!("/root{}", crate::tools::WRITTEN))?;
+        mount(
+            Some("/session/tools"),
+            format!("/root{}", crate::tools::WRITTEN).as_str(),
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .map_err(|errno| io::Error::other(format!("bind the tool writes: {errno}")))?;
     }
     // This binary stays reachable through /proc/self/exe after the change.
     std::os::unix::fs::chroot("/root")?;
@@ -353,15 +370,19 @@ fn serve(
     network: bool,
     checkout: Option<&Checkout>,
     user: Option<&GuestUser>,
+    tools: &[ToolFolders],
 ) -> io::Result<(u8, u64)> {
     // Connected first: the host waits for it before it reads why a later step
     // failed. The socket stays usable in the new root.
     let mut to_host = dial(VsockPort::Terminal)?;
     let mut from_host = to_host.try_clone()?;
-    enter_root(checkout.is_some())?;
+    enter_root(checkout.is_some(), !tools.is_empty())?;
     if let Some(user) = user {
         crate::user::set_up(user)?;
     }
+    // The root image and the seed come before the tool disks.
+    let first = 1 + usize::from(checkout.is_some());
+    crate::tools::mount_tools(tools, first, user)?;
     if let Some(checkout) = checkout {
         check_out(checkout, user)?;
     }
@@ -410,6 +431,7 @@ fn serve(
         .env_clear()
         .envs(program.env.iter().map(|(name, value)| (name, value)))
         .envs(named)
+        .envs(search_path(program, tools))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -580,6 +602,28 @@ fn supervise(
             Ok(HostMessage::Start { .. }) | Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+/// `PATH` with the program directories of the tool folders in front.
+fn search_path(program: &Program, tools: &[ToolFolders]) -> Option<(&'static str, String)> {
+    let mut directories: Vec<&str> = tools
+        .iter()
+        .flat_map(|disk| disk.bins.iter().map(String::as_str))
+        .collect();
+    if directories.is_empty() {
+        return None;
+    }
+    let inherited = program.env.iter().find(|(name, _)| name == "PATH");
+    directories.push(inherited.map_or(GUEST_PATH, |(_, value)| value.as_str()));
+    Some(("PATH", directories.join(":")))
+}
+
+/// The letter of the virtio disk with this place in the host's order.
+pub(crate) fn disk_letter(place: usize) -> io::Result<char> {
+    DISK_LETTERS
+        .chars()
+        .nth(place)
+        .ok_or_else(|| io::Error::other("the machine has too many disks"))
 }
 
 fn number(text: &str) -> io::Result<u32> {
