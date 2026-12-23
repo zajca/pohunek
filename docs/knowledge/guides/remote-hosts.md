@@ -311,6 +311,17 @@ identity-pinned route, so the SDK holds no copy of the rules. The method is
 served on the local Unix socket only. `resolveHost`, `connectHost` and the remote
 form of `attachRaw` use it (`docs/public-api.md`, TypeScript SDK).
 
+## Moving a session to another host
+
+Sessions move between hosts that reach each other over an overlay; an SSH host
+is not a target. Both hosts allow it once: the sending one with `pohunek move
+allow-to <host>` in the repository, the receiving one with `pohunek move
+allow-from <host>`. `pohunek session move <host>` asks for the first and prints
+the second. With `allow-to <host> --prepare` the sender also sends each finished
+turn ahead, so that `pohunek session take-over` on the receiver can start the
+session while the sender is off. `pohunek
+session move --help` lists the options.
+
 ## SSH hosts
 
 A machine the owner already reaches with `ssh` needs no overlay. The

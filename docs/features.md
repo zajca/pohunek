@@ -81,6 +81,11 @@ positioning; [architecture.md](architecture.md) is the authoritative design.
   `--refresh` re-probes.
   Status loading and peer probing have explicit bounded deadlines.
   `host inspect` queries live capabilities straight from the selected daemon.
+- **Moving a session between hosts**: `pohunek session move <host>` takes a
+  Claude Code, Codex or Pi session to another of your hosts with its
+  conversation, branch and uncommitted work, and only one host ever runs it. A
+  host can be sent each finished turn ahead, so that `pohunek session take-over`
+  starts the session there while the first host is off.
 - **Stable host identity and safe governance inspection**: every daemon keeps a
   stable opaque `HostId` and an owner-private local governance record. Inspect
   it with `pohunek host governance inspect <host> [--json]` to see the safe

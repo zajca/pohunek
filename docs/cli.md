@@ -224,8 +224,11 @@ static peers. Errors and output keep the name you typed.
 
 ### Moving a session between hosts
 
-A daemon does not offer moves yet: it answers `session_move_unsupported`, and the
-commands are not listed in help.
+A session can move to another of your hosts with its conversation, branch and
+uncommitted work. The two hosts are set up once: run `pohunek session move <host>`
+and follow what it prints (it asks to allow the repository here and names the
+`pohunek move allow-from` command to run on `<host>`). A daemon that predates
+moves answers `session_move_unsupported`.
 
 | Command | What it does |
 |---|---|
