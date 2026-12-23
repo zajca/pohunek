@@ -51,6 +51,7 @@
 
 mod beneath;
 mod conversation;
+mod durable;
 mod git;
 mod import;
 mod keep;
@@ -63,6 +64,7 @@ pub use conversation::{
     export_conversation, install_conversation, install_conversation_journaled, locate_conversation,
     InstalledConversation,
 };
+pub(crate) use durable::persist_worktree;
 #[doc(inline)]
 pub use import::{
     import_code, import_code_journaled, planned_branch, CodeImport, CodePlan, Destination,

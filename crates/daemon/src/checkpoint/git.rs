@@ -49,6 +49,9 @@ const SETTINGS: &[&str] = &[
     "protocol.allow=never",
     "protocol.file.allow=always",
     "core.quotePath=false",
+    // What an import writes is on disk once git returns.
+    "core.fsync=all",
+    "core.fsyncMethod=fsync",
     "core.alternateRefsCommand=true",
     "fetch.fsckObjects=true",
     "transfer.fsckObjects=true",

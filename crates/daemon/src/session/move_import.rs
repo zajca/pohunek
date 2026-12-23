@@ -42,8 +42,9 @@ use crate::agent::profile::rights::ProfileRights;
 use crate::agent::profile::{OptionRequest, ResolvedAgent};
 use crate::agent::{NativeReferenceProvenance, SessionRefKind};
 use crate::checkpoint::{
-    import_code_journaled, install_conversation_journaled, CodePlan, ContentError, Context,
-    Destination, ImportRequest, InstalledConversation, KeptWorktree, Manifest, Staging,
+    import_code_journaled, install_conversation_journaled, persist_worktree, CodePlan,
+    ContentError, Context, Destination, ImportRequest, InstalledConversation, KeptWorktree,
+    Manifest, Staging,
 };
 use crate::runtime::environment::effective_variable;
 use crate::store::{
@@ -501,6 +502,7 @@ impl SessionRegistry {
             // The imported files reach the disk before the move counts as
             // staged.
             rustix::fs::sync();
+            persist_worktree(&imported.0.worktree)?;
             Ok(imported)
         })
         .await?;
