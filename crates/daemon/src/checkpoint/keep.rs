@@ -98,7 +98,7 @@ pub fn keep_bundle(
     let message = preparation.message()?;
     check_link(code, prepared)?;
     let scratch = Scratch::create(area.path())?;
-    let git = Git::new(context, repo, scratch.path());
+    let git = Git::new(context, repo, scratch.path()).durable();
     let bundle = check_bundle(&git, code, area, preparation.checkpoint_id)?;
     let pack = bundled_pack(&git, &bundle)?;
     keep_pack(&git, &pack, &message, &["--fix-thin", "--strict"])
@@ -170,7 +170,7 @@ pub(super) fn bundled_pack(git: &Git<'_>, bundle: &Path) -> Result<PathBuf, Cont
 
 /// Indexes `pack` into the repository, held by `message` from the first moment.
 /// It reads no worktree, so it takes no repository lock.
-pub(super) fn keep_pack(
+fn keep_pack(
     git: &Git<'_>,
     pack: &Path,
     message: &str,
@@ -230,7 +230,7 @@ fn held_message(file: &Path) -> Result<Option<String>, ContentError> {
 }
 
 /// Removes every `.keep` file whose message `ours` accepts.
-pub(super) fn remove_keeps(git: &Git<'_>, ours: impl Fn(&str) -> bool) -> Result<(), ContentError> {
+fn remove_keeps(git: &Git<'_>, ours: impl Fn(&str) -> bool) -> Result<(), ContentError> {
     let listing = match std::fs::read_dir(pack_directory(git)?) {
         Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

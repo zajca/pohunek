@@ -354,7 +354,8 @@ fn judged(
     match inspected {
         Ok(inspected) if blockers.is_empty() => return Ok(inspected),
         Ok(_) => {}
-        // A turn alone does not hide what keeps the content from moving.
+        // A running turn may be what stands in the way of reading: it is named
+        // alone, and the plan after it decides.
         Err(error) if blockers.is_empty() => {
             let found = content_findings(&error);
             return Err(if busy.is_empty() {

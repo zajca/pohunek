@@ -124,6 +124,15 @@ impl TreeState {
     }
 }
 
+/// How much of a worktree a scan reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    /// The fingerprint; the rest of the inspection is empty.
+    Fingerprint,
+    /// Also what stays and what travels.
+    Everything,
+}
+
 /// What a scan of a worktree found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inspection {
@@ -230,18 +239,37 @@ pub fn inspect(
     scratch_parent: &Path,
 ) -> Result<Inspection, ContentError> {
     let scratch = Scratch::create(scratch_parent)?;
-    scan(&Git::new(context, worktree, scratch.path()).without_writes()?)
+    scan(
+        &Git::new(context, worktree, scratch.path()).without_writes()?,
+        Detail::Everything,
+    )
 }
 
-/// [`inspect`] that writes the objects of the fingerprint into the repository,
-/// for an import that reads them.
+/// The [`TreeState`] alone, without writing an object.
+pub(super) fn fingerprint(
+    context: &Context,
+    worktree: &Path,
+    scratch_parent: &Path,
+) -> Result<Inspection, ContentError> {
+    let scratch = Scratch::create(scratch_parent)?;
+    scan(
+        &Git::new(context, worktree, scratch.path()).without_writes()?,
+        Detail::Fingerprint,
+    )
+}
+
+/// [`fingerprint`] that writes its objects into the repository, for an import
+/// that reads them.
 pub(super) fn inspect_keeping(
     context: &Context,
     worktree: &Path,
     scratch_parent: &Path,
 ) -> Result<Inspection, ContentError> {
     let scratch = Scratch::create(scratch_parent)?;
-    scan(&Git::new(context, worktree, scratch.path()))
+    scan(
+        &Git::new(context, worktree, scratch.path()),
+        Detail::Fingerprint,
+    )
 }
 
 /// Captures `request.worktree` as two commits and a bundle part.
@@ -264,7 +292,7 @@ pub fn snapshot(
         state,
         left_behind,
         carried,
-    } = scan(&git)?;
+    } = scan(&git, Detail::Everything)?;
     let index_commit = commit(
         &git,
         &state.index_tree,
@@ -850,7 +878,7 @@ fn static_mode(mode: &str) -> Option<&'static str> {
         .find(|known| *known == mode)
 }
 
-fn scan(git: &Git<'_>) -> Result<Inspection, ContentError> {
+fn scan(git: &Git<'_>, detail: Detail) -> Result<Inspection, ContentError> {
     let mut blockers = Vec::new();
     let Some((branch, head)) = branch_and_head(git, &mut blockers)? else {
         return Err(ContentError::Blocked(blockers));
@@ -923,9 +951,15 @@ fn scan(git: &Git<'_>) -> Result<Inspection, ContentError> {
         );
     }
 
-    let left_behind = left_behind(git, &branch, &staged, &unsent_lfs)?;
-    let mut carried = carried(git, &private, &disk, &intent_to_add)?;
-    carried.filters = applied_filters(git, &filtered, unsent_lfs.len() < lfs.len())?;
+    let (left_behind, carried) = match detail {
+        Detail::Fingerprint => Default::default(),
+        Detail::Everything => {
+            let left_behind = left_behind(git, &branch, &staged, &unsent_lfs)?;
+            let mut carried = carried(git, &private, &disk, &intent_to_add)?;
+            carried.filters = applied_filters(git, &filtered, unsent_lfs.len() < lfs.len())?;
+            (left_behind, carried)
+        }
+    };
     Ok(Inspection {
         state: TreeState {
             branch,
@@ -974,9 +1008,9 @@ fn left_behind(
                 .map(|(path, _)| path.as_slice()),
         ),
         lfs: names(&mut unsent_lfs.iter().map(Vec::as_slice)),
-        stashes: stashes(git)?,
-        branches: unpushed_branches(git, branch)?,
-        submodule_commits: submodule_commits(git, staged)?,
+        stashes: told(stashes(git)),
+        branches: told(unpushed_branches(git, branch)),
+        submodule_commits: told(submodule_commits(git, staged)),
         ..LeftBehind::default()
     })
 }
@@ -1013,20 +1047,32 @@ fn stashes(git: &Git<'_>) -> Result<u64, ContentError> {
     Ok(count.parse().unwrap_or_default())
 }
 
+/// What stays is only told to the person: a list git cannot make is left out,
+/// and never stops a move. The failure is not logged in detail, which may name
+/// branches and paths.
+fn told<T: Default>(listed: Result<T, ContentError>) -> T {
+    listed.unwrap_or_else(|_unread| {
+        tracing::warn!("a list of what a move leaves behind cannot be made");
+        T::default()
+    })
+}
+
 /// The local branches other than `moved` with a commit no remote has.
 fn unpushed_branches(git: &Git<'_>, moved: &str) -> Result<Vec<String>, ContentError> {
-    let listing = git.run(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
-    let mut unpushed = Vec::new();
-    for branch in String::from_utf8_lossy(&listing).lines() {
-        if unpushed.len() == MAX_LISTED_NAMES {
-            break;
-        }
-        let reference = format!("refs/heads/{branch}");
-        if branch != moved && has_unpushed(git, &reference)? {
-            unpushed.push(branch.to_owned());
-        }
-    }
-    Ok(unpushed)
+    let unpushed = git.run(&["rev-list", "--branches", "--not", "--remotes"])?;
+    let unpushed: BTreeSet<&[u8]> = unpushed.split(|byte| *byte == b'\n').collect();
+    let tips = git.run(&[
+        "for-each-ref",
+        "--format=%(objectname) %(refname:short)",
+        "refs/heads",
+    ])?;
+    Ok(String::from_utf8_lossy(&tips)
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(tip, branch)| *branch != moved && unpushed.contains(tip.as_bytes()))
+        .map(|(_, branch)| branch.to_owned())
+        .take(MAX_LISTED_NAMES)
+        .collect())
 }
 
 fn has_unpushed(git: &Git<'_>, revision: &str) -> Result<bool, ContentError> {

@@ -366,3 +366,27 @@ async fn the_note_names_the_whole_paths_and_what_stayed() {
     pair.target.registry.stop(&session()).await.expect("stop");
     pair.stop.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_branch_elsewhere_does_not_stop_the_plan() {
+    let pair = Pair::new("plan-broken", |_| {}).await;
+    let worktree = pair.worktree().await;
+    let common = pohunek_test_support::git::command()
+        .arg("-C")
+        .arg(&worktree)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .expect("run git");
+    let common = PathBuf::from(String::from_utf8(common.stdout).expect("utf-8").trim());
+    // A branch whose commit is gone.
+    fs::write(
+        common.join("refs/heads/broken"),
+        format!("{}\n", "1".repeat(40)),
+    )
+    .expect("ref");
+
+    let planned = pair.plan().await;
+
+    assert_eq!(planned.blockers, []);
+    pair.end().await;
+}

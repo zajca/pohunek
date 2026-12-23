@@ -14,11 +14,11 @@ use package::directory::build_directory_archive;
 use package::{read_archive, Limits};
 use pohunek_daemon::agent::host::{definition_from_archive, Transfer};
 use pohunek_daemon::checkpoint::{
-    export_conversation, import_code, inspect, install_conversation, keep_bundle, keep_captured,
-    release_kept, snapshot, target_haves, Area, CodeSection, ContentError, Context,
-    ConversationSection, Destination, HostRef, ImportRequest, Imported, KeptWorktree, Manifest,
-    ManifestParts, PartRole, Preparation, RuntimeSection, Snapshot, SnapshotRequest, Staging,
-    BUNDLE_PART,
+    export_conversation, import_code, import_code_journaled, inspect, install_conversation,
+    keep_bundle, keep_captured, release_kept, snapshot, target_haves, Area, CodeSection,
+    ContentError, Context, ConversationSection, Destination, HostRef, ImportRequest, Imported,
+    KeptWorktree, Manifest, ManifestParts, PartRole, Preparation, RuntimeSection, Snapshot,
+    SnapshotRequest, Staging, BUNDLE_PART,
 };
 use pohunek_service_config::{MoveLimits, DEFAULT_MOVE_LIMITS};
 use pohunek_test_support::{tempdir, workspace_root};
@@ -2042,4 +2042,93 @@ fn an_undone_way_back_gives_the_kept_files_their_permissions_again() {
     undo.undo().expect("undo");
 
     assert_eq!(mode_of(&hosts.worktree, "key.local"), 0o600);
+}
+
+#[test]
+fn a_daemon_that_ends_after_receiving_leaves_no_kept_pack() {
+    let hosts = Hosts::new();
+    hosts.work();
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let taken = capture(&context, &hosts.worktree, &hosts.target, &out, MOVE);
+    send_bundle(&out, &into, &taken.code);
+    let path = hosts.root.join("arrived");
+    let path_for = move |_branch: &str| Ok(path.clone());
+
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        import_code_journaled(
+            &context,
+            &ImportRequest {
+                repo: &hosts.target,
+                move_id: MOVE,
+                code: &taken.code,
+                area: &into,
+                prepared: None,
+                kept: false,
+                destination: Destination {
+                    new_worktree: &path_for,
+                    kept: None,
+                },
+            },
+            &mut |_plan| panic!("the daemon ends before the plan is written down"),
+        )
+    }));
+
+    assert!(ended.is_err());
+    assert_eq!(keep_files(&hosts.target), 0);
+}
+
+#[test]
+fn an_ignored_folder_nobody_can_read_does_not_stop_the_way_back() {
+    let hosts = Hosts::new();
+    hosts.work();
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let taken = capture(&context, &hosts.worktree, &hosts.target, &out, MOVE);
+    send_bundle(&out, &into, &taken.code);
+    let arrived = hosts.root.join("arrived");
+    import(
+        &context,
+        &hosts.target,
+        &taken.code,
+        &into,
+        &arrived,
+        None,
+        MOVE,
+    )
+    .expect("there");
+    write(&arrived, "untracked/other.txt", "new on the target\n");
+    let back_out = Staging::open(&hosts.root.join("staging-back-out"), DEFAULT_MOVE_LIMITS)
+        .expect("staging")
+        .area(MOVE_BACK)
+        .expect("area");
+    let back_in = Staging::open(&hosts.root.join("staging-back-in"), DEFAULT_MOVE_LIMITS)
+        .expect("staging")
+        .area(MOVE_BACK)
+        .expect("area");
+    let returned = capture(&context, &arrived, &hosts.source, &back_out, MOVE_BACK);
+    send_bundle(&back_out, &back_in, &returned.code);
+    // `build/` is ignored; a container may have left such a folder there.
+    let closed = hosts.worktree.join("build/closed");
+    std::fs::create_dir_all(&closed).expect("dir");
+    set_mode(&hosts.worktree, "build/closed", 0o000);
+
+    let back = import(
+        &context,
+        &hosts.source,
+        &returned.code,
+        &back_in,
+        &hosts.root.join("fresh"),
+        Some(KeptWorktree {
+            path: hosts.worktree.clone(),
+            sent_digest: taken.state.digest(),
+        }),
+        MOVE_BACK,
+    );
+    set_mode(&hosts.worktree, "build/closed", 0o700);
+
+    let (imported, _undo) = back.expect("back");
+    assert!(imported.in_place, "{imported:?}");
 }

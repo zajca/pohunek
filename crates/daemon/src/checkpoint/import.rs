@@ -30,12 +30,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::beneath::{components, Kind, Root};
+use super::durable::{persist_changed, persist_new};
 use super::git::Git;
-use super::keep::{bundled_pack, keep_pack, remove_keeps};
+use super::keep::bundled_pack;
 use super::manifest::CodeSection;
 use super::snapshot::{
-    inspect, inspect_keeping, move_ref, present_commits, read_bundle_header, records, Inspection,
-    TreeState, EXECUTABLE_MODE, FILE_MODE, GITLINK_MODE, LINK_MODE,
+    fingerprint, inspect_keeping, move_ref, present_commits, read_bundle_header, records,
+    Inspection, TreeState, EXECUTABLE_MODE, FILE_MODE, GITLINK_MODE, LINK_MODE,
 };
 use super::staging::{Area, BUNDLE_PART};
 use super::{validate_id, ContentError, Context, Scratch};
@@ -47,8 +48,6 @@ const SHORT_ID_LENGTH: usize = 8;
 const PERMISSION_BITS: u32 = 0o777;
 /// The bits that concern the owner of a file.
 const OWNER_BITS: u32 = 0o700;
-/// Starts the message of the `.keep` file of an import.
-const KEEP_PREFIX: &str = "pohunek import ";
 /// The all-zero id that makes `update-ref` require a new ref.
 const SHA1_LENGTH: usize = 40;
 /// Longest link target written.
@@ -183,6 +182,27 @@ impl CodePlan {
         }
     }
 
+    /// Flushes the files the plan wrote.
+    fn persist(&self) -> Result<(), ContentError> {
+        match &self.worktree {
+            WorktreePlan::New { path } => persist_new(path),
+            WorktreePlan::InPlace {
+                path,
+                removed,
+                written,
+                narrowed,
+                ..
+            } => persist_changed(
+                path,
+                removed
+                    .iter()
+                    .chain(written)
+                    .map(|entry| entry.path.as_slice())
+                    .chain(narrowed.iter().map(|(file, _)| file.as_slice())),
+            ),
+        }
+    }
+
     /// Reverts whatever part of the plan was carried out.
     ///
     /// A branch or file that holds neither what was there before nor what the
@@ -194,8 +214,6 @@ impl CodePlan {
     pub fn undo(&self, context: &Context, scratch_parent: &Path) -> Result<(), ContentError> {
         let scratch = Scratch::create(scratch_parent)?;
         let git = Git::new(context, &self.repo, scratch.path());
-        // A daemon that ended under the import left the pack kept.
-        release_keep(&git, &format!("{KEEP_PREFIX}{}", self.move_id));
         let results = [self.undo_worktree(&git), self.undo_branch(&git)];
         let mut first = Ok(());
         for reverted in results {
@@ -249,11 +267,7 @@ impl CodePlan {
                 for (file, bits) in narrowed {
                     set_bits(&root, file, *bits)?;
                 }
-                restore_index(
-                    &Git::new(git.context(), path, git.scratch()),
-                    previous_tree,
-                    previous_intent_to_add,
-                )
+                restore_index(&git.at(path), previous_tree, previous_intent_to_add)
             }
         }
     }
@@ -468,10 +482,9 @@ pub fn import_code_journaled(
 ) -> Result<(Imported, CodeImport), ContentError> {
     validate_id(request.move_id, "move id")?;
     let scratch = Scratch::create(request.area.path())?;
-    let git = Git::new(context, request.repo, scratch.path());
+    let git = Git::new(context, request.repo, scratch.path()).durable();
     let code = request.code;
     check_branch_name(&git, &code.branch)?;
-    let keep = format!("{KEEP_PREFIX}{}", request.move_id);
     if request.kept {
         // The objects are already here, held by a kept pack.
         let needed = [
@@ -487,10 +500,7 @@ pub fn import_code_journaled(
         }
     } else {
         let bundle = check_bundle(&git, code, request.area, request.move_id)?;
-        if let Err(error) = receive_bundle(&git, &bundle, code, &keep) {
-            release_keep(&git, &keep);
-            return Err(error);
-        }
+        receive_bundle(&git, &bundle, code)?;
     }
 
     let planned = plan(&git, request).and_then(|(plan, imported)| {
@@ -499,19 +509,14 @@ pub fn import_code_journaled(
     });
     let (plan, imported) = match planned {
         Ok(planned) => planned,
-        Err(error) => {
-            release_keep(&git, &keep);
-            return Err(error);
-        }
+        Err(error) => return Err(error),
     };
     let import = CodeImport {
         context: context.clone(),
         scratch_parent: request.area.path().to_path_buf(),
         plan,
     };
-    let applied = apply(&git, request, &import.plan);
-    // The branch and the index hold the objects from here on.
-    release_keep(&git, &keep);
+    let applied = apply(&git, request, &import.plan).and_then(|()| import.plan.persist());
     match applied {
         Ok(()) => Ok((imported, import)),
         Err(error) => {
@@ -559,21 +564,22 @@ pub(super) fn check_bundle(
     Ok(bundle)
 }
 
-/// Takes the pack of a checked bundle into the repository, held by a `.keep`
-/// file. No ref is written: the captured commit holds uncommitted files.
+/// Takes the pack of a checked bundle into the repository. No ref is written:
+/// the captured commit holds uncommitted files. No `.keep` file either: a
+/// daemon that dies here leaves objects that git drops when it next collects,
+/// and until the branch and the index hold them they are too young for that.
 ///
 /// `index-pack --strict` checks every object and every link, which a fetch from
 /// a bundle leaves out on older git. No repository lock is taken, because it
 /// reads no worktree and a large pack takes minutes.
-fn receive_bundle(
-    git: &Git<'_>,
-    bundle: &Path,
-    code: &CodeSection,
-    message: &str,
-) -> Result<(), ContentError> {
+fn receive_bundle(git: &Git<'_>, bundle: &Path, code: &CodeSection) -> Result<(), ContentError> {
     let broken = |error: ContentError| ContentError::refused("broken_bundle", error.to_string());
     let pack = bundled_pack(git, bundle)?;
-    keep_pack(git, &pack, message, &["--fix-thin", "--strict"]).map_err(broken)?;
+    git.run_with(
+        &["index-pack", "--stdin", "--fix-thin", "--strict"],
+        Some(&pack),
+    )
+    .map_err(broken)?;
     let mut revisions = vec![
         "rev-list",
         "--objects",
@@ -584,14 +590,6 @@ fn receive_bundle(
     revisions.extend(code.bundle.prerequisites.iter().map(String::as_str));
     revisions.extend(code.linked.as_deref());
     git.run(&revisions).map(drop).map_err(broken)
-}
-
-/// Releases the `.keep` file of an import; one that stays only keeps a pack
-/// from being repacked.
-fn release_keep(git: &Git<'_>, message: &str) {
-    if let Err(error) = remove_keeps(git, |held| held == message) {
-        tracing::warn!(%error, "releasing the pack of a move import failed");
-    }
 }
 
 /// The entries of the tree of `commit`, each with a safe path.
@@ -747,7 +745,7 @@ pub fn planned_branch(
     let git = Git::new(context, repo, scratch.path());
     check_branch_name(&git, branch)?;
     if let Some(kept) = kept {
-        if unchanged(&git, kept, inspect)?.is_some_and(|state| state.branch == branch) {
+        if unchanged(&git, kept, fingerprint)?.is_some_and(|state| state.branch == branch) {
             return Ok((branch.to_owned(), false));
         }
     }
@@ -1173,7 +1171,7 @@ fn restore_index(git: &Git<'_>, tree: &str, intent_to_add: &[String]) -> Result<
 
 fn set_index(git: &Git<'_>, worktree: &Path, code: &CodeSection) -> Result<(), ContentError> {
     restore_index(
-        &Git::new(git.context(), worktree, git.scratch()),
+        &git.at(worktree),
         &format!("{}^{{tree}}", code.index_commit),
         &code.intent_to_add,
     )

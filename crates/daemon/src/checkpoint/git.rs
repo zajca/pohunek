@@ -34,6 +34,9 @@ const POLL_LIMIT: Duration = Duration::from_millis(20);
 /// The configuration keys that give a filter driver its storing program.
 const FILTER_DRIVER_KEYS: &str = r"^filter\..*\.(clean|process)$";
 
+/// Settings of a run whose writes have to be on disk once git returns.
+const DURABLE_SETTINGS: &[&str] = &["core.fsync=all", "core.fsyncMethod=fsync"];
+
 /// Settings of every run: no background maintenance, no line-ending
 /// conversion, strict path and object checks, no transport except a local
 /// file, and a harmless stand-in for the program a repository may name to
@@ -49,9 +52,6 @@ const SETTINGS: &[&str] = &[
     "protocol.allow=never",
     "protocol.file.allow=always",
     "core.quotePath=false",
-    // What an import writes is on disk once git returns.
-    "core.fsync=all",
-    "core.fsyncMethod=fsync",
     "core.alternateRefsCommand=true",
     "fetch.fsckObjects=true",
     "transfer.fsckObjects=true",
@@ -92,6 +92,8 @@ pub(super) struct Git<'a> {
     /// Where new objects go instead of the repository, and the repository's
     /// own objects, which are then only read.
     objects: Option<(PathBuf, PathBuf)>,
+    /// Whether git flushes what it writes.
+    durable: bool,
 }
 
 /// The exit status of a run and the file holding its standard output.
@@ -109,6 +111,24 @@ impl<'a> Git<'a> {
             scratch,
             index: None,
             objects: None,
+            durable: false,
+        }
+    }
+
+    /// This repository with git flushing what it writes.
+    pub(super) fn durable(self) -> Self {
+        Self {
+            durable: true,
+            ..self
+        }
+    }
+
+    /// The same runs against the checkout `repo`, with its own index.
+    pub(super) fn at(&self, repo: &Path) -> Self {
+        Self {
+            repo: repo.to_path_buf(),
+            index: None,
+            ..self.clone()
         }
     }
 
@@ -263,6 +283,11 @@ impl<'a> Git<'a> {
         let mut command = git_command(&self.repo, &self.scope()).map_err(fail)?;
         for setting in SETTINGS {
             command.arg("-c").arg(setting);
+        }
+        if self.durable {
+            for setting in DURABLE_SETTINGS {
+                command.arg("-c").arg(setting);
+            }
         }
         command.args(args);
         command.envs(ENVIRONMENT).envs(COMMIT_IDENTITY);
