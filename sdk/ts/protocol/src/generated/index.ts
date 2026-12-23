@@ -228,6 +228,7 @@ export type { SandboxAttestation } from "./SandboxAttestation";
 export type { SandboxDownload } from "./SandboxDownload";
 export type { SandboxFile } from "./SandboxFile";
 export type { SandboxKind } from "./SandboxKind";
+export type { SandboxLimits } from "./SandboxLimits";
 export type { SandboxName } from "./SandboxName";
 export type { SandboxNames } from "./SandboxNames";
 export type { SandboxNetwork } from "./SandboxNetwork";
