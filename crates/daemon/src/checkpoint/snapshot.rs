@@ -11,11 +11,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use super::beneath::{Kind, Root};
 use super::git::Git;
-use super::manifest::{BundlePart, CodeSection, LeftBehind, MAX_LISTED_NAMES};
+use super::manifest::{
+    BundlePart, CodeSection, LeftBehind, PrivateFile, MAX_LISTED_NAMES, MAX_PRIVATE_FILES,
+};
 use super::staging::{Area, BUNDLE_PART};
 use super::{hash_reader, sha256_hex, validate_id, Blocker, ContentError, Context, Scratch};
 
@@ -31,10 +34,42 @@ pub(super) const LINK_MODE: &str = "120000";
 pub(super) const EXECUTABLE_MODE: &str = "100755";
 /// Git mode of a plain file entry.
 pub(super) const FILE_MODE: &str = "100644";
+/// The filter of large files.
+const LFS_FILTER: &str = "lfs";
 /// The first line of an LFS pointer.
 const LFS_POINTER_PREFIX: &str = "version https://git-lfs.github.com/spec/v1";
 /// An LFS pointer is shorter than this.
 const MAX_LFS_POINTER_BYTES: u64 = 1024;
+/// File names under which credentials are usually kept.
+const CREDENTIAL_NAMES: [&str; 12] = [
+    ".env",
+    ".envrc",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    ".htpasswd",
+    "credentials",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+];
+/// Endings of key and credential files.
+const CREDENTIAL_SUFFIXES: [&str; 8] = [
+    ".env",
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".ppk",
+    ".keystore",
+    ".jks",
+];
+/// The permission bits of a file mode.
+const PERMISSION_BITS: u32 = 0o777;
+/// The bit that lets users outside the group read a file.
+const OTHERS_READ: u32 = 0o004;
 /// Most commits a target reports as present.
 const MAX_HAVES: usize = 2048;
 /// State files of a git operation in progress, which a move would drop.
@@ -96,6 +131,23 @@ pub struct Inspection {
     pub state: TreeState,
     /// What a move does not carry.
     pub left_behind: LeftBehind,
+    /// What the move has to carry.
+    pub carried: Carried,
+}
+
+/// What the changes of a worktree add to what the repository's remotes have.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Carried {
+    /// Bytes of the changed and untracked files and of the unpushed commits.
+    pub bytes: u64,
+    /// The largest changed or untracked file and its size.
+    pub largest: Option<(String, u64)>,
+    /// Untracked files whose name is that of a credential.
+    pub credentials: Vec<String>,
+    /// The filter drivers this repository configures and applies to files of
+    /// the worktree, whose content travels as it stands on disk.
+    pub filters: Vec<String>,
+    private: Vec<PrivateFile>,
 }
 
 /// The inputs of [`snapshot`].
@@ -147,12 +199,43 @@ struct Unhashed {
     source: PathBuf,
 }
 
-/// Scans `worktree` and writes the objects of its fingerprint.
+/// The names among `filters` for which `repo` configures no driver.
+///
+/// # Errors
+///
+/// A failure to read the configuration.
+pub(crate) fn missing_filters(
+    context: &Context,
+    repo: &Path,
+    scratch_parent: &Path,
+    filters: &[String],
+) -> Result<Vec<String>, ContentError> {
+    let scratch = Scratch::create(scratch_parent)?;
+    let configured = Git::new(context, repo, scratch.path()).filter_drivers()?;
+    Ok(filters
+        .iter()
+        .filter(|filter| !configured.contains(*filter))
+        .cloned()
+        .collect())
+}
+
+/// Scans `worktree` without writing an object into its repository.
 ///
 /// # Errors
 ///
 /// [`ContentError::Blocked`] lists every reason the content cannot move.
 pub fn inspect(
+    context: &Context,
+    worktree: &Path,
+    scratch_parent: &Path,
+) -> Result<Inspection, ContentError> {
+    let scratch = Scratch::create(scratch_parent)?;
+    scan(&Git::new(context, worktree, scratch.path()).without_writes()?)
+}
+
+/// [`inspect`] that writes the objects of the fingerprint into the repository,
+/// for an import that reads them.
+pub(super) fn inspect_keeping(
     context: &Context,
     worktree: &Path,
     scratch_parent: &Path,
@@ -177,7 +260,11 @@ pub fn snapshot(
     validate_id(request.move_id, "move id")?;
     let scratch = Scratch::create(request.area.path())?;
     let git = Git::new(context, request.worktree, scratch.path());
-    let Inspection { state, left_behind } = scan(&git)?;
+    let Inspection {
+        state,
+        left_behind,
+        carried,
+    } = scan(&git)?;
     let index_commit = commit(
         &git,
         &state.index_tree,
@@ -240,6 +327,7 @@ pub fn snapshot(
             worktree_commit,
             linked,
             intent_to_add: state.intent_to_add.clone(),
+            private: carried.private,
             bundle: BundlePart {
                 size,
                 sha256,
@@ -511,8 +599,11 @@ fn read_index(
     Ok(staged)
 }
 
-/// The tracked and untracked paths whose `filter` attribute is `lfs`.
-fn lfs_paths(git: &Git<'_>, paths: &BTreeSet<Vec<u8>>) -> Result<BTreeSet<Vec<u8>>, ContentError> {
+/// The tracked and untracked paths with a `filter` attribute, and its value.
+fn filtered_paths(
+    git: &Git<'_>,
+    paths: &BTreeSet<Vec<u8>>,
+) -> Result<BTreeMap<Vec<u8>, String>, ContentError> {
     let mut asked = Vec::new();
     for path in paths {
         asked.extend_from_slice(path);
@@ -525,8 +616,13 @@ fn lfs_paths(git: &Git<'_>, paths: &BTreeSet<Vec<u8>>) -> Result<BTreeSet<Vec<u8
         .as_chunks::<3>()
         .0
         .iter()
-        .filter(|chunk| chunk[2] == b"lfs")
-        .map(|chunk| chunk[0].to_vec())
+        .filter(|chunk| !matches!(chunk[2], b"unspecified" | b"unset" | b"set"))
+        .map(|chunk| {
+            (
+                chunk[0].to_vec(),
+                String::from_utf8_lossy(chunk[2]).into_owned(),
+            )
+        })
         .collect())
 }
 
@@ -608,6 +704,7 @@ fn disk_entries(
     staged: &BTreeMap<Vec<u8>, Staged>,
     paths: &BTreeSet<Vec<u8>>,
     lfs: &BTreeSet<Vec<u8>>,
+    unsent_lfs: &mut Vec<Vec<u8>>,
     blockers: &mut Vec<Blocker>,
 ) -> Result<BTreeMap<Vec<u8>, Entry>, ContentError> {
     let root = Root::open(git.repo())?;
@@ -664,6 +761,7 @@ fn disk_entries(
                 };
                 match recorded {
                     Some(recorded) if unchanged_lfs => {
+                        unsent_lfs.push(path.clone());
                         entries.insert(
                             path.clone(),
                             Entry {
@@ -687,10 +785,10 @@ fn disk_entries(
         asked.push(b'\n');
     }
     let input = git.input(&asked)?;
-    let answers = git.run_with(
-        &["hash-object", "-w", "--no-filters", "--stdin-paths"],
-        Some(&input),
-    )?;
+    let mut hash = vec!["hash-object"];
+    hash.extend(git.keeps_objects().then_some("-w"));
+    hash.extend(["--no-filters", "--stdin-paths"]);
+    let answers = git.run_with(&hash, Some(&input))?;
     let answers = String::from_utf8_lossy(&answers);
     let oids: Vec<&str> = answers.lines().collect();
     if oids.len() != unhashed.len() {
@@ -740,7 +838,10 @@ fn write_tree(git: &Git<'_>, entries: &BTreeMap<Vec<u8>, Entry>) -> Result<Strin
     }
     let input = private.input(&info)?;
     private.run_with(&["update-index", "-z", "--index-info"], Some(&input))?;
-    private.line(&["write-tree"])
+    let mut write = vec!["write-tree"];
+    // A scan that writes no blob has trees that name absent ones.
+    write.extend((!private.keeps_objects()).then_some("--missing-ok"));
+    private.line(&write)
 }
 
 fn static_mode(mode: &str) -> Option<&'static str> {
@@ -785,8 +886,21 @@ fn scan(git: &Git<'_>) -> Result<Inspection, ContentError> {
             paths.insert(path.to_vec());
         }
     }
-    let lfs = lfs_paths(&private, &paths)?;
-    let disk = disk_entries(&private, &staged, &paths, &lfs, &mut blockers)?;
+    let filtered = filtered_paths(&private, &paths)?;
+    let lfs: BTreeSet<Vec<u8>> = filtered
+        .iter()
+        .filter(|(_, filter)| *filter == LFS_FILTER)
+        .map(|(path, _)| path.clone())
+        .collect();
+    let mut unsent_lfs = Vec::new();
+    let disk = disk_entries(
+        &private,
+        &staged,
+        &paths,
+        &lfs,
+        &mut unsent_lfs,
+        &mut blockers,
+    )?;
     if !blockers.is_empty() {
         return Err(ContentError::Blocked(blockers));
     }
@@ -809,6 +923,32 @@ fn scan(git: &Git<'_>) -> Result<Inspection, ContentError> {
         );
     }
 
+    let left_behind = left_behind(git, &branch, &staged, &unsent_lfs)?;
+    let mut carried = carried(git, &private, &disk, &intent_to_add)?;
+    carried.filters = applied_filters(git, &filtered, unsent_lfs.len() < lfs.len())?;
+    Ok(Inspection {
+        state: TreeState {
+            branch,
+            head,
+            index_tree: write_tree(git, &index)?,
+            worktree_tree: write_tree(git, &disk)?,
+            intent_to_add: intent_to_add
+                .iter()
+                .map(|path| utf8_path(path))
+                .collect::<Result<_, _>>()?,
+        },
+        left_behind,
+        carried,
+    })
+}
+
+/// What stays on this host when the worktree of `branch` moves.
+fn left_behind(
+    git: &Git<'_>,
+    branch: &str,
+    staged: &BTreeMap<Vec<u8>, Staged>,
+    unsent_lfs: &[Vec<u8>],
+) -> Result<LeftBehind, ContentError> {
     let ignored_listing = git.with_index(copy_index(git)?).run(&[
         "ls-files",
         "-z",
@@ -824,7 +964,7 @@ fn scan(git: &Git<'_>) -> Result<Inspection, ContentError> {
             .map(|path| String::from_utf8_lossy(path).into_owned())
             .collect()
     };
-    let left_behind = LeftBehind {
+    Ok(LeftBehind {
         ignored_count: ignored.len() as u64,
         ignored: names(&mut ignored.iter().copied()),
         submodules: names(
@@ -833,22 +973,185 @@ fn scan(git: &Git<'_>) -> Result<Inspection, ContentError> {
                 .filter(|(_, entry)| entry.mode == GITLINK_MODE)
                 .map(|(path, _)| path.as_slice()),
         ),
-        lfs: names(&mut lfs.iter().map(Vec::as_slice)),
+        lfs: names(&mut unsent_lfs.iter().map(Vec::as_slice)),
+        stashes: stashes(git)?,
+        branches: unpushed_branches(git, branch)?,
+        submodule_commits: submodule_commits(git, staged)?,
         ..LeftBehind::default()
-    };
-    Ok(Inspection {
-        state: TreeState {
-            branch,
-            head,
-            index_tree: write_tree(git, &index)?,
-            worktree_tree: write_tree(git, &disk)?,
-            intent_to_add: intent_to_add
-                .iter()
-                .map(|path| utf8_path(path))
-                .collect::<Result<_, _>>()?,
-        },
-        left_behind,
     })
+}
+
+/// Of the filters on `filtered`, those this repository has a driver for.
+/// Unchanged large files stay behind, so their filter is needed only for a
+/// changed one.
+fn applied_filters(
+    git: &Git<'_>,
+    filtered: &BTreeMap<Vec<u8>, String>,
+    changed_lfs: bool,
+) -> Result<Vec<String>, ContentError> {
+    if filtered.is_empty() {
+        return Ok(Vec::new());
+    }
+    let configured = git.filter_drivers()?;
+    let applied: BTreeSet<&String> = filtered
+        .values()
+        .filter(|filter| *filter != LFS_FILTER || changed_lfs)
+        .filter(|filter| configured.contains(*filter))
+        .collect();
+    Ok(applied.into_iter().cloned().collect())
+}
+
+/// How many stashes the repository holds.
+fn stashes(git: &Git<'_>) -> Result<u64, ContentError> {
+    if git
+        .probe(&["rev-parse", "-q", "--verify", "refs/stash"])?
+        .is_none()
+    {
+        return Ok(0);
+    }
+    let count = git.line(&["rev-list", "--walk-reflogs", "--count", "refs/stash"])?;
+    Ok(count.parse().unwrap_or_default())
+}
+
+/// The local branches other than `moved` with a commit no remote has.
+fn unpushed_branches(git: &Git<'_>, moved: &str) -> Result<Vec<String>, ContentError> {
+    let listing = git.run(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
+    let mut unpushed = Vec::new();
+    for branch in String::from_utf8_lossy(&listing).lines() {
+        if unpushed.len() == MAX_LISTED_NAMES {
+            break;
+        }
+        let reference = format!("refs/heads/{branch}");
+        if branch != moved && has_unpushed(git, &reference)? {
+            unpushed.push(branch.to_owned());
+        }
+    }
+    Ok(unpushed)
+}
+
+fn has_unpushed(git: &Git<'_>, revision: &str) -> Result<bool, ContentError> {
+    Ok(!git
+        .run(&["rev-list", "--max-count=1", revision, "--not", "--remotes"])?
+        .is_empty())
+}
+
+/// The populated submodules whose commit no remote of theirs has.
+fn submodule_commits(
+    git: &Git<'_>,
+    staged: &BTreeMap<Vec<u8>, Staged>,
+) -> Result<Vec<String>, ContentError> {
+    let mut found = Vec::new();
+    for (path, _) in staged
+        .iter()
+        .filter(|(_, entry)| entry.mode == GITLINK_MODE)
+    {
+        let directory = git.repo().join(OsStr::from_bytes(path));
+        if found.len() == MAX_LISTED_NAMES || !directory.join(".git").exists() {
+            continue;
+        }
+        if has_unpushed(&Git::new(git.context(), &directory, git.scratch()), "HEAD")? {
+            found.push(String::from_utf8_lossy(path).into_owned());
+        }
+    }
+    Ok(found)
+}
+
+/// Sizes the changed and untracked files of the worktree and the commits no
+/// remote has, and notes which of those files are closed to others or named
+/// like a credential.
+fn carried(
+    git: &Git<'_>,
+    private: &Git<'_>,
+    disk: &BTreeMap<Vec<u8>, Entry>,
+    intent_to_add: &BTreeSet<Vec<u8>>,
+) -> Result<Carried, ContentError> {
+    let untracked = private.run(&["ls-files", "-z", "-o", "--exclude-standard"])?;
+    let untracked: BTreeSet<&[u8]> = records(&untracked)
+        .chain(intent_to_add.iter().map(Vec::as_slice))
+        .collect();
+    let changed = private.run(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--ignore-submodules=all",
+        "--name-only",
+        "-z",
+        "HEAD",
+    ])?;
+    let changed: BTreeSet<&[u8]> = records(&changed).chain(untracked.iter().copied()).collect();
+
+    let unpushed = git.line(&[
+        "rev-list",
+        "--objects",
+        "--disk-usage",
+        "HEAD",
+        "--not",
+        "--remotes",
+    ])?;
+    let mut carried = Carried {
+        bytes: unpushed.parse().unwrap_or_default(),
+        ..Carried::default()
+    };
+    for path in changed {
+        let Some(entry) = disk.get(path) else {
+            continue;
+        };
+        if entry.mode == GITLINK_MODE {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(git.repo().join(OsStr::from_bytes(path)))
+            .map_err(ContentError::io("read a file's size"))?;
+        let name = || String::from_utf8_lossy(path).into_owned();
+        carried.bytes = carried.bytes.saturating_add(metadata.len());
+        if carried
+            .largest
+            .as_ref()
+            .is_none_or(|(_, size)| *size < metadata.len())
+        {
+            carried.largest = Some((name(), metadata.len()));
+        }
+        if untracked.contains(path)
+            && carried.credentials.len() < MAX_LISTED_NAMES
+            && is_credential_name(path)
+        {
+            carried.credentials.push(name());
+        }
+        let mode = metadata.mode() & PERMISSION_BITS;
+        if entry.mode != LINK_MODE && mode & OTHERS_READ == 0 {
+            if carried.private.len() == MAX_PRIVATE_FILES {
+                return Err(ContentError::Blocked(vec![Blocker {
+                    code: "too_many_private_files",
+                    path: None,
+                }]));
+            }
+            carried.private.push(PrivateFile {
+                path: utf8_path(path)?,
+                mode,
+            });
+        }
+    }
+    Ok(carried)
+}
+
+/// Whether the file name of `path` is one under which credentials are usually
+/// kept. The file is never read.
+fn is_credential_name(path: &[u8]) -> bool {
+    let name = path.rsplit(|byte| *byte == b'/').next().unwrap_or(path);
+    let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+    let template = [".example", ".sample", ".template", ".dist", ".pub"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix));
+    !template
+        && (CREDENTIAL_NAMES.contains(&name.as_str())
+            || name.starts_with(".env.")
+            || CREDENTIAL_SUFFIXES
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+            || (Path::new(&name)
+                .extension()
+                .is_some_and(|extension| extension == "json")
+                && (name.starts_with("credentials") || name.contains("service-account"))))
 }
 
 impl TreeState {

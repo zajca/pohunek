@@ -4,6 +4,7 @@ checkpoint.complete.bytes
 checkpoint.complete.captured_at
 checkpoint.complete.chain_bytes
 checkpoint.complete.checkpoint_id
+checkpoint.complete.credential_files
 checkpoint.complete.epoch
 checkpoint.complete.full_bytes
 checkpoint.complete.kept
@@ -22,6 +23,7 @@ checkpoint.pending.bytes
 checkpoint.pending.captured_at
 checkpoint.pending.chain_bytes
 checkpoint.pending.checkpoint_id
+checkpoint.pending.credential_files
 checkpoint.pending.epoch
 checkpoint.pending.full_bytes
 checkpoint.pending.kept

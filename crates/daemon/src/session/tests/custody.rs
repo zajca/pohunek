@@ -573,6 +573,7 @@ async fn a_take_back_over_a_chain_conflicts_everywhere_and_a_second_one_settles_
 async fn a_preflight_refuses_a_session_this_host_owns_but_not_one_that_left() {
     let rig = resumable("custody-preflight").await;
     let params = protocol::HandoverCheckParams {
+        filters: Vec::new(),
         move_id: "m-back".to_owned(),
         session_id: rig.session.id.clone(),
         source_host_id: "h-b".to_owned(),

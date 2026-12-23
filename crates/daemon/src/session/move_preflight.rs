@@ -27,6 +27,7 @@ use super::move_archive::awaits_archive;
 use super::SessionRegistry;
 use crate::agent::host::{self, FolderLayout, TrustState};
 use crate::agent::profile::{OptionRequest, ResolvedAgent};
+use crate::checkpoint::{missing_filters, ContentError};
 use crate::runtime::environment::effective_variable;
 use crate::session_move::repository;
 use crate::store::MoveRole;
@@ -146,6 +147,8 @@ impl Findings {
         self.blockers.push(MoveFinding {
             code: code.to_owned(),
             detail: detail.into(),
+            names: Vec::new(),
+            count: None,
             on_target: false,
         });
     }
@@ -154,6 +157,8 @@ impl Findings {
         self.warnings.push(MoveFinding {
             code: code.to_owned(),
             detail: detail.into(),
+            names: Vec::new(),
+            count: None,
             on_target: false,
         });
     }
@@ -193,6 +198,10 @@ impl SessionRegistry {
         if let Some(project) = project.as_ref() {
             self.check_hooks(params, project, &mut findings).await;
         }
+        if let Some(project) = project.as_ref() {
+            self.check_filters(params, &project.repo_root, staging_root, &mut findings)
+                .await;
+        }
         let repo = project.map(|project| project.repo_root);
         let branch = match repo.as_deref() {
             Some(repo) => {
@@ -219,6 +228,47 @@ impl SessionRegistry {
                 .held_preparation(&params.session_id, &params.source_host_id)
                 .await,
         })
+    }
+
+    /// Refuses content under a filter this repository has no driver for: the
+    /// files arrive as they stand on the source, so a commit here would store
+    /// them without it.
+    async fn check_filters(
+        &self,
+        params: &HandoverCheckParams,
+        repo: &Path,
+        staging_root: &Path,
+        findings: &mut Findings,
+    ) {
+        if params.filters.is_empty() {
+            return;
+        }
+        let context = self.move_context().await;
+        let (repo, root, filters) = (
+            repo.to_path_buf(),
+            staging_root.to_path_buf(),
+            params.filters.clone(),
+        );
+        let missing = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&root).map_err(ContentError::io("open the move data"))?;
+            missing_filters(&context, &repo, &root, &filters)
+        })
+        .await;
+        match missing {
+            Ok(Ok(missing)) if missing.is_empty() => {}
+            Ok(Ok(missing)) => findings.block(
+                "filter_not_configured",
+                format!(
+                    "the worktree uses the git filter `{}`, which the repository there does not \
+                     configure; set it up there first (for git-crypt, `git-crypt unlock`)",
+                    missing.join("`, `")
+                ),
+            ),
+            _ => findings.block(
+                "filter_not_configured",
+                "the filters of the repository there cannot be read",
+            ),
+        }
     }
 
     async fn check_ownership(

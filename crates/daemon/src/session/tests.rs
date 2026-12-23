@@ -68,6 +68,7 @@ mod custody;
 mod data_root_recovery;
 mod launch_input;
 mod lifecycle_queue;
+mod move_content_plan;
 mod move_drive;
 mod move_first_screen;
 mod move_import;

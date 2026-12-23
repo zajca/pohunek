@@ -44,6 +44,9 @@ pub struct CheckpointSlot {
     pub chain_bytes: u64,
     /// Bytes of the bundle the chain started with, which holds everything.
     pub full_bytes: u64,
+    /// Untracked files of the capture whose name is that of a credential.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_files: Vec<String>,
 }
 
 /// A capture the source has sent, or was about to send, and that the other host

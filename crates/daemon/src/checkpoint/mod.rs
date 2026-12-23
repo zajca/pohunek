@@ -73,11 +73,12 @@ pub use keep::{holds_commit, keep_bundle, keep_captured, release_kept, Preparati
 #[doc(inline)]
 pub use manifest::{
     BundlePart, CodeSection, ConversationPart, ConversationSection, HostRef, LeftBehind, Manifest,
-    ManifestParts, PartRole, RuntimeSection, MANIFEST_FORMAT, MAX_MANIFEST_BYTES,
+    ManifestParts, PartRole, PrivateFile, RuntimeSection, MANIFEST_FORMAT, MAX_MANIFEST_BYTES,
 };
+pub(crate) use snapshot::missing_filters;
 #[doc(inline)]
 pub use snapshot::{
-    inspect, snapshot, target_haves, Inspection, Snapshot, SnapshotRequest, TreeState,
+    inspect, snapshot, target_haves, Carried, Inspection, Snapshot, SnapshotRequest, TreeState,
 };
 #[doc(inline)]
 pub(crate) use staging::claimed_elsewhere;

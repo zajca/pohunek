@@ -17,7 +17,13 @@ export type SessionPreparation = {
   prepared_at?: string;
   /**
    * Why nothing more is sent: `limit` when a limit of one of the hosts is
-   * reached. The next turn tries again.
+   * reached, else the code of what keeps the content from moving, such as
+   * `detached_head`. The next turn tries again.
    */
   paused?: string;
+  /**
+   * The untracked files of that state whose name is that of a credential.
+   * They travel with the session.
+   */
+  credential_files?: Array<string>;
 };

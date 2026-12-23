@@ -520,6 +520,7 @@ fn crafted_history(hosts: &Hosts, into: &Area) -> CodeSection {
         worktree_commit: worktree,
         linked: None,
         intent_to_add: Vec::new(),
+        private: Vec::new(),
         bundle: pohunek_daemon::checkpoint::BundlePart {
             size: bytes.len() as u64,
             sha256: sha(&bytes),
@@ -1288,6 +1289,7 @@ fn crafted(hosts: &Hosts, name: &str, into: &Area) -> CodeSection {
         worktree_commit: worktree,
         linked: None,
         intent_to_add: Vec::new(),
+        private: Vec::new(),
         bundle: pohunek_daemon::checkpoint::BundlePart {
             size: bytes.len() as u64,
             sha256: sha(&bytes),
@@ -1430,6 +1432,7 @@ fn a_manifest_is_read_only_in_its_exact_form() {
         worktree_commit: "c".repeat(40),
         linked: None,
         intent_to_add: Vec::new(),
+        private: Vec::new(),
         bundle: pohunek_daemon::checkpoint::BundlePart {
             size: 1,
             sha256: "d".repeat(64),
@@ -1938,4 +1941,105 @@ fn large_file_content_of_a_kept_worktree_is_never_replaced_by_its_pointer() {
         std::fs::read_to_string(hosts.worktree.join("asset.bin")).expect("kept"),
         large
     );
+}
+
+/// The permission bits of `path` below `root`.
+fn mode_of(root: &Path, path: &str) -> u32 {
+    std::fs::metadata(root.join(path))
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+fn set_mode(root: &Path, path: &str, mode: u32) {
+    std::fs::set_permissions(root.join(path), std::fs::Permissions::from_mode(mode))
+        .expect("chmod");
+}
+
+#[test]
+fn a_file_closed_to_others_arrives_closed() {
+    let hosts = Hosts::new();
+    write(&hosts.worktree, "key.local", "invented\n");
+    set_mode(&hosts.worktree, "key.local", 0o600);
+    write(&hosts.worktree, "unstaged.txt", "changed\n");
+    set_mode(&hosts.worktree, "unstaged.txt", 0o640);
+    write(&hosts.worktree, "open.txt", "open\n");
+    set_mode(&hosts.worktree, "open.txt", 0o644);
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let taken = capture(&context, &hosts.worktree, &hosts.target, &out, MOVE);
+    send_bundle(&out, &into, &taken.code);
+    let arrived = hosts.root.join("arrived");
+
+    import(
+        &context,
+        &hosts.target,
+        &taken.code,
+        &into,
+        &arrived,
+        None,
+        MOVE,
+    )
+    .expect("import");
+
+    assert_eq!(mode_of(&arrived, "key.local"), 0o600);
+    assert_eq!(mode_of(&arrived, "unstaged.txt"), 0o640);
+    assert_eq!(mode_of(&arrived, "open.txt") & 0o400, 0o400);
+}
+
+#[test]
+fn an_undone_way_back_gives_the_kept_files_their_permissions_again() {
+    let hosts = Hosts::new();
+    write(&hosts.worktree, "key.local", "invented\n");
+    set_mode(&hosts.worktree, "key.local", 0o600);
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let taken = capture(&context, &hosts.worktree, &hosts.target, &out, MOVE);
+    send_bundle(&out, &into, &taken.code);
+    let arrived = hosts.root.join("arrived");
+    import(
+        &context,
+        &hosts.target,
+        &taken.code,
+        &into,
+        &arrived,
+        None,
+        MOVE,
+    )
+    .expect("there");
+
+    write(&arrived, "key.local", "changed\n");
+    let back_out = Staging::open(&hosts.root.join("staging-back-out"), DEFAULT_MOVE_LIMITS)
+        .expect("staging")
+        .area(MOVE_BACK)
+        .expect("area");
+    let back_in = Staging::open(&hosts.root.join("staging-back-in"), DEFAULT_MOVE_LIMITS)
+        .expect("staging")
+        .area(MOVE_BACK)
+        .expect("area");
+    let returned = capture(&context, &arrived, &hosts.source, &back_out, MOVE_BACK);
+    send_bundle(&back_out, &back_in, &returned.code);
+    let kept = Some(KeptWorktree {
+        path: hosts.worktree.clone(),
+        sent_digest: taken.state.digest(),
+    });
+
+    let (imported, undo) = import(
+        &context,
+        &hosts.source,
+        &returned.code,
+        &back_in,
+        &hosts.root.join("fresh"),
+        kept,
+        MOVE_BACK,
+    )
+    .expect("back");
+    assert!(imported.in_place, "{imported:?}");
+    assert_eq!(mode_of(&hosts.worktree, "key.local"), 0o600);
+    undo.undo().expect("undo");
+
+    assert_eq!(mode_of(&hosts.worktree, "key.local"), 0o600);
 }

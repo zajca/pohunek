@@ -78,4 +78,10 @@ export type HandoverCheckParams = {
    * The repository hook scripts of the session's worktree.
    */
   hook_scripts: Array<HandoverHookScript>;
+  /**
+   * The git filter drivers the source applies to files of the worktree.
+   * The target has to configure them too, or a later commit there stores
+   * the files without them.
+   */
+  filters?: Array<string>;
 };

@@ -117,6 +117,7 @@ pub(super) fn new_slot(checkpoint_id: &str, epoch: u64) -> CheckpointSlot {
         bytes: 0,
         chain_bytes: 0,
         full_bytes: 0,
+        credential_files: Vec::new(),
     }
 }
 

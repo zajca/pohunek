@@ -30,6 +30,34 @@ use crate::store::{CheckpointRecord, MoveRequester, MoveRole};
 
 /// Why a source record stands still: a limit of one of the hosts.
 const PAUSED_LIMIT: &str = "limit";
+/// What a worktree can hold that keeps it from moving until a person acts.
+const CONTENT_BLOCKERS: [&str; 10] = [
+    "git_operation_in_progress",
+    "detached_head",
+    "no_commit",
+    "unmerged_paths",
+    "sparse_checkout",
+    "nested_repository",
+    "dirty_submodule",
+    "special_file",
+    "path_not_utf8",
+    "too_many_private_files",
+];
+
+/// The reason a preparation shows for `findings`, when its content is what
+/// stands in the way.
+fn held_back(findings: &[MoveFinding]) -> Option<&str> {
+    findings.iter().find_map(|finding| {
+        if finding.code == "limit_exceeded" {
+            Some(PAUSED_LIMIT)
+        } else {
+            CONTENT_BLOCKERS
+                .iter()
+                .find(|code| **code == finding.code)
+                .copied()
+        }
+    })
+}
 
 /// What the current idle period of a session still owes.
 #[derive(Debug, Clone, Copy)]
@@ -330,21 +358,9 @@ impl Preparer {
         if self.sessions.has_outgoing_move(id).await {
             return Ok(());
         }
-        // Background work goes on; only what is on disk is captured.
-        let departure = match self.sessions.departure(id, true).await {
-            Ok(departure) => departure,
-            Err(findings) => {
-                debug!(
-                    session_id = %id.0,
-                    reasons = %codes(&findings),
-                    "a session cannot be prepared"
-                );
-                return Ok(());
-            }
-        };
-        if !departure.busy.is_empty() {
+        let Some(departure) = self.ready(id, list).await? else {
             return Ok(());
-        }
+        };
         let repository = departure.repository.clone();
         let Some(entry) = list.send.iter().find(|entry| {
             entry.prepare.contains(&repository) && entry.projects.contains(&repository)
@@ -429,6 +445,58 @@ impl Preparer {
             return Ok(());
         }
         Err(error)
+    }
+
+    /// The session `id` when it can be captured now. One whose content cannot
+    /// move is shown as paused.
+    async fn ready(
+        &self,
+        id: &SessionId,
+        list: &MovePeersResult,
+    ) -> Result<Option<crate::session::Departure>, ProtocolError> {
+        // Background work goes on; only what is on disk is captured.
+        match self.sessions.departure(id, true).await {
+            Ok(departure) => Ok(departure.busy.is_empty().then_some(departure)),
+            Err(findings) => {
+                debug!(
+                    session_id = %id.0,
+                    reasons = %codes(&findings),
+                    "a session cannot be prepared"
+                );
+                if let Some(reason) = held_back(&findings) {
+                    self.pause(id, list, reason).await?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Shows that the preparation of `id` stands still because its content
+    /// cannot move.
+    async fn pause(
+        &self,
+        id: &SessionId,
+        list: &MovePeersResult,
+        reason: &str,
+    ) -> Result<(), ProtocolError> {
+        let Some(repository) = self.sessions.departing_repository(id).await else {
+            return Ok(());
+        };
+        let Some(entry) = list.send.iter().find(|entry| {
+            entry.prepare.contains(&repository) && entry.projects.contains(&repository)
+        }) else {
+            return Ok(());
+        };
+        let driver = Driver {
+            sessions: self.sessions.clone(),
+            peers: self.peers.clone(),
+            host_id: self.host_id.clone(),
+            config_dir: Arc::clone(&self.config_dir),
+            #[cfg(test)]
+            halt: None,
+        };
+        let peer = driver.host_of(entry).await;
+        self.sessions.pause_preparation(id, &peer, reason).await
     }
 
     #[expect(

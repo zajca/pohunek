@@ -541,6 +541,21 @@ fn injecting(target: &Target) -> &Store {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_moved_session_starts_in_its_new_directory_with_no_wider_rights() {
     let target = Target::new("import-rights");
+    // The profile here grants owner rights, which the move must not add.
+    let profile = target.root.join("agents/relocated.toml");
+    let text = fs::read_to_string(&profile).expect("profile");
+    fs::write(
+        &profile,
+        format!("{text}[rights]\nowner_equivalent = true\n"),
+    )
+    .expect("profile");
+    assert!(
+        target
+            .registry
+            .profile_rights("relocated")
+            .await
+            .owner_equivalent
+    );
     let checkpoint = capture(&target, "move-0001", 0);
     send(&target, "move-0001", &checkpoint).await;
     stage(&target, "move-0001", &checkpoint.digest)

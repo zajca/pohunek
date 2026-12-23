@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -33,8 +34,8 @@ use super::git::Git;
 use super::keep::{bundled_pack, keep_pack, remove_keeps};
 use super::manifest::CodeSection;
 use super::snapshot::{
-    inspect, move_ref, present_commits, read_bundle_header, records, TreeState, EXECUTABLE_MODE,
-    FILE_MODE, GITLINK_MODE, LINK_MODE,
+    inspect, inspect_keeping, move_ref, present_commits, read_bundle_header, records, Inspection,
+    TreeState, EXECUTABLE_MODE, FILE_MODE, GITLINK_MODE, LINK_MODE,
 };
 use super::staging::{Area, BUNDLE_PART};
 use super::{validate_id, ContentError, Context, Scratch};
@@ -42,6 +43,10 @@ use crate::worktree::{canonical_or_original, git_command, run_admin_command};
 
 /// Length of the id suffix of a renamed branch.
 const SHORT_ID_LENGTH: usize = 8;
+/// The permission bits of a file mode.
+const PERMISSION_BITS: u32 = 0o777;
+/// The bits that concern the owner of a file.
+const OWNER_BITS: u32 = 0o700;
 /// Starts the message of the `.keep` file of an import.
 const KEEP_PREFIX: &str = "pohunek import ";
 /// The all-zero id that makes `update-ref` require a new ref.
@@ -141,6 +146,9 @@ struct PlannedEntry {
     path: Vec<u8>,
     mode: String,
     oid: String,
+    /// Permission bits of the file as it was, for an entry that is put back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bits: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +168,9 @@ enum WorktreePlan {
         written: Vec<PlannedEntry>,
         /// Directories the writes create.
         directories: Vec<Vec<u8>>,
+        /// Files that stay and lose permissions, with the bits they have.
+        #[serde(default)]
+        narrowed: Vec<(Vec<u8>, u32)>,
     },
 }
 
@@ -228,11 +239,16 @@ impl CodePlan {
                 removed_modules,
                 written,
                 directories,
+                narrowed,
             } => {
                 if !path.join(".git").exists() {
                     return Ok(());
                 }
                 revert_files(git, path, removed, removed_modules, written, directories)?;
+                let root = Root::open(path)?;
+                for (file, bits) in narrowed {
+                    set_bits(&root, file, *bits)?;
+                }
                 restore_index(
                     &Git::new(git.context(), path, git.scratch()),
                     previous_tree,
@@ -353,6 +369,7 @@ fn revert_files(
         root.remove_empty_directory(directory)?;
     }
     let mut restored = Tree::new();
+    let mut bits = BTreeMap::new();
     for entry in removed {
         let restore = match compare(git, &root, worktree, entry)? {
             Found::Absent => true,
@@ -363,6 +380,7 @@ fn revert_files(
             Found::Whole | Found::Other => false,
         };
         if restore {
+            bits.extend(entry.bits.map(|bits| (entry.path.clone(), bits)));
             restored.insert(
                 entry.path.clone(),
                 Entry {
@@ -372,7 +390,7 @@ fn revert_files(
             );
         }
     }
-    write_entries(git, worktree, &restored)?;
+    write_entries(git, worktree, &restored, &bits)?;
     let mut created = Vec::new();
     for module in removed_modules {
         root.create_directory(module, &mut created)?;
@@ -729,7 +747,7 @@ pub fn planned_branch(
     let git = Git::new(context, repo, scratch.path());
     check_branch_name(&git, branch)?;
     if let Some(kept) = kept {
-        if unchanged(&git, kept)?.is_some_and(|state| state.branch == branch) {
+        if unchanged(&git, kept, inspect)?.is_some_and(|state| state.branch == branch) {
             return Ok((branch.to_owned(), false));
         }
     }
@@ -737,11 +755,15 @@ pub fn planned_branch(
 }
 
 /// The present state of the kept worktree, when it is still what was sent.
-fn unchanged(git: &Git<'_>, kept: &KeptWorktree) -> Result<Option<TreeState>, ContentError> {
+fn unchanged(
+    git: &Git<'_>,
+    kept: &KeptWorktree,
+    scan: fn(&Context, &Path, &Path) -> Result<Inspection, ContentError>,
+) -> Result<Option<TreeState>, ContentError> {
     if !kept.path.join(".git").exists() {
         return Ok(None);
     }
-    let now = match inspect(git.context(), &kept.path, git.scratch()) {
+    let now = match scan(git.context(), &kept.path, git.scratch()) {
         Ok(inspection) => inspection.state,
         Err(ContentError::Blocked(_)) => return Ok(None),
         Err(error) => return Err(error),
@@ -795,7 +817,7 @@ fn kept_applies(
     let Some(kept) = &request.destination.kept else {
         return Ok(None);
     };
-    let Some(now) = unchanged(git, kept)? else {
+    let Some(now) = unchanged(git, kept, inspect_keeping)? else {
         return Ok(None);
     };
     if now.branch != request.code.branch {
@@ -876,7 +898,7 @@ fn plan(git: &Git<'_>, request: &ImportRequest<'_>) -> Result<(CodePlan, Importe
             in_place: true,
             renamed: false,
         };
-        let update = plan_update(path, &now, &sent, &worktree)?;
+        let update = plan_update(path, &now, &sent, &worktree, &private_bits(code))?;
         return Ok((planned(branch, update), imported));
     }
 
@@ -910,12 +932,14 @@ fn plan_update(
     now: &TreeState,
     from: &Tree,
     to: &Tree,
+    private: &BTreeMap<Vec<u8>, u32>,
 ) -> Result<WorktreePlan, ContentError> {
     let root = Root::open(&path)?;
-    let planned = |file: &Vec<u8>, entry: &Entry| PlannedEntry {
+    let planned = |file: &Vec<u8>, entry: &Entry, bits: Option<u32>| PlannedEntry {
         path: file.clone(),
         mode: entry.mode.clone(),
         oid: entry.oid.clone(),
+        bits,
     };
     let mut removed = Vec::new();
     let mut removed_modules = Vec::new();
@@ -925,8 +949,14 @@ fn plan_update(
         }
         if entry.mode == GITLINK_MODE {
             removed_modules.push(file.clone());
-        } else if matches!(root.kind(file)?, Some(Kind::File { .. } | Kind::Link)) {
-            removed.push(planned(file, entry));
+        } else {
+            match root.kind(file)? {
+                Some(Kind::File { .. }) => {
+                    removed.push(planned(file, entry, Some(bits_of(&root, file)?)));
+                }
+                Some(Kind::Link) => removed.push(planned(file, entry, None)),
+                _ => {}
+            }
         }
     }
     let mut written = Vec::new();
@@ -937,7 +967,7 @@ fn plan_update(
         }
         let own = (entry.mode == GITLINK_MODE).then_some(file.as_slice());
         if own.is_none() {
-            written.push(planned(file, entry));
+            written.push(planned(file, entry, None));
         }
         for directory in own.into_iter().chain(parents(file)) {
             if root.kind(directory)? != Some(Kind::Directory) {
@@ -945,8 +975,18 @@ fn plan_update(
             }
         }
     }
+    let mut narrowed = Vec::new();
+    for file in private
+        .keys()
+        .filter(|file| from.get(*file) == to.get(*file))
+    {
+        if matches!(root.kind(file)?, Some(Kind::File { .. })) {
+            narrowed.push((file.clone(), bits_of(&root, file)?));
+        }
+    }
     Ok(WorktreePlan::InPlace {
         path,
+        narrowed,
         previous_tree: now.index_tree.clone(),
         previous_intent_to_add: now.intent_to_add.clone(),
         removed,
@@ -968,6 +1008,7 @@ fn apply(git: &Git<'_>, request: &ImportRequest<'_>, plan: &CodePlan) -> Result<
         old.as_deref().unwrap_or(&zero),
     ])?;
     let worktree = read_tree_entries(git, &code.worktree_commit)?;
+    let private = private_bits(code);
     match &plan.worktree {
         WorktreePlan::New { path } => {
             worktree_command(
@@ -976,13 +1017,14 @@ fn apply(git: &Git<'_>, request: &ImportRequest<'_>, plan: &CodePlan) -> Result<
                 path,
                 &[name],
             )?;
-            write_entries(git, path, &worktree)?;
+            write_entries(git, path, &worktree, &private)?;
         }
         WorktreePlan::InPlace {
             path,
             removed,
             removed_modules,
             written,
+            narrowed,
             ..
         } => {
             let root = Root::open(path)?;
@@ -1004,7 +1046,12 @@ fn apply(git: &Git<'_>, request: &ImportRequest<'_>, plan: &CodePlan) -> Result<
                         || written.iter().any(|planned| planned.path == *file)
                 })
                 .collect();
-            write_entries(git, path, &changed)?;
+            write_entries(git, path, &changed, &private)?;
+            for (file, bits) in narrowed {
+                // Permissions are only taken away; the owner's stay.
+                let kept = private.get(file).copied().unwrap_or(*bits);
+                set_bits(&root, file, bits & (kept | OWNER_BITS))?;
+            }
         }
     }
     set_index(git, plan.worktree(), code)
@@ -1019,9 +1066,39 @@ fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
         .map(|(end, _)| &path[..end])
 }
 
+/// The files the source kept closed to others, with their permission bits.
+fn private_bits(code: &CodeSection) -> BTreeMap<Vec<u8>, u32> {
+    code.private
+        .iter()
+        .map(|file| (file.path.as_bytes().to_vec(), file.mode))
+        .collect()
+}
+
+fn bits_of(root: &Root, path: &[u8]) -> Result<u32, ContentError> {
+    root.open_file(path)?
+        .metadata()
+        .map(|metadata| metadata.permissions().mode() & PERMISSION_BITS)
+        .map_err(ContentError::io("read a file's permissions"))
+}
+
+fn set_bits(root: &Root, path: &[u8], bits: u32) -> Result<(), ContentError> {
+    if root.kind(path)?.is_none() {
+        return Ok(());
+    }
+    root.open_file(path)?
+        .set_permissions(std::fs::Permissions::from_mode(bits))
+        .map_err(ContentError::io("set a file's permissions"))
+}
+
 /// Creates the files, links and submodule directories of `tree` in
-/// `worktree`; nothing that exists is overwritten.
-fn write_entries(git: &Git<'_>, worktree: &Path, tree: &Tree) -> Result<(), ContentError> {
+/// `worktree`; nothing that exists is overwritten. A file named in `bits` is
+/// created with those permissions, never with more.
+fn write_entries(
+    git: &Git<'_>,
+    worktree: &Path,
+    tree: &Tree,
+    bits: &BTreeMap<Vec<u8>, u32>,
+) -> Result<(), ContentError> {
     let root = Root::open(worktree)?;
     let asked: String = tree
         .values()
@@ -1060,11 +1137,14 @@ fn write_entries(git: &Git<'_>, worktree: &Path, tree: &Tree) -> Result<(), Cont
                 .map_err(ContentError::io("read an object"))?;
             root.create_link(path, &target, &mut created)?;
         } else {
-            let mode = if entry.mode == EXECUTABLE_MODE {
-                EXECUTABLE_MODE_BITS
-            } else {
-                PLAIN_MODE_BITS
-            };
+            let mode = bits
+                .get(path)
+                .copied()
+                .unwrap_or(if entry.mode == EXECUTABLE_MODE {
+                    EXECUTABLE_MODE_BITS
+                } else {
+                    PLAIN_MODE_BITS
+                });
             let mut file = root.create_file(path, mode, &mut created)?;
             std::io::copy(&mut content, &mut file).map_err(ContentError::io("write a file"))?;
         }

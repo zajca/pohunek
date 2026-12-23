@@ -472,6 +472,12 @@ pub struct HandoverCheckParams {
     pub skip_repo_hooks: bool,
     /// The repository hook scripts of the session's worktree.
     pub hook_scripts: Vec<HandoverHookScript>,
+    /// The git filter drivers the source applies to files of the worktree.
+    /// The target has to configure them too, or a later commit there stores
+    /// the files without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<String>>", optional))]
+    pub filters: Vec<String>,
 }
 
 /// One repository hook script of a worktree that would move. It carries no
@@ -497,9 +503,18 @@ pub struct HandoverHookScript {
 pub struct MoveFinding {
     /// Stable code.
     pub code: String,
-    /// One line of what is wrong and what to do about it, without paths or
-    /// secrets.
+    /// One line of what is wrong and what to do about it. It may name files
+    /// of the worktree, never their content.
     pub detail: String,
+    /// The paths or names the finding is about, when it names some. The list
+    /// may be shorter than `count`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<String>>", optional))]
+    pub names: Vec<String>,
+    /// How many things the finding is about, when it counts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number", optional))]
+    pub count: Option<u64>,
     /// Whether the other host of the move found it, so the text is about that
     /// host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

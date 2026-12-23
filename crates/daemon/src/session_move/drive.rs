@@ -197,6 +197,8 @@ fn finding(code: &str, detail: impl Into<String>) -> MoveFinding {
     MoveFinding {
         code: code.to_owned(),
         detail: detail.into(),
+        names: Vec::new(),
+        count: None,
         on_target: false,
     }
 }
@@ -205,6 +207,19 @@ fn on_target(found: &[MoveFinding]) -> impl Iterator<Item = MoveFinding> + '_ {
     found.iter().cloned().map(|finding| MoveFinding {
         on_target: true,
         ..finding
+    })
+}
+
+/// A finding when the code is above what the target takes in one part, told
+/// before the agent is stopped.
+fn above_part_limit(departure: &Departure, check: &HandoverCheckResult) -> Option<MoveFinding> {
+    (departure.code_bytes > check.limits.max_part_bytes).then(|| MoveFinding {
+        on_target: true,
+        ..finding(
+            "limit_exceeded",
+            "the changes to carry are above the target's limit for one part; raise [move] \
+             max_part_bytes there",
+        )
     })
 }
 
@@ -634,7 +649,9 @@ impl Driver {
             ));
         }
         blockers.extend(on_target(&check.blockers));
-        let warnings = on_target(&check.warnings).collect();
+        blockers.extend(above_part_limit(&departure, &check));
+        let mut warnings = departure.warnings.clone();
+        warnings.extend(on_target(&check.warnings));
         let ready = blockers.is_empty().then_some(Ready {
             departure,
             peer,
@@ -729,9 +746,12 @@ impl Driver {
                 unattended,
                 binding: LaunchBinding::clone(&departure.binding),
                 program_version: departure.program_version.clone(),
-                size_bytes: departure.conversation_bytes,
+                size_bytes: departure
+                    .conversation_bytes
+                    .saturating_add(departure.code_bytes),
                 skip_repo_hooks: recovery.skip_repo_hooks,
                 hook_scripts: departure.hook_scripts.clone(),
+                filters: departure.filters.clone(),
             })
             .await
             .map_err(call_error)

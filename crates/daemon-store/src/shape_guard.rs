@@ -411,6 +411,7 @@ fn checkpoint_json() -> Value {
             "bytes": 10,
             "chain_bytes": 20,
             "full_bytes": 10,
+            "credential_files": [".env"],
         })
     };
     json!({
@@ -462,6 +463,7 @@ fn assert_every_checkpoint_field_is_reviewed(record: &CheckpointRecord) {
         bytes: _,
         chain_bytes: _,
         full_bytes: _,
+        credential_files: _,
     }) = complete
     {}
 }
@@ -1338,6 +1340,7 @@ const ABSOLUTE_FREE: &[&str] = &[
     "checkpoint.complete.repository",
     "checkpoint.complete.kept_in",
     "checkpoint.complete.kept[]",
+    "checkpoint.complete.credential_files[]",
     "checkpoint.pending.checkpoint_id",
     "checkpoint.pending.captured_at",
     "checkpoint.pending.manifest_digest",
@@ -1345,6 +1348,7 @@ const ABSOLUTE_FREE: &[&str] = &[
     "checkpoint.pending.repository",
     "checkpoint.pending.kept_in",
     "checkpoint.pending.kept[]",
+    "checkpoint.pending.credential_files[]",
     "checkpoint.paused",
     "move.checkpoint_id",
     "checkpoint.sent[].checkpoint_id",

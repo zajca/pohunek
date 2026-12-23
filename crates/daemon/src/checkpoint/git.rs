@@ -7,8 +7,10 @@
 
 // Rust guideline compliant 2026-12-22
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -16,7 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{ContentError, Context};
-use crate::worktree::{git_command, redact_url_credentials, GitScope, RepoHookLayer};
+use crate::worktree::{
+    git_command, output_failure_message, redact_url_credentials, run_output_bounded, GitScope,
+    RepoHookLayer,
+};
 
 /// Largest listing read into memory: the paths of a very large repository.
 const MAX_LISTING_BYTES: u64 = 256 * 1024 * 1024;
@@ -25,6 +30,9 @@ const MAX_ERROR_BYTES: u64 = 4 * 1024;
 /// First and longest pause between two looks at a running git.
 const POLL_START: Duration = Duration::from_millis(1);
 const POLL_LIMIT: Duration = Duration::from_millis(20);
+
+/// The configuration keys that give a filter driver its storing program.
+const FILTER_DRIVER_KEYS: &str = r"^filter\..*\.(clean|process)$";
 
 /// Settings of every run: no background maintenance, no line-ending
 /// conversion, strict path and object checks, no transport except a local
@@ -78,6 +86,9 @@ pub(super) struct Git<'a> {
     repo: PathBuf,
     scratch: &'a Path,
     index: Option<PathBuf>,
+    /// Where new objects go instead of the repository, and the repository's
+    /// own objects, which are then only read.
+    objects: Option<(PathBuf, PathBuf)>,
 }
 
 /// The exit status of a run and the file holding its standard output.
@@ -94,7 +105,63 @@ impl<'a> Git<'a> {
             repo: repo.to_path_buf(),
             scratch,
             index: None,
+            objects: None,
         }
+    }
+
+    /// This repository with every new object written into the scratch
+    /// directory, so that the person's repository does not change.
+    pub(super) fn without_writes(self) -> Result<Self, ContentError> {
+        let real = PathBuf::from(self.line(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ])?);
+        let scratch = self.scratch_file();
+        std::fs::create_dir(&scratch).map_err(ContentError::io("create a scratch directory"))?;
+        Ok(Self {
+            objects: Some((scratch, real)),
+            ..self
+        })
+    }
+
+    /// The filter drivers the repository's configuration gives a program that
+    /// stores content, by name. Reading the configuration runs nothing; the
+    /// other runs of this module turn the programs off, so they cannot tell.
+    pub(super) fn filter_drivers(&self) -> Result<BTreeSet<String>, ContentError> {
+        let fail = |message: String| ContentError::Git {
+            command: "config".to_owned(),
+            message,
+        };
+        let mut command = crate::git::command(&self.context.search_path).map_err(fail)?;
+        command.arg("-C").arg(&self.repo).args([
+            "config",
+            "--null",
+            "--get-regexp",
+            FILTER_DRIVER_KEYS,
+        ]);
+        let output = run_output_bounded(command, self.context.limits.git_timeout).map_err(fail)?;
+        // Exit 1 says that no key matches.
+        if !output.status.success() && output.status.code() != Some(1) {
+            return Err(fail(output_failure_message(&output)));
+        }
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|record| {
+                let text = std::str::from_utf8(record).ok()?;
+                let (key, value) = text.split_once('\n')?;
+                let name = key.strip_prefix("filter.")?;
+                let (name, _) = name.rsplit_once('.')?;
+                (!value.is_empty()).then(|| name.to_owned())
+            })
+            .collect())
+    }
+
+    /// Whether new objects reach the repository.
+    pub(super) fn keeps_objects(&self) -> bool {
+        self.objects.is_none()
     }
 
     /// This repository with every command reading and writing `index`.
@@ -199,6 +266,10 @@ impl<'a> Git<'a> {
         if let Some(index) = &self.index {
             command.env("GIT_INDEX_FILE", index);
         }
+        if let Some((written, read)) = &self.objects {
+            command.env("GIT_OBJECT_DIRECTORY", written);
+            command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", quoted_alternate(read));
+        }
         let stdout = self.scratch_file();
         let stderr = self.scratch_file();
         let create =
@@ -255,6 +326,24 @@ impl<'a> Git<'a> {
             }
         }
     }
+}
+
+/// `path` as one entry of `GIT_ALTERNATE_OBJECT_DIRECTORIES`, whose entries a
+/// colon separates unless git reads them as C-quoted.
+fn quoted_alternate(path: &Path) -> std::ffi::OsString {
+    let bytes = path.as_os_str().as_bytes();
+    if !bytes.iter().any(|byte| matches!(byte, b':' | b'"')) {
+        return path.as_os_str().to_owned();
+    }
+    let mut quoted = vec![b'"'];
+    for &byte in bytes {
+        if matches!(byte, b'"' | b'\\') {
+            quoted.push(b'\\');
+        }
+        quoted.push(byte);
+    }
+    quoted.push(b'"');
+    std::ffi::OsString::from_vec(quoted)
 }
 
 fn failure(args: &[&str], finished: &Finished) -> ContentError {

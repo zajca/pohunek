@@ -375,6 +375,7 @@ impl Target {
 
     fn params(&self) -> HandoverCheckParams {
         HandoverCheckParams {
+            filters: Vec::new(),
             move_id: "m-incoming".to_owned(),
             session_id: SessionId("s-incoming".to_owned()),
             source_host_id: "h-b".to_owned(),
@@ -695,6 +696,7 @@ async fn a_move_the_staging_area_or_the_disk_cannot_take_is_blocked() {
 async fn hook_scripts_of_the_moved_worktree_follow_this_hosts_permission() {
     let target = Target::requiring_post_create("preflight-hooks");
     let moved = |sha256: &str| HandoverCheckParams {
+        filters: Vec::new(),
         hook_scripts: vec![HandoverHookScript {
             event: RepoHookKind::PostCreate,
             sha256: Some(sha256.to_owned()),

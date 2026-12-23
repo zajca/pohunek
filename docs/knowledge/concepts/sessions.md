@@ -1537,6 +1537,14 @@ take-back`). `pohunek session move <host>` moves a session
 Once the other host owns a session, the daemon moves its conversation file and
 companion directory out of the agent's store into `archive-<move_id>` below the
 daemon's move data, so the agent cannot continue it here by hand.
+
+The plan of a move (`--dry-run`) names what keeps the content from moving, one
+line for each reason, what stays on the source (ignored files, stashes, other
+unpushed branches, submodules, unchanged LFS files), and untracked files whose
+name is that of a credential: those travel unless `.git/info/exclude` lists
+them. A git filter the worktree uses, such as git-crypt, has to be set up in the
+repository of the target first. File permissions of changed and untracked files
+that others cannot read are kept.
 `session.take_back` puts them back before the session can be resumed.
 
 ## Retention
