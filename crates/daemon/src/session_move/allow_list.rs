@@ -100,7 +100,14 @@ pub fn load(config_dir: &Path) -> Result<MovePeersResult, AllowListError> {
     parse(&text)
 }
 
-/// Admits a move target, replacing the entry of the same peer. A repository
+/// Whether `old` and `new` record one host: the same daemon identity, which a
+/// new overlay registration keeps, or the same overlay peer, which a
+/// reinstalled daemon keeps.
+fn same_host(old: &MovePeer, new: &MovePeer) -> bool {
+    old.host_id == new.host_id || (old.overlay == new.overlay && old.peer_id == new.peer_id)
+}
+
+/// Admits a move target, replacing any entry of the same host. A repository
 /// the entry prepares is no longer prepared for any other host.
 ///
 /// # Errors
@@ -112,7 +119,8 @@ pub fn allow_target(
     entry: MoveSendEntry,
 ) -> Result<MovePeersResult, AllowListError> {
     update(config_dir, |list| {
-        list.send.retain(|current| current.peer != entry.peer);
+        list.send
+            .retain(|current| !same_host(&current.peer, &entry.peer));
         let prepared: Vec<String> = entry
             .prepare
             .iter()
@@ -132,7 +140,7 @@ pub fn allow_target(
 /// As [`allow_target`].
 pub fn allow_source(config_dir: &Path, peer: MovePeer) -> Result<MovePeersResult, AllowListError> {
     update(config_dir, |list| {
-        list.receive.retain(|current| *current != peer);
+        list.receive.retain(|current| !same_host(current, &peer));
         list.receive.push(peer);
     })
 }

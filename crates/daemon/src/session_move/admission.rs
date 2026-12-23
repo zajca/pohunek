@@ -92,7 +92,8 @@ pub fn admit_source(
         label: identity
             .label
             .clone()
-            .unwrap_or_else(|| claimed.host_id.clone()),
+            // `--host` takes the overlay's peer id and not the daemon's id.
+            .unwrap_or_else(|| claimed.peer_id.clone()),
         host_id: claimed.host_id,
         overlay: claimed.overlay,
         peer_id: claimed.peer_id,

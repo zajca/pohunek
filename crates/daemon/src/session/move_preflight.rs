@@ -336,8 +336,8 @@ impl SessionRegistry {
                      repository's hooks and the host has no post-create script"
                 } else {
                     "hooks.required of this host lists post-create and the repository's script \
-                     is not allowed here; allow it with `pohunek project hooks allow` in a \
-                     checkout that holds it"
+                     is not allowed here; allow it with `pohunek project hooks <project> \
+                     --checkout <directory>` naming a checkout that holds it"
                 },
             );
         }
@@ -375,11 +375,11 @@ impl SessionRegistry {
                 code,
                 if state == TrustState::NotTrusted {
                     "nobody can answer the folder trust question of this move; trust the \
-                     repository's folder in the agent on this host, or move this session on \
-                     its own and answer after attaching"
+                     repository's folder in the agent on this host, or run the move in a \
+                     terminal and answer after attaching"
                 } else {
                     "nobody can answer a folder trust question of this move, and whether the \
-                     agent will ask is unknown; move this session on its own and answer after \
+                     agent will ask is unknown; run the move in a terminal and answer after \
                      attaching"
                 },
             );
@@ -476,7 +476,7 @@ impl SessionRegistry {
             )),
             (Some(_), Some(_)) => Err((
                 "project_ambiguous",
-                "several projects there have this repository; keep one (`pohunek project forget`)",
+                "several projects there have this repository; keep one (`pohunek project rm <id>`)",
             )),
         }
     }
