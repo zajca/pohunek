@@ -275,3 +275,35 @@ async fn only_the_flag_calls_the_removal_that_discards_work() {
         assert_eq!(methods(&seen), [expected]);
     }
 }
+
+/// What a guest asked for is its own text: a control character in it never
+/// reaches the owner's terminal.
+#[test]
+fn a_refused_connection_is_shown_quoted_on_its_own_row() {
+    let sandbox: protocol::SessionSandbox = serde_json::from_value(json!({
+        "provider": "firecracker",
+        "kind": "vm",
+        "network": "public",
+        "attestation": "channel",
+        "image": "0",
+        "base_commit": "0123456789abcdef",
+        "branch": "sandbox/one",
+        "refused": [
+            {"host": "a\\u001b[31m", "port": 443, "reason": "not a name or an address"},
+            {"host": "b.example", "reason": "the name is not listed"},
+        ],
+    }))
+    .expect("a sandbox record");
+
+    let shown = super::summary(&sandbox);
+
+    assert!(!shown.contains('\u{1b}'), "{shown:?}");
+    let rows: Vec<&str> = shown.lines().skip(1).collect();
+    assert_eq!(
+        rows,
+        [
+            r#"  refused: "a\u{1b}[31m" port 443: not a name or an address"#,
+            r#"  refused: "b.example": the name is not listed"#,
+        ]
+    );
+}

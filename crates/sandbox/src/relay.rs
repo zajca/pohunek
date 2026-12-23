@@ -292,12 +292,14 @@ fn forward_hook(guest: &UnixStream, socket: &Path) -> io::Result<()> {
 /// Connects without waiting: a connect of a listener whose queue is full
 /// blocks without a limit, so such a report is refused instead.
 fn connect_at_once(socket: &Path) -> io::Result<UnixStream> {
-    let descriptor = rustix::net::socket_with(
+    // Set one by one, which macOS needs too. The relay starts no program.
+    let descriptor = rustix::net::socket(
         rustix::net::AddressFamily::UNIX,
         rustix::net::SocketType::STREAM,
-        rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
         None,
     )?;
+    rustix::io::fcntl_setfd(&descriptor, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::io::ioctl_fionbio(&descriptor, true)?;
     rustix::net::connect(&descriptor, &rustix::net::SocketAddrUnix::new(socket)?)?;
     let stream = UnixStream::from(descriptor);
     stream.set_nonblocking(false)?;

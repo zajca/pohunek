@@ -15,7 +15,9 @@ mod export;
 mod machine;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod network;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod tools;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod user;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -7,16 +7,19 @@
 
 use std::path::{Path, PathBuf};
 
-use pohunek_daemon::sandbox_host::{MachineSize, SandboxHost, SandboxHostConfig, Work};
+use pohunek_daemon::sandbox_host::{MachineSize, SandboxHostConfig};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use pohunek_daemon::sandbox_host::{SandboxHost, Work};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use pohunek_sandbox::Checkout;
 use protocol::{method, DaemonDoctorResult, DoctorStatus, SandboxSetupState, SandboxStatus};
 use serde_json::json;
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
-use crate::package_methods::{
-    call, connect_tcp, connect_unix, refused, spawn_servers_configured, spawn_servers_over,
-};
+use crate::package_methods::{call, connect_unix, refused, spawn_servers_over};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::package_methods::{connect_tcp, spawn_servers_configured};
 
 /// The outcome of the `sandbox` check of `daemon.doctor`, when it has one.
 pub(crate) async fn doctor_sandbox(
@@ -1150,7 +1153,6 @@ pub(crate) async fn read_screen(
 }
 
 /// Runs the host's git over `repository`, without the owner's configuration.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn git(repository: &Path, arguments: &[&str]) {
     let status = std::process::Command::new("git")
         .arg("-C")

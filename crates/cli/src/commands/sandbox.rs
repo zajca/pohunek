@@ -176,7 +176,7 @@ pub(crate) fn summary(sandbox: &SessionSandbox) -> String {
         let port = refused.port.map(|port| format!(" port {port}"));
         let _ = write!(
             text,
-            "; refused {:?}{}: {}",
+            "\n  refused: {:?}{}: {}",
             refused.host,
             port.unwrap_or_default(),
             sanitize(&refused.reason)

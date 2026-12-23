@@ -34,7 +34,9 @@ impl Refused {
         }
     }
 
-    /// The report, with its newline.
+    /// The report, with its newline. Only Linux has an egress process to write
+    /// one.
+    #[cfg(target_os = "linux")]
     pub(crate) fn line(&self) -> Option<Vec<u8>> {
         let mut line = serde_json::to_vec(self).ok()?;
         line.push(b'\n');
