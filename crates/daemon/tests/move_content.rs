@@ -2075,7 +2075,7 @@ fn a_daemon_that_ends_after_receiving_leaves_no_kept_pack() {
         )
     }));
 
-    assert!(ended.is_err());
+    ended.map(drop).expect_err("the daemon ended");
     assert_eq!(keep_files(&hosts.target), 0);
 }
 
