@@ -108,8 +108,8 @@ pub(crate) struct Servers {
     /// remote `HEAD` from; `None` is a failed lookup.
     remote_source: Arc<std::sync::Mutex<Option<String>>>,
     /// The registry the servers answer from, for a scenario that restarts the
-    /// daemon over its store.
-    registry: SessionRegistry,
+    /// daemon over its store or observes a lifecycle step.
+    pub(crate) registry: SessionRegistry,
     _dirs: (tempfile::TempDir, tempfile::TempDir),
 }
 
@@ -168,7 +168,7 @@ pub(crate) async fn spawn_servers_trusting_repositories(
 }
 
 /// [`spawn_servers_over`] with `configure` applied to the registry config.
-async fn spawn_servers_configured(
+pub(crate) async fn spawn_servers_configured(
     tag: &str,
     store_content: Option<&str>,
     configure: impl FnOnce(&mut SessionRegistryConfig),

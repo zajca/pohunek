@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use protocol::{
     ErrorClass, OnDiverged, ProtocolError, SessionWarning, SessionWarningKind, WorktreeSource,
+    HOOK_ANSWER_NEEDED_CODE,
 };
 
 use super::fetch::{fetch_into_ref, fetch_ref_name, FetchedBase};
@@ -515,6 +516,90 @@ fn update_refs(repository: &Path, git: &GitScope, script: &str) -> Result<(), St
     }
 }
 
+/// `refusal` of a create that would check out `existing`, or, in place of a
+/// question about its scripts, the refusal `git worktree add` would end with. A
+/// repository that cannot be inspected is left to the add.
+pub(super) fn unless_held(
+    refusal: ProtocolError,
+    repository: &Path,
+    git: &GitScope,
+    existing: Option<&str>,
+) -> ProtocolError {
+    let Some(branch) = existing.filter(|_| refusal.code == HOOK_ANSWER_NEEDED_CODE) else {
+        return refusal;
+    };
+    match add_refuses(repository, git, branch) {
+        Ok(Some(holder)) => held_error(branch, holder),
+        Ok(None) | Err(_) => refusal,
+    }
+}
+
+/// What makes `git worktree add` refuse to check out `branch`: a worktree has
+/// it checked out, or has a detached `HEAD` and is rebasing or bisecting it.
+///
+/// This is narrower than [`branch_holder`], which guards a move of the branch:
+/// git adds a branch that a rebase only lists to update, and one named by the
+/// state a worktree kept after it switched to another branch.
+fn add_refuses(repository: &Path, git: &GitScope, branch: &str) -> Result<Option<Holder>, String> {
+    if checked_out(repository, git, branch)? {
+        return Ok(Some(Holder::CheckedOut));
+    }
+    for git_dir in git_dirs(repository, git)? {
+        let Some(operation) = operation_started_on(&git_dir, branch)? else {
+            continue;
+        };
+        let mut git_dir_option = std::ffi::OsString::from("--git-dir=");
+        git_dir_option.push(&git_dir);
+        let Some(git_dir_option) = git_dir_option.to_str() else {
+            continue;
+        };
+        let head = git_capture(
+            repository,
+            git,
+            &[git_dir_option, "rev-parse", "--symbolic-full-name", "HEAD"],
+        )?;
+        if head == "HEAD" {
+            return Ok(Some(Holder::Operation(operation)));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a worktree, the main checkout included, has `branch` checked out.
+fn checked_out(repository: &Path, git: &GitScope, branch: &str) -> Result<bool, String> {
+    let listing = git_capture(repository, git, &["worktree", "list", "--porcelain"])?;
+    let wanted = format!("refs/heads/{branch}");
+    Ok(listing.lines().any(|line| {
+        line.strip_prefix("branch ")
+            .is_some_and(|name| name == wanted)
+    }))
+}
+
+/// The git directory of every worktree, the main checkout's first.
+fn git_dirs(repository: &Path, git: &GitScope) -> Result<Vec<PathBuf>, String> {
+    let common = PathBuf::from(git_capture(
+        repository,
+        git,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?);
+    let mut git_dirs = vec![common.clone()];
+    match fs::read_dir(common.join("worktrees")) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry
+                    .map_err(|err| format!("cannot list the worktree admin directories: {err}"))?
+                    .path();
+                if path.is_dir() {
+                    git_dirs.push(path);
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("cannot list the worktree admin directories: {err}")),
+    }
+    Ok(git_dirs)
+}
+
 /// Refuse with `worktree_branch_in_use` when another worktree holds `branch`.
 fn refuse_held_branch(
     repository: &Path,
@@ -523,8 +608,15 @@ fn refuse_held_branch(
 ) -> Result<(), ProtocolError> {
     match branch_holder(repository, git, branch).map_err(|message| inspect_error(&message))? {
         None => Ok(()),
-        Some(Holder::CheckedOut) => Err(branch_in_use_error(branch)),
-        Some(Holder::Operation(operation)) => Err(error(
+        Some(holder) => Err(held_error(branch, holder)),
+    }
+}
+
+/// The `worktree_branch_in_use` refusal of a branch held by `holder`.
+fn held_error(branch: &str, holder: Holder) -> ProtocolError {
+    match holder {
+        Holder::CheckedOut => branch_in_use_error(branch),
+        Holder::Operation(operation) => error(
             ErrorClass::Runtime,
             "worktree_branch_in_use",
             format!(
@@ -535,12 +627,12 @@ fn refuse_held_branch(
                 "finish or abort the {} there, or use a different branch for this session",
                 operation.noun()
             )),
-        )),
+        ),
     }
 }
 
 /// How another worktree holds a branch.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Holder {
     /// The branch is the worktree's checked-out HEAD.
     CheckedOut,
@@ -584,35 +676,10 @@ fn branch_holder(
     git: &GitScope,
     branch: &str,
 ) -> Result<Option<Holder>, String> {
-    let listing = git_capture(repository, git, &["worktree", "list", "--porcelain"])?;
-    let wanted = format!("refs/heads/{branch}");
-    if listing.lines().any(|line| {
-        line.strip_prefix("branch ")
-            .is_some_and(|name| name == wanted)
-    }) {
+    if checked_out(repository, git, branch)? {
         return Ok(Some(Holder::CheckedOut));
     }
-    let common = PathBuf::from(git_capture(
-        repository,
-        git,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?);
-    let mut git_dirs = vec![common.clone()];
-    match fs::read_dir(common.join("worktrees")) {
-        Ok(entries) => {
-            for entry in entries {
-                let path = entry
-                    .map_err(|err| format!("cannot list the worktree admin directories: {err}"))?
-                    .path();
-                if path.is_dir() {
-                    git_dirs.push(path);
-                }
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("cannot list the worktree admin directories: {err}")),
-    }
-    for git_dir in git_dirs {
+    for git_dir in git_dirs(repository, git)? {
         if let Some(operation) = operation_on_branch(&git_dir, branch)? {
             return Ok(Some(Holder::Operation(operation)));
         }
@@ -621,10 +688,20 @@ fn branch_holder(
 }
 
 /// The rebase or bisect in progress in the worktree whose git directory is
+/// `git_dir` that holds `branch`: it started there, or a rebase moves it when
+/// it ends.
+fn operation_on_branch(git_dir: &Path, branch: &str) -> Result<Option<Operation>, String> {
+    if let Some(operation) = operation_started_on(git_dir, branch)? {
+        return Ok(Some(operation));
+    }
+    Ok(listed_by_rebase(git_dir, branch)?.then_some(Operation::Rebase))
+}
+
+/// The rebase or bisect in progress in the worktree whose git directory is
 /// `git_dir`, if it started on `branch`.
 ///
 /// A `rebase-apply` directory with an `applying` file is `git am`, not a rebase.
-fn operation_on_branch(git_dir: &Path, branch: &str) -> Result<Option<Operation>, String> {
+fn operation_started_on(git_dir: &Path, branch: &str) -> Result<Option<Operation>, String> {
     let rebase_head = if git_dir.join("rebase-apply").exists() {
         if git_dir.join("rebase-apply/applying").exists() {
             None
@@ -640,20 +717,21 @@ fn operation_on_branch(git_dir: &Path, branch: &str) -> Result<Option<Operation>
     {
         return Ok(Some(Operation::Rebase));
     }
-    // `rebase --update-refs` moves the other branches of a stack when it ends;
-    // each record of the file is the ref name followed by its two object ids.
-    let wanted = format!("refs/heads/{branch}");
-    if read_state(&git_dir.join("rebase-merge/update-refs"))?
-        .is_some_and(|refs| refs.lines().any(|line| line == wanted))
-    {
-        return Ok(Some(Operation::Rebase));
-    }
     if git_dir.join("BISECT_LOG").exists()
         && read_state(&git_dir.join("BISECT_START"))?.as_deref() == Some(branch)
     {
         return Ok(Some(Operation::Bisect));
     }
     Ok(None)
+}
+
+/// Whether the rebase in `git_dir` moves `branch` when it ends, as
+/// `rebase --update-refs` does with the other branches of a stack. Each record
+/// of the file is the ref name followed by its two object ids.
+fn listed_by_rebase(git_dir: &Path, branch: &str) -> Result<bool, String> {
+    let wanted = format!("refs/heads/{branch}");
+    Ok(read_state(&git_dir.join("rebase-merge/update-refs"))?
+        .is_some_and(|refs| refs.lines().any(|line| line == wanted)))
 }
 
 /// The trimmed content of a git state file, or `None` when it does not exist.

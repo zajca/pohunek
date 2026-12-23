@@ -137,6 +137,18 @@ async fn start_and_stop(mut command: tokio::process::Command, layout: &Layout) {
     let _ = daemon.wait().await;
 }
 
+/// [`start_once`], returning what the daemon logged.
+async fn logged_start(env: &TestEnv, layout: &Layout) -> String {
+    let mut daemon = daemon_command(env, layout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon");
+    wait_until_ready(&mut daemon, &layout.socket()).await;
+    daemon.start_kill().expect("stop daemon");
+    let output = daemon.wait_with_output().await.expect("the daemon's log");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 /// The allowed scripts of the project at `root`, as `event digest` lines.
 fn allowed(layout: &Layout, root: &Path) -> Vec<String> {
     let projects = Store::new(layout.store.clone())
@@ -178,8 +190,13 @@ async fn the_scripts_in_use_are_allowed_once_at_the_first_start() {
     let binding = skipping_binding(&project, &repository.path, &skipping, "s-skipping");
     let layout = Layout::new(&env, &store_text(&[project, binding]));
 
-    start_once(&env, &layout).await;
+    let log = logged_start(&env, &layout).await;
 
+    let taken = log
+        .lines()
+        .find(|line| line.contains("took over the hook scripts in use"))
+        .expect("the takeover's log line");
+    assert!(taken.contains("\"scripts\":3}"), "kept, not read: {taken}");
     let expected = [
         script("post-create", "echo first\n"),
         script("pre-remove", "echo live\n"),
@@ -325,4 +342,65 @@ async fn a_checkout_only_skipping_sessions_used_is_left_out() {
     start_once(&env, &layout).await;
 
     assert_eq!(allowed(&layout, &repository.path), Vec::<String>::new());
+}
+
+/// A resume binding of an in-place session of `project` in `directory`.
+fn resume_in(project: &Value, directory: &Path, id: &str, skip: bool) -> Value {
+    let record: ProjectRecord = serde_json::from_value(project.clone()).expect("a project record");
+    let mut line = json!({
+        "agent": "shell",
+        "agent_base": "shell",
+        "cols": 80,
+        "cwd": directory,
+        "kind": "resume",
+        "project_id": record.id(),
+        "rows": 24,
+        "schema_version": 24,
+        "session_id": id,
+    });
+    if skip {
+        line["skip_repo_hooks"] = true.into();
+    }
+    line
+}
+
+/// A removed worktree inside the main checkout says nothing about that
+/// checkout. Another removed directory in it may have been part of it, so its
+/// switch still leaves the checkout out and its use never takes it over.
+#[tokio::test]
+async fn a_removed_directory_never_takes_a_checkout_over_by_its_use() {
+    let env = TestEnv::new().expect("create short test environment");
+    let taken = |name: &str, lines: &dyn Fn(&Value, &Path) -> Vec<Value>| {
+        let repository = Repository::init(&env, name);
+        repository.commit("post-create", "echo main\n");
+        let project = project_line(&repository.path, 24, false);
+        let mut store = lines(&project, &repository.path);
+        store.insert(0, project);
+        (repository.path, store_text(&store))
+    };
+    let (worktree, mut store) = taken("worktree", &|project, root| {
+        let gone = root.join(".worktrees/gone");
+        vec![skipping_binding(project, root, &gone, "s-gone")]
+    });
+    let (skipping, lines) = taken("skipping", &|project, root| {
+        vec![resume_in(project, &root.join("gone"), "s-sub", true)]
+    });
+    store.push_str(&lines);
+    let (running, lines) = taken("running", &|project, root| {
+        vec![
+            resume_in(project, root, "s-main", true),
+            resume_in(project, &root.join("gone"), "s-below", false),
+        ]
+    });
+    store.push_str(&lines);
+    let layout = Layout::new(&env, &store);
+
+    start_once(&env, &layout).await;
+
+    assert_eq!(
+        allowed(&layout, &worktree),
+        [script("post-create", "echo main\n")]
+    );
+    assert_eq!(allowed(&layout, &skipping), Vec::<String>::new());
+    assert_eq!(allowed(&layout, &running), Vec::<String>::new());
 }

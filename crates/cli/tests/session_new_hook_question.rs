@@ -1,8 +1,9 @@
 //! The question about repository hook scripts against a fixture daemon: the
 //! commands besides `session new` that meet it.
 //!
-//! `pohunek assistant` on a terminal asks and repeats its start, and `project
-//! hooks` says that a daemon without the method holds no permission.
+//! `pohunek assistant` on a terminal asks and repeats its start, `session
+//! resume` asks and says that a cancelled question resumed nothing, and
+//! `project hooks` says that a daemon without the method holds no permission.
 
 #![cfg(unix)]
 
@@ -127,7 +128,7 @@ fn project() -> Value {
     })
 }
 
-/// A daemon whose first `session.new` asks; it knows no `project.hook_scripts`.
+/// A daemon whose first `session.new` and `session.resume` ask; it knows no `project.hook_scripts`.
 fn reply(request: &Request, served: &Served, bundle: &Path) -> Result<Value, ProtocolError> {
     Ok(match request.method() {
         protocol::method::DAEMON_HEALTH => json!({
@@ -145,6 +146,20 @@ fn reply(request: &Request, served: &Served, bundle: &Path) -> Result<Value, Pro
             "prompt_contract": "## Safety\n- Never run destructive commands.\n\n## Navigation\n- Read the index first.\n"
         }),
         protocol::method::PROJECT_ANSWER_HOOKS => project(),
+        protocol::method::SESSION_INSPECT => session(),
+        protocol::method::SESSION_LIST => json!([session()]),
+        protocol::method::SESSION_RESUME => {
+            let resumes = served
+                .lock()
+                .expect("served requests")
+                .iter()
+                .filter(|(method, _)| method == protocol::method::SESSION_RESUME)
+                .count();
+            if resumes == 1 {
+                return Err(answer_needed());
+            }
+            json!({ "session": session() })
+        }
         protocol::method::SESSION_NEW => {
             let starts = served
                 .lock()
@@ -216,11 +231,9 @@ fn serve(env: &TestEnv) -> Served {
     served
 }
 
-#[test]
-fn the_assistant_asks_on_a_terminal_and_repeats_its_start() {
-    let env = private_environment();
-    let served = serve(&env);
-
+/// Runs `pohunek` with `arguments` on a pseudo terminal, types `keys` at the
+/// question and returns everything it printed.
+fn answer_on_terminal(env: &TestEnv, arguments: &[&str], keys: &[u8]) -> String {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 50,
@@ -236,15 +249,7 @@ fn the_assistant_asks_on_a_terminal_and_repeats_its_start() {
     command.arg("-c");
     command.arg(format!("\"$0\" \"$@\"; echo \"{EXITED}$?:\"; read release"));
     command.arg(std_command.get_program());
-    command.args([
-        "assistant",
-        "--agent",
-        "codex",
-        "--project",
-        "demo",
-        "--no-snapshot",
-        "help me",
-    ]);
+    command.args(arguments);
     command.env_clear();
     for (name, value) in std_command.get_envs() {
         if let Some(value) = value {
@@ -283,7 +288,7 @@ fn the_assistant_asks_on_a_terminal_and_repeats_its_start() {
     };
 
     wait_for(QUESTION);
-    writer.write_all(b"y").expect("type the answer");
+    writer.write_all(keys).expect("type the answer");
     writer.flush().expect("flush the answer");
     wait_for(EXITED);
     let shown = transcript();
@@ -292,6 +297,27 @@ fn the_assistant_asks_on_a_terminal_and_repeats_its_start() {
         child.try_wait().expect("poll the shell")
     });
     reader.join().expect("transcript thread");
+    shown
+}
+
+#[test]
+fn the_assistant_asks_on_a_terminal_and_repeats_its_start() {
+    let env = private_environment();
+    let served = serve(&env);
+
+    let shown = answer_on_terminal(
+        &env,
+        &[
+            "assistant",
+            "--agent",
+            "codex",
+            "--project",
+            "demo",
+            "--no-snapshot",
+            "help me",
+        ],
+        b"y",
+    );
 
     assert!(shown.contains("client-exit:0:"), "{shown}");
     assert!(shown.contains("echo ready"), "{shown}");
@@ -310,6 +336,30 @@ fn the_assistant_asks_on_a_terminal_and_repeats_its_start() {
         .map(|(_, params)| params)
         .expect("the answer is recorded");
     assert_eq!(answered["allow"], json!(true));
+}
+
+#[test]
+fn a_resume_asks_on_a_terminal_and_a_cancel_is_no_daemon_error() {
+    let env = private_environment();
+    let served = serve(&env);
+    let arguments = ["session", "resume", "s-hook-question-1"];
+
+    // Ctrl-C, as a terminal in raw mode reads it.
+    let shown = answer_on_terminal(&env, &arguments, b"\x03");
+    assert!(!shown.contains("client-exit:0:"), "{shown}");
+    assert!(
+        shown.contains("Cancelled. The session was not resumed."),
+        "{shown}"
+    );
+    assert!(!shown.contains("daemon error"), "{shown}");
+
+    let resumes = served
+        .lock()
+        .expect("served requests")
+        .iter()
+        .filter(|(method, _)| method == protocol::method::SESSION_RESUME)
+        .count();
+    assert_eq!(resumes, 1, "{shown}");
 }
 
 #[test]

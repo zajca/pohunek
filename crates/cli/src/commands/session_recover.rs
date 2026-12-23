@@ -592,6 +592,9 @@ fn render_recover_human(report: &RecoverReport, dry_run: bool) -> String {
             .filter(|warning| warning.kind == SessionWarningKind::Hook)
         {
             let _ = writeln!(output, "    {}", warning.message);
+            if let Some(detail) = &warning.detail {
+                let _ = writeln!(output, "    {detail}");
+            }
         }
         if let Some(relaunch) = &member.relaunch {
             let _ = writeln!(
