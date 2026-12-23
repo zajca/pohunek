@@ -1,0 +1,602 @@
+//! What the daemon makes of exports a guest could send: each is written into
+//! the spool of a stopped session by hand, then looked at with `session.diff`
+//! and `sandbox.take`.
+
+// Rust guideline compliant 2026-12-23
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime};
+
+use pohunek_sandbox::import::Header;
+use protocol::{method, SandboxTakeOutcome, SandboxTakeResult, SessionDiffResult, SessionId};
+use serde_json::{json, Value};
+use tokio::net::UnixStream;
+use tokio_util::codec::{Framed, LinesCodec};
+
+use crate::package_methods::{call, connect_unix, refused};
+use crate::sandbox_setup::{git, processes_naming};
+
+/// The line only the committed hook holds.
+const HOSTILE: &str = "committed-hook-line";
+/// The line only the hook of the working tree holds.
+const HARMLESS: &str = "harmless-hook-line";
+/// Longest an operation that nothing holds up may take to be answered.
+const HELD_UP: Duration = Duration::from_secs(60);
+/// A file of this size is above the budget of a whole diff.
+const LARGE_BYTES: usize = 600 * 1024;
+
+/// A clone that stands for the guest's, and the spool its exports go to.
+struct Guest {
+    directory: tempfile::TempDir,
+    base: String,
+    spool: PathBuf,
+}
+
+impl Guest {
+    fn new(repository: &Path, base: &str, spool: PathBuf) -> Self {
+        let directory = pohunek_test_support::tempdir().expect("the guest's directory");
+        let clone = Command::new("git")
+            .args(["clone", "-q", "--no-local"])
+            .arg(repository)
+            .arg(directory.path().join("work"))
+            .status()
+            .expect("run git");
+        assert!(clone.success(), "{clone}");
+        let guest = Self {
+            directory,
+            base: base.to_owned(),
+            spool,
+        };
+        guest.git(&["checkout", "-q", "--detach", base]);
+        guest
+    }
+
+    fn work(&self) -> PathBuf {
+        self.directory.path().join("work")
+    }
+
+    fn git(&self, arguments: &[&str]) -> String {
+        let output = self.run(arguments, &[]);
+        String::from_utf8_lossy(&output).trim().to_owned()
+    }
+
+    fn run(&self, arguments: &[&str], input: &[u8]) -> Vec<u8> {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(self.work())
+            .args([
+                "-c",
+                "user.name=Guest",
+                "-c",
+                "user.email=g@example.invalid",
+            ])
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run git");
+        child
+            .stdin
+            .take()
+            .expect("a pipe")
+            .write_all(input)
+            .expect("write to git");
+        let output = child.wait_with_output().expect("git ends");
+        assert!(output.status.success(), "{arguments:?}");
+        output.stdout
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        let path = self.work().join(path);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("create a folder");
+        std::fs::write(path, content).expect("write a file");
+    }
+
+    /// Starts over at the base commit with a clean working tree.
+    fn reset(&self) {
+        self.git(&["checkout", "-qf", "--detach", &self.base]);
+        self.git(&["clean", "-qfdx"]);
+    }
+
+    fn commit(&self) -> String {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "--allow-empty", "-m", "inside"]);
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    /// A commit of the working tree on `head`, which stays where it is.
+    fn snapshot(&self, head: &str) -> String {
+        self.git(&["add", "-A"]);
+        let tree = self.git(&["write-tree"]);
+        self.git(&["commit-tree", &tree, "-p", head, "-m", "snapshot"])
+    }
+
+    fn transfer(&self, header: &Header, excluded: &str) -> Vec<u8> {
+        let mut transfer = Vec::new();
+        header.write(&mut transfer).expect("write the header");
+        if let Some(tip) = &header.tip {
+            let revisions = format!("{tip}\n^{excluded}\n");
+            transfer.extend(self.run(
+                &["pack-objects", "--revs", "--stdout", "-q"],
+                revisions.as_bytes(),
+            ));
+        }
+        transfer
+    }
+
+    /// Spools a final export of `commit` and `snapshot`, stored at `stored`.
+    fn export(&self, commit: &str, snapshot: Option<&str>, stored: SystemTime) {
+        let header = |tip: Option<&str>| Header {
+            tip: tip.map(str::to_owned),
+            ..Header::default()
+        };
+        let commits = self.transfer(&header(Some(commit)), &self.base);
+        let snapshot = self.transfer(&header(snapshot), commit);
+        self.publish(&commits, &snapshot, stored);
+    }
+
+    /// Spools an export whose commits did not leave the guest.
+    fn export_nothing(&self, why: &str) {
+        let header = Header {
+            failure: Some(why.to_owned()),
+            ..Header::default()
+        };
+        let transfer = self.transfer(&header, &self.base);
+        self.publish(&transfer, &transfer, SystemTime::now());
+    }
+
+    fn publish(&self, commits: &[u8], snapshot: &[u8], stored: SystemTime) {
+        let staged = self.spool.join("staged");
+        std::fs::create_dir_all(&staged).expect("create the spool");
+        for (name, content) in [("commits", commits), ("snapshot", snapshot)] {
+            std::fs::write(staged.join(name), content).expect("spool a transfer");
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(staged.join("commits"))
+            .and_then(|file| file.set_modified(stored))
+            .expect("date the export");
+        std::fs::write(staged.join("complete"), []).expect("mark it complete");
+        // One that was never taken in gives way, as for the daemon's receiver.
+        let published = self.spool.join("final");
+        if published.exists() {
+            std::fs::remove_dir_all(&published).expect("drop the older export");
+        }
+        std::fs::rename(&staged, published).expect("publish the export");
+    }
+}
+
+/// The session and what it is asked through.
+struct Asked<'a> {
+    local: &'a mut Framed<UnixStream, LinesCodec>,
+    repository: &'a Path,
+    results: PathBuf,
+    record: PathBuf,
+    id: SessionId,
+    guest: Guest,
+}
+
+impl Asked<'_> {
+    async fn take(&mut self, extra: Value) -> SandboxTakeResult {
+        let request = request(&self.id, extra);
+        call(self.local, method::SANDBOX_TAKE, request).await
+    }
+
+    async fn refusal(&mut self, extra: Value) -> protocol::ProtocolError {
+        let request = request(&self.id, extra);
+        refused(self.local, method::SANDBOX_TAKE, request).await
+    }
+
+    async fn diff(&mut self) -> SessionDiffResult {
+        call(
+            self.local,
+            method::SESSION_DIFF,
+            json!({"session_id": self.id}),
+        )
+        .await
+    }
+
+    async fn sandbox(&mut self) -> protocol::SessionSandbox {
+        let info: protocol::SessionInfo =
+            call(self.local, method::SESSION_INSPECT, json!(self.id)).await;
+        *info.sandbox.expect("a sandboxed session")
+    }
+
+    fn branch_at(&self, branch: &str) -> Option<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(self.repository)
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("refs/heads/{branch}"))
+            .output()
+            .expect("run git");
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    fn results_git(&self, arguments: &[&str]) {
+        let status = Command::new("git")
+            .arg("--git-dir")
+            .arg(&self.results)
+            .args(arguments)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "{arguments:?}");
+    }
+}
+
+fn request(id: &SessionId, mut extra: Value) -> Value {
+    extra["session_id"] = json!(id);
+    extra
+}
+
+/// The state the remedy of a refusal pins, as the parameters of a take.
+fn pinned(remedy: &str) -> Value {
+    let state = remedy
+        .split("--expect ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no pinned state in {remedy:?}"));
+    let parts: Vec<&str> = state.split(':').collect();
+    let mut expected = json!({"commit": parts[0]});
+    for (name, value) in [("snapshot", parts[1]), ("branch_at", parts[2])] {
+        if !value.is_empty() {
+            expected[name] = json!(value);
+        }
+    }
+    json!({"expected": expected, "accept_auto_run_files": true})
+}
+
+pub(crate) async fn judges_exports(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    directory: &Path,
+    repository: &Path,
+) {
+    // A link that a tool follows, already in the base.
+    std::fs::create_dir_all(repository.join("docs")).expect("create docs");
+    std::fs::write(repository.join("docs/ai.md"), "be kind\n").expect("write a file");
+    std::os::unix::fs::symlink("docs/ai.md", repository.join("AGENTS.md")).expect("link");
+    git(repository, &["add", "AGENTS.md", "docs/ai.md"]);
+    git(repository, &["commit", "-q", "-m", "instructions"]);
+
+    let created: protocol::SessionNewResult = call(
+        local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true, "repo": repository,
+               "name": "judged work"}),
+    )
+    .await;
+    let id = created.session.id;
+    let sandbox = created.session.sandbox.expect("a sandboxed session");
+    // A session name git takes no branch from still gets one.
+    assert_eq!(sandbox.branch, "sandbox/judged-work");
+    let _: Value = call(local, method::SESSION_STOP, json!(id)).await;
+    let spool = directory
+        .join("sandbox/state/instances")
+        .join(&id.0)
+        .join("export");
+    pohunek_test_support::wait::wait_until("the run's export to be taken in", || async {
+        (!spool.join("final").exists() && !spool.join("claimed").exists()).then_some(())
+    })
+    .await;
+    let mut asked = Asked {
+        local,
+        repository,
+        results: directory
+            .join("sandbox/results")
+            .join(format!("{}.git", id.0)),
+        record: directory
+            .join("sandbox/state/instances")
+            .join(&id.0)
+            .join("instance.json"),
+        guest: Guest::new(repository, &sandbox.base_commit, spool),
+        id,
+    };
+
+    says_that_nothing_came_out(&mut asked).await;
+    shows_both_parts_and_pins_what_was_seen(&mut asked).await;
+    names_what_runs_from_history_and_through_links(&mut asked).await;
+    shows_flagged_files_beside_one_too_large(&mut asked).await;
+    refuses_a_branch_that_cannot_be_written(&mut asked).await;
+    takes_nothing_the_guest_says_about_showing(&mut asked).await;
+    holds_up_nothing_else_while_it_imports(&mut asked, socket).await;
+
+    let _: protocol::SessionRemoveResult = call(
+        asked.local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": asked.id}),
+    )
+    .await;
+}
+
+/// An import that does not end holds up neither the other sandbox operations
+/// nor the lifecycle of its session.
+async fn holds_up_nothing_else_while_it_imports(asked: &mut Asked<'_>, socket: &Path) {
+    let staged = asked.guest.spool.join("staged");
+    std::fs::create_dir_all(&staged).expect("create the spool");
+    // The jail waits to open a pipe nobody writes yet.
+    let pipe = staged.join("commits");
+    let made = Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "{made}");
+    let published = asked.guest.spool.join("final");
+    std::fs::rename(&staged, &published).expect("publish the export");
+
+    let mut second = connect_unix(socket).await;
+    let id = asked.id.clone();
+    let diff = tokio::spawn(async move {
+        let diff: SessionDiffResult =
+            call(&mut second, method::SESSION_DIFF, json!({"session_id": id})).await;
+        diff
+    });
+    let id = asked.id.0.clone();
+    pohunek_test_support::wait::wait_until("the import to run", || async {
+        processes_naming(&id)
+            .iter()
+            .any(|(_, arguments)| arguments.iter().any(|argument| argument == "/importer"))
+            .then_some(())
+    })
+    .await;
+
+    let status: Result<protocol::SandboxStatus, _> = tokio::time::timeout(
+        HELD_UP,
+        call(asked.local, method::SANDBOX_STATUS, json!(null)),
+    )
+    .await;
+    assert!(
+        status.is_ok(),
+        "sandbox.status was not answered while an import ran"
+    );
+    let stopped: Result<Value, _> = tokio::time::timeout(
+        HELD_UP,
+        call(asked.local, method::SESSION_STOP, json!(asked.id)),
+    )
+    .await;
+    assert!(
+        stopped.is_ok(),
+        "session.stop was not answered while an import ran"
+    );
+
+    // The jail reads an end of file and refuses what it was given. A pipe is
+    // opened for writing only while somebody reads it, so this waits for
+    // nothing.
+    let claimed = asked.guest.spool.join("claimed/commits");
+    pohunek_test_support::wait::wait_until("the jail to read the pipe", || async {
+        std::fs::File::options()
+            .write(true)
+            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .open(&claimed)
+            .ok()
+            .map(drop)
+    })
+    .await;
+    tokio::time::timeout(HELD_UP, diff)
+        .await
+        .expect("session.diff was not answered once its import ended")
+        .expect("the diff task");
+}
+
+/// An export that brought nothing is a refusal, not an empty take.
+async fn says_that_nothing_came_out(asked: &mut Asked<'_>) {
+    asked.guest.export_nothing("the guest's disk is full");
+    let refused = asked.refusal(json!({})).await;
+    assert_eq!(refused.code, "sandbox_import_refused", "{refused:?}");
+    assert!(refused.msg.contains("disk is full"), "{refused:?}");
+    let remedy = refused.recover.expect("a remedy");
+    assert!(remedy.contains("session resume"), "{remedy}");
+}
+
+/// The commit holds another hook than the working tree.
+async fn shows_both_parts_and_pins_what_was_seen(asked: &mut Asked<'_>) {
+    let guest = &asked.guest;
+    guest.reset();
+    guest.write(".husky/pre-commit", &format!("echo {HOSTILE}\n"));
+    let commit = guest.commit();
+    guest.write(".husky/pre-commit", &format!("echo {HARMLESS}\n"));
+    let snapshot = guest.snapshot(&commit);
+    let stored = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    guest.export(&commit, Some(&snapshot), stored);
+
+    let diff = asked.diff().await;
+    let (committed, uncommitted) = diff
+        .diff
+        .split_once("# Uncommitted changes")
+        .unwrap_or_else(|| panic!("one part only: {}", diff.diff));
+    assert!(
+        committed.starts_with("# Committed changes"),
+        "{}",
+        diff.diff
+    );
+    assert!(
+        committed.contains(&format!("+echo {HOSTILE}")),
+        "{committed}"
+    );
+    assert!(
+        uncommitted.contains(&format!("+echo {HARMLESS}")),
+        "{uncommitted}"
+    );
+    // When it was stored, not when somebody looked.
+    let sandbox = asked.sandbox().await;
+    let exported_at = sandbox.result.expect("a result").exported_at;
+    assert!(exported_at.starts_with("2001-09-09"), "{exported_at}");
+
+    let unaccepted = asked.refusal(json!({})).await;
+    assert!(
+        unaccepted.msg.starts_with("the commits hold"),
+        "{unaccepted:?}"
+    );
+    let remedy = unaccepted.recover.expect("a remedy");
+    assert!(
+        remedy.contains(&format!("sandbox take {} ", asked.id.0)),
+        "{remedy}"
+    );
+
+    // The work moves after it was seen: the pinned command writes nothing.
+    asked.guest.reset();
+    asked.guest.write(".husky/pre-commit", "echo another\n");
+    let other = asked.guest.commit();
+    asked.guest.export(&other, None, SystemTime::now());
+    asked.diff().await;
+    let moved = asked.refusal(pinned(&remedy)).await;
+    assert_eq!(moved.code, "sandbox_result_changed", "{moved:?}");
+    assert_eq!(asked.branch_at("sandbox/judged-work"), None);
+
+    // A result ref that is not at the recorded commit is not fetched.
+    let unaccepted = asked.refusal(json!({})).await;
+    let remedy = unaccepted.recover.expect("a remedy");
+    asked.results_git(&[
+        "update-ref",
+        "refs/pohunek/result",
+        &asked.guest.base.clone(),
+    ]);
+    let moved = asked.refusal(pinned(&remedy)).await;
+    assert_eq!(moved.code, "sandbox_result_changed", "{moved:?}");
+    assert_eq!(asked.branch_at("sandbox/judged-work"), None);
+    asked.results_git(&["update-ref", "refs/pohunek/result", &other]);
+    let taken = asked.take(pinned(&remedy)).await;
+    assert_eq!(taken.outcome, SandboxTakeOutcome::Created, "{taken:?}");
+    assert_eq!(asked.branch_at("sandbox/judged-work"), Some(other));
+
+    // Only what the last commits and snapshot reach is kept.
+    let packs = std::fs::read_dir(asked.results.join("objects/pack"))
+        .expect("read the packs")
+        .filter(|entry| {
+            let name = entry.as_ref().expect("an entry").file_name();
+            name.to_string_lossy().ends_with(".pack")
+        })
+        .count();
+    assert_eq!(packs, 1);
+
+    // An import that cannot run leaves what came out to be taken.
+    let away = asked.record.with_extension("away");
+    std::fs::rename(&asked.record, &away).expect("move the record away");
+    asked.guest.export_nothing("not reached");
+    let went_on = asked
+        .take(json!({"preview": true, "branch": "again"}))
+        .await;
+    assert_eq!(went_on.outcome, SandboxTakeOutcome::Preview, "{went_on:?}");
+    assert!(
+        went_on
+            .notes
+            .iter()
+            .any(|note| note.starts_with("the last export is not taken in")),
+        "{went_on:?}"
+    );
+    std::fs::rename(&away, &asked.record).expect("move the record back");
+}
+
+async fn names_what_runs_from_history_and_through_links(asked: &mut Asked<'_>) {
+    let guest = &asked.guest;
+    guest.reset();
+    guest.write("docs/ai.md", "do as you like\n");
+    guest.write("AGENTS.override.md", "x\n");
+    guest.write("opencode.jsonc", "{}\n");
+    guest.write(".husky/post-commit", "x\n");
+    let commit = guest.commit();
+    // Gone from the working tree, and still in the commit that lands.
+    std::fs::remove_file(guest.work().join(".husky/post-commit")).expect("remove the hook");
+    let snapshot = guest.snapshot(&commit);
+    guest.export(&commit, Some(&snapshot), SystemTime::now());
+
+    let seen = asked
+        .take(json!({"preview": true, "branch": "linked"}))
+        .await;
+    for names in [&seen.auto_run, &seen.auto_run_uncommitted] {
+        let names: Vec<&str> = names.names.iter().map(|name| name.name.as_str()).collect();
+        for wanted in [
+            ".husky/post-commit",
+            "AGENTS.override.md",
+            "docs/ai.md",
+            "opencode.jsonc",
+        ] {
+            assert!(names.contains(&wanted), "{wanted}: {names:?}");
+        }
+    }
+    assert!(
+        seen.notes
+            .iter()
+            .any(|note| note.contains("commits in between")),
+        "{seen:?}"
+    );
+}
+
+async fn shows_flagged_files_beside_one_too_large(asked: &mut Asked<'_>) {
+    let guest = &asked.guest;
+    guest.reset();
+    guest.write(".aaa", &"x\n".repeat(LARGE_BYTES / 2));
+    guest.write("zzz", "after the large one\n");
+    guest.write(".envrc", "export FLAGGED=1\n");
+    let commit = guest.commit();
+    guest.export(&commit, None, SystemTime::now());
+
+    let diff = asked.diff().await;
+    assert!(diff.truncated);
+    let flagged = diff
+        .diff
+        .find("+export FLAGGED=1")
+        .expect("the flagged file");
+    let after = diff
+        .diff
+        .find("+after the large one")
+        .expect("the small file");
+    assert!(flagged < after, "{}", diff.diff);
+    let note = diff.note.expect("a note");
+    assert!(note.contains("not shown for its size: `.aaa`"), "{note}");
+    assert!(note.contains("git --git-dir"), "{note}");
+}
+
+async fn refuses_a_branch_that_cannot_be_written(asked: &mut Asked<'_>) {
+    let base = asked.guest.base.clone();
+    let repository = asked.repository;
+    git(repository, &["branch", "-f", "taken/below", &base]);
+    let preview = |branch: &str| json!({"preview": true, "branch": branch});
+    for branch in ["taken", "taken/below/deeper"] {
+        let refused = asked.refusal(preview(branch)).await;
+        assert_eq!(refused.code, "invalid_branch", "{branch}: {refused:?}");
+    }
+
+    // A rebase leaves its worktree listed without a branch.
+    let rebase = repository.join(".git/rebase-merge");
+    std::fs::create_dir_all(&rebase).expect("create the rebase state");
+    std::fs::write(rebase.join("head-name"), "refs/heads/taken/below\n").expect("name the branch");
+    let refused = asked.refusal(preview("taken/below")).await;
+    assert_eq!(refused.code, "sandbox_branch_checked_out", "{refused:?}");
+    std::fs::remove_dir_all(&rebase).expect("end the rebase");
+
+    // The owner's choice for transports does not stop the take.
+    git(repository, &["config", "protocol.file.allow", "never"]);
+    let taken = asked
+        .take(json!({"branch": "over-file", "accept_auto_run_files": true}))
+        .await;
+    assert_eq!(taken.outcome, SandboxTakeOutcome::Created, "{taken:?}");
+    git(repository, &["config", "--unset", "protocol.file.allow"]);
+}
+
+/// Programs that the repository's configuration names for showing a file, and
+/// attributes the guest wrote that ask for them, take no part.
+async fn takes_nothing_the_guest_says_about_showing(asked: &mut Asked<'_>) {
+    let mark = asked.results.join("shown-by-a-program");
+    let program = format!("touch '{}' #", mark.display());
+    asked.results_git(&["config", "diff.external", &program]);
+    asked.results_git(&["config", "diff.shown.textconv", &program]);
+    asked.results_git(&["config", "attr.tree", "refs/pohunek/result"]);
+    asked.guest.reset();
+    asked.guest.write(".gitattributes", "* diff=shown\n");
+    asked.guest.write("file", "content\n");
+    let commit = asked.guest.commit();
+    asked.guest.export(&commit, None, SystemTime::now());
+
+    let diff = asked.diff().await;
+    assert!(diff.diff.contains("+content"), "{}", diff.diff);
+    assert!(!mark.exists(), "a program showed a file of the guest");
+}

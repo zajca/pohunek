@@ -110,6 +110,12 @@ crate::tolerant_enum!(SandboxSnapshotState);
 pub struct SandboxResult {
     /// The commit the guest's `HEAD` named.
     pub commit: String,
+    /// Why the commits of the last export did not come out, with control
+    /// characters quoted. [`Self::commit`] and [`Self::snapshot`] are then
+    /// those of an earlier export, or the base commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub commits_failure: Option<String>,
     /// What became of the working tree's snapshot.
     pub snapshot_state: SandboxSnapshotState,
     /// A commit holding the working tree with its uncommitted and untracked

@@ -8,15 +8,15 @@ use protocol::{
     event, quoted_guest_name, ProtocolError, RuntimeState, SandboxResult, SandboxSnapshotState,
     SandboxTaken, SessionId, SessionSandbox, MAX_SANDBOX_LEFT_OUT,
 };
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 use super::super::{runtime_error, timestamp_now, SessionRegistry};
-use crate::sandbox_host::Imported;
+use crate::sandbox_host::{Imported, ResultsHold};
 
 impl SessionRegistry {
     /// Takes in the newest export of the sandboxed session `id` and records
     /// it.
-    ///
-    /// The caller holds the lifecycle lock of `id`.
     ///
     /// # Errors
     ///
@@ -26,13 +26,30 @@ impl SessionRegistry {
         let Some(host) = self.sandbox_host() else {
             return Ok(());
         };
+        let held = host.hold_results(&id.0).await;
+        self.import_held(&held, id).await
+    }
+
+    /// [`Self::import_result`] for a caller that holds the results of `id`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::import_result`].
+    pub(super) async fn import_held(
+        &self,
+        held: &ResultsHold,
+        id: &SessionId,
+    ) -> Result<(), ProtocolError> {
+        let Some(host) = self.sandbox_host() else {
+            return Ok(());
+        };
         if self.sandbox_runtime(id).await.is_none() {
             return Ok(());
         }
         let search_path = self.refreshed_search_path().await;
         let git = crate::git::executable(&search_path)
             .map_err(|message| runtime_error("git_failed", message))?;
-        let Some(imported) = host.import(&id.0, &git).await? else {
+        let Some(imported) = host.import(held, &id.0, &git).await? else {
             return Ok(());
         };
         self.record_result(id, &imported).await?;
@@ -40,19 +57,19 @@ impl SessionRegistry {
             // Imported again next time, which changes nothing.
             tracing::warn!(session.id = %id.0, error = %error, "a sandbox export is kept");
         }
+        if let Err(error) = host.prune_results(held, &id.0, &git).await {
+            // Costs room only; the next import prunes again.
+            tracing::warn!(session.id = %id.0, error = %error, "old sandbox results are kept");
+        }
         Ok(())
     }
 
     /// Brings the recorded result of session `id` up to date, for a caller
-    /// that holds no lock and is about to show it: a running machine is asked
-    /// for an export first. Returns what is to be said when what is recorded
-    /// may be old.
+    /// that is about to show it: a running machine is asked for an export
+    /// first. Returns what is to be said when what is recorded may be old.
     pub(super) async fn refresh_result(&self, id: &SessionId) -> Option<String> {
-        // Outside the lock: an export takes seconds, and a stop does not wait
-        // for it.
         let live = self.sandbox_runtime(id).await == Some(true);
         let exported = live && self.request_sandbox_export(id).await;
-        let _guard = self.lock_lifecycle(id).await;
         if let Err(error) = self.import_result(id).await {
             return Some(format!(
                 "the last export is not taken in: {}",
@@ -89,11 +106,10 @@ impl SessionRegistry {
         }
     }
 
-    /// Takes in the export of session `id` under its lifecycle lock, for a
-    /// caller that holds none. A failure is logged: the export stays, and
-    /// whatever needs the result tries again.
+    /// Takes in the export of session `id` for a caller that does not need
+    /// the outcome. A failure is logged: the export stays, and whatever needs
+    /// the result tries again.
     pub(crate) async fn take_in(&self, id: &SessionId) {
-        let _guard = self.lock_lifecycle(id).await;
         if let Err(error) = self.import_result(id).await {
             tracing::warn!(session.id = %id.0, error = %error.msg, "a sandbox export is not imported");
         }
@@ -104,8 +120,12 @@ impl SessionRegistry {
         id: &SessionId,
         imported: &Imported,
     ) -> Result<(), ProtocolError> {
+        let exported_at = imported
+            .exported_at
+            .and_then(|at| OffsetDateTime::from(at).format(&Rfc3339).ok())
+            .unwrap_or_else(timestamp_now);
         self.update_sandbox(id, |sandbox| {
-            apply(sandbox, &imported.answer, timestamp_now());
+            apply(sandbox, &imported.answer, exported_at);
             // Only the export a program ended with leaves nothing behind.
             sandbox.fully_exported &= imported.complete;
         })
@@ -181,7 +201,11 @@ impl SessionRegistry {
 /// What of the session's files `result` does not hold, one sentence each.
 pub(super) fn missing(result: &SandboxResult) -> Vec<String> {
     let mut lines = Vec::new();
-    if result.snapshot_state == SandboxSnapshotState::Failed {
+    if let Some(reason) = &result.commits_failure {
+        lines.push(format!(
+            "the last export did not come out, and what is shown is older: {reason}"
+        ));
+    } else if result.snapshot_state == SandboxSnapshotState::Failed {
         let reason = result
             .snapshot_failure
             .as_deref()
@@ -204,9 +228,10 @@ pub(super) fn missing(result: &SandboxResult) -> Vec<String> {
     lines
 }
 
-/// Puts what `answer` brought onto the record. Commits that were not taken
-/// leave the earlier result, with the reason beside it.
-fn apply(sandbox: &mut SessionSandbox, answer: &Answer, now: String) {
+/// Puts what `answer`, exported at `exported_at`, brought onto the record.
+/// Commits that were not taken leave the earlier result, with the reason
+/// beside it.
+fn apply(sandbox: &mut SessionSandbox, answer: &Answer, exported_at: String) {
     let base = sandbox.base_commit.clone();
     let commit = match &answer.commits {
         Verdict::Accepted { tip, .. } => Some(tip.clone()),
@@ -220,7 +245,7 @@ fn apply(sandbox: &mut SessionSandbox, answer: &Answer, now: String) {
         Verdict::Accepted { .. } | Verdict::Unchanged => None,
     };
     let (snapshot_state, snapshot, snapshot_failure) = match (&refused, &answer.snapshot) {
-        (Some(reason), _) => (SandboxSnapshotState::Failed, None, Some(reason.clone())),
+        (Some(_), _) => (SandboxSnapshotState::Failed, None, None),
         (None, Verdict::Accepted { tip, .. }) => {
             (SandboxSnapshotState::Taken, Some(tip.clone()), None)
         }
@@ -243,8 +268,15 @@ fn apply(sandbox: &mut SessionSandbox, answer: &Answer, now: String) {
         && !answer.unexported_refs
         && answer.left_out.is_empty()
         && omitted == 0;
-    let earlier = sandbox.result.as_ref().map(|result| result.commit.clone());
-    let commit = commit.or(earlier).unwrap_or(base);
+    let earlier = sandbox.result.as_ref();
+    // What is kept came out when it did, not now.
+    let exported_at = match earlier {
+        Some(result) if commit.is_none() => result.exported_at.clone(),
+        _ => exported_at,
+    };
+    let commit = commit
+        .or_else(|| earlier.map(|result| result.commit.clone()))
+        .unwrap_or(base);
     // A snapshot that failed never takes away the one that stood on the same
     // commit.
     let snapshot = snapshot.or_else(|| {
@@ -260,8 +292,9 @@ fn apply(sandbox: &mut SessionSandbox, answer: &Answer, now: String) {
         commit,
         snapshot_state,
         snapshot,
+        commits_failure: refused.map(|text| quoted_guest_name(text.as_bytes())),
         snapshot_failure: snapshot_failure.map(|text| quoted_guest_name(text.as_bytes())),
-        exported_at: now,
+        exported_at,
         left_out: answer
             .left_out
             .iter()

@@ -7,6 +7,7 @@
 
 // Rust guideline compliant 2026-12-23
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::process::Output;
@@ -15,105 +16,31 @@ use std::time::Duration;
 use protocol::{
     quoted_guest_name, ErrorClass, ProtocolError, SandboxName, SandboxNames, SandboxResult,
     SandboxTakeOutcome, SandboxTakeParams, SandboxTakeResult, SandboxTakeState, SandboxTaken,
-    SessionSandbox, MAX_SANDBOX_TAKE_NAMES, SANDBOX_BRANCH_CHECKED_OUT_CODE,
-    SANDBOX_BRANCH_DIVERGED_CODE, SANDBOX_RESULT_CHANGED_CODE,
+    SessionId, SessionSandbox, MAX_SANDBOX_TAKE_NAMES, SANDBOX_BRANCH_CHECKED_OUT_CODE,
+    SANDBOX_BRANCH_DIVERGED_CODE, SANDBOX_IMPORT_REFUSED_CODE, SANDBOX_RESULT_CHANGED_CODE,
     SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
 };
 
 use super::super::diff::git_output;
 use super::super::{runtime_error, session_not_found, SessionRegistry};
 use super::not_startable;
+use super::repository::{shell_word, ResultRepository};
 use super::results::missing;
-use crate::sandbox_host::{RESULT_REF, SNAPSHOT_REF};
+use crate::sandbox_host::{limit_result_git, RESULT_REF, SNAPSHOT_REF};
 use crate::worktree::{
     git_command, run_output_bounded, validate_git_ref_arg, GitScope, RepoHookLayer,
-    GIT_COMMAND_TIMEOUT,
 };
-
-/// Directories and files that a tool reads or runs by itself, matched against
-/// every component of a path whatever its case, as some systems ignore it.
-const AUTO_RUN_NAMES: &[&str] = &[
-    // Pohunek and agents: settings, hooks and instructions.
-    ".pohunek",
-    ".agents",
-    ".claude",
-    ".codex",
-    ".pi",
-    ".opencode",
-    ".gemini",
-    ".cursor",
-    ".windsurf",
-    ".muse",
-    ".cline",
-    ".mcp.json",
-    ".cursorrules",
-    ".windsurfrules",
-    ".clinerules",
-    ".aider.conf.yml",
-    "agents.md",
-    "claude.md",
-    "claude.local.md",
-    "gemini.md",
-    "opencode.json",
-    // Shell and editors.
-    ".envrc",
-    ".vscode",
-    ".idea",
-    ".zed",
-    ".devcontainer",
-    ".devcontainer.json",
-    // Hook managers.
-    ".husky",
-    ".githooks",
-    ".pre-commit-config.yaml",
-    ".pre-commit-config.yml",
-    "lefthook.yml",
-    "lefthook.yaml",
-    "lefthook.toml",
-    "lefthook-local.yml",
-    ".lefthook.yml",
-    ".lefthook.yaml",
-    ".lefthook.toml",
-    "lefthook-local.yaml",
-    // CI.
-    ".github",
-    ".gitlab",
-    ".gitea",
-    ".forgejo",
-    ".travis.yml",
-    ".gitlab-ci.yml",
-    ".circleci",
-    ".woodpecker",
-    ".woodpecker.yml",
-    ".woodpecker.yaml",
-    ".drone.yml",
-    ".drone.yaml",
-    ".buildkite",
-    "jenkinsfile",
-    "azure-pipelines.yml",
-    "azure-pipelines.yaml",
-    "bitbucket-pipelines.yml",
-    // What git itself acts on.
-    ".gitattributes",
-    ".gitmodules",
-];
 
 /// Longest the fetch into the owner's repository takes: an export may carry
 /// hundreds of megabytes.
 const FETCH_TIMEOUT: Duration = Duration::from_mins(10);
-/// Most changed symlinks whose targets are read; further ones are listed
-/// unread.
-const MAX_LINKS_READ: usize = 256;
-
-const COMMIT_POINTER_MODE: &str = "160000";
-const SYMLINK_MODE: &str = "120000";
 
 /// What one take reads and writes.
 struct Take {
-    git: PathBuf,
     scope: GitScope,
     repository: PathBuf,
-    results: PathBuf,
+    results: ResultRepository,
+    session: SessionId,
     branch: String,
     sandbox: SessionSandbox,
 }
@@ -135,18 +62,29 @@ impl SessionRegistry {
         if let Some(branch) = params.branch.as_deref() {
             validate_git_ref_arg(branch, "branch")?;
         }
-        // A take that confirms a preview writes what was shown and asks for
+        // A take that confirms what was shown writes that and asks for
         // nothing newer.
-        let stale = if params.expected.is_none() {
-            self.refresh_result(&id).await
-        } else {
+        let pinned = params.expected.is_some();
+        let mut stale = if pinned {
             None
+        } else {
+            self.refresh_result(&id).await
         };
-        // Held to the end: no run may replace the result while it is written.
-        let _guard = self.lock_lifecycle(&id).await;
-        // What a preview showed is what a confirming take is compared with.
-        if params.expected.is_none() {
-            self.import_result(&id).await?;
+        let host = self.sandbox_host().ok_or_else(not_startable)?;
+        // Held to the end: no import may move what is checked and written.
+        let held = host.hold_results(&id.0).await;
+        let mut failed_import = None;
+        if !pinned {
+            if let Err(error) = self.import_held(&held, &id).await {
+                // What came out before can still be taken.
+                stale.get_or_insert_with(|| {
+                    format!(
+                        "the last export is not taken in: {}",
+                        error.msg.escape_debug()
+                    )
+                });
+                failed_import = Some(error);
+            }
         }
         let (sandbox, repository) = {
             let sessions = self.inner.sessions.read().await;
@@ -169,14 +107,20 @@ impl SessionRegistry {
                 format!("session {} names no repository", id.0),
             ));
         };
-        let host = self.sandbox_host().ok_or_else(not_startable)?;
+        if let Some(error) = failed_import.filter(|_error| sandbox.result.is_none()) {
+            return Err(error);
+        }
         let search_path = self.refreshed_search_path().await;
+        let git = crate::git::executable(&search_path)
+            .map_err(|message| runtime_error("git_failed", message))?;
         let take = Take {
-            git: crate::git::executable(&search_path)
-                .map_err(|message| runtime_error("git_failed", message))?,
             scope: GitScope::new(RepoHookLayer::Skip, &search_path),
             repository,
-            results: host.result_repository(&id.0),
+            results: ResultRepository {
+                git,
+                directory: host.result_repository(&id.0),
+            },
+            session: id.clone(),
             branch,
             sandbox,
         };
@@ -230,6 +174,7 @@ impl Take {
             snapshot: result.snapshot.clone(),
             branch_at: branch_at.clone(),
         };
+        self.require_work(result)?;
         self.describe(base, result, &mut answer)?;
         answer.state = Some(state.clone());
 
@@ -275,12 +220,7 @@ impl Take {
             .as_ref()
             .is_some_and(|expected| *expected != state)
         {
-            return Err(ProtocolError::new(
-                ErrorClass::Runtime,
-                SANDBOX_RESULT_CHANGED_CODE,
-                "the session's work or the branch changed after it was shown",
-                Some("run `pohunek sandbox take` again".to_owned()),
-            ));
+            return Err(changed());
         }
         let flagged = if included.is_some() {
             &answer.auto_run_uncommitted
@@ -288,15 +228,84 @@ impl Take {
             &answer.auto_run
         };
         if flagged.total() > 0 && !params.accept_auto_run_files {
-            return Err(needs_confirmation(flagged));
+            return Err(self.needs_confirmation(flagged, &state, included.is_some()));
         }
-        self.write(included.is_some())?;
+        self.write(included.is_some(), &tip)?;
         answer.outcome = if branch_at.is_some() {
             SandboxTakeOutcome::FastForwarded
         } else {
             SandboxTakeOutcome::Created
         };
         Ok((answer, Some(take_record)))
+    }
+
+    /// Refuses when the last export brought nothing and no earlier one holds
+    /// work, which would otherwise read as nothing to take.
+    fn require_work(&self, result: &SandboxResult) -> Result<(), ProtocolError> {
+        let Some(reason) = &result.commits_failure else {
+            return Ok(());
+        };
+        if result.commit != self.sandbox.base_commit || result.snapshot.is_some() {
+            return Ok(());
+        }
+        Err(ProtocolError::new(
+            ErrorClass::Runtime,
+            SANDBOX_IMPORT_REFUSED_CODE,
+            format!("the work of the session did not come out: {reason}"),
+            Some(format!(
+                "run `pohunek session resume {id}`, remove what the reason names, then \
+                 `pohunek session stop {id}` and take again",
+                id = self.session.0
+            )),
+        ))
+    }
+
+    /// The refusal of a take whose files run by themselves: it names what the
+    /// take would write and gives the command that takes exactly that.
+    fn needs_confirmation(
+        &self,
+        flagged: &SandboxNames,
+        state: &SandboxTakeState,
+        uncommitted: bool,
+    ) -> ProtocolError {
+        let mut listed = flagged
+            .names
+            .iter()
+            .map(|name| format!("`{}`", name.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = flagged.total() - flagged.names.len() as u64;
+        if more > 0 {
+            listed = format!("{listed} and {more} more");
+        }
+        let (what, parts) = if uncommitted {
+            ("the commits and uncommitted changes hold", "both parts")
+        } else {
+            ("the commits hold", "\"Committed changes\"")
+        };
+        let id = &self.session.0;
+        let mut command = format!("pohunek sandbox take {id}");
+        if self.branch != self.sandbox.branch {
+            command = format!("{command} --branch {}", shell_word(&self.branch));
+        }
+        if uncommitted {
+            command.push_str(" --uncommitted");
+        }
+        let expected = [
+            state.commit.as_str(),
+            state.snapshot.as_deref().unwrap_or_default(),
+            state.branch_at.as_deref().unwrap_or_default(),
+        ]
+        .join(":");
+        ProtocolError::new(
+            ErrorClass::Runtime,
+            SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
+            format!("{what} files that tools run by themselves: {listed}"),
+            Some(format!(
+                "read them under {parts} of `pohunek session diff {id}`, then run \
+                 `{command} --expect {expected} --accept-auto-run-files`"
+            )),
+        )
     }
 
     /// Fills in what came out: the counts and the files to be decided on.
@@ -307,16 +316,24 @@ impl Take {
         answer: &mut SandboxTakeResult,
     ) -> Result<(), ProtocolError> {
         answer.commits = self.commits(base, &result.commit)?;
-        answer.auto_run = self.auto_run(base, &result.commit)?;
-        answer.auto_run_uncommitted = match &result.snapshot {
-            Some(snapshot) => self.auto_run(base, snapshot)?,
-            None => answer.auto_run.clone(),
-        };
+        let mut flagged = self.auto_run(base, &result.commit)?;
+        answer.auto_run = names(flagged.iter().map(Vec::as_slice));
         if let Some(snapshot) = &result.snapshot {
-            answer.uncommitted = names(
-                self.changes(&result.commit, snapshot)?
-                    .iter()
-                    .map(|change| change.path.as_slice()),
+            // The commits go with the snapshot, so a file the working tree no
+            // longer has still lands in the branch.
+            flagged.extend(self.auto_run(base, snapshot)?);
+            let uncommitted = self
+                .results
+                .changes(&result.commit, snapshot)
+                .map_err(failed)?;
+            answer.uncommitted = names(uncommitted.iter().map(|change| change.path.as_slice()));
+        }
+        answer.auto_run_uncommitted = names(flagged.iter().map(Vec::as_slice));
+        if answer.commits > 1 || (answer.commits > 0 && result.snapshot.is_some()) {
+            answer.notes.push(
+                "files are compared at the ends only: what the commits in between changed and \
+                 changed back was not examined"
+                    .to_owned(),
             );
         }
         Ok(())
@@ -334,7 +351,44 @@ impl Take {
         }
         match branch_at {
             Some(at) if !self.is_ancestor(at, tip)? => Err(self.diverged(at)),
-            _ => Ok(()),
+            Some(_) => Ok(()),
+            None => self.require_free_name(),
+        }
+    }
+
+    /// Refuses a name that git cannot create beside the branches there are:
+    /// `a` and `a/b` cannot both be.
+    fn require_free_name(&self) -> Result<(), ProtocolError> {
+        let taken = |existing: &str| {
+            ProtocolError::new(
+                ErrorClass::Runtime,
+                "invalid_branch",
+                format!(
+                    "branch {:?} cannot be created while branch {existing:?} exists",
+                    self.branch
+                ),
+                Some("give another name with `--branch`".to_owned()),
+            )
+        };
+        for (at, _) in self.branch.match_indices('/') {
+            let parent = &self.branch[..at];
+            if self.ref_at(&format!("refs/heads/{parent}"))?.is_some() {
+                return Err(taken(parent));
+            }
+        }
+        let below = format!("{}/", self.full_branch());
+        let listed = self.owner(&[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname:short)",
+            &below,
+        ])?;
+        if !listed.status.success() {
+            return Err(git_failure(&listed));
+        }
+        match String::from_utf8_lossy(&listed.stdout).trim() {
+            "" => Ok(()),
+            child => Err(taken(child)),
         }
     }
 
@@ -368,23 +422,10 @@ impl Take {
         git_output(&self.repository, &self.scope, args)
     }
 
-    /// git in the result repository, where nothing the guest wrote says how a
-    /// tree is read.
-    fn result_git(&self, args: &[&str]) -> Result<Output, ProtocolError> {
-        let mut command = crate::git::command_of(&self.git);
-        command
-            .arg("--git-dir")
-            .arg(&self.results)
-            .args(["-c", "core.attributesFile=/dev/null"])
-            .args(args)
-            .env("GIT_ATTR_NOSYSTEM", "1");
-        run_output_bounded(command, GIT_COMMAND_TIMEOUT).map_err(failed)
-    }
-
-    /// [`Self::result_git`] that has to succeed: a list that is cut or missing
-    /// says nothing about what it would hold.
+    /// git in the result repository, which has to succeed: a list that is cut
+    /// or missing says nothing about what it would hold.
     fn read_result(&self, args: &[&str]) -> Result<Vec<u8>, ProtocolError> {
-        let output = self.result_git(args)?;
+        let output = self.results.run(args).map_err(failed)?;
         if output.status.success() {
             Ok(output.stdout)
         } else {
@@ -392,8 +433,9 @@ impl Take {
         }
     }
 
-    fn branch_at(&self) -> Result<Option<String>, ProtocolError> {
-        let output = self.owner(&["rev-parse", "--verify", "--quiet", &self.full_branch()])?;
+    /// What the ref `name` of the owner's repository points at.
+    fn ref_at(&self, name: &str) -> Result<Option<String>, ProtocolError> {
+        let output = self.owner(&["rev-parse", "--verify", "--quiet", name])?;
         match output.status.code() {
             Some(0) => Ok(Some(
                 String::from_utf8_lossy(&output.stdout).trim().to_owned(),
@@ -403,26 +445,68 @@ impl Take {
         }
     }
 
+    fn branch_at(&self) -> Result<Option<String>, ProtocolError> {
+        self.ref_at(&self.full_branch())
+    }
+
     fn checked_out(&self) -> Result<bool, ProtocolError> {
         let output = self.owner(&["worktree", "list", "--porcelain", "-z"])?;
         if !output.status.success() {
             return Err(git_failure(&output));
         }
         let line = format!("branch {}", self.full_branch());
-        Ok(output
+        let listed = output
             .stdout
             .split(|byte| *byte == 0)
-            .any(|field| field == line.as_bytes()))
+            .any(|field| field == line.as_bytes());
+        Ok(listed || self.rebasing()?)
+    }
+
+    /// Whether a worktree is rebasing the branch. It is listed as detached
+    /// then, and git refuses to move the branch all the same.
+    fn rebasing(&self) -> Result<bool, ProtocolError> {
+        let output = self.owner(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        if !output.status.success() {
+            return Err(git_failure(&output));
+        }
+        let common = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n'));
+        let mut directories = vec![common.clone()];
+        match std::fs::read_dir(common.join("worktrees")) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|error| failed(error.to_string()))?;
+                    directories.push(entry.path());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(failed(error.to_string())),
+        }
+        let full = self.full_branch();
+        Ok(directories
+            .iter()
+            .flat_map(|directory| {
+                ["rebase-merge", "rebase-apply"]
+                    .map(|state| directory.join(state).join("head-name"))
+            })
+            .any(|path: PathBuf| {
+                std::fs::read_to_string(path).is_ok_and(|name| name.trim_end() == full)
+            }))
     }
 
     /// Whether `tip` builds on `commit`. A commit the result repository lacks
     /// is one it does not build on.
     fn is_ancestor(&self, commit: &str, tip: &str) -> Result<bool, ProtocolError> {
-        let present = self.result_git(&["cat-file", "-e", &format!("{commit}^{{commit}}")])?;
+        let present = self
+            .results
+            .run(&["cat-file", "-e", &format!("{commit}^{{commit}}")])
+            .map_err(failed)?;
         if !present.status.success() {
             return Ok(false);
         }
-        let output = self.result_git(&["merge-base", "--is-ancestor", commit, tip])?;
+        let output = self
+            .results
+            .run(&["merge-base", "--is-ancestor", commit, tip])
+            .map_err(failed)?;
         match output.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
@@ -465,61 +549,35 @@ impl Take {
             .map_err(|_error| failed("git counted no number".to_owned()))
     }
 
-    /// The files that differ between two trees. A rename is a removal and an
-    /// addition, so a file moved somewhere is seen where it lands.
-    fn changes(&self, from: &str, to: &str) -> Result<Vec<Change>, ProtocolError> {
-        let raw = self.read_result(&[
-            "diff-tree",
-            "-r",
-            "-z",
-            "--no-renames",
-            "--no-commit-id",
-            "--full-index",
-            "--end-of-options",
-            from,
-            to,
-            "--",
-        ])?;
-        parse_changes(&raw).ok_or_else(|| failed("git listed the changes unreadably".to_owned()))
-    }
-
     /// The changed files of `to` that something runs or follows by itself.
-    fn auto_run(&self, base: &str, to: &str) -> Result<SandboxNames, ProtocolError> {
-        let mut flagged = Vec::new();
-        let mut links_read = 0;
-        for change in self.changes(base, to)? {
-            let listed = change.path.split(|byte| *byte == b'/').any(|component| {
-                AUTO_RUN_NAMES
-                    .iter()
-                    .any(|name| component.eq_ignore_ascii_case(name.as_bytes()))
-            });
-            let pointer =
-                change.old_mode == COMMIT_POINTER_MODE || change.new_mode == COMMIT_POINTER_MODE;
-            let leaves = !listed && !pointer && change.new_mode == SYMLINK_MODE && {
-                links_read += 1;
-                links_read > MAX_LINKS_READ || {
-                    let target = self.read_result(&["cat-file", "blob", &change.new_id])?;
-                    leaves_tree(&change.path, &target)
-                }
-            };
-            if listed || pointer || leaves {
-                flagged.push(change.path);
-            }
-        }
-        Ok(names(flagged.iter().map(Vec::as_slice)))
+    fn auto_run(&self, base: &str, to: &str) -> Result<BTreeSet<Vec<u8>>, ProtocolError> {
+        let changes = self.results.changes(base, to).map_err(failed)?;
+        let flagged = self.results.auto_run(&changes, to).map_err(failed)?;
+        Ok(flagged.into_iter().collect())
     }
 
     /// Fetches the result or the snapshot into the branch. git itself refuses
     /// an update that is no fast-forward and a branch that is in use.
-    fn write(&self, snapshot: bool) -> Result<(), ProtocolError> {
+    fn write(&self, snapshot: bool, tip: &str) -> Result<(), ProtocolError> {
         let source = if snapshot { SNAPSHOT_REF } else { RESULT_REF };
+        // git fetches the name, and the checks above were about the id.
+        let named = self.read_result(&["rev-parse", "--verify", "--quiet", source])?;
+        if String::from_utf8_lossy(&named).trim() != tip {
+            return Err(changed());
+        }
         let refspec = format!("{source}:{}", self.full_branch());
         let results = self
             .results
+            .directory
             .to_str()
             .ok_or_else(|| failed("the result repository's path is not UTF-8".to_owned()))?;
         let mut command = git_command(&self.repository, &self.scope).map_err(failed)?;
+        limit_result_git(&mut command);
         command.args([
+            "-c",
+            // The owner's choice for transports does not reach this fetch of a
+            // directory the daemon wrote.
+            "protocol.file.allow=always",
             "-c",
             "transfer.fsckObjects=true",
             "-c",
@@ -542,67 +600,12 @@ impl Take {
         ]);
         let output = run_output_bounded(command, FETCH_TIMEOUT).map_err(failed)?;
         if output.status.success() {
-            Ok(())
-        } else {
-            Err(git_failure(&output))
+            return Ok(());
         }
+        let mut refused = git_failure(&output);
+        refused.recover = Some("give another branch with `--branch`".to_owned());
+        Err(refused)
     }
-}
-
-struct Change {
-    old_mode: String,
-    new_mode: String,
-    new_id: String,
-    path: Vec<u8>,
-}
-
-/// The records of `diff-tree -r -z`: `:old new oid oid status`, NUL, path, NUL.
-fn parse_changes(raw: &[u8]) -> Option<Vec<Change>> {
-    let mut fields = raw.split(|byte| *byte == 0);
-    let mut changes = Vec::new();
-    while let Some(header) = fields.next().filter(|header| !header.is_empty()) {
-        let header = std::str::from_utf8(header).ok()?.strip_prefix(':')?;
-        let mut parts = header.split(' ');
-        let old_mode = parts.next()?.to_owned();
-        let new_mode = parts.next()?.to_owned();
-        let _old_id = parts.next()?;
-        let new_id = parts.next()?.to_owned();
-        changes.push(Change {
-            old_mode,
-            new_mode,
-            new_id,
-            path: fields.next()?.to_vec(),
-        });
-    }
-    Some(changes)
-}
-
-/// Whether the symlink at `path` pointing to `target` may lead out of the
-/// tree. A `..` after a name is one too: that name may itself be a link.
-fn leaves_tree(path: &[u8], target: &[u8]) -> bool {
-    if target.starts_with(b"/") {
-        return true;
-    }
-    let mut depth = path.split(|byte| *byte == b'/').count() - 1;
-    let mut named = false;
-    for component in target.split(|byte| *byte == b'/') {
-        match component {
-            b"" | b"." => {}
-            b".." => {
-                if named || depth == 0 {
-                    return true;
-                }
-                depth -= 1;
-            }
-            name => {
-                named = true;
-                if name.eq_ignore_ascii_case(b".git") {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 fn names<'a>(paths: impl Iterator<Item = &'a [u8]>) -> SandboxNames {
@@ -628,22 +631,12 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn needs_confirmation(flagged: &SandboxNames) -> ProtocolError {
-    let mut listed = flagged
-        .names
-        .iter()
-        .map(|name| format!("`{}`", name.name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let more = flagged.total() - flagged.names.len() as u64;
-    if more > 0 {
-        listed = format!("{listed} and {more} more");
-    }
+fn changed() -> ProtocolError {
     ProtocolError::new(
         ErrorClass::Runtime,
-        SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
-        format!("the change holds files that tools run by themselves: {listed}"),
-        Some("read them with `session diff`, then add `--accept-auto-run-files`".to_owned()),
+        SANDBOX_RESULT_CHANGED_CODE,
+        "the session's work or the branch changed after it was shown",
+        Some("run `pohunek sandbox take` again".to_owned()),
     )
 }
 

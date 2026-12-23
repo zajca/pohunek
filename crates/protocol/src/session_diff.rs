@@ -41,6 +41,26 @@ pub struct SessionDiffResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub note: Option<String>,
+    /// Present for a sandboxed session: [`Self::diff`] then holds file
+    /// content its guest wrote, in two labelled parts, the commits and the
+    /// uncommitted changes. A client that shows it on a terminal quotes its
+    /// control characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub sandbox: Option<SandboxDiffState>,
+}
+
+/// What a sandboxed session's diff compares.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SandboxDiffState.ts"))]
+pub struct SandboxDiffState {
+    /// The last commit that came out; empty while nothing has.
+    pub commit: String,
+    /// The snapshot with the uncommitted changes, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub snapshot: Option<String>,
 }
 
 #[cfg(test)]
@@ -84,6 +104,7 @@ mod tests {
             base: "main".to_owned(),
             truncated: true,
             note: None,
+            sandbox: None,
         };
         let value = serde_json::to_value(&result).expect("serialize");
         assert_eq!(

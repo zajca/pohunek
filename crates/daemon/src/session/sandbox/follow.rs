@@ -33,7 +33,10 @@ impl SessionRegistry {
                     Ok(event) => {
                         if let Some(id) = ended_sandbox(&event) {
                             asked.remove(&id);
-                            sessions.take_in(&id).await;
+                            // An import can take minutes; other sessions'
+                            // events do not wait for it.
+                            let sessions = sessions.clone();
+                            tokio::spawn(async move { sessions.take_in(&id).await });
                         } else if let Some(id) = gone_idle(&event) {
                             let due = asked.get(&id).is_none_or(|at| at.elapsed() >= interval);
                             if due && sessions.registered_with_sandbox(&id).await == Some(true) {

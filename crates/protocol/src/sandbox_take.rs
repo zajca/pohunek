@@ -13,6 +13,9 @@ pub const MAX_SANDBOX_TAKE_NAMES: usize = 200;
 /// The change holds files that tools run by themselves, and the request does
 /// not accept them.
 pub const SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE: &str = "sandbox_take_needs_confirmation";
+/// The last export of the session was not taken, and no earlier one holds
+/// work.
+pub const SANDBOX_IMPORT_REFUSED_CODE: &str = "sandbox_import_refused";
 /// The branch to write is checked out in a worktree of the host.
 pub const SANDBOX_BRANCH_CHECKED_OUT_CODE: &str = "sandbox_branch_checked_out";
 /// The branch to write holds commits the session's work does not build on.

@@ -239,7 +239,7 @@ pub use sandbox_setup::{
 pub use sandbox_take::{
     quoted_guest_name, SandboxName, SandboxNames, SandboxTakeOutcome, SandboxTakeParams,
     SandboxTakeResult, SandboxTakeState, MAX_SANDBOX_TAKE_NAMES, SANDBOX_BRANCH_CHECKED_OUT_CODE,
-    SANDBOX_BRANCH_DIVERGED_CODE, SANDBOX_RESULT_CHANGED_CODE,
+    SANDBOX_BRANCH_DIVERGED_CODE, SANDBOX_IMPORT_REFUSED_CODE, SANDBOX_RESULT_CHANGED_CODE,
     SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
 };
 #[doc(inline)]
@@ -279,7 +279,7 @@ pub use session::{
     MAX_CLIENT_REQUEST_ID_BYTES, MAX_RETENTION_SELECTOR_IDS, MAX_SESSION_REMOVE_TREE_SESSIONS,
 };
 #[doc(inline)]
-pub use session_diff::{SessionDiffParams, SessionDiffResult};
+pub use session_diff::{SandboxDiffState, SessionDiffParams, SessionDiffResult};
 #[doc(inline)]
 pub use session_tree::{SessionTree, TreeNode};
 #[doc(inline)]

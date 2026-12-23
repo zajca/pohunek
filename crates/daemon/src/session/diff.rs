@@ -161,6 +161,7 @@ pub(super) fn compute_session_diff(
         base: base.to_owned(),
         truncated,
         note: None,
+        sandbox: None,
     })
 }
 

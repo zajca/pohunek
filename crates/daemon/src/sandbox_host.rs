@@ -11,6 +11,7 @@ mod results;
 mod seed;
 mod tools;
 
+pub(crate) use results::{limit_result_git, ResultsHold};
 pub use results::{Imported, RESULT_REF, SNAPSHOT_REF};
 
 use std::fs::{self, DirBuilder, File, Permissions};
@@ -32,6 +33,8 @@ use protocol::{
 };
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
+
+use crate::runtime::lifecycle::SessionLocks;
 
 /// Longest one request of the provider may take. A setup boots the template
 /// check and hashes the root image.
@@ -119,6 +122,9 @@ pub struct SandboxHost {
     downloads: Vec<SandboxDownload>,
     /// One status or setup at a time: both may install and check files.
     turn: tokio::sync::Mutex<()>,
+    /// The result repository and export of each session: whoever imports, reads
+    /// or removes them holds it. Taken before `turn`, never after.
+    results: SessionLocks,
 }
 
 /// The files of one setup, as the provider takes them.
@@ -158,6 +164,7 @@ impl SandboxHost {
             config,
             downloads: pins::downloads(),
             turn: tokio::sync::Mutex::new(()),
+            results: SessionLocks::default(),
         }
     }
 
@@ -367,6 +374,7 @@ impl SandboxHost {
     /// Returns a `sandbox_unavailable` error unless every process of the
     /// instance is gone and its files are removed.
     pub async fn remove(&self, id: &str) -> Result<(), ProtocolError> {
+        let _results = self.hold_results(id).await;
         let _turn = self.turn.lock().await;
         let (files, instance) = self.addressed(id).await?;
         self.end(

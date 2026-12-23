@@ -30,10 +30,13 @@ impl SessionRegistry {
         let sandbox_host = self.sandbox_host().ok_or_else(not_startable)?;
         let search_path = self.refreshed_search_path().await;
         let guard = self.lock_lifecycle(id).await;
+        // Held until the new run is registered, so no import records the last
+        // run's export as all that the disk of the new one holds.
+        let results = sandbox_host.hold_results(&id.0).await;
         // The next run replaces the export of the last one. One that cannot be
         // taken in now does not keep the owner from their session. The record
         // is read afterwards, which the import writes.
-        if let Err(error) = self.import_result(id).await {
+        if let Err(error) = self.import_held(&results, id).await {
             tracing::warn!(session.id = %id.0, error = %error.msg, "a sandbox export is not imported");
         }
         let (info, binding, seed) = {
