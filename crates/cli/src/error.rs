@@ -52,6 +52,10 @@ pub(crate) enum CliError {
     #[error("{0}")]
     StartDeclined(String),
 
+    /// The owner left the question about repository scripts without answering.
+    #[error("{0}")]
+    QuestionCancelled(String),
+
     /// The daemon returned a typed protocol error.
     #[error("daemon error: {0}")]
     Protocol(#[from] ProtocolError),
@@ -564,6 +568,12 @@ impl CliError {
                 self.to_string(),
                 None,
             ),
+            CliError::QuestionCancelled(_) => ProtocolError::new(
+                ErrorClass::Configuration,
+                "hooks_question_cancelled",
+                self.to_string(),
+                None,
+            ),
             CliError::Cancelled => ProtocolError::new(
                 ErrorClass::Runtime,
                 "cancelled",
@@ -996,7 +1006,10 @@ pub(crate) fn hermes_error_code(error: &crate::hermes_integration::error::Error)
 /// [`render`] writes it to stderr.
 pub(crate) fn human_error_text(err: &CliError) -> String {
     // An answer the owner just gave needs one plain line, not an error.
-    if matches!(err, CliError::StartDeclined(_)) {
+    if matches!(
+        err,
+        CliError::StartDeclined(_) | CliError::QuestionCancelled(_)
+    ) {
         return format!("{err}\n");
     }
     let mut text = format!("pohunek: {err}\n");

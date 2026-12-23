@@ -796,6 +796,15 @@ impl SessionRegistry {
         }
     }
 
+    /// Test-only (M-TEST-UTIL): how many callers hold or wait for the
+    /// lifecycle authority of `id`, so a scenario knows that a request waits
+    /// behind a step under way.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn lifecycle_claims(&self, id: &SessionId) -> usize {
+        self.inner.lifecycle_locks.claims(&id.0)
+    }
+
     /// Waits for exclusive lifecycle authority over one session.
     pub(super) async fn lock_lifecycle(&self, id: &SessionId) -> LifecycleGuard {
         self.inner.lifecycle_locks.acquire(&id.0).await

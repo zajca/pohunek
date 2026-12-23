@@ -209,6 +209,9 @@ that `--reset-diverged` had reset is named with the ref that keeps its previous
 head. Attributes that leave the committed text as it is, such as `eol=lf` on
 Linux and macOS, do not defer the question.
 
+A start on a branch that another worktree holds, and a resume that would be
+refused, answer with that refusal and ask nothing.
+
 ### Starts that cannot ask
 
 Without a terminal, in a background job or under `timeout`, with `--json`, with
@@ -218,7 +221,7 @@ unanswered scripts and carries a `hook` warning: `Repository scripts are off
 until you allow them: <events>.`, with the command that answers. The attach
 menu shows that line in its dialog. A script changed under a running session is
 skipped with a log line; a removal whose `pre-remove` or `post-remove` is off
-succeeds and warns.
+succeeds and warns that the script did not run.
 
 ### One command
 
@@ -246,8 +249,10 @@ A script that can never run is shown with its reason and takes no answer, and
   a NUL byte or starting with `-` or `+` never run. Use a host script, or `git
   init` for a plain folder.
 - A required `post-create` that may not run fails the create with
-  `hook_required_not_allowed` before any `post-create` script runs; the message
-  names `pohunek project hooks <project> --commit <commit>`.
+  `hook_required_not_allowed` before any `post-create` script runs. The message
+  names `pohunek project hooks <project> --commit <commit>` when that commit
+  holds the script's content, else a start on the branch in a terminal; for a
+  script that can never run it says to fix it.
 - Git's own hooks, filters and textconv drivers do not depend on the answers.
 
 ### Upgrade
@@ -258,7 +263,9 @@ base branches, every worktree and session directory, and the main checkout.
 Versions only on an unmerged branch without a checkout are left out, and so is a
 checkout, the main one included, whose stored sessions all used
 `--no-repo-hooks`; then the history of the main checkout's `HEAD` is left out
-too. The daemon serves no client until this ended;
+too. A removed directory is not read. A removed worktree does not count for the
+checkout around it; another removed directory counts for it only when its
+session used `--no-repo-hooks`. The daemon serves no client until this ended;
 it takes at most 20 seconds.
 
 A checkout carries its own hook layer, so a pull-request head started with

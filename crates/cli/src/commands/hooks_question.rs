@@ -16,8 +16,8 @@ use base64::Engine as _;
 use nix::errno::Errno;
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use protocol::{
-    method, ErrorClass, HookReview, HookReviewScript, ProjectAnswerHooksParams, ProtocolError,
-    RepoHookScript, RepoHookState, HOOK_ANSWER_NEEDED_CODE,
+    method, HookReview, HookReviewScript, ProjectAnswerHooksParams, ProtocolError, RepoHookScript,
+    RepoHookState, HOOK_ANSWER_NEEDED_CODE,
 };
 
 use crate::client::Client;
@@ -87,8 +87,8 @@ pub(crate) fn asked(error: &ProtocolError) -> Option<&HookReview> {
 ///
 /// # Errors
 ///
-/// `hooks_question_cancelled` when the owner cancels, with `cancelled` as its
-/// message, [`CliError::StartDeclined`] when the owner declines a required
+/// [`CliError::QuestionCancelled`] when the owner cancels, with `cancelled` as
+/// its message, [`CliError::StartDeclined`] when the owner declines a required
 /// script, and the errors of recording the answer.
 pub(crate) async fn settle(
     client: &mut Client,
@@ -144,11 +144,8 @@ pub(crate) async fn settle(
             }
             Ok(false)
         }
-        Reply::Cancelled => Err(CliError::Protocol(ProtocolError::new(
-            ErrorClass::Configuration,
-            "hooks_question_cancelled",
-            naming_the_branch(cancelled, review),
-            None,
+        Reply::Cancelled => Err(CliError::QuestionCancelled(naming_the_branch(
+            cancelled, review,
         ))),
     }
 }
@@ -364,7 +361,7 @@ pub(crate) fn state_label(script: &HookReviewScript) -> String {
         RepoHookState::Declined if script.required => "declined, required by this host",
         RepoHookState::Declined => "declined",
         RepoHookState::New => "new",
-        RepoHookState::Changed => "changed since you allowed it",
+        RepoHookState::Changed => "differs from what is already allowed",
         RepoHookState::CheckoutOnly => "git rewrites it on checkout; read it with --checkout <dir>",
         RepoHookState::Unusable => {
             return format!(

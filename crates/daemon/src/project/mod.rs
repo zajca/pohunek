@@ -277,7 +277,7 @@ impl ProjectManager {
         &self,
         git_common_dir: &Path,
         hooks: Vec<RepoHookScript>,
-    ) -> io::Result<()> {
+    ) -> io::Result<usize> {
         self.store
             .mutate_project(git_common_dir, |existing| {
                 let mut record = existing.filter(|record| record.hooks_takeover)?;
@@ -285,7 +285,11 @@ impl ProjectManager {
                 record.hooks_takeover = false;
                 Some(record)
             })
-            .map(drop)
+            .map(|stored| {
+                stored
+                    .into_value()
+                    .map_or(0, |record| record.allowed_hooks.len())
+            })
     }
 
     /// The record with exactly this derived id.

@@ -108,7 +108,7 @@ pub(crate) struct Servers {
     /// remote `HEAD` from; `None` is a failed lookup.
     remote_source: Arc<std::sync::Mutex<Option<String>>>,
     /// The registry the servers answer from, for a scenario that restarts the
-    /// daemon over its store.
+    /// daemon over its store or observes a lifecycle step.
     pub(crate) registry: SessionRegistry,
     _dirs: (tempfile::TempDir, tempfile::TempDir),
 }

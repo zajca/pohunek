@@ -605,6 +605,16 @@ impl SessionLocks {
         }
     }
 
+    /// Returns how many callers hold or wait for the lock of `session_id`.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn claims(&self, session_id: &str) -> usize {
+        self.locks
+            .lock()
+            .expect("session lifecycle lock map is never poisoned")
+            .get(session_id)
+            .map_or(0, Weak::strong_count)
+    }
+
     /// Returns how many sessions currently have a lock entry.
     #[cfg(test)]
     pub(crate) fn tracked(&self) -> usize {
