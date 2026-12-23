@@ -1207,6 +1207,10 @@ enum SessionAction {
         // Hidden while no release runs sandboxed sessions.
         #[arg(long, hide = true, conflicts_with = "with_children")]
         discard_work: bool,
+        /// Accept without a question the loss of newer work that only this
+        /// copy of a moved session holds.
+        #[arg(long)]
+        yes: bool,
         /// Emit machine-readable JSON instead of human text.
         #[arg(long)]
         json: bool,
@@ -1974,7 +1978,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     target,
                     accept_unconfirmed_cleanup,
                     with_children,
-                    discard_work,
+                    discard_work, yes,
                     json,
                 } => {
                     let host = effective_host(&global_host, Some(&target));
@@ -1983,6 +1987,11 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         commands::session::resolve_target_pinned(&host, &paths, &target).await?;
                     commands::session::ensure_lifecycle_allowed(&host, &paths, &target, "remove")
                         .await?;
+                    if !commands::session_labels::confirm_removal(&host, &paths, &target, yes, json)
+                        .await?
+                    {
+                        return Ok(ExitCode::FAILURE);
+                    }
                     if !commands::session::run_remove(
                         &host,
                         &paths,

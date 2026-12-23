@@ -62,6 +62,7 @@ impl One {
             host: all.host,
             paths: all.paths,
             args: &self.args,
+            names: all.names,
         }
     }
 }
@@ -193,7 +194,9 @@ pub(super) async fn run(run: &Run<'_>) -> Result<ExitCode, CliError> {
     let mut client = run.connect().await?;
     let mut candidates = Vec::new();
     let mut running = Vec::new();
-    for session in every_session(&mut client).await? {
+    let every = every_session(&mut client).await?;
+    let _first = run.names.set(every.clone());
+    for session in every {
         sort(run, session, &mut report, &mut candidates, &mut running);
     }
     let Some(checked) = plan_all(run, &mut client, &mut report, candidates).await? else {
@@ -338,7 +341,9 @@ async fn execute(
 }
 
 /// Every session of the daemon, page by page.
-async fn every_session(client: &mut pohunek_client::Client) -> Result<Vec<SessionInfo>, CliError> {
+pub(super) async fn every_session(
+    client: &mut pohunek_client::Client,
+) -> Result<Vec<SessionInfo>, CliError> {
     let mut all: Vec<SessionInfo> = Vec::new();
     loop {
         let page = client
@@ -402,7 +407,7 @@ fn sort(
         _ => format!(
             "{name} is not moved: its ownership needs a decision.\n  see: {} session inspect {}",
             run.pohunek(),
-            session.id.0
+            run.named(&session.id)
         ),
     };
     let ending = run.ending(Outcome::Refused, Some(&session.id), skipped);
@@ -531,7 +536,7 @@ async fn approve(
                         "Not known whether {name} was approved: {error}\n  look: {} session \
                          inspect {}",
                         run.pohunek(),
-                        id.0
+                        run.named(id)
                     ),
                 )
             }
@@ -553,7 +558,7 @@ fn goes_on(run: &Run<'_>, id: &SessionId, why: &CliError) -> Ending {
             "This daemon stopped answering ({why}); the started move goes on there.\n  see how \
              it ends: {} session inspect {}",
             run.pohunek(),
-            id.0
+            run.named(id)
         ),
     )
 }
@@ -713,7 +718,7 @@ async fn say_waiting(client: &mut pohunek_client::Client, run: &Run<'_>, one: &O
         format!(
             "  waiting: the agent of {name} waits for your answer; give it with `pohunek attach \
              {}` (Ctrl-C to stop waiting)",
-            one.id.0
+            run.named(&one.id)
         )
     } else {
         format!("  waiting for the end of the turn of {name} (Ctrl-C to stop waiting)")

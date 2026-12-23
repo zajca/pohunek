@@ -8,7 +8,7 @@
 # raised: crates/cli-daemon-tests/tests/codex_package.rs 5540 #2762 moved unchanged from crates/cli/tests/codex_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 1.x and 2.x as different majors than min and refuses them; #1563 the parity check sets the package-only [transfer] table aside
 # raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
 # raised: crates/cli/src/commands/session.rs 5077 #1563 inspect and the list show what was sent ahead of a move; #1563 the list and inspect call the notes about moved sessions
-# raised: crates/cli/src/lib.rs 3090 #1563 the list takes the switch that says what there is to know about moved sessions
+# raised: crates/cli/src/lib.rs 3100 #1563 the list takes the switch that says what there is to know about moved sessions; #1563 removal takes the consent to lose newer work
 # raised: crates/cli/src/service/engine_tests.rs 13442 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439; #1563 a session literal of a fixture carries custody; #1563 the session view fixture names the preparation
 # raised: crates/client/src/transport.rs 4425 #2937 the session start carries the hook question beside the typed parameters
 # raised: crates/daemon/src/runtime/client.rs 4179 #2929 the client negotiates the sandbox capability and refuses a sandbox launch an older worker would ignore
@@ -29,7 +29,7 @@ crates/cli-daemon-tests/tests/hermes_package.rs 3947
 crates/cli-daemon-tests/tests/pi_package.rs 3682
 crates/cli/src/commands/attach.rs 3824
 crates/cli/src/commands/session.rs 5077
-crates/cli/src/lib.rs 3090
+crates/cli/src/lib.rs 3100
 crates/cli/src/service/engine.rs 4799
 crates/cli/src/service/engine_tests.rs 13442
 crates/cli/tests/session_process_api.rs 3759

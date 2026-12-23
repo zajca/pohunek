@@ -326,6 +326,14 @@ fn take_over_answer(script: &Script, request: &Request) -> Option<Result<Value, 
             json!({"peer": one["peer"], "name": one["name"],
                    "captured_at": one["captured_at"], "age_seconds": one["age_seconds"]})
         }
+        "session.remove" => {
+            script
+                .written
+                .lock()
+                .expect("written")
+                .push((request.method().to_owned(), request.params().clone()));
+            json!({"removed": true, "stopped": false, "worktrees_removed": 0, "worktrees_failed": 0})
+        }
         _ => return None,
     }))
 }
@@ -607,16 +615,15 @@ fn planned(blockers: &[Value], warnings: &[Value]) -> Value {
 
 /// The screen of a handover nobody answered.
 fn unknown_screen() -> String {
-    format!(
-        "Not known yet whether mac-mini took the session: it did not answer.\n\
+    "Not known yet whether mac-mini took the session: it did not answer.\n\
          \x20 This is not finished. Work here is paused since 2026-12-23 14:02 UTC; nothing is \
          lost.\n\
          \x20 It settles by itself: mac-mini is asked again within 5 min of being reachable. \
          There is no time limit.\n\
          \x20 Worry if mac-mini has been reachable longer than that and it is still paused: \
-         pohunek session inspect {SESSION}\n\
-         \x20 Only if mac-mini is gone for good: pohunek session take-back {SESSION}\n"
-    )
+         pohunek session inspect fix-login\n\
+         \x20 Only if mac-mini is gone for good: pohunek session take-back fix-login\n"
+        .to_string()
 }
 
 fn refused(code: &str) -> Result<Value, ProtocolError> {
@@ -658,14 +665,13 @@ fn the_common_move_is_one_command_and_asks_nothing() {
     let (text, code) = screen(&machines.run());
     assert_eq!(
         text,
-        format!(
-            "Moving fix-login (claude) to mac-mini.\n\
+        "Moving fix-login (claude) to mac-mini.\n\
              \x20 note: 3 ignored files stay here\n\
              \x20 stopping the agent\n\
              \x20 sending\n\
              \x20 handing over\n\
-             Moved. The agent runs on mac-mini: pohunek attach mac-mini/{SESSION}\n"
-        )
+             Moved. The agent runs on mac-mini: pohunek attach mac-mini/fix-login\n"
+            .to_string()
     );
     assert_eq!(code, Some(0));
 }
@@ -842,13 +848,12 @@ fn an_interrupted_watch_leaves_the_move_running() {
         .expect("the result");
     assert_eq!(
         text,
-        format!(
-            "Moving fix-login (claude) to mac-mini.\n\
+        "Moving fix-login (claude) to mac-mini.\n\
              \x20 stopping the agent\n\
              \n\
              The move goes on without this terminal.\n\
-             \x20 see how it ends: pohunek session inspect {SESSION}\n"
-        )
+             \x20 see how it ends: pohunek session inspect fix-login\n"
+            .to_string()
     );
     assert_eq!(watching.wait().expect("the CLI ends").code(), Some(130));
 }
@@ -915,7 +920,7 @@ fn work_left_running_is_ended_only_after_a_yes() {
              \x20 stopping the agent\n\
              \x20 sending\n\
              \x20 handing over\n\
-             Moved. The agent runs on mac-mini: pohunek attach mac-mini/{SESSION}\n"
+             Moved. The agent runs on mac-mini: pohunek attach mac-mini/fix-login\n"
         )
     );
     assert!(asked.wait().expect("the CLI ends").success());
@@ -1122,14 +1127,13 @@ fn a_working_agent_is_waited_for_and_then_moved() {
     let (text, code) = screen(&machines.run());
     assert_eq!(
         text,
-        format!(
-            "Moving fix-login (claude) to mac-mini.\n\
+        "Moving fix-login (claude) to mac-mini.\n\
              \x20 waiting for the end of the turn (Ctrl-C to stop waiting, at most 30 min)\n\
              \x20 stopping the agent\n\
              \x20 sending\n\
              \x20 handing over\n\
-             Moved. The agent runs on mac-mini: pohunek attach mac-mini/{SESSION}\n"
-        )
+             Moved. The agent runs on mac-mini: pohunek attach mac-mini/fix-login\n"
+            .to_string()
     );
     assert_eq!(code, Some(0));
 }
@@ -1359,14 +1363,13 @@ fn the_first_move_to_a_host_asks_once_and_goes_on() {
     let (text, succeeded) = answered(&unpaired(&written), "y");
     assert_eq!(
         text,
-        format!(
-            "Allow sessions of github.com/acme/app to move to mac-mini? [y/N] y\n\
+        "Allow sessions of github.com/acme/app to move to mac-mini? [y/N] y\n\
              Moving fix-login (claude) to mac-mini.\n\
              \x20 stopping the agent\n\
              \x20 sending\n\
              \x20 handing over\n\
-             Moved. The agent runs on mac-mini: pohunek attach mac-mini/{SESSION}\n"
-        )
+             Moved. The agent runs on mac-mini: pohunek attach mac-mini/fix-login\n"
+            .to_string()
     );
     assert!(succeeded);
     let written = written.lock().expect("written");
@@ -1430,7 +1433,7 @@ fn the_consent_of_the_target_is_waited_for_in_a_terminal() {
              \x20 stopping the agent\n\
              \x20 sending\n\
              \x20 handing over\n\
-             Moved. The agent runs on mac-mini: pohunek attach mac-mini/{SESSION}\n"
+             Moved. The agent runs on mac-mini: pohunek attach mac-mini/fix-login\n"
         )
     );
     assert!(succeeded);
@@ -1522,10 +1525,9 @@ fn a_host_that_cannot_take_the_terminal_gets_one_line_with_the_command() {
     let (text, code) = attach(&machines);
     assert_eq!(
         text,
-        format!(
-            "[pohunek] the session moved to mac-mini, which cannot be attached from here now\n\
-             \x20 run when it can: pohunek attach mac-mini/{SESSION}\n"
-        )
+        "[pohunek] the session moved to mac-mini, which cannot be attached from here now\n\
+             \x20 run when it can: pohunek attach mac-mini/fix-login\n"
+            .to_string()
     );
     assert_eq!(code, Some(0));
 }
@@ -1663,11 +1665,10 @@ fn an_agent_that_needs_approval_is_told_and_returns_at_once() {
     let (text, code) = inside(&machines);
     assert_eq!(
         text,
-        format!(
-            "Asked: fix-login moves to mac-mini once the owner approves.\n\
-             \x20 the owner runs: pohunek session move mac-mini {SESSION}\n\
+        "Asked: fix-login moves to mac-mini once the owner approves.\n\
+             \x20 the owner runs: pohunek session move mac-mini fix-login\n\
              \x20 Nothing is stopped; go on working.\n"
-        )
+            .to_string()
     );
     assert_eq!(code, Some(0));
 }
@@ -1726,11 +1727,10 @@ fn the_owners_command_approves_a_request_and_follows_it() {
     let (text, code) = screen(&machines.run());
     assert_eq!(
         text,
-        format!(
-            "Approved: fix-login moves to mac-mini when its turn ends (Ctrl-C leaves it to the \
+        "Approved: fix-login moves to mac-mini when its turn ends (Ctrl-C leaves it to the \
              daemon).\n\
-             Moved. The agent runs on mac-mini: pohunek attach mac-mini/{SESSION}\n"
-        )
+             Moved. The agent runs on mac-mini: pohunek attach mac-mini/fix-login\n"
+            .to_string()
     );
     assert_eq!(code, Some(0));
 }
@@ -2181,9 +2181,9 @@ fn a_source_that_answers_is_offered_a_move_that_brings_everything() {
         "{text}"
     );
     assert!(
-        text.ends_with(&format!(
-            "Moved. It runs here now.\n  open it: pohunek attach {SESSION}\n"
-        )),
+        text.ends_with(
+            &"Moved. It runs here now.\n  open it: pohunek attach fix-login\n".to_string()
+        ),
         "{text}"
     );
 }
@@ -2243,7 +2243,7 @@ fn a_list_gives_a_moved_session_one_line_and_an_open_choice_its_commands() {
     let new = notes(vec![moved("owner", None, true, "running")], &[]);
     assert!(new.contains("The newer work is on mac-mini"), "{new}");
     assert!(
-        new.contains("pohunek --host mac-mini session rm fix-login"),
+        new.contains(&format!("pohunek --host mac-mini session rm {SESSION}")),
         "{new}"
     );
 }
@@ -2305,9 +2305,202 @@ fn a_contested_take_over_gives_agents_commands_that_run_as_they_are() {
     assert_eq!(
         printed["ok"]["commands"],
         json!([
-            "pohunek session take-back fix-login",
-            "pohunek --host mac-mini session take-back fix-login",
+            {
+                "command": "pohunek session take-back fix-login",
+                "effect": "keep_this_copy",
+                "description": "keep this one; the copy on mac-mini is stopped and kept",
+            },
+            {
+                "command": "pohunek --host mac-mini session take-back fix-login",
+                "effect": "keep_other_copy",
+                "description": "keep the one on mac-mini; the copy here is stopped and kept",
+            },
         ]),
         "{text}"
     );
+}
+
+/// A machine whose `fix-login` moved away and holds newer work, and what the
+/// daemon was asked to remove.
+fn newer_work_here() -> (Machines, Written) {
+    let written = Written::default();
+    let machines = Machines::new(
+        Script {
+            listed: vec![moved(
+                "superseded",
+                Some("newer_work_here"),
+                false,
+                "stopped",
+            )],
+            written: Arc::clone(&written),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    (machines, written)
+}
+
+fn removal(machines: &Machines, arguments: &[&str]) -> std::process::Command {
+    let mut command = machines
+        .here
+        .command(pohunek_test_support::bin_exe("pohunek"));
+    command
+        .args(["session", "rm"])
+        .args(arguments)
+        .env("PATH", machines.here.root().join("bin"))
+        .current_dir(machines.here.root())
+        .stdin(Stdio::null());
+    command
+}
+
+const LOST: &str = "fix-login holds newer work than mac-mini has, and only this copy has it.";
+
+#[test]
+fn removing_newer_work_asks_once_and_a_bare_enter_keeps_it() {
+    let (machines, written) = newer_work_here();
+
+    let (kept, succeeded) = answered_to(&machines, &removal(&machines, &["fix-login"]), "");
+
+    assert!(!succeeded, "{kept}");
+    assert_eq!(
+        kept,
+        format!("{LOST} Remove it and lose that work? [y/N] \nNothing changed.\n")
+    );
+    assert!(started(&written).is_empty());
+    assert!(written.lock().expect("written").is_empty());
+
+    let (removed, succeeded) = answered_to(&machines, &removal(&machines, &["fix-login"]), "y");
+
+    assert!(succeeded, "{removed}");
+    assert_eq!(written.lock().expect("written").len(), 1, "{removed}");
+}
+
+#[test]
+fn removing_newer_work_without_a_terminal_needs_the_flag() {
+    let (machines, written) = newer_work_here();
+    let command = "pohunek session rm fix-login --yes";
+
+    let (refused, code) = screen(
+        &removal(&machines, &["fix-login"])
+            .output()
+            .expect("run the CLI"),
+    );
+    let output = removal(&machines, &["fix-login", "--json"])
+        .output()
+        .expect("run the CLI");
+
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        refused,
+        format!("Not removed. {LOST}\n  to remove it anyway: {command}\n")
+    );
+    let printed: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
+    assert_eq!(printed["ok"]["outcome"], "confirm_needed");
+    assert_eq!(printed["ok"]["commands"][0]["command"], command);
+    assert_eq!(printed["ok"]["commands"][0]["effect"], "delete_newer_work");
+    assert!(written.lock().expect("written").is_empty());
+
+    let (removed, code) = screen(
+        &removal(&machines, &["fix-login", "--yes"])
+            .output()
+            .expect("run the CLI"),
+    );
+
+    assert_eq!(code, Some(0), "{removed}");
+    assert_eq!(written.lock().expect("written").len(), 1);
+}
+
+#[test]
+fn removing_newer_work_on_another_host_asks_the_same() {
+    let written = Written::default();
+    let machines = Machines::new(
+        Script::default(),
+        Script {
+            listed: vec![moved(
+                "superseded",
+                Some("newer_work_here"),
+                false,
+                "stopped",
+            )],
+            written: Arc::clone(&written),
+            ..Script::default()
+        },
+    );
+
+    let (refused, code) = screen(
+        &removal(&machines, &["mac-mini/fix-login"])
+            .output()
+            .expect("run the CLI"),
+    );
+
+    assert_eq!(code, Some(1), "{refused}");
+    assert!(
+        refused.contains("pohunek --host mac-mini session rm fix-login --yes"),
+        "{refused}"
+    );
+    assert!(written.lock().expect("written").is_empty());
+}
+
+#[test]
+fn a_name_two_sessions_have_is_refused_with_both_and_none_is_removed() {
+    let written = Written::default();
+    let mut other = session(&Value::Null);
+    other["id"] = json!("s-01K0MOVE0000000000000000BB");
+    let machines = Machines::new(
+        Script {
+            listed: vec![session(&Value::Null), other],
+            written: Arc::clone(&written),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+
+    let (refused, code) = screen(
+        &removal(&machines, &["fix-login"])
+            .output()
+            .expect("run the CLI"),
+    );
+
+    assert_eq!(code, Some(1), "{refused}");
+    assert!(
+        refused.contains(SESSION) && refused.contains("s-01K0MOVE0000000000000000BB"),
+        "{refused}"
+    );
+    assert!(written.lock().expect("written").is_empty());
+}
+
+#[test]
+fn a_list_names_a_moved_session_without_asking_its_host() {
+    let machines = Machines::new(
+        Script {
+            listed: vec![moved("away", None, false, "stopped")],
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    let asked = machines.here.root().join("asked");
+    write_executable(
+        machines.here.root().join("bin").join("ssh"),
+        format!("#!/bin/sh\n: > '{}'\nexit 1\n", asked.display()),
+    )
+    .expect("an ssh that records that it was run");
+
+    for arguments in [
+        &["session", "list"][..],
+        &["session", "inspect", SESSION][..],
+    ] {
+        let output = machines
+            .here
+            .command(pohunek_test_support::bin_exe("pohunek"))
+            .args(arguments)
+            .env("PATH", machines.here.root().join("bin"))
+            .stdin(Stdio::null())
+            .output()
+            .expect("run the CLI");
+        let (text, code) = screen(&output);
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("pohunek attach mac-mini/fix-login"), "{text}");
+    }
+
+    assert!(!asked.exists(), "the other host was asked");
 }

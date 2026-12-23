@@ -17,6 +17,7 @@ mod take_over;
 use std::collections::BTreeSet;
 use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use pohunek_client::Subscription;
@@ -35,10 +36,11 @@ use super::attach::run_attach;
 use super::move_hosts;
 use super::plugin::sanitize;
 use super::session::{parse_turn_timeout, resolve_target_pinned};
+use super::session_labels::{called_in, sessions_of};
 use crate::client::{map_client_error, Client, PinnedHost};
 use crate::error::CliError;
 use crate::paths::Paths;
-use crate::target::{effective_host, is_local_host, target_host, Target};
+use crate::target::{effective_host, is_local_host, target_host, Target, LOCAL_HOST};
 
 /// Exit status of a move the person interrupted while watching it.
 const INTERRUPTED: u8 = 130;
@@ -315,6 +317,8 @@ struct Run<'a> {
     host: &'a str,
     paths: &'a Paths,
     args: &'a MoveArgs,
+    /// Every session of the host, once it was listed.
+    names: &'a OnceLock<Vec<SessionInfo>>,
 }
 
 impl Run<'_> {
@@ -330,6 +334,12 @@ impl Run<'_> {
         } else {
             println!("{line}");
         }
+    }
+
+    /// How a command for this host names the session `id`: by its name when no
+    /// other session there has it.
+    fn named(&self, id: &SessionId) -> String {
+        called_in(&id.0, self.names.get().map_or(&[], Vec::as_slice))
     }
 
     /// `pohunek` as the person has to call it to reach the same daemon.
@@ -369,10 +379,12 @@ impl Run<'_> {
 
 /// Moves a session to another host and watches it arrive.
 async fn run_move(host: &str, paths: &Paths, args: MoveArgs) -> Result<ExitCode, CliError> {
+    let names = OnceLock::new();
     let run = Run {
         host,
         paths,
         args: &args,
+        names: &names,
     };
     if args.all {
         return Box::pin(all::run(&run)).await;
@@ -408,6 +420,10 @@ async fn drive(run: &Run<'_>) -> Result<Ending, CliError> {
         Ok(id) => id,
         Err(refusal) => return Ok(run.ending(Outcome::Refused, None, refusal)),
     };
+    // A list that fails leaves the commands with the id.
+    if let Ok(listed) = all::every_session(&mut client).await {
+        let _first = run.names.set(listed);
+    }
     let session = inspect(&mut client, &id).await?;
     let name = display_name(&session);
     let to = &run.args.to;
@@ -484,7 +500,7 @@ async fn request(
         format!(
             "Asked: {name} moves to {to} once the owner approves.\n  the owner runs: pohunek \
              session move {to} {}\n  Nothing is stopped; go on working.",
-            id.0
+            run.named(id)
         )
     } else {
         format!(
@@ -583,7 +599,7 @@ async fn cancel(
                     "Nothing to withdraw: no move of {name} is waiting to start.\n  see: {} session \
                      inspect {}",
                     run.pohunek(),
-                    id.0
+                    run.named(id)
                 ),
             )),
             _ => Err(error),
@@ -852,7 +868,7 @@ async fn wait_for_turn(
                 format!(
                     "  waiting: the agent waits for your answer; give it with `pohunek attach {}` \
                      (Ctrl-C to stop waiting{limit})",
-                    id.0
+                    run.named(id)
                 )
             } else {
                 format!("  waiting for the end of the turn (Ctrl-C to stop waiting{limit})")
@@ -950,7 +966,7 @@ async fn run_take_back(
             eprintln!(
                 "Not taken back, nothing changed. {question}\n  To accept that, run: pohunek \
                  session take-back {} --yes",
-                id.0
+                called_in(&id.0, &sessions_of(host, paths).await)
             );
             return Ok(ExitCode::FAILURE);
         }
@@ -967,12 +983,14 @@ async fn run_take_back(
         })
         .await
         .map_err(map_client_error)?;
-    println!("{}", taken_back(&taken.session));
+    let every = sessions_of(host, paths).await;
+    let named = called_in(&taken.session.id.0, &every);
+    println!("{}", taken_back(&taken.session, &named));
     Ok(ExitCode::SUCCESS)
 }
 
 /// What the person can do with the session they own again.
-fn taken_back(session: &SessionInfo) -> String {
+fn taken_back(session: &SessionInfo, named: &str) -> String {
     let name = display_name(session);
     let expired = session
         .custody
@@ -987,8 +1005,7 @@ fn taken_back(session: &SessionInfo) -> String {
         )
     } else {
         format!(
-            "{name} is owned by this host again. Resume it with: pohunek session resume {}",
-            session.id.0
+            "{name} is owned by this host again. Resume it with: pohunek session resume {named}"
         )
     }
 }
@@ -1306,7 +1323,7 @@ fn left(run: &Run<'_>, id: &SessionId) -> Ending {
         format!(
             "\nThe move goes on without this terminal.\n  see how it ends: {} session inspect {}",
             run.pohunek(),
-            id.0
+            run.named(id)
         ),
     )
 }
@@ -1425,7 +1442,7 @@ async fn finished(
                 "The daemon stopped reporting; the move goes on there.\n  see how it ends: {} \
                  session inspect {}",
                 run.pohunek(),
-                id.0
+                run.named(id)
             ),
         ),
     })
@@ -1449,46 +1466,38 @@ fn unknown(run: &Run<'_>, id: &SessionId, since: Option<&str>, retry: Option<u64
          reachable longer than that and it is still paused: {pohunek} session inspect {id}\n  \
          Only if {to} is gone for good: {pohunek} session take-back {id}",
         pohunek = run.pohunek(),
-        id = id.0
+        id = run.named(id)
     )
 }
 
 /// Whether the session, now owned by the target, runs there.
 async fn arrived(run: &Run<'_>, id: &SessionId, live: bool) -> Ending {
     let to = &run.args.to;
-    let look = format!("pohunek --host {to} session inspect {}", id.0);
+    let there = if is_local_host(to) { LOCAL_HOST } else { to };
+    let theirs = called_in(&id.0, &sessions_of(there, run.paths).await);
+    let look = format!("pohunek --host {to} session inspect {theirs}");
     if !live {
         return run.ending(
             Outcome::Moved,
             Some(id),
             format!(
                 "Moved. {to} owns the session.\n  resume it there: pohunek --host {to} session \
-                 resume {}",
-                id.0
+                 resume {theirs}",
             ),
         );
     }
     let (outcome, message) = match started_on(run, id).await {
         Ok(Some(MoveStep::Running | MoveStep::Away)) if is_local_host(to) => (
             Outcome::Moved,
-            format!(
-                "Moved. It runs here now.\n  open it: pohunek attach {}",
-                id.0
-            ),
+            format!("Moved. It runs here now.\n  open it: pohunek attach {theirs}"),
         ),
         Ok(Some(MoveStep::Running | MoveStep::Away)) => (
             Outcome::Moved,
-            format!(
-                "Moved. The agent runs on {to}: pohunek attach {to}/{}",
-                id.0
-            ),
+            format!("Moved. The agent runs on {to}: pohunek attach {to}/{theirs}"),
         ),
         Ok(Some(MoveStep::NeedsAttention)) => (
             Outcome::Moved,
-            format!(
-                "Moved. The agent on {to} waits for you: pohunek attach {to}/{}",
-                id.0
-            ),
+            format!("Moved. The agent on {to} waits for you: pohunek attach {to}/{theirs}"),
         ),
         Ok(Some(MoveStep::StartFailed)) => (
             Outcome::StartFailed,
@@ -1603,7 +1612,7 @@ pub(crate) async fn attach_following(
                 eprintln!(
                     "[pohunek] not known yet whether {to} took the session\n  see: pohunek \
                      session inspect {}",
-                    id.0
+                    called_in(&id.0, &sessions_of(&host, paths).await)
                 );
                 return Ok(());
             }
@@ -1628,7 +1637,7 @@ pub(crate) async fn attach_following(
                     eprintln!(
                         "[pohunek] the session moved to {to}, which cannot be attached from here \
                          now\n  run when it can: pohunek attach {to}/{}",
-                        id.0
+                        called_in(&id.0, &sessions_of(&host, paths).await)
                     );
                     return Ok(());
                 }

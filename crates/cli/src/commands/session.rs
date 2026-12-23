@@ -1074,7 +1074,7 @@ pub(crate) async fn run_list(
 
     print!("{}", render_list_output(&sessions, filters, output_mode)?);
     if matches!(output_mode, ListOutputMode::Human | ListOutputMode::Tree) {
-        print_list_notes(&mut client, paths, host, &sessions, !filters.is_empty()).await?;
+        print_list_notes(&mut client, host, &sessions, !filters.is_empty()).await?;
     }
 
     Ok(())
@@ -1267,7 +1267,7 @@ pub(crate) async fn run_inspect(
         print!("{}", crate::commands::render_json(&info)?);
     } else {
         print!("{}", render_inspect_human(&info));
-        print_inspect_note(&mut client, paths, &info).await?;
+        print_inspect_note(&mut client, &info).await?;
     }
 
     Ok(())

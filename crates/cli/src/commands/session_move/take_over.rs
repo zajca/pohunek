@@ -17,12 +17,18 @@ use serde::Serialize;
 
 use super::super::move_hosts::own_name;
 use super::super::plugin::sanitize;
-use super::super::session_labels::{ago, called, called_in, moved_note, sessions_of};
+use super::super::session_labels::{
+    ago, called, called_in, moved_note, sessions_of, stored_name, Choice, Effect, Step,
+};
 use super::{confirmed, daemon_refusal, inspect, run_move, MoveArgs};
 use crate::client::{map_client_error, Client};
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::target::{prime_local_aliases, NameCheckBudget, Target, LOCAL_HOST};
+
+/// Taking over imports the state and starts the agent: it is given as long as
+/// creating a session is.
+const LIMIT: Duration = Duration::from_millis(SESSION_NEW_REQUEST_BUDGET_MS as u64);
 
 /// How a `session take-over` ended, as `--json` names it.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -51,7 +57,7 @@ struct Ending {
     reason: Option<String>,
     /// Commands that go on from here.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    commands: Vec<String>,
+    commands: Vec<Step>,
     /// What the person reads.
     message: String,
 }
@@ -72,8 +78,8 @@ impl Ending {
         self
     }
 
-    fn then(mut self, command: String) -> Self {
-        self.commands.push(command);
+    fn then(mut self, command: String, effect: Effect, description: &str) -> Self {
+        self.commands.push(Step::new(command, effect, description));
         self
     }
 }
@@ -90,6 +96,20 @@ fn argument(prepared: &PreparedSession, all: &[PreparedSession]) -> String {
         all.iter()
             .map(|one| (one.session_id.0.as_str(), one.name.as_deref())),
     )
+}
+
+/// The command of each session a list offers.
+fn plans(prepared: &[PreparedSession]) -> Vec<Step> {
+    prepared
+        .iter()
+        .map(|one| {
+            Step::new(
+                format!("pohunek session take-over {}", argument(one, prepared)),
+                Effect::PlanTakeOver,
+                format!("start {} here", name_of(one)),
+            )
+        })
+        .collect()
 }
 
 /// The lines of the sessions that can be taken over.
@@ -153,12 +173,7 @@ async fn drive(
     yes: bool,
     json: bool,
 ) -> Result<Done, CliError> {
-    // Taking over imports the state and starts the agent: it is given as long
-    // as creating a session is.
-    let limit = Duration::from_millis(SESSION_NEW_REQUEST_BUDGET_MS.into());
-    let mut client = Client::connect_with_request_timeout(host, paths, limit)
-        .await?
-        .into_sdk();
+    let mut client = connect(host, paths, LIMIT).await?;
     let prepared = client
         .call::<method::SessionPrepared>(())
         .await
@@ -209,7 +224,7 @@ async fn drive(
                     format!("{question}\n  to agree: {again}"),
                 )
                 .about(&one)
-                .then(again),
+                .then(again, Effect::TakeOver, "agree and start it here"),
             ));
         }
         if !confirmed(&format!("{question} [y/N] "))? {
@@ -223,6 +238,30 @@ async fn drive(
         }
     }
 
+    start(&mut client, paths, &one, &prepared).await
+}
+
+/// Connects for a take-over, which may take `limit`.
+async fn connect(
+    host: &str,
+    paths: &Paths,
+    limit: Duration,
+) -> Result<pohunek_client::Client, CliError> {
+    Ok(Client::connect_with_request_timeout(host, paths, limit)
+        .await?
+        .into_sdk())
+}
+
+/// The take-over the person agreed to.
+async fn start(
+    client: &mut pohunek_client::Client,
+    paths: &Paths,
+    one: &PreparedSession,
+    prepared: &[PreparedSession],
+) -> Result<Done, CliError> {
+    let name = name_of(one);
+    let peer = sanitize(&one.peer.label);
+    let id = one.session_id.clone();
     let taken = client
         .call::<method::SessionTakeOver>(SessionTakeOverParams {
             session_id: id.clone(),
@@ -242,16 +281,16 @@ async fn drive(
                          the copy there is stopped and kept."
                     ),
                 )
-                .about(&one)
-                .then(open),
+                .about(one)
+                .then(open, Effect::Open, "open it"),
             ))
         }
         Err(error) => {
             if daemon_refusal(&error).is_some_and(|e| e.code == "session_take_over_conflict") {
-                let session = inspect(&mut client, &id).await?;
-                return conflict(&one, &session, paths).await.map(ended);
+                let session = inspect(client, &id).await?;
+                return conflict(one, &session, paths).await.map(ended);
             }
-            refusal(error, &one, &prepared, paths).await.map(ended)
+            refusal(error, one, prepared, paths).await.map(ended)
         }
     }
 }
@@ -310,7 +349,11 @@ async fn source_answers(
                 format!("Nothing changed: {name} stays on {peer}.\n  to move it: {command}"),
             )
             .about(one)
-            .then(command),
+            .then(
+                command,
+                Effect::MoveHere,
+                "move it with everything it holds",
+            ),
         ));
     }
     let mut ending = Ending::new(
@@ -321,7 +364,11 @@ async fn source_answers(
         ),
     )
     .about(one)
-    .then(command);
+    .then(
+        command,
+        Effect::MoveHere,
+        "move it with everything it holds",
+    );
     ending.reason = Some("source_answers".to_owned());
     Ok(ended(ending))
 }
@@ -347,6 +394,7 @@ fn choose<'a>(
     let listed = |message: String| {
         let mut ending = Ending::new(Outcome::Listed, message);
         ending.sessions = prepared.to_vec();
+        ending.commands = plans(prepared);
         Box::new(ending)
     };
     if let Some(wanted) = wanted {
@@ -358,6 +406,7 @@ fn choose<'a>(
             [one] => Ok(one),
             [] => Err(Box::new(Ending {
                 sessions: prepared.to_vec(),
+                commands: offered(prepared, own),
                 ..Ending::new(
                     Outcome::Refused,
                     format!(
@@ -369,6 +418,7 @@ fn choose<'a>(
             })),
             _ => Err(Box::new(Ending {
                 sessions: prepared.to_vec(),
+                commands: plans(prepared),
                 ..Ending::new(
                     Outcome::Refused,
                     format!(
@@ -391,6 +441,22 @@ fn choose<'a>(
             lines(prepared)
         ))),
     }
+}
+
+/// The commands of [`offer`].
+fn offered(prepared: &[PreparedSession], own: Option<&str>) -> Vec<Step> {
+    if !prepared.is_empty() {
+        return plans(prepared);
+    }
+    own.map(|own| {
+        Step::new(
+            format!("pohunek move allow-to {own} --prepare"),
+            Effect::AllowPrepare,
+            "run on the host that runs the session, in its repository",
+        )
+    })
+    .into_iter()
+    .collect()
 }
 
 /// What can be done when the named session cannot.
@@ -419,15 +485,7 @@ async fn conflict(
 ) -> Result<Ending, CliError> {
     let id = &one.session_id.0;
     let here = called_in(id, &sessions_of(LOCAL_HOST, paths).await);
-    let claimant = session
-        .custody
-        .as_ref()
-        .and_then(|custody| custody.peer.as_ref());
-    let there = match claimant {
-        Some(peer) => called_in(id, &sessions_of(&sanitize(&peer.label), paths).await),
-        None => id.clone(),
-    };
-    let Some(note) = moved_note(session, &here, &there, "pohunek") else {
+    let Some(note) = moved_note(session, &here, &stored_name(session), "pohunek") else {
         return Ok(Ending::new(
             Outcome::Conflict,
             format!("Not known which host {} belongs to.", name_of(one)),
@@ -435,11 +493,7 @@ async fn conflict(
         .about(one));
     };
     let mut ending = Ending::new(Outcome::Conflict, note.text()).about(one);
-    ending.commands = note
-        .choices
-        .iter()
-        .map(|choice| choice.command.clone())
-        .collect();
+    ending.commands = note.choices.iter().map(Choice::step).collect();
     Ok(ending)
 }
 
@@ -490,18 +544,23 @@ fn refused_ending(reason: String, one: &PreparedSession, registered: &str, held:
     let peer = sanitize(&one.peer.label);
     let inspect = format!("pohunek session inspect {registered}");
     let again = format!("pohunek session take-over {held}");
-    let (message, command) = match reason.as_str() {
+    let see = (Effect::Inspect, "see how it stands");
+    let retry = (Effect::PlanTakeOver, "ask again");
+    let (message, command, (effect, description)) = match reason.as_str() {
         "owned_here" => (
             format!("{name} is already here.\n  see: {inspect}"),
             inspect,
+            see,
         ),
         "move_running" => (
             format!("A move of {name} to this host is running.\n  see: {inspect}"),
             inspect,
+            see,
         ),
         "preparation_changed" => (
             format!("{peer} sent a newer state while you were asked.\n  run again: {again}"),
             again,
+            retry,
         ),
         "outcome_unknown" => (
             format!(
@@ -509,15 +568,88 @@ fn refused_ending(reason: String, one: &PreparedSession, registered: &str, held:
                  check: {inspect}"
             ),
             inspect,
+            see,
         ),
         _ => (
             format!("Not started here; nothing was changed.\n  run again: {again}"),
             again,
+            retry,
         ),
     };
-    let mut ending = Ending::new(Outcome::Refused, message)
-        .about(one)
-        .then(command);
+    let mut ending =
+        Ending::new(Outcome::Refused, message)
+            .about(one)
+            .then(command, effect, description);
     ending.reason = Some(reason);
     ending
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use pohunek_client::DEFAULT_REQUEST_TIMEOUT;
+    use pohunek_test_support::time::{AutoAdvanceInhibitor, TIMER_TICK};
+    use protocol::PreparedSession;
+    use serde_json::json;
+
+    use super::{connect, start, Done, Outcome, LIMIT};
+    use crate::test_daemon::HeldDaemon;
+
+    fn prepared() -> PreparedSession {
+        serde_json::from_value(json!({
+            "session_id": "s-42", "name": "fix-login",
+            "captured_at": "2026-12-23T13:24:00Z", "age_seconds": 2280,
+            "peer": {"host_id": "h", "overlay": "netbird", "peer_id": "p", "label": "mac-mini"},
+        }))
+        .expect("a prepared session")
+    }
+
+    /// The take-over with `limit`, answered only after the deadline of an
+    /// ordinary request has passed.
+    async fn answered_late(limit: Duration) -> (Outcome, String) {
+        let mut daemon = HeldDaemon::start(json!({
+            "peer": prepared().peer,
+            "captured_at": "2026-12-23T13:24:00Z",
+            "age_seconds": 2280,
+        }));
+        let paths = daemon.paths.clone();
+        let run = tokio::spawn(async move {
+            let one = prepared();
+            let mut client = connect("local", &paths, limit).await?;
+            start(&mut client, &paths, &one, std::slice::from_ref(&one)).await
+        });
+        daemon.request().await;
+        tokio::time::advance(DEFAULT_REQUEST_TIMEOUT + TIMER_TICK).await;
+        daemon.release();
+        match run.await.expect("command task").expect("an ending") {
+            Done::Ended(ending) => (ending.outcome, ending.message),
+            Done::Moved(_) => panic!("a take-over is not a move"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_import_succeeds_past_the_deadline_of_an_ordinary_request() {
+        let inhibitor = AutoAdvanceInhibitor::new();
+
+        let (outcome, message) = answered_late(LIMIT).await;
+
+        assert!(matches!(outcome, Outcome::TakenOver), "{message}");
+        inhibitor.release().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_take_over_that_is_not_answered_says_the_start_may_still_run() {
+        let inhibitor = AutoAdvanceInhibitor::new();
+
+        let (outcome, message) = answered_late(DEFAULT_REQUEST_TIMEOUT).await;
+
+        assert!(matches!(outcome, Outcome::Refused), "{message}");
+        assert!(message.contains("it may still be starting"), "{message}");
+        assert!(
+            message.contains("check: pohunek session inspect s-42"),
+            "{message}"
+        );
+        inhibitor.release().await;
+    }
 }
