@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use pohunek_sandbox::host_command::{Action, Reply};
-use pohunek_sandbox::import::{Answer, Verdict, COMMITS};
+use pohunek_sandbox::import::{Answer, Verdict};
 use pohunek_sandbox::InstanceId;
 use protocol::ProtocolError;
 
@@ -28,6 +28,8 @@ pub const SNAPSHOT_REF: &str = "refs/pohunek/snapshot";
 pub struct Imported {
     /// What the import jail made of the transfers.
     pub answer: Answer,
+    /// Whether nothing on the session's disk is newer than the export.
+    pub complete: bool,
 }
 
 impl SandboxHost {
@@ -58,7 +60,7 @@ impl SandboxHost {
     ///
     /// Returns a `sandbox_unavailable` error when the import cannot run.
     pub async fn import(&self, id: &str, git: &Path) -> Result<Option<Imported>, ProtocolError> {
-        if !self.spool(id).join(COMMITS).is_file() {
+        if !self.spool(id).is_dir() {
             return Ok(None);
         }
         let _turn = self.turn.lock().await;
@@ -80,23 +82,39 @@ impl SandboxHost {
             seed,
             packs: results.join("objects/pack"),
         };
-        let answer = match self.ask(&files.images, request).await? {
-            Reply::Imported { answer } => answer,
+        let (answer, complete) = match self.ask(&files.images, request).await? {
+            Reply::Imported { answer, complete } => (answer, complete),
+            Reply::NothingExported => return Ok(None),
             reply => return Err(refused(reply)),
         };
         move_refs(git, &results, &work.commit, &answer)
             .await
             .map_err(unrecorded)?;
-        Ok(Some(Imported { answer }))
+        Ok(Some(Imported { answer, complete }))
     }
 
-    /// Removes the export of session `id`, once its outcome is recorded.
+    /// Asks the running machine of session `id` for an export of what it has
+    /// now, and waits until it is stored. `false` when the machine gives none.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error when the machine cannot be asked.
+    pub async fn request_export(&self, id: &str) -> Result<bool, ProtocolError> {
+        let (files, instance) = self.addressed(id).await?;
+        match self.ask(&files.images, Action::Export { instance }).await? {
+            Reply::Exported { published } => Ok(published),
+            reply => Err(refused(reply)),
+        }
+    }
+
+    /// Removes the export of session `id` that was imported, once its outcome
+    /// is recorded.
     ///
     /// # Errors
     ///
     /// Returns the error of the removal.
     pub fn discard_export(&self, id: &str) -> io::Result<()> {
-        match fs::remove_dir_all(self.spool(id)) {
+        match fs::remove_dir_all(self.spool(id).join("claimed")) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
@@ -165,7 +183,8 @@ async fn create_result_repository(
 }
 
 /// Points the refs of `results` at what `answer` accepted. A refused transfer
-/// leaves its ref as it was.
+/// leaves its ref as it was, and a failed snapshot the one that stands on the
+/// same commit.
 async fn move_refs(git: &Path, results: &Path, base: &str, answer: &Answer) -> io::Result<()> {
     let update = |name: &'static str, to: Option<String>| async move {
         let mut command = seed::host_git(git);
@@ -176,16 +195,32 @@ async fn move_refs(git: &Path, results: &Path, base: &str, answer: &Answer) -> i
         };
         run(&mut command).await
     };
-    match &answer.commits {
-        Verdict::Accepted { tip, .. } => update(RESULT_REF, Some(tip.clone())).await?,
-        Verdict::Unchanged => update(RESULT_REF, Some(base.to_owned())).await?,
+    let commit = match &answer.commits {
+        Verdict::Accepted { tip, .. } => tip.clone(),
+        Verdict::Unchanged => base.to_owned(),
         _ => return Ok(()),
-    }
+    };
+    let same = names(git, results, RESULT_REF, &commit).await?;
+    update(RESULT_REF, Some(commit)).await?;
     match &answer.snapshot {
         Verdict::Accepted { tip, .. } => update(SNAPSHOT_REF, Some(tip.clone())).await,
         // A snapshot of other commits says nothing about these.
-        _ => update(SNAPSHOT_REF, None).await,
+        Verdict::Unchanged => update(SNAPSHOT_REF, None).await,
+        _ if !same => update(SNAPSHOT_REF, None).await,
+        _ => Ok(()),
     }
+}
+
+/// Whether `name` of `results` points at `commit`.
+async fn names(git: &Path, results: &Path, name: &str, commit: &str) -> io::Result<bool> {
+    let output = seed::host_git(git)
+        .arg("--git-dir")
+        .arg(results)
+        .args(["rev-parse", "--verify", "--quiet", name])
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim() == commit)
 }
 
 async fn run(command: &mut tokio::process::Command) -> io::Result<()> {

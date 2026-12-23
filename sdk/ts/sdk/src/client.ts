@@ -196,9 +196,9 @@ export class Client {
         SESSION_REMOVE_REQUEST_BUDGET_MS,
       );
     }
-    if (method === "sandbox.take") {
+    if (method === "sandbox.take" || method === "session.diff") {
       return this.callDedicated(
-        "sandbox.take",
+        method,
         params as Methods["sandbox.take"]["params"],
         SANDBOX_TAKE_REQUEST_BUDGET_MS,
       );
@@ -902,6 +902,7 @@ export class Client {
       | "session.remove_discarding_work"
       | "session.remove_tree"
       | "sandbox.take"
+      | "session.diff"
       | "session.input"
       | "session.output"
       | "session.search"

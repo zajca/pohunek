@@ -2286,7 +2286,7 @@ pub(crate) async fn run_diff(
     base: Option<String>,
     json: bool,
 ) -> Result<(), CliError> {
-    let mut client = Client::connect_pinned(host, paths).await?;
+    let mut client = super::sandbox::diff_client(host, paths).await?;
     let result = client
         .call::<method::SessionDiff>(diff_params(target, base))
         .await?;

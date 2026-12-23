@@ -66,6 +66,10 @@ pub struct SandboxHostConfig {
     pub guest: PathBuf,
     /// Processors and memory of a session's machine, and the size of its disk.
     pub machine: MachineSize,
+    /// Shortest time between two exports a session is asked for because it
+    /// turned idle: what a lost machine loses of its work, against one export
+    /// of the whole tree.
+    pub idle_export_interval: std::time::Duration,
 }
 
 /// What a session's machine is given.
@@ -115,6 +119,11 @@ struct Files {
 }
 
 impl SandboxHost {
+    /// [`SandboxHostConfig::idle_export_interval`].
+    pub(crate) fn idle_export_interval(&self) -> std::time::Duration {
+        self.config.idle_export_interval
+    }
+
     /// The sandbox that keeps its files as `config` says.
     #[must_use]
     pub fn new(config: SandboxHostConfig) -> Self {

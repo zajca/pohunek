@@ -5,7 +5,12 @@
 
 // Rust guideline compliant 2026-12-23
 
-use protocol::{DoctorCheck, DoctorStatus, ProtocolError, RuntimeState, SessionId, SessionInfo};
+use std::collections::HashMap;
+use std::time::Instant;
+
+use protocol::{
+    AgentActivity, DoctorCheck, DoctorStatus, ProtocolError, RuntimeState, SessionId, SessionInfo,
+};
 
 use super::super::SessionRegistry;
 
@@ -111,11 +116,29 @@ impl SessionRegistry {
         let mut events = self.subscribe();
         let sessions = self.clone();
         tokio::spawn(async move {
+            let Some(interval) = sessions
+                .sandbox_host()
+                .map(|host| host.idle_export_interval())
+            else {
+                return;
+            };
+            let mut asked: HashMap<SessionId, Instant> = HashMap::new();
             loop {
                 match events.recv().await {
                     Ok(event) => {
                         if let Some(id) = ended_sandbox(&event) {
+                            asked.remove(&id);
                             sessions.take_in(&id).await;
+                        } else if let Some(id) = idle_sandbox(&event) {
+                            let due = asked.get(&id).is_none_or(|at| at.elapsed() >= interval);
+                            if due {
+                                asked.insert(id.clone(), Instant::now());
+                                let sessions = sessions.clone();
+                                // Imported when someone looks, or at the end.
+                                tokio::spawn(async move {
+                                    sessions.request_sandbox_export(&id).await;
+                                });
+                            }
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
@@ -143,6 +166,17 @@ impl SessionRegistry {
             ),
         ))
     }
+}
+
+/// The running sandboxed session `event` says waits for its next input.
+fn idle_sandbox(event: &protocol::Event) -> Option<SessionId> {
+    let session: SessionInfo =
+        serde_json::from_value(event.payload().get("session")?.clone()).ok()?;
+    let running = session.runtime.as_ref().is_some_and(|runtime| {
+        !matches!(runtime.state, RuntimeState::Lost | RuntimeState::Terminal)
+    });
+    let idle = session.activity == Some(AgentActivity::Idle);
+    (running && idle && session.sandbox.is_some()).then_some(session.id)
 }
 
 /// The sandboxed session `event` says has no program any more.

@@ -31,6 +31,8 @@ async fn doctor_sandbox(local: &mut Framed<UnixStream, LinesCodec>) -> Option<Do
 
 pub(crate) fn config(directory: &Path, supervisor: PathBuf, guest: PathBuf) -> SandboxHostConfig {
     SandboxHostConfig {
+        // Long enough that a scenario sees one idle export of a session.
+        idle_export_interval: std::time::Duration::from_mins(10),
         directory: directory.join("sandbox"),
         supervisor,
         guest,
@@ -341,6 +343,13 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     .await;
     removal_deletes_the_disk_on_request(&mut local, directory.path(), &session).await;
     crate::sandbox_take::takes_work_out(&mut local, &servers.socket, &repository).await;
+    crate::sandbox_take::takes_from_a_running_session(
+        &mut local,
+        &servers.socket,
+        directory.path(),
+        &repository,
+    )
+    .await;
 
     starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
     starts_from_what_origin_holds(&mut local, &servers.socket, directory.path(), &repository).await;

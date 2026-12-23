@@ -149,12 +149,34 @@ impl Client {
     /// A local route never consults `overlays.toml`: an invalid file cannot
     /// break a local command, and the connection keeps the client defaults.
     pub(crate) async fn connect_pinned(host: &PinnedHost, paths: &Paths) -> Result<Self, CliError> {
+        Self::connect_pinned_with(host, paths, options_for(paths)).await
+    }
+
+    /// [`Self::connect_pinned`] with a custom daemon response timeout.
+    pub(crate) async fn connect_pinned_with_request_timeout(
+        host: &PinnedHost,
+        paths: &Paths,
+        request_timeout: Duration,
+    ) -> Result<Self, CliError> {
+        let options = options_for(paths).with_request_timeout(request_timeout);
+        Self::connect_pinned_with(host, paths, options).await
+    }
+
+    async fn connect_pinned_with(
+        host: &PinnedHost,
+        paths: &Paths,
+        options: pohunek_client::ClientOptions,
+    ) -> Result<Self, CliError> {
         match &host.route {
             PinnedRoute::Overlay(pohunek_client::ResolvedHost::Local) => {
-                Self::connect_local(paths).await
+                let inner =
+                    pohunek_client::Client::connect_local_with_options(&paths.socket, options)
+                        .await
+                        .map_err(map_connect_error)?;
+                Ok(Self { inner })
             }
             PinnedRoute::Ssh(ssh) => {
-                let inner = pohunek_client::Client::connect_ssh(ssh, options_for(paths))
+                let inner = pohunek_client::Client::connect_ssh(ssh, options)
                     .await
                     .map_err(map_connect_error)?;
                 Ok(Self { inner })
@@ -165,7 +187,7 @@ impl Client {
                     resolved,
                     &paths.socket,
                     registry,
-                    options_for(paths),
+                    options,
                 )
                 .await
                 .map_err(map_connect_error)?;

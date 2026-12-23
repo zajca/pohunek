@@ -111,6 +111,11 @@ pub struct Limits {
     pub wall_seconds: u64,
 }
 
+/// The first byte of an export a guest makes once its program ended.
+pub const EXPORT_FINAL: u8 = b'F';
+/// The first byte of an export the host asked for while the program ran.
+pub const EXPORT_LIVE: u8 = b'L';
+
 /// How long a guest has for its export, and the host to store it.
 pub const EXPORT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 

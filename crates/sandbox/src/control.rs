@@ -125,6 +125,8 @@ pub enum HostMessage {
         /// The new size.
         size: Size,
     },
+    /// Send what there is to take out now, while the program runs on.
+    Export,
     /// End the program: ask it to terminate, and kill it after `grace_ms`.
     Stop {
         /// Milliseconds it has to exit.

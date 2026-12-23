@@ -10,10 +10,11 @@ use protocol::{
 };
 
 use super::super::{runtime_error, timestamp_now, SessionRegistry};
+use crate::sandbox_host::Imported;
 
 impl SessionRegistry {
-    /// Takes in what the last run of the sandboxed session `id` exported and
-    /// records it. Does nothing while the session may run.
+    /// Takes in the newest export of the sandboxed session `id` and records
+    /// it.
     ///
     /// The caller holds the lifecycle lock of `id`.
     ///
@@ -25,16 +26,7 @@ impl SessionRegistry {
         let Some(host) = self.sandbox_host() else {
             return Ok(());
         };
-        let ended = {
-            let sessions = self.inner.sessions.read().await;
-            sessions.get(id).is_some_and(|entry| {
-                entry.info.sandbox.is_some()
-                    && entry.info.runtime.as_ref().is_some_and(|runtime| {
-                        matches!(runtime.state, RuntimeState::Lost | RuntimeState::Terminal)
-                    })
-            })
-        };
-        if !ended {
+        if self.sandbox_runtime(id).await.is_none() {
             return Ok(());
         }
         let search_path = self.refreshed_search_path().await;
@@ -43,7 +35,7 @@ impl SessionRegistry {
         let Some(imported) = host.import(&id.0, &git).await? else {
             return Ok(());
         };
-        self.record_result(id, &imported.answer).await?;
+        self.record_result(id, &imported).await?;
         if let Err(error) = host.discard_export(&id.0) {
             // Imported again next time, which changes nothing.
             tracing::warn!(session.id = %id.0, error = %error, "a sandbox export is kept");
@@ -52,14 +44,49 @@ impl SessionRegistry {
     }
 
     /// Brings the recorded result of session `id` up to date, for a caller
-    /// that holds no lock and is about to show it.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::import_result`].
-    pub(super) async fn refresh_result(&self, id: &SessionId) -> Result<(), ProtocolError> {
+    /// that holds no lock and is about to show it: a running machine is asked
+    /// for an export first. Returns what is to be said when what is recorded
+    /// may be old.
+    pub(super) async fn refresh_result(&self, id: &SessionId) -> Option<String> {
+        // Outside the lock: an export takes seconds, and a stop does not wait
+        // for it.
+        let live = self.sandbox_runtime(id).await == Some(true);
+        let exported = live && self.request_sandbox_export(id).await;
         let _guard = self.lock_lifecycle(id).await;
-        self.import_result(id).await
+        if let Err(error) = self.import_result(id).await {
+            return Some(format!(
+                "the last export is not taken in: {}",
+                error.msg.escape_debug()
+            ));
+        }
+        (live && !exported)
+            .then(|| "the session is running and gave no export of this run".to_owned())
+    }
+
+    /// Whether the sandboxed session `id` may be running; `None` for a session
+    /// without a sandbox.
+    async fn sandbox_runtime(&self, id: &SessionId) -> Option<bool> {
+        let sessions = self.inner.sessions.read().await;
+        let entry = sessions.get(id)?;
+        entry.info.sandbox.as_ref()?;
+        Some(entry.info.runtime.as_ref().is_some_and(|runtime| {
+            !matches!(runtime.state, RuntimeState::Lost | RuntimeState::Terminal)
+        }))
+    }
+
+    /// Asks the running machine of session `id` for an export. A failure is
+    /// logged and leaves what came out before.
+    pub(super) async fn request_sandbox_export(&self, id: &SessionId) -> bool {
+        let Some(host) = self.sandbox_host() else {
+            return false;
+        };
+        match host.request_export(&id.0).await {
+            Ok(published) => published,
+            Err(error) => {
+                tracing::warn!(session.id = %id.0, error = %error.msg, "a sandbox gives no export");
+                false
+            }
+        }
     }
 
     /// Takes in the export of session `id` under its lifecycle lock, for a
@@ -72,9 +99,17 @@ impl SessionRegistry {
         }
     }
 
-    async fn record_result(&self, id: &SessionId, answer: &Answer) -> Result<(), ProtocolError> {
-        self.update_sandbox(id, |sandbox| apply(sandbox, answer, timestamp_now()))
-            .await
+    async fn record_result(
+        &self,
+        id: &SessionId,
+        imported: &Imported,
+    ) -> Result<(), ProtocolError> {
+        self.update_sandbox(id, |sandbox| {
+            apply(sandbox, &imported.answer, timestamp_now());
+            // Only the export a program ended with leaves nothing behind.
+            sandbox.fully_exported &= imported.complete;
+        })
+        .await
     }
 
     /// Records what a `sandbox.take` wrote to the owner's repository.
@@ -183,8 +218,20 @@ fn apply(sandbox: &mut SessionSandbox, answer: &Answer, now: String) {
         && answer.left_out.is_empty()
         && omitted == 0;
     let earlier = sandbox.result.as_ref().map(|result| result.commit.clone());
+    let commit = commit.or(earlier).unwrap_or(base);
+    // A snapshot that failed never takes away the one that stood on the same
+    // commit.
+    let snapshot = snapshot.or_else(|| {
+        sandbox
+            .result
+            .as_ref()
+            .filter(|result| {
+                snapshot_state == SandboxSnapshotState::Failed && result.commit == commit
+            })
+            .and_then(|result| result.snapshot.clone())
+    });
     sandbox.result = Some(SandboxResult {
-        commit: commit.or(earlier).unwrap_or(base),
+        commit,
         snapshot_state,
         snapshot,
         snapshot_failure: snapshot_failure.map(|text| quoted_guest_name(text.as_bytes())),

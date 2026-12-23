@@ -21,7 +21,7 @@ use protocol::{
 };
 use sha2::{Digest as _, Sha256};
 
-use crate::client::Client;
+use crate::client::{Client, PinnedHost};
 use crate::commands::plugin::sanitize;
 use crate::commands::plugin_index::{checked_url, redirect_policy};
 use crate::commands::render_json;
@@ -42,6 +42,12 @@ const SETUP_RESPONSE_TIMEOUT: Duration = Duration::from_mins(15);
 const MIB: u64 = 1024 * 1024;
 /// Set for a program that runs inside a session.
 const SESSION_ID_VARIABLE: &str = "POHUNEK_SESSION_ID";
+
+/// A connection that waits long enough for a diff: a sandboxed session exports
+/// its work and the daemon takes it in before it is compared.
+pub(super) async fn diff_client(host: &PinnedHost, paths: &Paths) -> Result<Client, CliError> {
+    Client::connect_pinned_with_request_timeout(host, paths, SETUP_RESPONSE_TIMEOUT).await
+}
 
 /// Writes the diff of `session_id` to stdout, and to stderr what it leaves
 /// out, so that a piped diff holds only the diff.

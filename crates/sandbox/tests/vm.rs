@@ -422,7 +422,7 @@ fn taken_in(host: &Host, instance: &str, seed: &Path, base: &str) {
         .state_directory
         .join("instances")
         .join(instance)
-        .join("export");
+        .join("export/final");
     let packs = host.directory.path().join("packs");
     std::fs::create_dir(&packs).expect("create the pack directory");
     let git = GitProgram::find(std::env::var_os("PATH").as_deref()).expect("a git");

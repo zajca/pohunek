@@ -37,7 +37,7 @@ impl SessionRegistry {
         repository: Option<PathBuf>,
         base: Option<String>,
     ) -> Result<SessionDiffResult, ProtocolError> {
-        let unread = self.refresh_result(id).await.err();
+        let stale = self.refresh_result(id).await;
         let (sandbox, live) = {
             let sessions = self.inner.sessions.read().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
@@ -47,7 +47,7 @@ impl SessionRegistry {
             (entry.info.sandbox.clone().ok_or_else(not_startable)?, live)
         };
         let shown = base.clone().unwrap_or_else(|| sandbox.base_commit.clone());
-        let note = note(&sandbox, live, unread.as_ref());
+        let note = note(&sandbox, live, stale);
         let Some(result) = &sandbox.result else {
             return Ok(SessionDiffResult {
                 diff: String::new(),
@@ -172,29 +172,26 @@ fn trees(git: &Path, results: &Path, base: &str, tip: &str) -> Result<String, Pr
 }
 
 /// What the diff of `sandbox` does not show, or why it may be old.
-fn note(sandbox: &SessionSandbox, live: bool, unread: Option<&ProtocolError>) -> Option<String> {
-    let mut lines = Vec::new();
-    if let Some(error) = unread {
-        lines.push(format!(
-            "the last export is not taken in: {}",
-            error.msg.escape_debug()
-        ));
-    }
-    if live {
-        lines.push("the session is running: work of this run is not shown".to_owned());
-    }
+fn note(sandbox: &SessionSandbox, live: bool, stale: Option<String>) -> Option<String> {
+    let old = stale.is_some();
+    let mut lines: Vec<String> = stale.into_iter().collect();
     let Some(result) = &sandbox.result else {
         lines.push("nothing has come out of the sandbox yet".to_owned());
         return Some(lines.join("\n"));
     };
+    if old {
+        lines.push(format!("shown is what came out at {}", result.exported_at));
+    }
     if result.snapshot_state == SandboxSnapshotState::Failed {
-        lines.push(format!(
-            "uncommitted changes are missing: {}",
-            result
-                .snapshot_failure
-                .as_deref()
-                .unwrap_or("no reason given")
-        ));
+        let reason = result
+            .snapshot_failure
+            .as_deref()
+            .unwrap_or("no reason given");
+        lines.push(if result.snapshot.is_some() {
+            format!("the last snapshot failed and an earlier one is shown: {reason}")
+        } else {
+            format!("uncommitted changes are missing: {reason}")
+        });
     }
     lines.extend(
         result
@@ -205,7 +202,8 @@ fn note(sandbox: &SessionSandbox, live: bool, unread: Option<&ProtocolError>) ->
     if result.left_out_omitted > 0 {
         lines.push(format!("and {} more folders", result.left_out_omitted));
     }
-    if lines.is_empty() && !sandbox.fully_exported {
+    // A running session's disk is always ahead of its export.
+    if lines.is_empty() && !live && !sandbox.fully_exported {
         lines.push(
             "not everything on the session's disk came out, for example another branch or a stash"
                 .to_owned(),

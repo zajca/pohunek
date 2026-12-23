@@ -134,6 +134,13 @@ impl SessionRegistry {
         if let Some(branch) = params.branch.as_deref() {
             validate_git_ref_arg(branch, "branch")?;
         }
+        // A take that confirms a preview writes what was shown and asks for
+        // nothing newer.
+        let stale = if params.expected.is_none() {
+            self.refresh_result(&id).await
+        } else {
+            None
+        };
         // Held to the end: no run may replace the result while it is written.
         let _guard = self.lock_lifecycle(&id).await;
         self.import_result(&id).await?;
@@ -169,12 +176,13 @@ impl SessionRegistry {
             branch,
             sandbox,
         };
-        let (result, taken) = tokio::task::spawn_blocking(move || take.run(&params))
+        let (mut result, taken) = tokio::task::spawn_blocking(move || take.run(&params))
             .await
             .map_err(|error| failed(format!("the task panicked: {error}")))??;
         if let Some(taken) = taken {
             self.record_taken(&id, taken).await?;
         }
+        result.notes.extend(stale);
         Ok(result)
     }
 }

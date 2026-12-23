@@ -68,6 +68,8 @@ pub(super) fn block_signals() -> io::Result<()> {
 
 enum Event {
     Signal(Signal),
+    /// Someone asks for an export and waits to be told it is published.
+    Export(UnixStream),
     Guest(io::Result<Status>),
 }
 
@@ -125,12 +127,22 @@ fn copy(from: &mut impl Read, to: &mut impl Write) {
     }
 }
 
+/// What exporting needs.
+pub(super) struct Export {
+    /// Stores what the guest sends.
+    pub(super) receiver: Receiver,
+    /// Where an export of the running machine is asked for.
+    pub(super) requests: UnixListener,
+    /// Hands the receiver whoever waits for the next export.
+    pub(super) waiting: Sender<UnixStream>,
+}
+
 /// What a session needs beside the machine.
 pub(super) struct Guest<'a> {
     /// The control connection that passed the gate.
     pub(super) control: UnixStream,
-    /// The thread that stores what the guest exports, when it does.
-    pub(super) export: Option<Receiver>,
+    /// The guest's export, when it makes one.
+    pub(super) export: Option<Export>,
     /// Listener of the guest's hook reports, when the session takes them.
     pub(super) hooks: Option<UnixListener>,
     /// The jailed egress and the guest port it serves, when the session has a
@@ -209,19 +221,31 @@ pub(super) fn serve(
 
     let (events, incoming) = mpsc::channel();
     watch_signals(events.clone());
+    let export = export.map(|export| {
+        watch_requests(export.requests, events.clone());
+        (export.receiver, export.waiting)
+    });
     thread::spawn(move || {
         let _ = events.send(Event::Guest(Status::read(&mut status)));
     });
 
     // A stop leaves the guest the time of its export after the program's.
     let exporting = export.as_ref().map_or(Duration::ZERO, |_| EXPORT_DEADLINE);
-    let exit = follow(&mut control, &incoming, machine, stop_grace, exporting);
+    let waiting = export.as_ref().map(|(_, waiting)| waiting);
+    let exit = follow(
+        &mut control,
+        &incoming,
+        machine,
+        stop_grace,
+        exporting,
+        waiting,
+    );
     // Ends the guest's control connection for every holder, after which the
     // guest ends the machine.
     let _ = control.shutdown(std::net::Shutdown::Both);
     end(machine, POWER_OFF_DEADLINE)?;
-    if let Some(export) = export {
-        export.finish();
+    if let Some((receiver, _)) = export {
+        receiver.finish();
     }
     // The machine is gone, so the relay reaches the end of the output.
     end(&mut relay, RELAY_DEADLINE)?;
@@ -245,6 +269,19 @@ fn start_egress(
     Ok(egress)
 }
 
+fn watch_requests(requests: UnixListener, events: Sender<Event>) {
+    thread::spawn(move || {
+        for client in requests.incoming() {
+            let Ok(client) = client else {
+                break;
+            };
+            if events.send(Event::Export(client)).is_err() {
+                break;
+            }
+        }
+    });
+}
+
 fn watch_signals(events: Sender<Event>) {
     thread::spawn(move || {
         let signals = handled_signals();
@@ -264,6 +301,7 @@ fn follow(
     machine: &mut Child,
     stop_grace: Duration,
     exporting: Duration,
+    waiting: Option<&Sender<UnixStream>>,
 ) -> io::Result<u8> {
     let mut kill_at: Option<Instant> = None;
     loop {
@@ -289,6 +327,18 @@ fn follow(
             }
             Ok(Event::Guest(Err(error))) => {
                 return Err(io::Error::other(format!("the relay ended: {error}")))
+            }
+            Ok(Event::Export(client)) => {
+                // A client that is dropped learns that no export comes.
+                let asked = waiting
+                    .filter(|_| kill_at.is_none())
+                    .is_some_and(|waiting| {
+                        send(control, &HostMessage::Export, MAX_HOST_MESSAGE_BYTES).is_ok()
+                            && waiting.send(client).is_ok()
+                    });
+                if !asked {
+                    continue;
+                }
             }
             Ok(Event::Signal(Signal::SIGWINCH)) => {
                 let message = HostMessage::Resize { size: size() };

@@ -13,8 +13,10 @@ mod vmm;
 
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -43,6 +45,11 @@ const SETUP_RECORD: &str = "setup.json";
 const INSTANCES: &str = "instances";
 /// Description of one instance, in its directory.
 const INSTANCE_RECORD: &str = "instance.json";
+/// Socket of the instance directory on which its running supervisor takes
+/// requests for an export.
+const REQUESTS: &str = "request.sock";
+/// What a requested export may take beyond the guest's own deadline.
+const REQUEST_MARGIN: Duration = Duration::from_secs(5);
 /// Where distributions install the ext4 formatter.
 const MKE2FS_LOCATIONS: [&str; 4] = [
     "/usr/sbin/mke2fs",
@@ -642,8 +649,10 @@ impl Firecracker {
         Ok(running)
     }
 
-    /// Imports what the guest of `instance` exported against the repository
-    /// `seed` of its seed, and moves the accepted packs into `packs`.
+    /// Imports the newest export of `instance` against the repository
+    /// `seed` of its seed, and moves the accepted packs into `packs`. `None`
+    /// when there is no export; the flag says that nothing on the disk is
+    /// newer than the one imported.
     ///
     /// # Errors
     ///
@@ -654,20 +663,26 @@ impl Firecracker {
         instance: &InstanceId,
         seed: &Path,
         packs: &Path,
-    ) -> Result<Answer, SandboxError> {
+    ) -> Result<Option<(Answer, bool)>, SandboxError> {
         let directory = self.instance_directory(instance);
         let record: Instance = read_json(&directory.join(INSTANCE_RECORD))?;
         let checkout = record.plan.checkout.ok_or_else(|| {
             io_error(&directory, io::Error::other("the instance has no checkout"))
         })?;
+        let failed = |source| io_error(&directory, source);
+        let Some((spool, complete)) =
+            export::claim(&directory.join(export::SPOOL)).map_err(failed)?
+        else {
+            return Ok(None);
+        };
         let known: Vec<String> = checkout
             .extra_ref
             .map(|extra| extra.commit)
             .into_iter()
             .collect();
-        import::import(&import::Request {
+        let answer = import::import(&import::Request {
             program: &self.supervisor,
-            spool: &directory.join(export::SPOOL),
+            spool: &spool,
             output: &directory.join("import"),
             seed,
             packs,
@@ -675,7 +690,33 @@ impl Firecracker {
             known: &known,
             git: &GitProgram::find(std::env::var_os("PATH").as_deref())?,
             limits: import::LIMITS,
-        })
+        })?;
+        Ok(Some((answer, complete)))
+    }
+
+    /// Asks the running machine of `instance` to export what it has now, and
+    /// waits until that is stored. `false` when no machine of it takes the
+    /// request or the export does not arrive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::Io`] when the instance cannot be addressed.
+    pub fn request_export(&self, instance: &InstanceId) -> Result<bool, SandboxError> {
+        let directory = self.instance_directory(instance);
+        let failed = |source| io_error(&directory, source);
+        let held = match File::open(&directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            held => held.map_err(failed)?,
+        };
+        let path = format!("/proc/self/fd/{}/{REQUESTS}", held.as_raw_fd());
+        let Ok(mut supervisor) = UnixStream::connect(path) else {
+            return Ok(false);
+        };
+        supervisor
+            .set_read_timeout(Some(import::EXPORT_DEADLINE + REQUEST_MARGIN))
+            .map_err(failed)?;
+        let mut answer = [0];
+        Ok(supervisor.read_exact(&mut answer).is_ok() && answer == [export::PUBLISHED])
     }
 
     /// Ends what a lost worker left of an instance, and removes its run

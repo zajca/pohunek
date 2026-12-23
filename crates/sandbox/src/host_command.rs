@@ -72,6 +72,12 @@ pub enum Action {
         /// Where the accepted packs go.
         packs: PathBuf,
     },
+    /// Asks the running machine of an instance for an export of what it has
+    /// now.
+    Export {
+        /// The instance.
+        instance: InstanceId,
+    },
     /// Names the instances of which a process runs. Signals nothing.
     Running,
     /// Ends what a lost worker left of an instance.
@@ -101,6 +107,15 @@ pub enum Reply {
     Imported {
         /// Its answer.
         answer: Answer,
+        /// Whether nothing on the instance's disk is newer than the export.
+        complete: bool,
+    },
+    /// The instance has no export to import.
+    NothingExported,
+    /// Whether the running machine stored an export.
+    Exported {
+        /// `false` when no machine takes the request or nothing arrived.
+        published: bool,
     },
     /// The instances of which a process runs, or may.
     Running {
@@ -194,8 +209,12 @@ fn answer(provider: &Firecracker, action: Action) -> Result<Reply, SandboxError>
             instance,
             seed,
             packs,
-        } => Reply::Imported {
-            answer: provider.import(&instance, &seed, &packs)?,
+        } => match provider.import(&instance, &seed, &packs)? {
+            Some((answer, complete)) => Reply::Imported { answer, complete },
+            None => Reply::NothingExported,
+        },
+        Action::Export { instance } => Reply::Exported {
+            published: provider.request_export(&instance)?,
         },
         Action::Running => Reply::Running {
             instances: provider

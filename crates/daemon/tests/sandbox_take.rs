@@ -154,6 +154,101 @@ pub(crate) async fn takes_work_out(
     let _: protocol::SessionRemoveResult = call(local, method::SESSION_REMOVE, json!(id)).await;
 }
 
+/// A running session is asked for what it has now, and what its program ends
+/// with is the same work, so nothing is left to take.
+pub(crate) async fn takes_from_a_running_session(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    directory: &Path,
+    repository: &Path,
+) {
+    let created: protocol::SessionNewResult = call(
+        local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true, "repo": repository,
+               "name": "live"}),
+    )
+    .await;
+    let id = created.session.id;
+
+    // The progress report says that the shell is idle.
+    let first = "echo first > one; printf '\\033]9;4;0\\007'; printf wr-%s one";
+    type_line(local, socket, &id, first, "wr-one").await;
+    // The idle program is asked without anyone looking.
+    let spooled = directory
+        .join("sandbox/state/instances")
+        .join(&id.0)
+        .join("export/live/commits");
+    pohunek_test_support::wait::wait_until("an export of the idle session", || async {
+        spooled.is_file().then_some(())
+    })
+    .await;
+    let seen = diff_of(local, &id).await;
+    assert!(seen.diff.contains("+first"), "{seen:?}");
+
+    type_line(
+        local,
+        socket,
+        &id,
+        "echo second > two; printf wr-%s two",
+        "wr-two",
+    )
+    .await;
+    let later = diff_of(local, &id).await;
+    assert!(later.diff.contains("+second"), "{later:?}");
+    let info: protocol::SessionInfo = call(local, method::SESSION_INSPECT, json!(id)).await;
+    let sandbox = info.sandbox.expect("sandboxed");
+    assert!(
+        !sandbox.fully_exported,
+        "the program still runs: {sandbox:?}"
+    );
+
+    let preview: SandboxTakeResult = call(
+        local,
+        method::SANDBOX_TAKE,
+        json!({"session_id": id, "preview": true}),
+    )
+    .await;
+    assert_eq!(listed(&preview.uncommitted), ["one", "two"], "{preview:?}");
+    let taken: SandboxTakeResult = call(
+        local,
+        method::SANDBOX_TAKE,
+        json!({"session_id": id, "uncommitted": true, "expected": preview.state}),
+    )
+    .await;
+    assert_eq!(taken.outcome, SandboxTakeOutcome::Created, "{taken:?}");
+
+    let _: Value = call(local, method::SESSION_STOP, json!(id)).await;
+    let _: protocol::SessionRemoveResult = call(local, method::SESSION_REMOVE, json!(id)).await;
+}
+
+async fn type_line(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    id: &protocol::SessionId,
+    text: &str,
+    shown: &str,
+) {
+    let _: Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": id, "text": text}),
+    )
+    .await;
+    let wanted = [shown];
+    pohunek_test_support::wait::wait_until("the guest's answer", || {
+        read_screen(socket, id, &wanted)
+    })
+    .await;
+}
+
+async fn diff_of(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    id: &protocol::SessionId,
+) -> protocol::SessionDiffResult {
+    call(local, method::SESSION_DIFF, json!({"session_id": id})).await
+}
+
 /// The commits first, which leaves the session holding the rest, and then the
 /// uncommitted files.
 async fn takes_in_two_steps(

@@ -17,7 +17,8 @@ export type SandboxResult = {
   snapshot_state: SandboxSnapshotState;
   /**
    * A commit holding the working tree with its uncommitted and untracked
-   * files, present when the state is [`SandboxSnapshotState::Taken`].
+   * files, present when the state is [`SandboxSnapshotState::Taken`], or
+   * an earlier one of the same commit when the last one failed.
    */
   snapshot?: string;
   /**

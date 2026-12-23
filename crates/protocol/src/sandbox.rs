@@ -113,7 +113,8 @@ pub struct SandboxResult {
     /// What became of the working tree's snapshot.
     pub snapshot_state: SandboxSnapshotState,
     /// A commit holding the working tree with its uncommitted and untracked
-    /// files, present when the state is [`SandboxSnapshotState::Taken`].
+    /// files, present when the state is [`SandboxSnapshotState::Taken`], or
+    /// an earlier one of the same commit when the last one failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub snapshot: Option<String>,

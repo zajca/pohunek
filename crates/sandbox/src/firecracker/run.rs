@@ -7,17 +7,18 @@ use crate::deadline::Deadlined;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::session::{self, block_signals, RawTerminal};
 use super::{
     create_private_directory, jail_error, read_json, vmm, write_file, write_json, Instance,
-    SetupRecord, INSTANCES, INSTANCE_RECORD, SETUP_RECORD,
+    SetupRecord, INSTANCES, INSTANCE_RECORD, REQUESTS, SETUP_RECORD,
 };
 use crate::artifact::{io_error, verify};
 use crate::control::Program;
@@ -202,7 +203,7 @@ fn run_session(
     let (egress, _resolver) = egress_of(plan, &bubblewrap, &directory, &claim)?.unzip();
     let export = ports
         .export
-        .map(|port| super::export::Receiver::start(port, &directory))
+        .map(|port| export_of(port, &directory))
         .transpose()
         .map_err(|source| io_error(&directory, source))?;
     let guest = session::Guest {
@@ -225,6 +226,17 @@ fn run_session(
         stop_grace,
     )
     .map_err(|source| io_error(&directory, source))
+}
+
+/// What stores the guest's exports on `port` and where they are asked for.
+fn export_of(port: UnixListener, directory: &Path) -> io::Result<session::Export> {
+    let (waiting, published) = mpsc::channel();
+    let receiver = super::export::Receiver::start(port, directory, published)?;
+    Ok(session::Export {
+        receiver,
+        requests: listen_for_requests(directory)?,
+        waiting,
+    })
 }
 
 /// The guest ports a launch listens on. A port without a listener is reset,
@@ -353,6 +365,20 @@ fn listen<const PORTS: usize>(
     listeners
         .try_into()
         .map_err(|_listeners| io_error(sockets, io::Error::other("a port has no listener")))
+}
+
+/// Listens, in the instance's directory that no jail sees, for whoever asks
+/// for an export of the running machine.
+fn listen_for_requests(directory: &Path) -> io::Result<UnixListener> {
+    let held = File::open(directory)?;
+    let path = format!("/proc/self/fd/{}/{REQUESTS}", held.as_raw_fd());
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }
 
 /// Listens for the guest's `port` in the socket directory.

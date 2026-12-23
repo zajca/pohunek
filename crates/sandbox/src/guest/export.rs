@@ -9,19 +9,20 @@
 // Rust guideline compliant 2026-12-23
 
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use pohunek_sandbox::import::{stream, Header};
+use pohunek_sandbox::import::{stream, Header, EXPORT_FINAL, EXPORT_LIVE};
 use pohunek_sandbox::VsockPort;
 
 use crate::machine::{dial, GIT, GUEST_PATH};
 
-/// The index a snapshot is built in, apart from the program's own.
-const INDEX: &str = "/run/pohunek-export-index";
+/// The index a snapshot is built in, apart from the program's own. Each export
+/// has its own, so one that was killed leaves no lock in the way of the next.
+const INDEX_PREFIX: &str = "/run/pohunek-export-index-";
 /// Most left-out folders a header names.
 const MAX_LEFT_OUT: usize = 256;
 /// Longest path of one, in bytes.
@@ -43,6 +44,10 @@ pub(crate) struct Work {
     pub(crate) author_name: String,
     /// Their address.
     pub(crate) author_email: String,
+    /// The index of this export.
+    pub(crate) index: String,
+    /// The byte that says why this export is made.
+    pub(crate) kind: u8,
 }
 
 impl Work {
@@ -60,7 +65,10 @@ impl Work {
         let excluded: Vec<&str> = std::iter::once(self.base.as_str())
             .chain(self.extra.as_deref())
             .collect();
-        self.send(&commits, &excluded)?;
+        // One connection: the host stores the two as one export.
+        let mut to_host = dial(VsockPort::Git)?;
+        to_host.write_all(&[self.kind])?;
+        self.send(&mut to_host, &commits, &excluded)?;
         let Ok(head) = head else {
             return Ok(());
         };
@@ -68,7 +76,7 @@ impl Work {
             Ok(header) => header,
             Err(error) => failed(&error),
         };
-        self.send(&snapshot, &[head.as_str()])
+        self.send(&mut to_host, &snapshot, &[head.as_str()])
     }
 
     /// Whether some commit of the repository is reached by no exported one.
@@ -89,14 +97,7 @@ impl Work {
                 Ok(tree) => {
                     let mut header = self.named(head, nested)?;
                     if tree != self.line(&["rev-parse", &format!("{head}^{{tree}}")])? {
-                        let commit = self.line(&[
-                            "commit-tree",
-                            &tree,
-                            "-p",
-                            head,
-                            "-m",
-                            "Uncommitted changes of the sandbox",
-                        ])?;
+                        let commit = self.commit(&tree, head)?;
                         header.tip = Some(commit);
                     }
                     return Ok(header);
@@ -111,14 +112,30 @@ impl Work {
         }
     }
 
+    /// A commit of `tree` on `head` with the date of `head`, so the same
+    /// files give the same commit however often they are exported.
+    fn commit(&self, tree: &str, head: &str) -> io::Result<String> {
+        let date = self.line(&["show", "--no-patch", "--format=%cI", head])?;
+        let output = checked(
+            self.git()
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .args(["commit-tree", tree, "-p", head, "-m"])
+                .arg("Uncommitted changes of the sandbox")
+                .stderr(Stdio::piped())
+                .output()?,
+        )?;
+        Ok(String::from_utf8_lossy(&output).trim().to_owned())
+    }
+
     fn tree_without(&self, head: &str, nested: &[OsString]) -> io::Result<String> {
-        match fs::remove_file(INDEX) {
+        match fs::remove_file(&self.index) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
         succeed(
             self.git()
-                .env("GIT_INDEX_FILE", INDEX)
+                .env("GIT_INDEX_FILE", &self.index)
                 .args(["read-tree", head]),
         )?;
         let mut paths = b".\0".to_vec();
@@ -129,7 +146,7 @@ impl Work {
         }
         let mut add = self
             .git()
-            .env("GIT_INDEX_FILE", INDEX)
+            .env("GIT_INDEX_FILE", &self.index)
             .args(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"])
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
@@ -140,7 +157,7 @@ impl Work {
         checked(add.wait_with_output()?)?;
         let tree = checked(
             self.git()
-                .env("GIT_INDEX_FILE", INDEX)
+                .env("GIT_INDEX_FILE", &self.index)
                 .arg("write-tree")
                 .stderr(Stdio::piped())
                 .output()?,
@@ -208,12 +225,11 @@ impl Work {
     }
 
     /// Sends `header` and the pack of what its tip adds to `excluded`.
-    fn send(&self, header: &Header, excluded: &[&str]) -> io::Result<()> {
+    fn send(&self, to_host: &mut File, header: &Header, excluded: &[&str]) -> io::Result<()> {
         let mut head = Vec::new();
         header.write(&mut head)?;
-        let mut to_host = dial(VsockPort::Git)?;
         let Some(tip) = &header.tip else {
-            return stream::send(&mut head.as_slice(), &mut to_host);
+            return stream::send(&mut head.as_slice(), to_host);
         };
         let mut pack = self
             .git()
@@ -232,7 +248,7 @@ impl Work {
         // The host answers only once the pack was whole: a git that fails
         // ends the program before the transfer's end is sent.
         let mut whole = head.as_slice().chain(Ended { packed, git: pack });
-        stream::send(&mut whole, &mut to_host)
+        stream::send(&mut whole, to_host)
     }
 
     fn line(&self, arguments: &[&str]) -> io::Result<String> {
@@ -329,12 +345,19 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The exit of the program that carries out an export, named by `arguments`:
-/// repository, base, extra commit or `-`, author name, author address.
+/// repository, base, extra commit or `-`, author name, author address, and
+/// `final` or `live`.
 pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> std::process::ExitCode {
     let mut arguments = arguments;
     let mut text = || arguments.next().and_then(|value| value.into_string().ok());
-    let (Some(repository), Some(base), Some(extra), Some(author_name), Some(author_email)) =
-        (text(), text(), text(), text(), text())
+    let (
+        Some(repository),
+        Some(base),
+        Some(extra),
+        Some(author_name),
+        Some(author_email),
+        Some(kind),
+    ) = (text(), text(), text(), text(), text(), text())
     else {
         return std::process::ExitCode::FAILURE;
     };
@@ -344,8 +367,17 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> std::process::Ex
         extra: (extra != "-").then_some(extra),
         author_name,
         author_email,
+        index: format!("{INDEX_PREFIX}{}", std::process::id()),
+        kind: if kind == "final" {
+            EXPORT_FINAL
+        } else {
+            EXPORT_LIVE
+        },
     };
-    match work.export() {
+    let exported = work.export();
+    // Nothing reads it again.
+    let _ = fs::remove_file(&work.index);
+    match exported {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             // The machine's console is all there is to tell.
