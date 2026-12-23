@@ -82,8 +82,10 @@ struct Member {
     extra: Value,
     /// What stands in its way.
     blockers: Vec<Value>,
-    /// The refusal every `session.move` of it answers.
-    refusal: Option<&'static str>,
+    /// The refusal `session.move` answers, from the given plan on.
+    refusal: Option<(usize, &'static str)>,
+    /// The daemon of this machine is gone once its move was started.
+    takes_the_daemon_down: bool,
     /// How many plans after the first still find the agent working; each
     /// reports the end of a turn afterwards. `usize::MAX` never ends.
     busy: usize,
@@ -101,6 +103,7 @@ impl Member {
             extra: json!({}),
             blockers: Vec::new(),
             refusal: None,
+            takes_the_daemon_down: false,
             busy: 0,
             repository: "github.com/acme/app",
             planned: AtomicUsize::new(0),
@@ -132,6 +135,7 @@ struct Herd {
     subscribers: Mutex<Vec<Sender<String>>>,
     /// Repositories this host lets go to the target; `None` lets every one.
     consented: Option<Mutex<Vec<String>>>,
+    down: AtomicBool,
 }
 
 impl Herd {
@@ -182,8 +186,10 @@ impl Herd {
 
     fn moving(&self, script: &Script, params: &Value) -> Result<Value, ProtocolError> {
         let member = self.member(&params["session_id"]);
-        if let Some(code) = member.refusal {
-            return refused(code);
+        if let Some((from, code)) = member.refusal {
+            if member.planned.load(Ordering::SeqCst) >= from {
+                return refused(code);
+            }
         }
         if params["plan_only"] != json!(true) {
             script
@@ -192,6 +198,12 @@ impl Herd {
                 .expect("written")
                 .push(("session.move".to_owned(), params.clone()));
             member.started.store(true, Ordering::SeqCst);
+            if member.takes_the_daemon_down {
+                self.down.store(true, Ordering::SeqCst);
+                // Every event stream ends with it.
+                self.subscribers.lock().expect("subscribers").clear();
+                return Ok(json!({"move_id": "01K0MOVE", "blockers": [], "warnings": []}));
+            }
             self.publish(&json!({
                 "v": PROTOCOL_VERSION.get(),
                 "event": "session_updated",
@@ -385,6 +397,12 @@ fn serve_connection(connection: UnixStream, script: &Script) {
         }
         let request: Request = serde_json::from_value(first).expect("one request line");
         let subscribes = request.method() == protocol::method::SUBSCRIBE;
+        let down = script.herd.as_ref().is_some_and(|herd| {
+            herd.down.load(Ordering::SeqCst) && request.method() != "session.move"
+        });
+        if down {
+            return;
+        }
         // Registered before the answer, so that no later event is missed.
         let events = script.herd.as_ref().filter(|_| subscribes).map(|herd| {
             let (sender, receiver) = channel();
@@ -1722,7 +1740,7 @@ fn ctrl_c_during_all_starts_nothing_more() {
 fn what_concerns_the_target_is_said_once() {
     let members = ["s-1", "s-2"].map(|id| {
         let mut member = Member::new(id, id);
-        member.refusal = Some("move_peer_unreachable");
+        member.refusal = Some((0, "move_peer_unreachable"));
         member
     });
     let (machines, written) = herd(Herd::of(members.into()));
@@ -1801,4 +1819,72 @@ fn all_asks_once_for_every_repository_before_anything_stops() {
     );
     assert!(success, "{text}");
     assert_eq!(started(&written), ["s-1", "s-2"]);
+}
+
+#[test]
+fn a_session_that_cannot_be_started_does_not_stop_the_others() {
+    let mut gone = Member::new("s-1", "vanishes");
+    gone.refusal = Some((1, "session_not_found"));
+    let (machines, written) = herd(Herd::of(vec![gone, Member::new("s-2", "quick")]));
+    let output = all(&machines).output().expect("run the CLI");
+    let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(errors.starts_with("Not moved: s-1: "), "{errors}");
+    assert_eq!(errors.lines().count(), 1, "{errors}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "{}1 of 2 sessions moved, 1 not (see above).\n",
+            moved_lines("quick", "s-2")
+        )
+    );
+    assert_eq!(started(&written), ["s-2"]);
+}
+
+#[test]
+fn a_target_lost_between_two_moves_is_said_once() {
+    let mut second = Member::new("s-2", "second");
+    second.refusal = Some((1, "move_peer_unreachable"));
+    let mut third = Member::new("s-3", "third");
+    third.refusal = Some((1, "move_peer_unreachable"));
+    let (machines, written) = herd(Herd::of(vec![Member::new("s-1", "first"), second, third]));
+    let (text, code) = screen(&all(&machines).output().expect("run the CLI"));
+    assert_eq!(
+        text.matches("mac-mini does not answer").count(),
+        1,
+        "{text}"
+    );
+    for name in ["second", "third"] {
+        assert!(
+            text.contains(&format!("Not moved: {name} stays here.\n")),
+            "{text}"
+        );
+    }
+    assert!(text.contains("1 of 3 sessions moved, 2 not"), "{text}");
+    assert_eq!(code, Some(1));
+    assert_eq!(started(&written), ["s-1"]);
+}
+
+#[test]
+fn a_started_move_is_not_reported_as_one_that_did_not_happen() {
+    let mut first = Member::new("s-1", "first");
+    first.takes_the_daemon_down = true;
+    let (machines, written) = herd(Herd::of(vec![first, Member::new("s-2", "second")]));
+    let output = all(&machines).arg("--json").output().expect("run the CLI");
+    let document: Value = serde_json::from_slice(&output.stdout).expect("one document");
+    let sessions = document["ok"]["sessions"].as_array().expect("sessions");
+    let message = |index: usize| sessions[index]["message"].as_str().expect("message");
+    assert_eq!(sessions.len(), 2, "{document}");
+    assert_eq!(sessions[0]["outcome"], "lost");
+    assert!(
+        message(0).contains("the started move goes on there"),
+        "{}",
+        message(0)
+    );
+    assert!(
+        message(1).starts_with("Not moved: second stays here; this daemon cannot be asked"),
+        "{}",
+        message(1)
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(started(&written), ["s-1"]);
 }
