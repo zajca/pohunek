@@ -49,16 +49,19 @@ pub(super) struct Receiver {
 
 impl Receiver {
     /// Listens on `port`, which does not block, and stores into the spool of
-    /// the instance in `directory`. Each client of `waiting` is told once the
-    /// next export is published, and dropped when that export fails.
+    /// the instance in `directory`. Each client of `waiting`, with the number
+    /// of its request, is told once an export made after that request is
+    /// published, and dropped when that export fails.
     pub(super) fn start(
         port: UnixListener,
         directory: &Path,
-        waiting: mpsc::Receiver<UnixStream>,
+        waiting: mpsc::Receiver<(u32, UnixStream)>,
     ) -> io::Result<Self> {
         let spool = directory.join(SPOOL);
         create_directory(&spool)?;
-        // What an earlier launch left says nothing about the runs after it.
+        // What an earlier launch left says nothing about the runs after it,
+        // also not what an import was given and did not finish.
+        remove(&spool.join(CLAIMED).join(COMPLETE))?;
         if spool.join(FINAL).is_dir() {
             remove_directory(&spool.join(LIVE))?;
             remove(&spool.join(FINAL).join(COMPLETE))?;
@@ -84,19 +87,26 @@ impl Receiver {
 fn receive(
     port: &UnixListener,
     spool: &Path,
-    waiting: &mpsc::Receiver<UnixStream>,
+    waiting: &mpsc::Receiver<(u32, UnixStream)>,
     ended: &AtomicBool,
 ) {
+    let mut clients = Vec::new();
     while !ended.load(Ordering::Acquire) {
         match port.accept() {
-            Ok((guest, _)) => {
-                let stored = store(guest, spool);
-                for mut client in waiting.try_iter() {
-                    if stored.is_ok() {
+            Ok((mut guest, _)) => {
+                let (request, stored) = match opening(&mut guest) {
+                    Ok((target, request)) => (request, store(guest, spool, target)),
+                    Err(error) => (u32::MAX, Err(error)),
+                };
+                clients.extend(waiting.try_iter());
+                clients.retain_mut(|(asked, client): &mut (u32, UnixStream)| {
+                    let covered = *asked <= request;
+                    if covered && stored.is_ok() {
                         // A client that gave up reads the export later.
                         let _ = client.write_all(&[PUBLISHED]);
                     }
-                }
+                    !covered
+                });
                 // An export that cannot be stored is absent, which the import
                 // and whoever asked for it report.
                 if let Err(error) = stored {
@@ -111,23 +121,27 @@ fn receive(
     }
 }
 
-/// One connection of a guest: the kind, the commits and then the snapshot.
-fn store(mut guest: UnixStream, spool: &Path) -> io::Result<()> {
+/// The kind of an export and the requests it covers: all up to the number
+/// returned, which for a final one is every one.
+fn opening(guest: &mut UnixStream) -> io::Result<(&'static str, u32)> {
     guest.set_nonblocking(false)?;
     guest.set_read_timeout(Some(EXPORT_DEADLINE))?;
     guest.set_write_timeout(Some(EXPORT_DEADLINE))?;
-    let mut kind = [0];
-    guest.read_exact(&mut kind)?;
-    let target = match kind[0] {
-        EXPORT_FINAL => FINAL,
-        EXPORT_LIVE => LIVE,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "an export of no kind",
-            ))
-        }
-    };
+    let mut opening = [0; 5];
+    guest.read_exact(&mut opening)?;
+    let [kind, number @ ..] = opening;
+    match kind {
+        EXPORT_FINAL => Ok((FINAL, u32::MAX)),
+        EXPORT_LIVE => Ok((LIVE, u32::from_le_bytes(number))),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "an export of no kind",
+        )),
+    }
+}
+
+/// The commits and then the snapshot of one export.
+fn store(mut guest: UnixStream, spool: &Path, target: &str) -> io::Result<()> {
     let staged = spool.join(INCOMING);
     remove_directory(&staged)?;
     create_directory(&staged)?;

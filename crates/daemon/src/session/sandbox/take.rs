@@ -14,15 +14,16 @@ use std::time::Duration;
 
 use protocol::{
     quoted_guest_name, ErrorClass, ProtocolError, SandboxName, SandboxNames, SandboxResult,
-    SandboxSnapshotState, SandboxTakeOutcome, SandboxTakeParams, SandboxTakeResult,
-    SandboxTakeState, SandboxTaken, SessionSandbox, MAX_SANDBOX_TAKE_NAMES,
-    SANDBOX_BRANCH_CHECKED_OUT_CODE, SANDBOX_BRANCH_DIVERGED_CODE, SANDBOX_RESULT_CHANGED_CODE,
+    SandboxTakeOutcome, SandboxTakeParams, SandboxTakeResult, SandboxTakeState, SandboxTaken,
+    SessionSandbox, MAX_SANDBOX_TAKE_NAMES, SANDBOX_BRANCH_CHECKED_OUT_CODE,
+    SANDBOX_BRANCH_DIVERGED_CODE, SANDBOX_RESULT_CHANGED_CODE,
     SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
 };
 
 use super::super::diff::git_output;
 use super::super::{runtime_error, session_not_found, SessionRegistry};
 use super::not_startable;
+use super::results::missing;
 use crate::sandbox_host::{RESULT_REF, SNAPSHOT_REF};
 use crate::worktree::{
     git_command, run_output_bounded, validate_git_ref_arg, GitScope, RepoHookLayer,
@@ -143,7 +144,10 @@ impl SessionRegistry {
         };
         // Held to the end: no run may replace the result while it is written.
         let _guard = self.lock_lifecycle(&id).await;
-        self.import_result(&id).await?;
+        // What a preview showed is what a confirming take is compared with.
+        if params.expected.is_none() {
+            self.import_result(&id).await?;
+        }
         let (sandbox, repository) = {
             let sessions = self.inner.sessions.read().await;
             let entry = sessions.get(&id).ok_or_else(|| session_not_found(&id.0))?;
@@ -350,28 +354,10 @@ impl Take {
     }
 
     fn notes(&self) -> Vec<String> {
-        let mut notes = Vec::new();
         let Some(result) = &self.sandbox.result else {
-            return notes;
+            return Vec::new();
         };
-        if result.snapshot_state == SandboxSnapshotState::Failed {
-            notes.push(format!(
-                "uncommitted changes are missing: {}",
-                result
-                    .snapshot_failure
-                    .as_deref()
-                    .unwrap_or("no reason given")
-            ));
-        }
-        notes.extend(
-            result
-                .left_out
-                .iter()
-                .map(|name| format!("left out: `{name}` has its own repository")),
-        );
-        if result.left_out_omitted > 0 {
-            notes.push(format!("and {} more folders", result.left_out_omitted));
-        }
+        let mut notes = missing(result);
         if notes.is_empty() && !self.sandbox.fully_exported {
             notes.push("not everything on the session's disk came out".to_owned());
         }

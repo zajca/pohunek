@@ -178,6 +178,32 @@ impl SessionRegistry {
     }
 }
 
+/// What of the session's files `result` does not hold, one sentence each.
+pub(super) fn missing(result: &SandboxResult) -> Vec<String> {
+    let mut lines = Vec::new();
+    if result.snapshot_state == SandboxSnapshotState::Failed {
+        let reason = result
+            .snapshot_failure
+            .as_deref()
+            .unwrap_or("no reason given");
+        lines.push(if result.snapshot.is_some() {
+            format!("the last snapshot failed and an earlier one is shown: {reason}")
+        } else {
+            format!("uncommitted changes are missing: {reason}")
+        });
+    }
+    lines.extend(
+        result
+            .left_out
+            .iter()
+            .map(|name| format!("left out: `{name}` has its own repository")),
+    );
+    if result.left_out_omitted > 0 {
+        lines.push(format!("and {} more folders", result.left_out_omitted));
+    }
+    lines
+}
+
 /// Puts what `answer` brought onto the record. Commits that were not taken
 /// leave the earlier result, with the reason beside it.
 fn apply(sandbox: &mut SessionSandbox, answer: &Answer, now: String) {

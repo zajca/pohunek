@@ -126,7 +126,11 @@ pub enum HostMessage {
         size: Size,
     },
     /// Send what there is to take out now, while the program runs on.
-    Export,
+    Export {
+        /// The number of this request, higher than every earlier one. The
+        /// export says which requests it is new enough for.
+        request: u32,
+    },
     /// End the program: ask it to terminate, and kill it after `grace_ms`.
     Stop {
         /// Milliseconds it has to exit.

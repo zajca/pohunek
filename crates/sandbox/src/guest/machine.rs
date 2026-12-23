@@ -127,7 +127,7 @@ fn run() -> io::Result<()> {
 /// Runs the final export of `checkout` and ends it at its deadline. What it
 /// could not send is missing on the host, which says so.
 fn export(checkout: &Checkout) {
-    let Ok(mut export) = start_export(checkout, "final") else {
+    let Ok(mut export) = start_export(checkout, "final", 0) else {
         return;
     };
     let deadline = Instant::now() + EXPORT_DEADLINE;
@@ -149,7 +149,7 @@ fn kill_export(process: u32) {
 }
 
 /// Starts the export of `checkout` as a program of its own.
-fn start_export(checkout: &Checkout, kind: &str) -> io::Result<std::process::Child> {
+fn start_export(checkout: &Checkout, kind: &str, request: u32) -> io::Result<std::process::Child> {
     let extra = checkout
         .extra_ref
         .as_ref()
@@ -163,6 +163,7 @@ fn start_export(checkout: &Checkout, kind: &str) -> io::Result<std::process::Chi
             &checkout.author_name,
             &checkout.author_email,
             kind,
+            &request.to_string(),
         ])
         .env_clear()
         .stdin(Stdio::null())
@@ -443,6 +444,30 @@ fn carry_hook(mut hook: UnixStream) -> io::Result<()> {
     hook.write_all(&answer)
 }
 
+/// An export that runs beside the program.
+#[derive(Clone, Copy)]
+struct Running {
+    process: Pid,
+    /// When it is ended.
+    deadline: Instant,
+    /// The newest request made before it started.
+    request: u32,
+}
+
+impl Running {
+    /// `None` when there is nothing to export or the export cannot start: the
+    /// host then gets no answer and says so.
+    fn start(checkout: Option<&Checkout>, request: u32) -> Option<Self> {
+        let started = start_export(checkout?, "live", request).ok()?;
+        let process = i32::try_from(started.id()).ok()?;
+        Some(Self {
+            process: Pid::from_raw(process),
+            deadline: Instant::now() + EXPORT_DEADLINE,
+            request,
+        })
+    }
+}
+
 /// Waits for `child`, applying the host's messages, and reaps every other
 /// process that ends, as the first process of a machine must.
 fn supervise(
@@ -452,8 +477,10 @@ fn supervise(
     checkout: Option<&Checkout>,
 ) -> io::Result<u8> {
     let mut kill_at = None;
-    // The export the host asked for, and when it is ended. This loop reaps it.
-    let mut export: Option<(Pid, Instant)> = None;
+    // The export the host asked for. This loop reaps it.
+    let mut export: Option<Running> = None;
+    // The newest request the host made.
+    let mut asked = 0;
     loop {
         let ended = match waitpid(None, Some(WaitPidFlag::WNOHANG))? {
             WaitStatus::Exited(process, status) => {
@@ -467,22 +494,25 @@ fn supervise(
             _ => continue,
         };
         if let Some((process, status)) = ended {
-            if export.is_some_and(|(running, _)| running == process) {
-                export = None;
+            if let Some(ended) = export.filter(|running| running.process == process) {
+                // A request that came while it ran may be for newer files.
+                export = (asked > ended.request && kill_at.is_none())
+                    .then(|| Running::start(checkout, asked))
+                    .flatten();
             } else if process == child {
                 // The final export follows, and only one runs at a time.
-                if let Some((running, _)) = export {
-                    let _ = killpg(running, Signal::SIGKILL);
-                    let _ = waitpid(running, None);
+                if let Some(running) = export {
+                    let _ = killpg(running.process, Signal::SIGKILL);
+                    let _ = waitpid(running.process, None);
                 }
                 return Ok(status);
             }
             continue;
         }
-        if let Some((running, deadline)) = export {
-            if Instant::now() >= deadline {
+        if let Some(running) = export {
+            if Instant::now() >= running.deadline {
                 // Reaped on a later turn.
-                let _ = killpg(running, Signal::SIGKILL);
+                let _ = killpg(running.process, Signal::SIGKILL);
             }
         }
         if kill_at.is_some_and(|at| Instant::now() >= at) {
@@ -501,18 +531,15 @@ fn supervise(
                 let _ = killpg(child, Signal::SIGKILL);
                 thread::sleep(WAIT_POLL);
             }
-            // One export at a time: a second request gets the first one's.
-            Ok(HostMessage::Export) if export.is_none() && kill_at.is_none() => {
-                export = checkout
-                    .and_then(|checkout| start_export(checkout, "live").ok())
-                    .and_then(|started| {
-                        let process = i32::try_from(started.id()).ok()?;
-                        Some((Pid::from_raw(process), Instant::now() + EXPORT_DEADLINE))
-                    });
+            // One export at a time: a later request is served by the next one.
+            Ok(HostMessage::Export { request }) => {
+                asked = asked.max(request);
+                if export.is_none() && kill_at.is_none() {
+                    export = Running::start(checkout, asked);
+                }
             }
             // Only the first message starts a program.
-            Ok(HostMessage::Start { .. } | HostMessage::Export)
-            | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(HostMessage::Start { .. }) | Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }

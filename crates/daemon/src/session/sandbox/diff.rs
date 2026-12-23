@@ -9,15 +9,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use protocol::{
-    ProtocolError, RuntimeState, SandboxSnapshotState, SessionDiffResult, SessionId, SessionSandbox,
-};
+use protocol::{ProtocolError, RuntimeState, SessionDiffResult, SessionId, SessionSandbox};
 
 use super::super::diff::{
     cap_to_budget, git_output, session_diff_base_unresolved, DIFF_OUTPUT_FLAGS,
 };
 use super::super::{runtime_error, session_not_found, SessionRegistry};
 use super::not_startable;
+use super::results::missing;
 use crate::worktree::{run_output_bounded, GitScope, RepoHookLayer, GIT_COMMAND_TIMEOUT};
 
 impl SessionRegistry {
@@ -182,26 +181,7 @@ fn note(sandbox: &SessionSandbox, live: bool, stale: Option<String>) -> Option<S
     if old {
         lines.push(format!("shown is what came out at {}", result.exported_at));
     }
-    if result.snapshot_state == SandboxSnapshotState::Failed {
-        let reason = result
-            .snapshot_failure
-            .as_deref()
-            .unwrap_or("no reason given");
-        lines.push(if result.snapshot.is_some() {
-            format!("the last snapshot failed and an earlier one is shown: {reason}")
-        } else {
-            format!("uncommitted changes are missing: {reason}")
-        });
-    }
-    lines.extend(
-        result
-            .left_out
-            .iter()
-            .map(|name| format!("left out: `{name}` has its own repository")),
-    );
-    if result.left_out_omitted > 0 {
-        lines.push(format!("and {} more folders", result.left_out_omitted));
-    }
+    lines.extend(missing(result));
     // A running session's disk is always ahead of its export.
     if lines.is_empty() && !live && !sandbox.fully_exported {
         lines.push(

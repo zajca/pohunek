@@ -134,7 +134,7 @@ pub(super) struct Export {
     /// Where an export of the running machine is asked for.
     pub(super) requests: UnixListener,
     /// Hands the receiver whoever waits for the next export.
-    pub(super) waiting: Sender<UnixStream>,
+    pub(super) waiting: Sender<(u32, UnixStream)>,
 }
 
 /// What a session needs beside the machine.
@@ -301,9 +301,10 @@ fn follow(
     machine: &mut Child,
     stop_grace: Duration,
     exporting: Duration,
-    waiting: Option<&Sender<UnixStream>>,
+    waiting: Option<&Sender<(u32, UnixStream)>>,
 ) -> io::Result<u8> {
     let mut kill_at: Option<Instant> = None;
+    let mut requests: u32 = 0;
     loop {
         // Without a stop under way there is no deadline to wake for.
         let event = match kill_at {
@@ -330,14 +331,15 @@ fn follow(
             }
             Ok(Event::Export(client)) => {
                 // A client that is dropped learns that no export comes.
-                let asked = waiting
-                    .filter(|_| kill_at.is_none())
-                    .is_some_and(|waiting| {
-                        send(control, &HostMessage::Export, MAX_HOST_MESSAGE_BYTES).is_ok()
-                            && waiting.send(client).is_ok()
-                    });
-                if !asked {
-                    continue;
+                if let Some(waiting) = waiting.filter(|_| kill_at.is_none()) {
+                    requests = requests.saturating_add(1);
+                    // The receiver has the client before the guest can answer.
+                    if waiting.send((requests, client)).is_ok() {
+                        let message = HostMessage::Export { request: requests };
+                        // A guest that no longer reads leaves the client to
+                        // its own deadline.
+                        let _ = send(control, &message, MAX_HOST_MESSAGE_BYTES);
+                    }
                 }
             }
             Ok(Event::Signal(Signal::SIGWINCH)) => {

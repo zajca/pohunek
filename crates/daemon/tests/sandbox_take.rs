@@ -13,7 +13,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
 use crate::package_methods::{call, refused};
-use crate::sandbox_setup::{git, read_screen};
+use crate::sandbox_setup::{git, processes_naming, read_screen};
 
 /// Leaves one commit and uncommitted files in the guest, each with something
 /// that a tool on the host would run by itself and something it would not.
@@ -219,7 +219,59 @@ pub(crate) async fn takes_from_a_running_session(
     assert_eq!(taken.outcome, SandboxTakeOutcome::Created, "{taken:?}");
 
     let _: Value = call(local, method::SESSION_STOP, json!(id)).await;
-    let _: protocol::SessionRemoveResult = call(local, method::SESSION_REMOVE, json!(id)).await;
+    a_crash_after_an_export_keeps_the_disk(local, socket, &id).await;
+}
+
+/// Everything was taken and the next run writes more: what it exported while
+/// it ran does not stand for the disk once its worker is gone.
+async fn a_crash_after_an_export_keeps_the_disk(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    id: &protocol::SessionId,
+) {
+    let _: protocol::SessionResumeResult = call(local, method::SESSION_RESUME, json!(id)).await;
+    type_line(
+        local,
+        socket,
+        id,
+        "echo third > three; printf wr-%s three",
+        "wr-three",
+    )
+    .await;
+    let seen = diff_of(local, id).await;
+    assert!(seen.diff.contains("+third"), "{seen:?}");
+    type_line(
+        local,
+        socket,
+        id,
+        "echo fourth > four; printf wr-%s four",
+        "wr-four",
+    )
+    .await;
+
+    let worker = processes_naming(&id.0)
+        .into_iter()
+        .find(|(_, arguments)| arguments.iter().any(|argument| argument == "--session-id"))
+        .expect("the worker of the session")
+        .0;
+    let status = std::process::Command::new("kill")
+        .args(["-KILL", &worker.to_string()])
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "{status}");
+    pohunek_test_support::wait::wait_until("no process of the session", || async {
+        processes_naming(&id.0).is_empty().then_some(())
+    })
+    .await;
+
+    let held = refused(local, method::SESSION_REMOVE, json!(id)).await;
+    assert_eq!(held.code, "sandbox_work_not_taken", "{held:?}");
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": id}),
+    )
+    .await;
 }
 
 async fn type_line(

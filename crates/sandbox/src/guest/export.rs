@@ -48,6 +48,8 @@ pub(crate) struct Work {
     pub(crate) index: String,
     /// The byte that says why this export is made.
     pub(crate) kind: u8,
+    /// The newest request made before it started; zero for the final one.
+    pub(crate) request: u32,
 }
 
 impl Work {
@@ -68,6 +70,7 @@ impl Work {
         // One connection: the host stores the two as one export.
         let mut to_host = dial(VsockPort::Git)?;
         to_host.write_all(&[self.kind])?;
+        to_host.write_all(&self.request.to_le_bytes())?;
         self.send(&mut to_host, &commits, &excluded)?;
         let Ok(head) = head else {
             return Ok(());
@@ -346,7 +349,7 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The exit of the program that carries out an export, named by `arguments`:
 /// repository, base, extra commit or `-`, author name, author address, and
-/// `final` or `live`.
+/// `final` or `live`, and the number of the request.
 pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> std::process::ExitCode {
     let mut arguments = arguments;
     let mut text = || arguments.next().and_then(|value| value.into_string().ok());
@@ -357,11 +360,16 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> std::process::Ex
         Some(author_name),
         Some(author_email),
         Some(kind),
-    ) = (text(), text(), text(), text(), text(), text())
+        Some(request),
+    ) = (text(), text(), text(), text(), text(), text(), text())
     else {
         return std::process::ExitCode::FAILURE;
     };
+    let Ok(request) = request.parse() else {
+        return std::process::ExitCode::FAILURE;
+    };
     let work = Work {
+        request,
         repository: Path::new(&repository).to_path_buf(),
         base,
         extra: (extra != "-").then_some(extra),
