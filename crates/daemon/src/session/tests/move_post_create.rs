@@ -24,7 +24,11 @@ fn launched(host: &Target) -> usize {
 }
 
 /// Moves the ended session of `source` to `target` and returns the move.
-pub(super) async fn move_over(source: &Target, target: &Target, stop: &CancellationToken) -> String {
+pub(super) async fn move_over(
+    source: &Target,
+    target: &Target,
+    stop: &CancellationToken,
+) -> String {
     let (target_id, port) = serve(target, stop).await;
     with_session(source).await;
     source.registry.stop(&session()).await.expect("stop");
