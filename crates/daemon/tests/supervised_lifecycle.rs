@@ -2927,7 +2927,7 @@ async fn a_restarted_daemon_fails_a_start_whose_agent_is_gone() {
     target_os = "linux",
     ignore = "requires POHUNEK_SYSTEMD_E2E=1 and a systemd user manager"
 )]
-async fn a_start_whose_worker_does_not_answer_still_ends() {
+async fn a_start_given_up_on_a_silent_worker_is_watched_again_once_it_answers() {
     let fixture = Installation::new(Settings::default()).await;
     write_asking_agent(&fixture);
     fixture.start_daemon().await;
@@ -2941,5 +2941,11 @@ async fn a_start_whose_worker_does_not_answer_still_ends() {
     fixture.start_daemon().await;
     start_reaches(&fixture, &session, MoveStep::StartFailed).await;
     assert_eq!(launches(&fixture), 1, "a second agent was launched");
+
     signal(worker.pid, Signal::SIGCONT);
+    // The agent still asks what it asked before the daemon restarted.
+    start_reaches(&fixture, &session, MoveStep::NeedsAttention).await;
+    answer(&fixture).await;
+    start_reaches(&fixture, &session, MoveStep::Running).await;
+    assert_eq!(launches(&fixture), 1, "a second agent was launched");
 }

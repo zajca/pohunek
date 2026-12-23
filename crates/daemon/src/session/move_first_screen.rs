@@ -56,6 +56,38 @@ impl SessionRegistry {
             .await;
     }
 
+    /// Watches again, once the daemon holds its runtime, a start given up on
+    /// only because that runtime could not be reached. It runs on its own:
+    /// the caller holds the lifecycle lock of `id`.
+    pub(super) fn rewatch_adopted_start(&self, id: &SessionId) {
+        let (registry, id) = (self.clone(), id.clone());
+        self.spawn_cooperative("moved_start_adopted", async move {
+            registry.reopen_unreached_start(&id).await;
+        });
+    }
+
+    async fn reopen_unreached_start(&self, id: &SessionId) {
+        let moves = match self.load_moves().await {
+            Ok(moves) => moves,
+            Err(error) => {
+                warn!(session_id = %id.0, code = %error.code, "the moves were not read");
+                return;
+            }
+        };
+        let Some(move_id) = latest_incoming(&moves, &id.0)
+            .filter(|record| {
+                record.step == MoveStep::StartFailed
+                    && record.reason.as_deref() == Some(RUNTIME_UNAVAILABLE)
+            })
+            .map(|record| record.move_id.clone())
+        else {
+            return;
+        };
+        self.end_moved_start(id, &move_id, MoveStep::Starting, None)
+            .await;
+        self.watch_first_screen(id, move_id, false).await;
+    }
+
     /// The latest move that brought `id` here, with its step, while its start
     /// may still depend on a screen.
     async fn unread_start(&self, id: &SessionId) -> Option<(String, MoveStep)> {

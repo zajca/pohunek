@@ -862,6 +862,7 @@ impl SessionRegistry {
                 procwatch_rescan,
             );
         }
+        self.rewatch_adopted_start(&id);
         self.spawn_worker_exit_watcher(id, worker, expected, runtime_watch_cancel);
         if let Some(previous_worker_instance_id) = native_recovery {
             self.emit_native_recovered(&info, previous_worker_instance_id);
