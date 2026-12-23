@@ -305,6 +305,13 @@ impl SessionRegistry {
             .recovery_preflight(id, change, search_path, Some(probes))
             .await?;
         verify_recovery_reference(&prepared.binding, &prepared.relaunch).await?;
+        // The launch asks the same of the directory it resumes in.
+        self.refuse_where_required(
+            &prepared.binding.cwd,
+            prepared.binding.project_id.as_deref(),
+            search_path,
+        )
+        .await?;
         Ok(RecoveryVerdict {
             advisory: prepared
                 .seed

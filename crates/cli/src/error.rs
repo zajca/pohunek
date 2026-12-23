@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use pohunek_client::ClientError as SdkClientError;
+use protocol::SANDBOX_REQUIRED_CODE;
 use protocol::{ErrorClass, ProtocolError};
 
 /// CLI error.
@@ -1036,6 +1037,21 @@ pub(crate) fn human_error_text(err: &CliError) -> String {
         let _ = writeln!(text, "hint: {hint}");
     }
     text
+}
+
+/// `err` of a command that reached `host`, with the host in the commands a
+/// sandbox requirement says to run: without it they would change this
+/// machine's projects.
+pub(crate) fn for_host(err: CliError, host: &str) -> CliError {
+    let mut protocol = err.to_protocol_error();
+    if protocol.code != SANDBOX_REQUIRED_CODE {
+        return err;
+    }
+    let command = format!("`pohunek --host {host} ");
+    protocol.recover = protocol
+        .recover
+        .map(|step| step.replace("`pohunek ", &command));
+    CliError::Protocol(protocol)
 }
 
 /// Render a CLI error for the user.

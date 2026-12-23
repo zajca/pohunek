@@ -81,9 +81,9 @@ pub(crate) enum ProjectAction {
     Set {
         /// Project reference: `<id|label>` on the target host.
         reference: String,
-        /// Whether the project's sessions must run in a sandbox. A
-        /// repository's own `.pohunek/sandbox.toml` can require one whatever
-        /// this says.
+        /// Whether the project's sessions must run in a sandbox. `off` also
+        /// sets aside the requirement of the repository's own
+        /// `.pohunek/sandbox.toml`.
         #[arg(long, value_name = "required|off", value_parser = ["required", "off"])]
         sandbox: String,
         /// Emit machine-readable JSON instead of human text.

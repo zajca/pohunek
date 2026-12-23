@@ -18,6 +18,7 @@ use protocol::{
 
 use super::{SessionRegistry, SessionRegistryConfig};
 use crate::sandbox_host::SandboxHost;
+use crate::sandbox_policy::Requirer;
 
 mod diff;
 #[cfg(feature = "test-util")]
@@ -164,6 +165,19 @@ pub(super) fn admit(params: &SessionNewParams, sandboxes: bool) -> Result<(), Pr
     Ok(())
 }
 
+fn starts_at(root: &Path) -> SessionWarning {
+    SessionWarning {
+        kind: SessionWarningKind::SandboxStartsAtRoot,
+        message: format!(
+            "the sandbox starts at the root of the checkout, {}",
+            root.display()
+        )
+        .escape_debug()
+        .to_string(),
+        detail: None,
+    }
+}
+
 pub(super) fn not_startable() -> ProtocolError {
     unavailable("this daemon cannot start a session in its sandbox".to_owned())
 }
@@ -194,6 +208,11 @@ impl SessionRegistry {
         if params.sandbox {
             return Ok(None);
         }
+        // Without a sandbox there is nothing to turn the start into, and an
+        // in-place start makes nothing before its launch asks the same.
+        if self.sandbox_host().is_none() && params.branch.is_none() {
+            return Ok(None);
+        }
         // Both reach git below as revisions.
         for (name, what) in [
             (&params.branch, "branch"),
@@ -222,20 +241,41 @@ impl SessionRegistry {
             .chain(&params.base_branch)
             .cloned()
             .collect();
-        let Some(project) = self
-            .policy_requires(directory, project, revisions, search_path)
+        // Without a branch, a start named by `--project` or `--repo` runs in
+        // `cwd`, which may belong to another repository.
+        let beside = params.cwd.clone().filter(|_| {
+            params.branch.is_none() && (params.project.is_some() || params.repo.is_some())
+        });
+        let requiring = self
+            .policy_requires(directory, project.clone(), revisions, search_path)
+            .await?;
+        if let Some(requirer) = requiring {
+            self.refuse_unmeetable(&requirer).await?;
+            params.sandbox = true;
+            return self.start_at_the_root(params, search_path).await;
+        }
+        let Some(cwd) = beside else {
+            return Ok(None);
+        };
+        let Some(requirer) = self
+            .policy_requires(cwd.clone(), project, Vec::new(), search_path)
             .await?
         else {
             return Ok(None);
         };
-        self.refuse_unmeetable(&project).await?;
+        self.refuse_unmeetable(&requirer).await?;
+        // The sandbox is of the repository that requires it.
         params.sandbox = true;
-        self.start_at_the_root(params, search_path).await
+        params.project = None;
+        params.repo = None;
+        let moved = self.start_at_the_root(params, search_path).await?;
+        let root = params.cwd.as_deref().unwrap_or(&cwd);
+        Ok(moved.or_else(|| Some(starts_at(root))))
     }
 
     /// Refuses a required sandbox that no setup would give this host, naming
     /// the owner's way out. A host that is only not set up is not refused here.
-    async fn refuse_unmeetable(&self, project: &str) -> Result<(), ProtocolError> {
+    async fn refuse_unmeetable(&self, requirer: &Requirer) -> Result<(), ProtocolError> {
         let why = match self.sandbox_host() {
             None => "this daemon runs none".to_owned(),
             Some(host) => {
@@ -250,7 +290,7 @@ impl SessionRegistry {
         };
         Err(crate::sandbox_policy::required(
             &format!("this repository requires a sandbox: {why}"),
-            &crate::sandbox_policy::way_out(project),
+            &crate::sandbox_policy::way_out(requirer),
         ))
     }
 
@@ -289,16 +329,7 @@ impl SessionRegistry {
             return Ok(None);
         }
         params.cwd = Some(detected.checkout_path.clone());
-        Ok(Some(SessionWarning {
-            kind: SessionWarningKind::SandboxStartsAtRoot,
-            message: format!(
-                "the sandbox starts at the root of the checkout, {}",
-                detected.checkout_path.display()
-            )
-            .escape_debug()
-            .to_string(),
-            detail: None,
-        }))
+        Ok(Some(starts_at(&detected.checkout_path)))
     }
 
     /// Refuses to start a program on the host in `directory` when its
@@ -322,15 +353,15 @@ impl SessionRegistry {
                 search_path,
             )
             .await?;
-        let Some(project) = requiring else {
+        let Some(requirer) = requiring else {
             return Ok(());
         };
-        self.refuse_unmeetable(&project).await?;
+        self.refuse_unmeetable(&requirer).await?;
         Err(crate::sandbox_policy::required(
             "this repository requires a sandbox, and this session would run on the host",
             &format!(
                 "start a new session with --sandbox, or {}",
-                crate::sandbox_policy::way_out(&project)
+                crate::sandbox_policy::way_out(&requirer)
             ),
         ))
     }
@@ -341,7 +372,7 @@ impl SessionRegistry {
         project: Option<String>,
         revisions: Vec<String>,
         search_path: &crate::runtime::SearchPath,
-    ) -> Result<Option<String>, ProtocolError> {
+    ) -> Result<Option<Requirer>, ProtocolError> {
         let projects = self.projects();
         let search_path = search_path.clone();
         self.inner

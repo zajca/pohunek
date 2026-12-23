@@ -103,7 +103,12 @@ async fn run_async(cli: Cli, args: Vec<std::ffi::OsString>, json: bool) -> ExitC
         }
     }
     // Box the large dispatch future so this entrypoint future stays small.
+    let remote = Some(cli.host.clone()).filter(|host| !crate::target::is_local_host(host));
     let (outcome, notes) = pohunek_client::collect_resolution_notes(Box::pin(run(cli))).await;
+    let outcome = match remote {
+        Some(host) => outcome.map_err(|err| error::for_host(err, &host)),
+        None => outcome,
+    };
     let code = render_outcome(outcome, json);
     // A host name that resolved while another overlay failed names that overlay,
     // after the command's own output.

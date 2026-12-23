@@ -83,6 +83,7 @@ pub(crate) use hook_review::{
 pub(crate) use remote::note_backup;
 use remote::{create_remote_worktree, plan_remote_branch, verify_start, RemotePlan};
 pub(crate) use removal::{PruneRequest, RemovalLimit, RemoveOne};
+pub(crate) use repo_hook_permission::shell_word;
 use repo_hook_permission::RepoHook;
 use repo_hooks::{check_required_layer, host_hook_script};
 pub(crate) use repo_hooks::{
@@ -2178,6 +2179,7 @@ fn run_hook_layers(
     // Resolved once, before any script of the event runs: the bytes that pass
     // the permission are the bytes that run.
     let repo_hook = repo_hook_permission::resolve(event, in_repo_dir, ctx);
+    let repo_hook = without_host_hooks(event, repo_hook, in_repo_dir, ctx, warnings);
     if required {
         if let RepoHook::Off { path, reason } = &repo_hook {
             return Some(RequiredHookFailure::NotAllowed {
@@ -2251,6 +2253,41 @@ fn run_hook_layers(
         }
     }
     None
+}
+
+/// `hook`, or none where the repository requires a sandbox: its script would
+/// run on the host, also for a session that started before the requirement. The
+/// owner's own hooks run either way.
+fn without_host_hooks(
+    event: HookEvent,
+    hook: RepoHook,
+    directory: &Path,
+    ctx: &HookContext,
+    warnings: &mut Vec<SessionWarning>,
+) -> RepoHook {
+    let (RepoHook::Allowed { .. }, Some(store)) = (&hook, &ctx.permissions) else {
+        return hook;
+    };
+    if !crate::sandbox_policy::sets_hooks_aside(
+        store,
+        ctx.project_id.as_deref(),
+        directory,
+        &ctx.search_path,
+    ) {
+        return hook;
+    }
+    // An activity change fires often, and the session's other hooks say it.
+    if event != HookEvent::AgentState {
+        let message = "the repository requires a sandbox, so its own hooks do not run on the host";
+        if !warnings.iter().any(|warning| warning.message == message) {
+            warnings.push(SessionWarning {
+                kind: SessionWarningKind::Hook,
+                message: message.to_owned(),
+                detail: None,
+            });
+        }
+    }
+    RepoHook::Skipped
 }
 
 /// The detail of the warning the script that just failed recorded, which names

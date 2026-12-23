@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use protocol::{method, ProjectInfo, SandboxStatus};
+use protocol::{method, ProjectInfo, RepoHookScript, SandboxStatus};
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
@@ -214,6 +214,21 @@ async fn a_policy_file_that_is_not_one_refuses_instead_of_being_ignored() {
         git(&checkout, &["checkout", "-q", "main"]);
         let target = json!({"repo": checkout, "branch": "policy"});
         refuses(&mut local, target, "sandbox_required").await;
+
+        // The refusal names the owner's way past the file too, and it works.
+        let asked = plain(&json!({"cwd": checkout}));
+        git(&checkout, &["checkout", "-q", "policy"]);
+        let refusal = refused(&mut local, method::SESSION_NEW, asked.clone()).await;
+        let recover = refusal.recover.expect("a step");
+        let (_, step) = recover
+            .split_once("`pohunek project set ")
+            .unwrap_or_else(|| panic!("{recover}"));
+        let (id, _) = step.split_once(' ').expect("the project");
+        let set = json!({"reference": id, "required": false});
+        let _: ProjectInfo = call(&mut local, method::PROJECT_SET_SANDBOX, set).await;
+        let started: Value = call(&mut local, method::SESSION_NEW, asked).await;
+        let _: Value = call(&mut local, method::SESSION_STOP, started["id"].clone()).await;
+        let _: Value = call(&mut local, method::SESSION_REMOVE, started["id"].clone()).await;
     }
 
     // A link is not followed, wherever it leads.
@@ -320,6 +335,177 @@ async fn a_project_the_owner_set_to_require_a_sandbox_keeps_requiring_it() {
     )
     .await;
     let _: Value = call(&mut local, method::SESSION_STOP, started["id"].clone()).await;
+
+    drop(local);
+    servers.stop().await;
+}
+
+/// Starts a shell for `fields`, which must run on the host, and ends it.
+async fn starts(local: &mut Client, fields: Value) {
+    let started: Value = call(local, method::SESSION_NEW, plain(&fields)).await;
+    assert!(started["sandbox"].is_null(), "{fields}: {started}");
+    let _: Value = call(local, method::SESSION_STOP, started["id"].clone()).await;
+    let _: Value = call(local, method::SESSION_REMOVE, started["id"].clone()).await;
+}
+
+#[tokio::test]
+async fn a_waiver_lifts_nothing_of_another_repository() {
+    let servers = spawn_servers_over("policy-waiver", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let waived = repository(directory.path(), "waived");
+    let strict = repository(directory.path(), "strict");
+    commit_policy(&strict, REQUIRED);
+    let added: ProjectInfo = call(&mut local, method::PROJECT_ADD, json!({"path": waived})).await;
+    let set = json!({"reference": added.id, "required": false});
+    let _: ProjectInfo = call(&mut local, method::PROJECT_SET_SANDBOX, set).await;
+
+    for target in [
+        json!({"project": added.id, "cwd": strict}),
+        json!({"repo": waived, "cwd": strict}),
+    ] {
+        refuses(&mut local, target, "sandbox_required").await;
+    }
+    starts(&mut local, json!({"project": added.id, "cwd": waived})).await;
+
+    drop(local);
+    servers.stop().await;
+}
+
+#[tokio::test]
+async fn a_linked_worktree_git_refuses_is_still_its_repositorys() {
+    let servers = spawn_servers_over("policy-refused", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let main = repository(directory.path(), "main");
+    let linked = directory.path().join("linked");
+    let linked_path = linked.to_str().expect("a UTF-8 path");
+    git(
+        &main,
+        &["worktree", "add", "-q", "-b", "other", linked_path],
+    );
+    write_policy(&main, REQUIRED);
+    // A repository format git does not know: it reads nothing of it.
+    git(&main, &["config", "core.repositoryformatversion", "99"]);
+
+    refuses(&mut local, json!({"cwd": linked}), "sandbox_required").await;
+
+    drop(local);
+    servers.stop().await;
+}
+
+#[tokio::test]
+async fn a_directory_that_cannot_be_listed_starts_a_session() {
+    let servers = spawn_servers_over("policy-search", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let searchable = directory.path().join("searchable");
+    std::fs::create_dir(&searchable).expect("create a directory");
+    let mode = |bits| std::os::unix::fs::PermissionsExt::from_mode(bits);
+    std::fs::set_permissions(&searchable, mode(0o311)).expect("forbid listing it");
+
+    starts(&mut local, json!({"cwd": searchable})).await;
+
+    std::fs::set_permissions(&searchable, mode(0o700)).expect("allow listing it");
+    write_policy(&searchable, REQUIRED);
+    std::fs::set_permissions(&searchable, mode(0o311)).expect("forbid listing it");
+    refuses(&mut local, json!({"cwd": searchable}), "sandbox_required").await;
+
+    std::fs::set_permissions(&searchable, mode(0o700)).expect("allow removing it");
+    drop(local);
+    servers.stop().await;
+}
+
+#[tokio::test]
+async fn a_partial_clone_without_its_origin_starts_a_session() {
+    let servers = spawn_servers_over("policy-partial", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let origin = repository(directory.path(), "origin");
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", origin.display());
+    let clone = directory.path().join("clone");
+    let cloned = clone.to_str().expect("a UTF-8 path");
+    git(
+        directory.path(),
+        &["clone", "-q", "--filter=tree:0", &url, cloned],
+    );
+    // A commit of `origin/main` whose tree the clone does not hold.
+    std::fs::write(origin.join("later"), "later").expect("write a file");
+    git(&origin, &["add", "--all"]);
+    git(&origin, &["commit", "-q", "-m", "later"]);
+    git(&clone, &["fetch", "-q", "origin"]);
+    std::fs::rename(&origin, directory.path().join("gone")).expect("take the origin away");
+    // The record names the default branch, whose tree at `origin` is missing.
+    let _: ProjectInfo = call(&mut local, method::PROJECT_ADD, json!({"path": clone})).await;
+
+    starts(&mut local, json!({"cwd": clone})).await;
+
+    drop(local);
+    servers.stop().await;
+}
+
+#[tokio::test]
+async fn a_required_sandbox_keeps_the_repositorys_hooks_off_the_host() {
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let worktrees = directory.path().join("worktrees");
+    let servers = spawn_servers_configured("policy-hooks", Some(""), |config| {
+        config.worktree_root = Some(worktrees);
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    let absent = directory.path().join("pohunek-sandbox");
+    servers
+        .registry
+        .enable_sandbox(config(directory.path(), absent.clone(), absent));
+
+    let checkout = repository(directory.path(), "hooked");
+    let marker = directory.path().join("hook-ran");
+    let hooks = checkout.join(".pohunek/hooks");
+    std::fs::create_dir_all(&hooks).expect("create the hook directory");
+    let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+    std::fs::write(hooks.join("pre-remove"), script).expect("write the hook");
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(hooks.join("pre-remove"), executable).expect("make it run");
+    git(&checkout, &["add", "--all"]);
+    git(&checkout, &["commit", "-q", "-m", "hook"]);
+    let project: ProjectInfo =
+        call(&mut local, method::PROJECT_ADD, json!({"path": checkout})).await;
+    let allowed: Vec<RepoHookScript> =
+        pohunek_service_config::repo_hooks::scripts(&checkout, &checkout)
+            .into_iter()
+            .filter_map(|(event, script)| match script {
+                pohunek_service_config::repo_hooks::Script::Ready { sha256, .. } => {
+                    Some(RepoHookScript { event, sha256 })
+                }
+                _ => None,
+            })
+            .collect();
+    let answer = json!({"reference": project.id, "hooks": allowed, "allow": true});
+    let _: Value = call(&mut local, method::PROJECT_ANSWER_HOOKS, answer).await;
+
+    let target = plain(&json!({"repo": checkout, "branch": "first"}));
+    let free: Value = call(&mut local, method::SESSION_NEW, target).await;
+    let _: Value = call(&mut local, method::SESSION_STOP, free["id"].clone()).await;
+    let _: Value = call(&mut local, method::SESSION_REMOVE, free["id"].clone()).await;
+    assert!(
+        marker.exists(),
+        "the allowed hook runs without a requirement"
+    );
+    std::fs::remove_file(&marker).expect("forget the run");
+
+    // A session stored before the requirement.
+    let target = plain(&json!({"repo": checkout, "branch": "second"}));
+    let earlier: Value = call(&mut local, method::SESSION_NEW, target).await;
+    let _: Value = call(&mut local, method::SESSION_STOP, earlier["id"].clone()).await;
+    let set = json!({"reference": project.id, "required": true});
+    let _: ProjectInfo = call(&mut local, method::PROJECT_SET_SANDBOX, set).await;
+    let removed: Value = call(&mut local, method::SESSION_REMOVE, earlier["id"].clone()).await;
+    assert!(!marker.exists(), "the repository's hook ran on the host");
+    assert!(
+        removed.to_string().contains("requires a sandbox"),
+        "{removed}"
+    );
 
     drop(local);
     servers.stop().await;
