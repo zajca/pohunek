@@ -425,19 +425,7 @@ async fn a_submodule_with_its_own_work_is_kept(
     directory: &Path,
 ) {
     let repository = directory.join("with-submodule");
-    std::fs::create_dir(&repository).expect("create the repository");
-    git(&repository, &["init", "-q", "-b", "main"]);
-    git(
-        &repository,
-        &["commit", "-q", "--allow-empty", "-m", "first"],
-    );
-    let given = head_of(&repository);
-    let pointer = format!("160000,{given},vendor");
-    git(
-        &repository,
-        &["update-index", "--add", "--cacheinfo", &pointer],
-    );
-    git(&repository, &["commit", "-q", "-m", "a submodule"]);
+    let given = repository_with_a_submodule(&repository);
     let created: protocol::SessionNewResult = call(
         local,
         method::SESSION_NEW,
@@ -471,10 +459,12 @@ async fn a_submodule_with_its_own_work_is_kept(
     )
     .await;
 
-    // A clone of the submodule at the commit the session was given, which only
-    // a tag of its own holds, is nothing to keep.
+    // A clone of the submodule at the commit the session was given is nothing
+    // to keep, with a tag on it or on a commit that only arrived.
     let clean = format!(
-        "git init -q vendor && git -C vendor fetch -q \"$PWD\" {given} \
+        "git init -q vendor && git -C vendor fetch -q \"$PWD\" HEAD \
+         && git -C vendor tag arrived FETCH_HEAD \
+         && git -C vendor fetch -q \"$PWD\" {given} \
          && git -C vendor checkout -q FETCH_HEAD && git -C vendor tag v1"
     );
     let (session, left_out) =
@@ -507,6 +497,134 @@ async fn a_submodule_with_its_own_work_is_kept(
     let (session, left_out) =
         submodule_session(local, socket, &repository, "submodule-moved", moved).await;
     assert_eq!(left_out, ["vendor"]);
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session}),
+    )
+    .await;
+
+    every_repository_below_is_judged(local, socket, &repository, &given).await;
+}
+
+/// A repository whose submodule `vendor` is at the returned commit, which
+/// itself has the submodule `lib` at the first commit and ignores its changes.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn repository_with_a_submodule(repository: &Path) -> String {
+    let submodule = |name: &str, rest: &str, at: &str| {
+        let modules = format!("[submodule \"{name}\"]\n\tpath = {name}\n\turl = ./{name}\n{rest}");
+        std::fs::write(repository.join(".gitmodules"), modules).expect("write .gitmodules");
+        git(repository, &["add", ".gitmodules"]);
+        let pointer = format!("160000,{at},{name}");
+        git(
+            repository,
+            &["update-index", "--add", "--cacheinfo", &pointer],
+        );
+    };
+    std::fs::create_dir(repository).expect("create the repository");
+    git(repository, &["init", "-q", "-b", "main"]);
+    git(
+        repository,
+        &["commit", "-q", "--allow-empty", "-m", "first"],
+    );
+    submodule("lib", "\tignore = all\n", &head_of(repository));
+    git(repository, &["commit", "-q", "-m", "a library"]);
+    let given = head_of(repository);
+    git(repository, &["rm", "-q", "--cached", "lib"]);
+    submodule("vendor", "", &given);
+    git(repository, &["commit", "-q", "-m", "a submodule"]);
+    given
+}
+
+/// Work is found wherever a repository holds it: in a folder no submodule was
+/// set up in, under a tag, in a submodule of a submodule, and in the
+/// repositories under `.git/modules` that no folder leads to any more.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn every_repository_below_is_judged(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    repository: &Path,
+    given: &str,
+) {
+    let commit = "-c user.name=a -c user.email=a@example.com commit -q --allow-empty -m own";
+    // The submodule and the one inside it, as a setup leaves them.
+    let vendor = format!(
+        "git init -q vendor && git -C vendor fetch -q \"$PWD\" {given} \
+         && git -C vendor checkout -q FETCH_HEAD"
+    );
+    let both = format!(
+        "{vendor} && first=$(git -C vendor rev-parse HEAD:lib) && git init -q vendor/lib \
+         && git -C vendor/lib fetch -q \"$PWD\" \"$first\" \
+         && git -C vendor/lib checkout -q FETCH_HEAD"
+    );
+    let branch = format!(
+        "git -C vendor/lib checkout -q -b work && git -C vendor/lib {commit} \
+         && git -C vendor/lib checkout -q \"$first\""
+    );
+    let gone = "git submodule absorbgitdirs vendor && git config submodule.vendor.url ./vendor \
+         && git submodule deinit -q -f vendor";
+    let cases: [(&str, String, &[&str]); 8] = [
+        (
+            "files-without-a-repository",
+            "echo x > vendor/work".to_owned(),
+            &["vendor"],
+        ),
+        (
+            "tag",
+            format!(
+                "{vendor} && git -C vendor {commit} && git -C vendor tag wip \
+                 && git -C vendor checkout -q {given}"
+            ),
+            &["vendor"],
+        ),
+        ("inner-clean", both.clone(), &[]),
+        ("inner-branch", format!("{both} && {branch}"), &["vendor"]),
+        (
+            "inner-changes",
+            format!("{both} && echo x > vendor/lib/work"),
+            &["vendor"],
+        ),
+        (
+            "inner-gone",
+            format!(
+                "{both} && {branch} && git -C vendor submodule absorbgitdirs lib \
+                 && git -C vendor config submodule.lib.url ./lib \
+                 && git -C vendor submodule deinit -q -f lib"
+            ),
+            &["vendor"],
+        ),
+        (
+            "gone",
+            format!(
+                "{vendor} && git -C vendor checkout -q -b work && git -C vendor {commit} \
+                 && git -C vendor checkout -q {given} && {gone}"
+            ),
+            &[".git/modules/vendor"],
+        ),
+        ("gone-clean", format!("{vendor} && {gone}"), &[]),
+    ];
+    for (name, script, wanted) in cases {
+        let (session, left_out) = submodule_session(local, socket, repository, name, &script).await;
+        assert_eq!(left_out, wanted, "{name}");
+        let _: protocol::SessionRemoveResult = call(
+            local,
+            method::SESSION_REMOVE_DISCARDING_WORK,
+            json!({"session_id": session}),
+        )
+        .await;
+    }
+
+    // What cannot be read and what lies beyond the bound is named.
+    let script = "mkdir -p .git/modules/broken && echo x > .git/modules/broken/HEAD \
+                  && mkdir -p .git/modules/$(printf 'd/%.0s' $(seq 20))";
+    let (session, left_out) =
+        submodule_session(local, socket, repository, "submodule-unjudged", script).await;
+    assert!(
+        matches!(&*left_out, [broken, deep]
+            if broken == ".git/modules/broken"
+                && deep.starts_with(".git/modules/d/d/") && deep.contains("not looked at")),
+        "{left_out:?}"
+    );
     let _: protocol::SessionRemoveResult = call(
         local,
         method::SESSION_REMOVE_DISCARDING_WORK,
