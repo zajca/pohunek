@@ -340,6 +340,7 @@ fn result_for(request: &Request) -> Value {
         protocol::method::SESSION_ATTACH => json!({ "stream_id": STREAM_ID }),
         protocol::method::SESSION_DETACH => json!({ "detached": true, "error": null }),
         protocol::method::SESSION_INSPECT => session(),
+        protocol::method::SESSION_LIST => json!([session()]),
         protocol::method::SESSION_STOP => json!({ "stopped": true }),
         protocol::method::SUBSCRIBE => json!({ "subscribed": true }),
         // Terminal resize and the like: acknowledged, and recorded by method.
@@ -546,7 +547,7 @@ fn wait_for_count(scene: &Scene, method: &str, count: usize) {
 #[test]
 fn a_sandbox_refusal_of_a_remote_host_names_the_host_in_its_step() {
     let scene = Scene::new(false);
-    let target = format!("peer-a:{SESSION_ID}");
+    let target = format!("peer-a/{SESSION_ID}");
     for args in [
         vec!["--host", "peer-a", "session", "resume", SESSION_ID],
         vec!["session", "resume", target.as_str()],

@@ -454,7 +454,12 @@ async fn a_partial_clone_without_its_origin_starts_a_session() {
     git(&clone, &["fetch", "-q", "origin"]);
     std::fs::rename(&origin, directory.path().join("gone")).expect("take the origin away");
     // The record names the default branch, whose tree at `origin` is missing.
-    let _: ProjectInfo = call(&mut local, method::PROJECT_ADD, json!({"path": clone})).await;
+    let _: ProjectInfo = call(
+        &mut local,
+        method::PROJECT_ADD,
+        json!({"path": clone, "base_branch": "main"}),
+    )
+    .await;
 
     starts(&mut local, json!({"cwd": clone})).await;
 
