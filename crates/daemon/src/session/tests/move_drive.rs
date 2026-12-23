@@ -298,6 +298,57 @@ async fn a_sent_conversation_leaves_the_store_and_returns_with_the_session() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_archived_conversation_expires_and_a_take_back_says_so() {
+    let source = Target::new("drive-expired-source");
+    let target = Target::new("drive-expired-target");
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    source.registry.stop(&session()).await.expect("stop");
+    let moved = driver(&source, &target_id, port)
+        .move_session(session(), &target_id, false, false)
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    assert_eq!(ended(&source, &moved).await, MoveStep::Away);
+    wait_until("the conversation to be archived", || async {
+        record_of(&source, &moved).archived.then_some(())
+    })
+    .await;
+    assert_eq!(started(&target, &moved).await, MoveStep::Running);
+    target.registry.stop(&session()).await.expect("stop");
+    let archive = source.root.join("moves").join(format!("archive-{moved}"));
+
+    source.registry.expire_archives().await;
+    assert!(archive.exists(), "a young archive stays");
+    let store = Store::new(source.root.join("metadata.jsonl"));
+    let mut record = record_of(&source, &moved);
+    "2026-01-01T00:00:00Z".clone_into(&mut record.updated_at);
+    store.record_move(&record).expect("back-dated");
+    source.registry.expire_archives().await;
+    assert!(!archive.exists(), "an old archive goes");
+
+    let taken = source
+        .registry
+        .take_back(
+            &protocol::SessionTakeBackParams {
+                session_id: session(),
+                confirm: true,
+            },
+            SOURCE,
+        )
+        .await
+        .expect("taken back");
+    assert_eq!(
+        taken.session.custody.and_then(|custody| custody.reason),
+        Some(protocol::MOVE_CONVERSATION_EXPIRED.to_owned())
+    );
+    assert_eq!(live_conversations(&source), 0);
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn taking_a_session_back_restores_its_conversation() {
     let source = Target::new("drive-take-source");
     let target = Target::new("drive-take-target");

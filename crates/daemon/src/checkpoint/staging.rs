@@ -108,8 +108,15 @@ fn measure(path: &Path) -> std::io::Result<(u64, SystemTime)> {
     Ok((total, newest))
 }
 
+/// Whether the entry `name` of the move data holds an archived conversation.
+fn is_put_away(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with("archive-") || name.starts_with("expired-")
+}
+
 /// Bytes the moves below the staging root `root` hold or have announced, the
-/// move `move_id` aside. An absent root holds none.
+/// move `move_id` aside. An absent root holds none. A conversation put away
+/// after a departure was moved there, not staged, and does not count.
 pub(crate) fn claimed_elsewhere(root: &Path, move_id: &str) -> std::io::Result<u64> {
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -119,7 +126,8 @@ pub(crate) fn claimed_elsewhere(root: &Path, move_id: &str) -> std::io::Result<u
     let mut claimed = 0_u64;
     for entry in entries {
         let entry = entry?;
-        if entry.file_name() == move_id {
+        let name = entry.file_name();
+        if name == move_id || is_put_away(&name) {
             continue;
         }
         let (held, _) = measure(&entry.path())?;

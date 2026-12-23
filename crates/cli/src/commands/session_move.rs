@@ -14,7 +14,7 @@ use pohunek_client::Subscription;
 use protocol::{
     event, method, CustodyState, Event, MoveFinding, MoveStep, ProtocolError, Request,
     SessionEvent, SessionId, SessionInfo, SessionListParams, SessionMoveParams, SessionMoveResult,
-    SessionTakeBackParams, MOVE_COMMIT_UNANSWERED,
+    SessionTakeBackParams, MOVE_COMMIT_UNANSWERED, MOVE_CONVERSATION_EXPIRED,
 };
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
@@ -290,12 +290,30 @@ async fn run_take_back(
         })
         .await
         .map_err(map_client_error)?;
-    println!(
-        "{} is owned by this host again. Resume it with: pohunek session resume {}",
-        display_name(&taken.session),
-        taken.session.id.0
-    );
+    println!("{}", taken_back(&taken.session));
     Ok(ExitCode::SUCCESS)
+}
+
+/// What the person can do with the session they own again.
+fn taken_back(session: &SessionInfo) -> String {
+    let name = display_name(session);
+    let expired = session
+        .custody
+        .as_ref()
+        .is_some_and(|custody| custody.reason.as_deref() == Some(MOVE_CONVERSATION_EXPIRED));
+    if expired {
+        format!(
+            "{name} is owned by this host again, but its conversation here expired.\n  start a \
+             new session in its worktree: pohunek session new --agent {} --cwd {}",
+            sanitize(&session.agent),
+            sanitize(&session.cwd.display().to_string())
+        )
+    } else {
+        format!(
+            "{name} is owned by this host again. Resume it with: pohunek session resume {}",
+            session.id.0
+        )
+    }
 }
 
 /// The session the command names, or the one it was run for: the session it

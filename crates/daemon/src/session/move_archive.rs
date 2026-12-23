@@ -4,21 +4,28 @@
 //!
 //! The conversation leaves only while custody is `away` and names the move, and
 //! once: a record that stays `away` after the session came back describes a
-//! conversation that is live again.
+//! conversation that is live again. What is put away expires with the age of
+//! staged move data; the record keeps saying that it was archived.
 
 // Rust guideline compliant 2026-06-26
 
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use protocol::{CustodyState, MoveStep, ProtocolError, SessionId};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use tracing::warn;
 
 use super::{runtime_error, timestamp_now, SessionRegistry};
 use crate::store::{Custody, MoveRecord, MoveRole, SentContent};
 
 /// The directory of the move data that holds what a move archived.
 const ARCHIVE_PREFIX: &str = "archive-";
+/// An archive on its way out: nothing restores from it, whatever is left.
+const EXPIRED_PREFIX: &str = "expired-";
 const COMPANIONS: &str = "companions";
 
 /// Whether the conversation `record` sent still has to leave the runtime's
@@ -118,6 +125,61 @@ impl SessionRegistry {
         .unwrap_or_default()
     }
 
+    /// Removes the archived conversations whose time is up, and what an
+    /// earlier removal left.
+    ///
+    /// The caller holds no lock.
+    pub(crate) async fn expire_archives(&self) {
+        let Ok(root) = self.move_root() else {
+            return;
+        };
+        for move_id in self.moves_with_an_archive().await {
+            if let Err(error) = self.expire_archive(&move_id).await {
+                warn!(move_id, code = %error.code, "an archive was not expired");
+            }
+        }
+        if let Err(error) = blocking(move || remove_expired(&root)).await {
+            warn!(code = %error.code, "an expired archive was not removed");
+        }
+    }
+
+    /// Takes the archive of `move_id` out of reach when it is old enough: one
+    /// rename, so a take-back gets the whole conversation or none of it.
+    async fn expire_archive(&self, move_id: &str) -> Result<(), ProtocolError> {
+        let age = self.inner.config.move_limits.max_age;
+        let archive = self.archive_directory(move_id)?;
+        let expired = self.move_root()?.join(format!("{EXPIRED_PREFIX}{move_id}"));
+        let record = self.find_move(move_id).await?;
+        // A take-back reads the archive under the same lock.
+        let _guard = match &record {
+            Some(record) => Some(
+                self.lock_lifecycle(&SessionId(record.session_id.clone()))
+                    .await,
+            ),
+            None => None,
+        };
+        let changed = match self.find_move(move_id).await? {
+            // Still being put away: the next attempt finishes it.
+            Some(record) if !record.archived => return Ok(()),
+            Some(record) => OffsetDateTime::parse(&record.updated_at, &Rfc3339)
+                .ok()
+                .map(SystemTime::from),
+            None => None,
+        };
+        blocking(move || {
+            let changed = match changed {
+                Some(changed) => changed,
+                // Without a record the directory's own age counts.
+                None => std::fs::symlink_metadata(&archive)?.modified()?,
+            };
+            if changed.elapsed().is_ok_and(|elapsed| elapsed > age) {
+                std::fs::rename(&archive, &expired)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     fn archive_directory(&self, move_id: &str) -> Result<PathBuf, ProtocolError> {
         Ok(self.move_root()?.join(format!("{ARCHIVE_PREFIX}{move_id}")))
     }
@@ -150,6 +212,25 @@ fn archived_paths(sent: &SentContent, archive: &Path) -> io::Result<Vec<(PathBuf
         paths.push((companions.clone(), archive.join(COMPANIONS)));
     }
     Ok(paths)
+}
+
+fn remove_expired(root: &Path) -> io::Result<()> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(EXPIRED_PREFIX)
+        {
+            std::fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn create_private(directory: &Path) -> io::Result<()> {

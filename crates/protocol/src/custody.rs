@@ -128,6 +128,10 @@ pub struct SessionCustody {
 /// the source asks the target until it knows who owns the session.
 pub const MOVE_COMMIT_UNANSWERED: &str = "commit_unanswered";
 
+/// [`SessionCustody::reason`] of a session taken back after its archived
+/// conversation had expired: it is owned here again and cannot be resumed.
+pub const MOVE_CONVERSATION_EXPIRED: &str = "conversation_expired";
+
 /// Parameters of `session.take_back`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

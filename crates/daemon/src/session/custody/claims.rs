@@ -383,7 +383,7 @@ impl SessionRegistry {
             .find(|record| record.move_id == move_id && record.role == MoveRole::Source)
         {
             if !self.restore_archived_conversation(record).await? && record.archived {
-                record.reason = Some("conversation_expired".to_owned());
+                record.reason = Some(protocol::MOVE_CONVERSATION_EXPIRED.to_owned());
             }
             record.archived = false;
         }
