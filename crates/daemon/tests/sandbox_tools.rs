@@ -360,6 +360,7 @@ async fn an_added_folder_that_does_not_go_never_costs_the_tool() {
         return;
     };
     // In memory, where the builds of other work take none of the room.
+    // hermetic-allowed: #2933 the scenario measures the free room of its file system
     let directory = tempfile::Builder::new()
         .prefix("ph-tools-")
         .tempdir_in("/dev/shm")
