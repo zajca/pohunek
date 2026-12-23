@@ -6,10 +6,12 @@
 
 // Rust guideline compliant 2026-12-23
 
+mod git;
 mod host;
 mod measure;
 pub mod worker;
 
+pub use git::GitProgram;
 pub use host::{import, Request};
 
 use std::io::{self, BufRead, Read as _, Write};
@@ -91,7 +93,8 @@ impl Header {
 }
 
 /// How much an export may hold, and how long its import may take.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     /// Bytes of one transfer.
     pub transfer_bytes: u64,

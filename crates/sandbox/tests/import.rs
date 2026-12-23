@@ -13,8 +13,11 @@ use std::process::{Command, Stdio};
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use pohunek_sandbox::import::{import, Answer, Header, Request, Verdict, COMMITS, SNAPSHOT};
+use pohunek_sandbox::import::{
+    import, Answer, GitProgram, Header, Limits, Request, Verdict, COMMITS, LIMITS, SNAPSHOT,
+};
 use pohunek_sandbox::jail::Bubblewrap;
+use pohunek_sandbox::SandboxError;
 
 /// Turns a skipped scenario into a failure.
 const REQUIRE: &str = "POHUNEK_SANDBOX_E2E";
@@ -40,7 +43,8 @@ impl Session {
         let directory = pohunek_test_support::tempdir().expect("fixture directory");
         let at = directory.path();
         git(at, &["init", "-q", "-b", "main", "guest"]);
-        std::fs::write(at.join("guest/kept"), "from the host\n").expect("write a file");
+        // Unique, so the base commit names this session among all processes.
+        std::fs::write(at.join("guest/kept"), format!("{}\n", at.display())).expect("write a file");
         git(&at.join("guest"), &["add", "kept"]);
         git(&at.join("guest"), &["commit", "-q", "-m", "base"]);
         let base = git(&at.join("guest"), &["rev-parse", "HEAD"]);
@@ -85,7 +89,12 @@ impl Session {
     }
 
     fn import(&self) -> Answer {
+        self.import_within(LIMITS).expect("run the import")
+    }
+
+    fn import_within(&self, limits: Limits) -> Result<Answer, SandboxError> {
         let at = self.directory.path();
+        let git = GitProgram::find(std::env::var_os("PATH").as_deref()).expect("a git");
         import(&Request {
             program: Path::new(env!("CARGO_BIN_EXE_pohunek-sandbox")),
             spool: &self.spool_directory(),
@@ -94,8 +103,9 @@ impl Session {
             packs: &at.join("packs"),
             base: &self.base,
             known: &[],
+            git: &git,
+            limits,
         })
-        .expect("run the import")
     }
 
     /// Why the commits of the spool are refused; nothing may have moved.
@@ -409,4 +419,156 @@ fn a_snapshot_that_stands_elsewhere_is_refused_alone() {
         matches!(answer.snapshot, Verdict::Refused { .. }),
         "{answer:?}"
     );
+}
+
+#[test]
+fn a_name_another_system_reads_as_git_s_own_is_refused() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let blob = session.blob();
+    let tree = git(&session.guest(), &["rev-parse", "HEAD^{tree}"]);
+    for (mode, name, object) in [
+        ("40000", "git~1", &tree),
+        ("40000", "GIT~2", &tree),
+        ("40000", ".g\u{200c}it", &tree),
+        ("40000", ".git.", &tree),
+        ("40000", ".git ", &tree),
+        ("40000", ".git::$INDEX_ALLOCATION", &tree),
+        ("120000", ".gitmodules", &blob),
+        ("120000", ".gitattributes", &blob),
+        ("120000", ".GitAttributes.", &blob),
+        ("120000", ".git\u{200d}modules", &blob),
+        ("120000", "gitmod~1", &blob),
+        ("120000", "gi7d29~1", &blob),
+    ] {
+        let tip = session.commit_of_tree(&[(mode, name, object)]);
+        let pack = session.pack(&tip, &session.base);
+        session.spool_commits(&tip, &pack);
+        session.refusal();
+    }
+}
+
+/// The accepted packs and the spool, by name and content.
+fn kept(session: &Session) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = ["packs", "spool"]
+        .into_iter()
+        .flat_map(|part| {
+            std::fs::read_dir(session.directory.path().join(part)).expect("read a directory")
+        })
+        .map(|entry| {
+            let path = entry.expect("an entry").path();
+            let content = std::fs::read(&path).expect("read a file");
+            (path, content)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Processes whose arguments name this session: its jail and what runs in it.
+fn jailed(session: &Session) -> Vec<String> {
+    let directory = session.directory.path().to_string_lossy().into_owned();
+    std::fs::read_dir("/proc")
+        .expect("read /proc")
+        .filter_map(|entry| std::fs::read(entry.ok()?.path().join("cmdline")).ok())
+        .map(|line| String::from_utf8_lossy(&line).replace('\0', " "))
+        .filter(|line| line.contains(&directory) || line.contains(&session.base))
+        .collect()
+}
+
+/// Imports the spool within `limits`, which it exceeds: nothing that was kept
+/// changes, no output stays and no process runs on. Returns what was said.
+fn exceeds(session: &Session, limits: Limits) -> String {
+    let before = kept(session);
+    let said = match session.import_within(limits) {
+        Ok(answer) => match answer.commits {
+            Verdict::Refused { reason } => reason,
+            other => panic!("not refused: {other:?}"),
+        },
+        Err(error) => error.to_string(),
+    };
+    assert_eq!(kept(session), before, "{said}");
+    assert!(!session.directory.path().join("out").exists(), "{said}");
+    pohunek_test_support::wait::poll_until("the jail to be gone", || {
+        jailed(session).is_empty().then_some(())
+    });
+    said
+}
+
+#[test]
+fn an_import_beyond_a_limit_changes_nothing_and_leaves_nothing() {
+    let Some(session) = Session::new() else {
+        return;
+    };
+    let guest = session.guest();
+    git(&guest, &["commit", "-q", "--allow-empty", "-m", "inside"]);
+    let head = git(&guest, &["rev-parse", "HEAD"]);
+    session.spool_commits(&head, &session.pack(&head, &session.base));
+    assert!(matches!(session.import().commits, Verdict::Accepted { .. }));
+    let previous = kept(&session).len();
+    assert!(previous > 1, "a previous result");
+
+    let said = exceeds(
+        &session,
+        Limits {
+            transfer_bytes: 64,
+            ..LIMITS
+        },
+    );
+    assert!(said.contains("more than 64 bytes"), "{said}");
+    let said = exceeds(
+        &session,
+        Limits {
+            objects: 0,
+            ..LIMITS
+        },
+    );
+    assert!(said.contains("objects"), "{said}");
+    let said = exceeds(
+        &session,
+        Limits {
+            wall_seconds: 0,
+            ..LIMITS
+        },
+    );
+    assert!(said.contains("too long"), "{said}");
+
+    // A small pack of a large blob: git holds the whole of it, and reading it
+    // takes more than a second.
+    let zeros = vec![0; 400 * 1024 * 1024];
+    let size = u64::try_from(zeros.len()).expect("a length");
+    session.spool_commits(&"1".repeat(40), &hand_pack(3, size, &[], &zeros));
+    let said = exceeds(
+        &session,
+        Limits {
+            memory_bytes: 128 * 1024 * 1024,
+            ..LIMITS
+        },
+    );
+    assert!(said.contains("memory"), "{said}");
+    let said = exceeds(
+        &session,
+        Limits {
+            processor_seconds: 1,
+            ..LIMITS
+        },
+    );
+    // Killed by the kernel at the hard limit, and by nothing else: within the
+    // limits of every import the same spool gets as far as git's own check.
+    assert!(said.contains("exit status: 137"), "{said}");
+    assert!(!said.contains("too long"), "{said}");
+}
+
+#[test]
+fn a_git_the_jail_cannot_be_given_is_refused_with_one_step() {
+    let elsewhere = pohunek_test_support::tempdir().expect("a directory outside /usr");
+    let copy = elsewhere.path().join("git");
+    std::fs::write(&copy, "#!/bin/sh\n").expect("write a program");
+    let refused = GitProgram::of([copy]).expect_err("not below /usr or the Nix store");
+    let SandboxError::Unavailable { what, remedy } = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(what.contains("neither /usr nor /nix/store"), "{what}");
+    assert!(remedy.starts_with("Install git"), "{remedy}");
 }

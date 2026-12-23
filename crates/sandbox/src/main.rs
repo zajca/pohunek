@@ -50,7 +50,7 @@ fn main() -> ExitCode {
 }
 
 fn import(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
-    let (mut base, mut known) = (None, Vec::new());
+    let (mut base, mut known, mut git, mut limits) = (None, Vec::new(), None, None);
     while let Some(name) = arguments.next() {
         let Some(value) = arguments.next().and_then(|value| value.into_string().ok()) else {
             return fail(USAGE);
@@ -59,14 +59,24 @@ fn import(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
             base = Some(value);
         } else if name == "--known" {
             known.push(value);
+        } else if name == "--git" {
+            git = Some(PathBuf::from(value));
+        } else if name == "--limits" {
+            limits = serde_json::from_str(&value).ok();
         } else {
             return fail(USAGE);
         }
     }
-    let Some(base) = base else {
+    let (Some(base), Some(git), Some(limits)) = (base, git, limits) else {
         return fail(USAGE);
     };
-    match pohunek_sandbox::import::worker::run(&base, &known) {
+    let task = pohunek_sandbox::import::worker::Task {
+        base,
+        known,
+        git,
+        limits,
+    };
+    match pohunek_sandbox::import::worker::run(&task) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&error.to_string()),
     }

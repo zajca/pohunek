@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use nix::fcntl::OFlag;
 
-use super::{is_object_id, worker, Answer, Verdict, ANSWER, LIMITS, MAX_ANSWER_BYTES};
+use super::{is_object_id, worker, Answer, GitProgram, Limits, Verdict, ANSWER, MAX_ANSWER_BYTES};
 use crate::artifact::io_error;
 use crate::jail::{Access, Bubblewrap, Jail, JailKeeper, Mount, Network, Source};
 use crate::SandboxError;
@@ -23,8 +23,6 @@ use crate::SandboxError;
 const IMPORTER: &str = "/importer";
 /// Pause between two looks at the jail.
 const POLL: Duration = Duration::from_millis(20);
-/// What the host's git needs to start in the jail.
-const SYSTEM: [&str; 3] = ["/usr", "/lib", "/lib64"];
 /// Longest text of the answer the host passes on.
 const MAX_TEXT_BYTES: usize = 4096;
 /// Most left-out folders an answer names.
@@ -47,6 +45,10 @@ pub struct Request<'a> {
     pub base: &'a str,
     /// What the seed holds beside `base`.
     pub known: &'a [String],
+    /// The git the jail runs.
+    pub git: &'a GitProgram,
+    /// How much the import may use: [`super::LIMITS`] outside tests.
+    pub limits: Limits,
 }
 
 /// Imports what a guest exported.
@@ -73,7 +75,7 @@ pub fn import(request: &Request<'_>) -> Result<Answer, SandboxError> {
     let failed = |source| io_error(out, source);
     remove_tree(out).map_err(failed)?;
     DirBuilder::new().mode(0o700).create(out).map_err(failed)?;
-    let outcome = run_importer(request).and_then(|()| take(out, request.packs));
+    let outcome = run_importer(request).and_then(|()| take(out, request.packs, &request.limits));
     // What was not taken is of no use, whatever happened.
     let removed = remove_tree(out).map_err(failed);
     let answer = outcome?;
@@ -91,19 +93,24 @@ fn run_importer(request: &Request<'_>) -> Result<(), SandboxError> {
         inside: inside.into(),
         access,
     };
-    let mut mounts: Vec<Mount> = SYSTEM
-        .into_iter()
-        .filter(|path| Path::new(path).exists())
-        .map(|path| shown(Path::new(path), path, Access::ReadOnly))
-        .collect();
+    let mut mounts = request.git.mounts();
     mounts.extend([
-        shown(Path::new("/dev/null"), "/dev/null", Access::Device),
         shown(request.program, IMPORTER, Access::ReadOnly),
         shown(request.spool, worker::SPOOL, Access::ReadOnly),
         shown(request.seed, worker::SEED, Access::ReadOnly),
         shown(request.output, worker::OUT, Access::ReadWrite),
     ]);
-    let mut args: Vec<OsString> = vec!["import".into(), "--base".into(), request.base.into()];
+    let limits = serde_json::to_string(&request.limits)
+        .map_err(|error| io_error(request.output, error.into()))?;
+    let mut args: Vec<OsString> = vec![
+        "import".into(),
+        "--base".into(),
+        request.base.into(),
+        "--git".into(),
+        request.git.path().into(),
+        "--limits".into(),
+        limits.into(),
+    ];
     for commit in request.known {
         args.extend(["--known".into(), commit.into()]);
     }
@@ -123,7 +130,11 @@ fn run_importer(request: &Request<'_>) -> Result<(), SandboxError> {
     // The jail ends with this thread, at the latest.
     let keeper = JailKeeper::new().map_err(run)?;
     let mut importer = keeper.spawn(command).map_err(run)?;
-    finish(&mut importer, Duration::from_secs(LIMITS.wall_seconds)).map_err(run)
+    finish(
+        &mut importer,
+        Duration::from_secs(request.limits.wall_seconds),
+    )
+    .map_err(run)
 }
 
 /// Waits for the jail, killing it after `patience`.
@@ -160,7 +171,7 @@ fn finish(jail: &mut Child, patience: Duration) -> io::Result<()> {
 /// The jail held what a guest wrote, so nothing here is believed: the answer
 /// is bounded and its names are checked, and only regular files of the
 /// expected names move.
-fn take(out: &Path, packs: &Path) -> Result<Answer, SandboxError> {
+fn take(out: &Path, packs: &Path, limits: &Limits) -> Result<Answer, SandboxError> {
     let path = out.join(ANSWER);
     let unbelievable = |what: &str| io_error(&path, io::Error::other(what.to_owned()));
     let file = regular(&path).map_err(|source| io_error(&path, source))?;
@@ -181,6 +192,7 @@ fn take(out: &Path, packs: &Path) -> Result<Answer, SandboxError> {
     {
         return Err(unbelievable("the left-out folders are not hex names"));
     }
+    let mut moves = Vec::new();
     for verdict in [&answer.commits, &answer.snapshot] {
         match verdict {
             Verdict::Accepted { tip, pack } => {
@@ -195,11 +207,10 @@ fn take(out: &Path, packs: &Path) -> Result<Answer, SandboxError> {
                         .and_then(|file| file.metadata())
                         .map_err(|source| io_error(&from, source))?
                         .len();
-                    if size > LIMITS.transfer_bytes {
+                    if size > limits.transfer_bytes {
                         return Err(unbelievable("an accepted pack is too large"));
                     }
-                    let to = packs.join(name);
-                    fs::rename(&from, &to).map_err(|source| io_error(&to, source))?;
+                    moves.push((from, packs.join(name)));
                 }
             }
             Verdict::Refused { reason } | Verdict::Failed { reason } => {
@@ -209,6 +220,9 @@ fn take(out: &Path, packs: &Path) -> Result<Answer, SandboxError> {
             }
             Verdict::Absent | Verdict::Unchanged => {}
         }
+    }
+    for (from, to) in moves {
+        fs::rename(&from, &to).map_err(|source| io_error(&to, source))?;
     }
     Ok(answer)
 }

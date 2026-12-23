@@ -25,6 +25,7 @@ pub use run::{run, Session};
 
 use crate::artifact::{io_error, verify, Stamp};
 use crate::host::{jail_refusal, kernel_release, Vendor};
+use crate::import::GitProgram;
 use crate::jail::{Access, Bubblewrap, Jail, JailError, JailKeeper};
 use crate::{
     Artifact, InstanceId, LaunchCommand, Plan, Provider, Readiness, ReapOutcome, SandboxError,
@@ -208,6 +209,8 @@ impl Firecracker {
             JailError::Missing => unavailable("bubblewrap is not installed", "Install bubblewrap"),
             other => unavailable(&other.to_string(), "Install bubblewrap 0.9 or newer"),
         })?;
+        // Known now, and otherwise only when work is taken out of a session.
+        GitProgram::find(std::env::var_os("PATH").as_deref())?.check(&bubblewrap)?;
         Ok((vendor, bubblewrap))
     }
 
