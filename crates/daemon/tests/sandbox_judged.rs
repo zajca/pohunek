@@ -414,6 +414,11 @@ async fn says_that_nothing_came_out(asked: &mut Asked<'_>) {
     assert!(refused.msg.contains("disk is full"), "{refused:?}");
     let remedy = refused.recover.expect("a remedy");
     assert!(remedy.contains("session resume"), "{remedy}");
+    // A removal says that the commits are what would be lost.
+    let held =
+        crate::package_methods::refused(asked.local, method::SESSION_REMOVE, json!(asked.id)).await;
+    assert_eq!(held.code, "sandbox_work_not_taken", "{held:?}");
+    assert!(held.msg.contains("commits did not come out"), "{held:?}");
 
     // No commits, and the uncommitted work did not come out either.
     asked.guest.export_no_snapshot("no room for the snapshot");

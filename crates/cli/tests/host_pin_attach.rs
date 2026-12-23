@@ -277,29 +277,7 @@ fn serve_connection(
             .expect("write the fixture response");
             continue;
         }
-        if request.method() == protocol::method::SANDBOX_TAKE {
-            let refusal = protocol::ProtocolError::new(
-                protocol::ErrorClass::Runtime,
-                protocol::SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
-                "the commits hold files that tools run by themselves",
-                Some(format!(
-                    "read them under `pohunek session diff {SESSION_ID}`; \
-                     `pohunek sandbox take {SESSION_ID} --expect a::` takes them"
-                )),
-            );
-            let response = Response::err(PROTOCOL_VERSION, request.id(), refusal)
-                .expect("valid fixture response");
-            let line = serde_json::to_string(&response).expect("serialize the response");
-            writeln!(reader.get_mut(), "{line}").expect("write the fixture response");
-            continue;
-        }
-        if request.method() == protocol::method::SESSION_RESUME {
-            let refusal = protocol::ProtocolError::new(
-                protocol::ErrorClass::Daemon,
-                protocol::SANDBOX_REQUIRED_CODE,
-                "this repository requires a sandbox",
-                Some("run `pohunek project set p --sandbox off`".to_owned()),
-            );
+        if let Some(refusal) = refusal_of(request.method()) {
             let response = Response::err(PROTOCOL_VERSION, request.id(), refusal)
                 .expect("valid fixture response");
             let line = serde_json::to_string(&response).expect("serialize the response");
@@ -321,6 +299,43 @@ fn serve_connection(
             return;
         }
     }
+}
+
+/// What the fixture daemon refuses `method` with, each naming commands.
+fn refusal_of(method: &str) -> Option<protocol::ProtocolError> {
+    let (class, code, message, remedy) = match method {
+        protocol::method::SESSION_REMOVE => (
+            protocol::ErrorClass::Runtime,
+            protocol::SANDBOX_WORK_NOT_TAKEN_CODE,
+            "the sandbox holds work",
+            format!(
+                "take it with `pohunek sandbox take {SESSION_ID}`, or delete it with \
+                 `pohunek session rm --discard-work {SESSION_ID}`"
+            ),
+        ),
+        protocol::method::SANDBOX_TAKE => (
+            protocol::ErrorClass::Runtime,
+            protocol::SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
+            "the commits hold files that tools run by themselves",
+            format!(
+                "read them under `pohunek session diff {SESSION_ID}`; \
+                 `pohunek sandbox take {SESSION_ID} --expect a::` takes them"
+            ),
+        ),
+        protocol::method::SESSION_RESUME => (
+            protocol::ErrorClass::Daemon,
+            protocol::SANDBOX_REQUIRED_CODE,
+            "this repository requires a sandbox",
+            "run `pohunek project set p --sandbox off`".to_owned(),
+        ),
+        _ => return None,
+    };
+    Some(protocol::ProtocolError::new(
+        class,
+        code,
+        message,
+        Some(remedy),
+    ))
 }
 
 fn session() -> Value {
@@ -356,6 +371,21 @@ fn result_for(request: &Request) -> Value {
         protocol::method::SESSION_ATTACH => json!({ "stream_id": STREAM_ID }),
         protocol::method::SESSION_DETACH => json!({ "detached": true, "error": null }),
         protocol::method::SESSION_INSPECT => session(),
+        protocol::method::SANDBOX_STATUS => {
+            json!({"state": "not_set_up", "what": "the host kernel changed", "downloads": []})
+        }
+        protocol::method::HOST_INSPECT => json!({
+            "daemon_version": "fixture",
+            "protocol_version": PROTOCOL_VERSION.get(),
+            "supported_agents": ["shell"],
+            "runtimes": [],
+            "git_available": true,
+            "worktree_supported": true,
+            "terminal_read_supported": true,
+            "output_read_supported": true,
+            "session_wait_supported": true,
+            "session_new_sandbox_supported": true
+        }),
         protocol::method::SESSION_DIFF => json!({
             "diff": "",
             "base": "base",
@@ -620,4 +650,55 @@ fn a_take_refusal_of_a_remote_host_names_the_host_in_both_commands() {
             "{command}: {shown}"
         );
     }
+}
+
+#[test]
+fn a_removal_refusal_of_a_remote_host_names_the_host_in_both_commands() {
+    let scene = Scene::new(false);
+    let target = format!("peer-a/{SESSION_ID}");
+    let output = scene
+        .command_of(&["session", "rm", target.as_str()])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pohunek session rm");
+    let shown = String::from_utf8_lossy(&output.stderr);
+    for command in ["sandbox take", "session rm --discard-work"] {
+        assert!(
+            shown.contains(&format!("`pohunek {command} {target}`")),
+            "{command}: {shown}"
+        );
+    }
+}
+
+/// A remote host whose setup went stale with nothing to fetch is left to check
+/// itself: the create is sent.
+#[test]
+fn a_sandboxed_create_on_a_stale_remote_host_is_sent_to_it() {
+    let scene = Scene::new(false);
+    let output = scene
+        .command_of(&[
+            "--host",
+            "peer-a",
+            "session",
+            "new",
+            "--sandbox",
+            "--agent",
+            "shell",
+            "--repo",
+            "/workspace/pohunek",
+            "--yes",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pohunek session new");
+
+    assert!(
+        scene
+            .served()
+            .iter()
+            .any(|method| method == protocol::method::SESSION_NEW),
+        "{:?}: {}",
+        scene.served(),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

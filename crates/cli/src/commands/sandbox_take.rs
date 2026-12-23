@@ -9,6 +9,7 @@ use pohunek_client::ClientError;
 use protocol::{
     method, ProtocolError, SandboxNames, SandboxTakeOutcome, SandboxTakeParams, SandboxTakeResult,
     SandboxTakeState, SessionId, SANDBOX_IMPORT_REFUSED_CODE, SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
+    SANDBOX_WORK_NOT_TAKEN_CODE,
 };
 
 use super::{confirm_loss, may_ask, named_from};
@@ -110,7 +111,7 @@ fn seen_state(text: &str) -> Result<SandboxTakeState, String> {
 
 /// A refusal of the daemon with the commands of its remedy naming the session
 /// as the owner reaches it from here.
-fn on_host(mut error: CliError, host: &str, id: &str) -> CliError {
+pub(crate) fn on_host(mut error: CliError, host: &str, id: &str) -> CliError {
     // A remote daemon's refusal is another variant than the local one.
     if let CliError::Protocol(refusal)
     | CliError::Client(ClientError::RemoteProtocol {
@@ -126,6 +127,7 @@ fn remote_commands(refusal: &mut ProtocolError, host: &str, id: &str) {
     let named = [
         SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
         SANDBOX_IMPORT_REFUSED_CODE,
+        SANDBOX_WORK_NOT_TAKEN_CODE,
     ];
     if crate::target::is_local_host(host) || !named.contains(&refusal.code.as_str()) {
         return;
@@ -136,6 +138,7 @@ fn remote_commands(refusal: &mut ProtocolError, host: &str, id: &str) {
             "sandbox take",
             "session resume",
             "session stop",
+            "session rm --discard-work",
         ] {
             *remedy = remedy.replace(
                 &format!("pohunek {command} {id}"),

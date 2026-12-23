@@ -18,8 +18,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use pohunek_client::ClientError as SdkClientError;
-use protocol::SANDBOX_REQUIRED_CODE;
 use protocol::{ErrorClass, ProtocolError};
+use protocol::{SANDBOX_REQUIRED_CODE, SANDBOX_UNAVAILABLE_CODE};
 
 /// CLI error.
 #[derive(Debug, thiserror::Error)]
@@ -1040,17 +1040,26 @@ pub(crate) fn human_error_text(err: &CliError) -> String {
 }
 
 /// `err` of a command that reached `host`, with the host in the commands a
-/// sandbox requirement says to run: without it they would change this
-/// machine's projects.
+/// sandbox requirement says to run, without which they would change this
+/// machine's projects, and in the setup, which runs on that computer.
 pub(crate) fn for_host(err: CliError, host: &str) -> CliError {
     let mut protocol = err.to_protocol_error();
-    if protocol.code != SANDBOX_REQUIRED_CODE {
-        return err;
-    }
-    let command = format!("`pohunek --host {host} ");
-    protocol.recover = protocol
-        .recover
-        .map(|step| step.replace("`pohunek ", &command));
+    let (from, to) = match protocol.code.as_str() {
+        SANDBOX_REQUIRED_CODE => ("`pohunek ", format!("`pohunek --host {host} ")),
+        SANDBOX_UNAVAILABLE_CODE => (
+            "`pohunek sandbox setup`",
+            format!("`pohunek sandbox setup` on {host}"),
+        ),
+        _ => return err,
+    };
+    let named = format!("`pohunek sandbox setup` on {host}");
+    protocol.recover = protocol.recover.map(|step| {
+        if step.contains(&named) {
+            step
+        } else {
+            step.replace(from, &to)
+        }
+    });
     CliError::Protocol(protocol)
 }
 

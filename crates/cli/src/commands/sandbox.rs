@@ -103,6 +103,8 @@ fn inert(text: &str) -> String {
     shown
 }
 
+pub(crate) use take::on_host;
+
 /// `pohunek sandbox` subcommands.
 #[derive(Debug, Subcommand)]
 pub(crate) enum Action {
@@ -287,6 +289,8 @@ pub(crate) async fn ready_for_create(
         // A daemon that runs no sandbox refuses the create itself.
         SandboxSetupState::Ready | SandboxSetupState::Off => return Ok(false),
         SandboxSetupState::NotSetUp if crate::target::is_local_host(host) => {}
+        // With nothing to fetch, the daemon runs the checks again at the create.
+        SandboxSetupState::NotSetUp if status.downloads.is_empty() => return Ok(false),
         SandboxSetupState::NotSetUp => {
             return Err(unavailable(
                 "the sandbox is not set up",

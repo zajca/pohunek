@@ -88,7 +88,7 @@ pub(crate) async fn run_remove(
             Err(error) if would_lose_work(&error, &target.session_id, json) => {
                 with_wait_notice(sdk.session_remove_discarding_work(discard), json, notice).await?
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(sandbox::on_host(error, host.label(), &target.session_id)),
         }
     };
 

@@ -44,7 +44,9 @@ fn why_held(id: &str, sandbox: &SessionSandbox, running: bool) -> (String, Strin
     if sandbox.fully_exported {
         return ("what came out was not taken".to_owned(), take);
     }
-    let why = if result.snapshot_state == SandboxSnapshotState::Failed {
+    let why = if let Some(reason) = &result.commits_failure {
+        format!("its commits did not come out: {reason}")
+    } else if result.snapshot_state == SandboxSnapshotState::Failed {
         "the snapshot of its uncommitted files failed".to_owned()
     } else if !result.left_out.is_empty() {
         format!(
