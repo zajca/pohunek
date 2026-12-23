@@ -696,6 +696,21 @@ async fn starts_from_the_named_checkout(
     );
     assert!(session.warnings.is_empty(), "{:?}", session.warnings);
     let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session.id)).await;
+
+    // A branch that carries the derived name of a session is not its start.
+    git(repository, &["branch", "sandbox/derived", "side"]);
+    let created: protocol::SessionNewResult = call(
+        local,
+        method::SESSION_NEW,
+        request(json!({"repo": repository, "name": "derived"})),
+    )
+    .await;
+    let session = created.session;
+    assert_eq!(
+        session.sandbox.expect("a sandboxed session").base_commit,
+        head_of(repository)
+    );
+    let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session.id)).await;
 }
 
 /// Both forms of the host's answer say that a sandbox can be asked for.

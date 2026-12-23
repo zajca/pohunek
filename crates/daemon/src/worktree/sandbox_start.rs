@@ -37,8 +37,9 @@ pub(crate) struct StartPoint {
 /// The start of the sandboxed session `req` describes, where
 /// `checked_out` is the checkout whose `HEAD` counts without a base.
 ///
-/// An existing branch of the requested name is where the session starts,
-/// as a worktree would check it out. Repository hooks never run.
+/// With `named`, the caller chose the branch: where it exists, the session
+/// starts from it, as a worktree would check it out. A name the daemon
+/// derived never picks up a branch that happens to carry it. Repository hooks never run.
 ///
 /// # Errors
 ///
@@ -46,6 +47,7 @@ pub(crate) struct StartPoint {
 /// anything, and `invalid_base_branch` for a checkout without a commit.
 pub(crate) fn start_point(
     req: &WorktreeRequest,
+    named: bool,
     checked_out: &Path,
     search_path: &crate::runtime::SearchPath,
 ) -> Result<StartPoint, ProtocolError> {
@@ -73,7 +75,7 @@ pub(crate) fn start_point(
         warnings.extend(start.warning);
         guards.push(start.fetched);
         start.commit
-    } else if matches!(branch_exists(repository, git, &req.branch), Ok(true)) {
+    } else if named && matches!(branch_exists(repository, git, &req.branch), Ok(true)) {
         let branch = &req.branch;
         if req.base_branch.is_some() {
             warnings.push(SessionWarning {

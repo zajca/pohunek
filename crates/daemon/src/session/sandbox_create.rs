@@ -195,6 +195,7 @@ impl SessionRegistry {
     async fn start_point(
         &self,
         request: WorktreeRequest,
+        named: bool,
         checked_out: PathBuf,
         search_path: &crate::runtime::SearchPath,
     ) -> Result<StartPoint, ProtocolError> {
@@ -202,7 +203,7 @@ impl SessionRegistry {
         self.inner
             .background
             .spawn_blocking("sandbox_start_point", move || {
-                crate::worktree::start_point(&request, &checked_out, &search_path)
+                crate::worktree::start_point(&request, named, &checked_out, &search_path)
             })
             .await
             .map_err(|_join_error| {
@@ -250,7 +251,12 @@ impl SessionRegistry {
         let checked_out = checked_out_at(&git, &repo, params).await?;
         let request = start_request(id, params, &repo, &branch, project.as_ref());
         let start = self
-            .start_point(request, checked_out.clone(), search_path)
+            .start_point(
+                request,
+                params.branch.is_some(),
+                checked_out.clone(),
+                search_path,
+            )
             .await?;
         let commit = start.commit.clone();
         let uncommitted = git_line(&git, &checked_out, &["status", "--porcelain"])

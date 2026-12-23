@@ -166,9 +166,9 @@ pub(super) fn remote_start(
             format!(
                 "branch {branch:?} has diverged from {REMOTE}/{branch}: local={local} remote={remote}"
             ),
-            Some(format!(
-                "reconcile the branches, or pass --reset-diverged to start from the remote head; {branch:?} stays as it is"
-            )),
+            Some(
+                "reconcile the branches, or pass --reset-diverged to start from the remote head; no branch of this host changes".to_owned(),
+            ),
         )),
     }
 }
