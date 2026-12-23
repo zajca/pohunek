@@ -145,6 +145,7 @@ export type { MovePeer } from "./MovePeer";
 export type { MovePeersResult } from "./MovePeersResult";
 export type { MoveRequestedBy } from "./MoveRequestedBy";
 export type { MoveSendEntry } from "./MoveSendEntry";
+export type { MoveSituation } from "./MoveSituation";
 export type { MoveStep } from "./MoveStep";
 export type { MoveTargetLimits } from "./MoveTargetLimits";
 export type { NotificationCreateParams } from "./NotificationCreateParams";

@@ -2,6 +2,7 @@
 
 import type { CustodyState } from "./CustodyState";
 import type { HostRef } from "./HostRef";
+import type { MoveSituation } from "./MoveSituation";
 import type { MoveStep } from "./MoveStep";
 
 /**
@@ -39,4 +40,9 @@ export type SessionCustody = {
    * answering host started it from.
    */
   newer_work_on_peer?: boolean;
+  /**
+   * What a person is told about this; absent when the session is simply
+   * here.
+   */
+  situation?: MoveSituation;
 };

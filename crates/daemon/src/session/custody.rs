@@ -13,8 +13,8 @@
 use std::sync::Arc;
 
 use protocol::{
-    CustodyState, HandoverOutcome, HostRef, MoveStep, ProtocolError, RuntimeState, SessionCustody,
-    SessionId, SessionInfo,
+    CustodyState, HandoverOutcome, HostRef, MoveSituation, MoveStep, ProtocolError, RuntimeState,
+    SessionCustody, SessionId, SessionInfo,
 };
 use tracing::warn;
 
@@ -89,7 +89,10 @@ fn forbids_runtime(custody: Option<&Custody>) -> bool {
 
 /// The custody clients see for a record.
 pub(super) fn view(custody: &Custody, moved: Option<&MoveRecord>) -> SessionCustody {
+    let newer_work_on_peer =
+        custody.state == CustodyState::Owner && moved.is_some_and(|record| record.peer_newer_work);
     SessionCustody {
+        situation: situation(custody.state, moved, newer_work_on_peer),
         state: custody.state,
         epoch: custody.epoch,
         peer: custody.peer.clone(),
@@ -97,8 +100,30 @@ pub(super) fn view(custody: &Custody, moved: Option<&MoveRecord>) -> SessionCust
         since: Some(custody.since.clone()),
         reason: moved.and_then(|record| record.reason.clone()),
         // The fact concerns the host that runs the session.
-        newer_work_on_peer: custody.state == CustodyState::Owner
-            && moved.is_some_and(|record| record.peer_newer_work),
+        newer_work_on_peer,
+    }
+}
+
+/// What a person is told about a session under `state`.
+fn situation(
+    state: CustodyState,
+    moved: Option<&MoveRecord>,
+    newer_work_on_peer: bool,
+) -> Option<MoveSituation> {
+    let step = moved.map(|record| record.step);
+    let newer_work_here =
+        moved.and_then(|record| record.reason.as_deref()) == Some(protocol::MOVE_NEWER_WORK_HERE);
+    match state {
+        CustodyState::Owner if newer_work_on_peer => Some(MoveSituation::NewerWorkOnPeer),
+        CustodyState::Owner => step
+            .filter(|step| matches!(step, MoveStep::Requested | MoveStep::Waiting))
+            .map(|_| MoveSituation::MovesAfterTurn),
+        CustodyState::Fenced => Some(MoveSituation::Moving),
+        CustodyState::Releasing => Some(MoveSituation::AwaitingTarget),
+        CustodyState::Superseded if newer_work_here => Some(MoveSituation::NewerWorkHere),
+        CustodyState::Away | CustodyState::Superseded => Some(MoveSituation::MovedAway),
+        CustodyState::Conflict => Some(MoveSituation::TwoHosts),
+        CustodyState::Unknown => None,
     }
 }
 
@@ -124,6 +149,7 @@ fn show_request(entry: &mut SessionEntry, record: &MoveRecord) {
         since: Some(record.created_at.clone()),
         reason: None,
         newer_work_on_peer: false,
+        situation: Some(MoveSituation::MovesAfterTurn),
     }));
 }
 

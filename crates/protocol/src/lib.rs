@@ -92,7 +92,7 @@ pub use command::{CommandErrorKind, CommandRunParams, CommandRunResult};
 pub use condition::{SessionCondition, SessionRecovery};
 #[doc(inline)]
 pub use custody::{
-    CustodyState, HostRef, MoveAwaits, MoveStep, PreparedSession, SessionCustody,
+    CustodyState, HostRef, MoveAwaits, MoveSituation, MoveStep, PreparedSession, SessionCustody,
     SessionKeepResult, SessionMoveCancelParams, SessionMoveCancelResult, SessionMoveParams,
     SessionMoveResult, SessionPreparation, SessionPreparedResult, SessionRemoveParams,
     SessionTakeBackParams, SessionTakeBackResult, SessionTakeOverParams, SessionTakeOverResult,

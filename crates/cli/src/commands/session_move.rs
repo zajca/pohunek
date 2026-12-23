@@ -36,7 +36,7 @@ use super::attach::run_attach;
 use super::move_hosts;
 use super::plugin::sanitize;
 use super::session::{parse_turn_timeout, resolve_target_pinned};
-use super::session_labels::{called_in, sessions_of};
+use super::session_labels::{called_in, sessions_of, steps_in, Step};
 use crate::client::{map_client_error, Client, PinnedHost};
 use crate::error::CliError;
 use crate::paths::Paths;
@@ -275,6 +275,9 @@ struct Ending {
     blockers: Vec<MoveFinding>,
     /// What the person reads.
     message: String,
+    /// The commands the message names, for `--json`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    commands: Vec<Step>,
 }
 
 /// How a watched move stands.
@@ -383,6 +386,7 @@ impl Run<'_> {
             reason: None,
             blockers: Vec::new(),
             message,
+            commands: Vec::new(),
         }
     }
 
@@ -403,7 +407,8 @@ async fn run_move(host: &str, paths: &Paths, args: MoveArgs) -> Result<ExitCode,
     if args.all {
         return Box::pin(all::run(&run)).await;
     }
-    let ending = Box::pin(drive(&run)).await?;
+    let mut ending = Box::pin(drive(&run)).await?;
+    ending.commands = steps_in(&ending.message);
     let succeeded = succeeded(ending.outcome);
     if args.json {
         eprintln!("{}", ending.message);
@@ -917,12 +922,10 @@ async fn wait_for_consent(
         .map_err(map_client_error)?
         .host_id()
         .to_string();
-    let own = move_hosts::own_name(None)
-        .await
-        .unwrap_or_else(|| "<this host>".to_owned());
+    let allow = allow_from_here(to).await;
     run.say(&format!(
-        "{to} does not accept sessions from this host yet.\n  on {to}, run: pohunek move \
-         allow-from {own}\n  waiting for that (Ctrl-C to stop waiting)"
+        "{to} does not accept sessions from this host yet.\n  {allow}\n  waiting for that (Ctrl-C \
+         to stop waiting)"
     ));
     loop {
         // A target that cannot be asked right now is asked again.
@@ -1054,14 +1057,10 @@ async fn session_of(
         let resolved = resolve_target_pinned(&pinned, run.paths, given).await?;
         return Ok(Ok(SessionId(resolved.session_id)));
     }
-    let name_it = format!(
-        "  name it: {} session move {} <session>",
-        run.pohunek(),
-        run.args.to
-    );
+    let see = format!("  see them: {} session list", run.pohunek());
     if !is_local_host(run.host) {
         return Ok(Err(format!(
-            "Not moved: which session of {} is meant cannot be told from here.\n{name_it}",
+            "Not moved: which session of {} is meant cannot be told from here.\n{see}",
             run.host
         )));
     }
@@ -1099,18 +1098,27 @@ async fn session_of(
     match (matching.pop(), matching.as_slice()) {
         (Some(only), []) => Ok(Ok(only.id.clone())),
         (None, _) => Ok(Err(format!(
-            "Not moved: no session works in this directory.\n{name_it}"
+            "Not moved: no session works in this directory.\n{see}"
         ))),
         (Some(last), more) => {
-            let names: Vec<String> = more
+            let _first = run.names.set(listed.clone());
+            let choices: Vec<String> = more
                 .iter()
                 .copied()
                 .chain([last])
-                .map(|session| format!("    {}  {}", session.id.0, display_name(session)))
+                .map(|session| {
+                    format!(
+                        "  move {}: {} session move {} {}",
+                        display_name(session),
+                        run.pohunek(),
+                        run.args.to,
+                        run.named(&session.id)
+                    )
+                })
                 .collect();
             Ok(Err(format!(
-                "Not moved: several sessions work in this directory:\n{}\n{name_it}",
-                names.join("\n")
+                "Not moved: several sessions work in this directory.\n{}",
+                choices.join("\n")
             )))
         }
     }
@@ -1201,16 +1209,22 @@ fn daemon_refusal(error: &CliError) -> Option<&ProtocolError> {
     }
 }
 
+/// What to do on `to` so that it accepts sessions of this machine.
+async fn allow_from_here(to: &str) -> String {
+    move_hosts::own_name(None).await.map_or_else(
+        || format!("on {to}, accept sessions of this host (see pohunek move allow-from --help)"),
+        |own| format!("on {to}, run: pohunek move allow-from {own}"),
+    )
+}
+
 async fn refusal(run: &Run<'_>, error: &ProtocolError) -> Option<String> {
     let (to, pohunek) = (&run.args.to, run.pohunek());
     let text = match error.code.as_str() {
         "move_peer_not_allowed" => {
-            let own = move_hosts::own_name(None)
-                .await
-                .unwrap_or_else(|| "<this host>".to_owned());
+            let allow = allow_from_here(to).await;
             format!(
                 "Not moved, nothing changed: {to} is not a move target yet.\n  here: {pohunek} \
-                 move allow-to {to}\n  on {to}: pohunek move allow-from {own}\n  then: {}",
+                 move allow-to {to}\n  {allow}\n  then: {}",
                 run.again()
             )
         }

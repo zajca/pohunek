@@ -37,6 +37,36 @@ pub enum CustodyState {
 
 crate::tolerant_enum!(CustodyState);
 
+/// What there is to tell a person about a session another host has a part in.
+/// One value for each sentence the command line prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", rename_all = "snake_case")]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "MoveSituation.ts"))]
+pub enum MoveSituation {
+    /// A move to the other host waits for the end of the turn.
+    MovesAfterTurn,
+    /// A move is running and the session is paused here.
+    Moving,
+    /// The other host has not answered the move yet.
+    AwaitingTarget,
+    /// The session runs on the other host.
+    MovedAway,
+    /// The session runs on the other host from an older state; newer work is
+    /// only here.
+    NewerWorkHere,
+    /// The session runs here from an older state; the other host has newer
+    /// work.
+    NewerWorkOnPeer,
+    /// Two hosts claim the session; a person decides.
+    TwoHosts,
+    /// A situation a newer daemon reports.
+    #[serde(rename = "unknown", skip_deserializing)]
+    Unknown,
+}
+
+crate::tolerant_enum!(MoveSituation);
+
 /// Persisted step of one move, on the source or on the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", rename_all = "snake_case")]
@@ -131,6 +161,11 @@ pub struct SessionCustody {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub newer_work_on_peer: bool,
+    /// What a person is told about this; absent when the session is simply
+    /// here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub situation: Option<MoveSituation>,
 }
 
 /// What the answering host has sent ahead of a move of a session.

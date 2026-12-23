@@ -20,6 +20,7 @@ use protocol::{
 use serde::Serialize;
 use tokio::time::Instant;
 
+use super::super::session_labels::steps_in;
 use super::{
     ask, background, concerns, confirmed, daemon_refusal, display_name, dry_run, finished, follow,
     has_hard_blocker, inspect, left, may_have_missed, moving_to, needs_consent_here, plan_or_start,
@@ -84,7 +85,8 @@ struct Document<'a> {
 
 impl Report {
     /// Records how one session ended and says it at once.
-    fn add(&mut self, run: &Run<'_>, ending: Ending) {
+    fn add(&mut self, run: &Run<'_>, mut ending: Ending) {
+        ending.commands = steps_in(&ending.message);
         if run.args.json || !succeeded(ending.outcome) {
             eprintln!("{}", ending.message);
         } else {
@@ -157,10 +159,9 @@ impl Report {
         }
         if self.stopped > 0 {
             println!(
-                "Stopped sessions left here: {}. To move one: {} session move {} <session>",
+                "Stopped sessions left here: {}.\n  see them: {} session list",
                 self.stopped,
-                run.pohunek(),
-                run.args.to
+                run.pohunek()
             );
         }
     }

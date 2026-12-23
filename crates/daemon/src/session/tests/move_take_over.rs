@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use pohunek_test_support::wait::{guard, wait_until};
-use protocol::{CustodyState, SessionState, SessionTakeOverParams, SessionTakeOverResult};
+use protocol::{
+    CustodyState, MoveSituation, SessionState, SessionTakeOverParams, SessionTakeOverResult,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::move_drive::{driver, ended, idle, owner, private, serve, serve_as, with_session};
@@ -309,6 +311,13 @@ async fn a_source_that_returns_is_superseded_and_keeps_its_newer_work() {
     assert_eq!(custody(&pair.source), Some((CustodyState::Superseded, 2)));
     assert!(left.join("later.txt").exists());
     assert!(newer_work_shown(&pair.target).await, "the new host says it");
+    assert_eq!(
+        (situation(&pair.source).await, situation(&pair.target).await),
+        (
+            Some(MoveSituation::NewerWorkHere),
+            Some(MoveSituation::NewerWorkOnPeer)
+        )
+    );
     stop_taken(&pair).await;
     pair.target.restart().await;
     assert!(newer_work_shown(&pair.target).await, "and keeps saying it");
@@ -339,6 +348,16 @@ async fn a_source_that_returns_is_superseded_and_keeps_its_newer_work() {
     pair.target.restart().await;
     assert!(!newer_work_shown(&pair.target).await);
     pair.stop.cancel();
+}
+
+/// What `host` says a person is to be told about the session.
+async fn situation(host: &Target) -> Option<MoveSituation> {
+    host.registry
+        .inspect(&session())
+        .await
+        .expect("session")
+        .custody
+        .and_then(|custody| custody.situation)
 }
 
 /// Whether the target's list says the other host has newer work.

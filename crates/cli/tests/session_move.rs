@@ -744,7 +744,7 @@ fn a_host_that_is_no_target_yet_gets_the_commands_that_make_it_one() {
         text,
         "Not moved, nothing changed: mac-mini is not a move target yet.\n\
          \x20 here: pohunek move allow-to mac-mini\n\
-         \x20 on mac-mini: pohunek move allow-from <this host>\n\
+         \x20 on mac-mini, accept sessions of this host (see pohunek move allow-from --help)\n\
          \x20 then: pohunek session move mac-mini\n"
     );
     assert_eq!(code, Some(1));
@@ -1448,7 +1448,7 @@ fn the_consent_of_the_target_is_waited_for_in_a_terminal() {
              End it and move? [y/N] y\n\
              Moving fix-login (claude) to mac-mini.\n\
              mac-mini does not accept sessions from this host yet.\n\
-             \x20 on mac-mini, run: pohunek move allow-from <this host>\n\
+             \x20 on mac-mini, accept sessions of this host (see pohunek move allow-from --help)\n\
              \x20 waiting for that (Ctrl-C to stop waiting)\n\
              \x20 stopping the agent\n\
              \x20 sending\n\
@@ -1838,7 +1838,7 @@ fn all_moves_what_can_move_and_names_what_cannot() {
         String::from_utf8_lossy(&output.stdout),
         format!(
             "{}1 of 2 sessions moved, 1 not (see above).\n\
-             Stopped sessions left here: 1. To move one: pohunek session move mac-mini <session>\n",
+             Stopped sessions left here: 1.\n\x20 see them: pohunek session list\n",
             moved_lines("fix-login", "s-1")
         )
     );
@@ -2099,6 +2099,12 @@ fn take_over(machines: &Machines, arguments: &[&str]) -> std::process::Command {
 fn moved(state: &str, reason: Option<&str>, newer: bool, running: &str) -> Value {
     let mut info = session(&custody(state, "away", reason));
     info["custody"]["newer_work_on_peer"] = json!(newer);
+    info["custody"]["situation"] = json!(match (state, reason) {
+        _ if newer => "newer_work_on_peer",
+        ("superseded", Some("newer_work_here")) => "newer_work_here",
+        ("conflict", _) => "two_hosts",
+        _ => "moved_away",
+    });
     info["state"] = json!(running);
     info
 }
@@ -2632,4 +2638,43 @@ fn a_name_two_sessions_have_is_refused_by_attach_and_take_back() {
             "{asked:?}"
         );
     }
+}
+
+#[test]
+fn json_of_a_move_gives_every_next_step_as_a_command_with_its_effect() {
+    let machines = Machines::new(
+        Script {
+            plan: Some(refused("move_peer_not_allowed")),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    netbird(&machines);
+    let mut command = machines.command();
+    command.args(["--json", SESSION]);
+
+    let output = command.output().expect("run the CLI");
+
+    let printed: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
+    let steps: Vec<(String, String)> = printed["ok"]["commands"]
+        .as_array()
+        .expect("commands")
+        .iter()
+        .map(|step| {
+            (
+                step["effect"].as_str().expect("effect").to_owned(),
+                step["command"].as_str().expect("command").to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("allow_target", "pohunek move allow-to mac-mini".to_owned()),
+            ("allow_source", "pohunek move allow-from nb-self".to_owned()),
+            ("move", format!("pohunek session move mac-mini {SESSION}")),
+        ]
+        .map(|(effect, command)| (effect.to_owned(), command)),
+        "{printed}"
+    );
 }

@@ -12,8 +12,8 @@ use super::session::format_age;
 use serde::Serialize;
 
 use protocol::{
-    method, CustodyState, MoveStep, PreparedSession, ProtocolError, SessionInfo, SessionListParams,
-    MOVE_NEWER_WORK_HERE,
+    method, CustodyState, MoveSituation, PreparedSession, ProtocolError, SessionInfo,
+    SessionListParams,
 };
 
 use super::plugin::sanitize;
@@ -118,6 +118,22 @@ pub(super) enum Effect {
     MoveHere,
     /// Run on the owner of a session, so that it sends ahead to this host.
     AllowPrepare,
+    /// Moves the session to the host the command names.
+    Move,
+    /// Moves it and ends the work the agent left running.
+    MoveEndingBackground,
+    /// Moves it, waiting longer for the agent.
+    MoveWaitingLonger,
+    /// The owner approves a move the session asked for.
+    ApproveMove,
+    /// Withdraws a move that has not started.
+    CancelRequest,
+    /// Starts the stopped session again.
+    Resume,
+    /// Lets sessions of this host move to the named one.
+    AllowTarget,
+    /// Accepts sessions of the named host.
+    AllowSource,
 }
 
 /// A command that goes on from a result.
@@ -263,8 +279,13 @@ pub(super) fn moved_note(
             "{name} runs on {peer}: pohunek attach {peer}/{there}"
         ))
     };
-    let note = match custody.state {
-        CustodyState::Owner if custody.newer_work_on_peer => Note::choice(
+    if custody.state == CustodyState::Unknown {
+        return Some(Note::line(format!(
+            "{name} is handled by a newer pohunek; update this one."
+        )));
+    }
+    let note = match custody.situation? {
+        MoveSituation::NewerWorkOnPeer => Note::choice(
             format!(
                 "{name} here started from an older state than {peer} has. The newer work is on \
                  {peer}, stopped and kept. Nothing has to be done to keep this one."
@@ -296,45 +317,38 @@ pub(super) fn moved_note(
                 .with_consequence(format!("deletes the copy on {peer} and that work")),
             ],
         ),
-        CustodyState::Owner => match custody.move_step {
-            Some(MoveStep::Requested | MoveStep::Waiting) => {
-                Note::line(format!("{name} moves to {peer} when its turn ends."))
-            }
-            _ => return None,
-        },
-        CustodyState::Fenced => Note::line(format!(
+        MoveSituation::MovesAfterTurn => {
+            Note::line(format!("{name} moves to {peer} when its turn ends."))
+        }
+        MoveSituation::Moving => Note::line(format!(
             "{name} is moving to {peer}; it is paused here until that is done."
         )),
-        CustodyState::Releasing => Note::line(format!(
+        MoveSituation::AwaitingTarget => Note::line(format!(
             "{name} is moving to {peer}, which has not answered yet; this settles by itself."
         )),
-        CustodyState::Superseded if custody.reason.as_deref() == Some(MOVE_NEWER_WORK_HERE) => {
-            Note::choice(
-                format!(
-                    "{name} runs on {peer} from an older state. The newer work is here, stopped \
+        MoveSituation::NewerWorkHere => Note::choice(
+            format!(
+                "{name} runs on {peer} from an older state. The newer work is here, stopped \
                      and kept."
-                ),
-                vec![
-                    Choice::new(
-                        "keep this one",
-                        format!("{pohunek} session take-back {here}"),
-                        Effect::KeepThisCopy,
-                    )
-                    .with_consequence(format!("the copy on {peer} is stopped and kept")),
-                    Choice::new(
-                        "drop this one",
-                        format!("{pohunek} session rm {here}"),
-                        Effect::DeleteNewerWork,
-                    )
-                    .with_consequence("deletes this copy and its newer work"),
-                ],
-            )
-        }
-        CustodyState::Away | CustodyState::Superseded => runs_there(),
-        CustodyState::Conflict => contested(info, &name, &peer, here, there, pohunek),
-        CustodyState::Unknown => Note::line(format!(
-            "{name} is handled by a newer pohunek; update this one."
-        )),
+            ),
+            vec![
+                Choice::new(
+                    "keep this one",
+                    format!("{pohunek} session take-back {here}"),
+                    Effect::KeepThisCopy,
+                )
+                .with_consequence(format!("the copy on {peer} is stopped and kept")),
+                Choice::new(
+                    "drop this one",
+                    format!("{pohunek} session rm {here}"),
+                    Effect::DeleteNewerWork,
+                )
+                .with_consequence("deletes this copy and its newer work"),
+            ],
+        ),
+        MoveSituation::MovedAway => runs_there(),
+        MoveSituation::TwoHosts => contested(info, &name, &peer, here, there, pohunek),
+        MoveSituation::Unknown => return None,
     };
     Some(note)
 }
@@ -572,4 +586,52 @@ pub(super) fn newer_work_refusal(error: &CliError) -> Option<&ProtocolError> {
         return None;
     };
     (refused.code == "session_remove_newer_work").then_some(refused)
+}
+
+/// The commands a message of `session move` names, one a line: each stands at
+/// the end of its line, after a colon.
+pub(super) fn steps_in(message: &str) -> Vec<Step> {
+    message
+        .lines()
+        .filter_map(|line| {
+            let at = line.find(": pohunek ")?;
+            let label = line[..at].trim().trim_start_matches("- ");
+            let command = line[at + 2..].trim_end_matches('.').to_owned();
+            let effect = effect_of(&command, label)?;
+            Some(Step::new(command, effect, label))
+        })
+        .collect()
+}
+
+/// What the command a move suggests does.
+fn effect_of(command: &str, label: &str) -> Option<Effect> {
+    let effect = if command.contains(" --cancel") {
+        Effect::CancelRequest
+    } else if command.contains(" --end-background") {
+        Effect::MoveEndingBackground
+    } else if command.contains(" --wait-limit ") {
+        Effect::MoveWaitingLonger
+    } else if command.contains(" session move ") && label.starts_with("the owner") {
+        Effect::ApproveMove
+    } else if command.contains(" session move ") {
+        Effect::Move
+    } else if command.contains(" session take-back ") {
+        Effect::KeepThisCopy
+    } else if command.contains(" session resume ") {
+        Effect::Resume
+    } else if command.contains(" session inspect ")
+        || command.contains(" notifications list")
+        || command.contains(" session list")
+    {
+        Effect::Inspect
+    } else if command.contains(" move allow-to ") {
+        Effect::AllowTarget
+    } else if command.contains(" move allow-from ") {
+        Effect::AllowSource
+    } else if command.contains(" attach ") {
+        Effect::Open
+    } else {
+        return None;
+    };
+    Some(effect)
 }
