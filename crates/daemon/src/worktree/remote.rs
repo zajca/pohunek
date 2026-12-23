@@ -529,25 +529,25 @@ pub(super) fn unless_held(
         return refusal;
     };
     match add_refuses(repository, git, branch) {
-        Ok(true) => branch_in_use_error(branch),
-        Ok(false) | Err(_) => refusal,
+        Ok(Some(holder)) => held_error(branch, holder),
+        Ok(None) | Err(_) => refusal,
     }
 }
 
-/// Whether `git worktree add` refuses to check out `branch`: a worktree has it
-/// checked out, or has a detached `HEAD` and is rebasing or bisecting it.
+/// What makes `git worktree add` refuse to check out `branch`: a worktree has
+/// it checked out, or has a detached `HEAD` and is rebasing or bisecting it.
 ///
 /// This is narrower than [`branch_holder`], which guards a move of the branch:
 /// git adds a branch that a rebase only lists to update, and one named by the
 /// state a worktree kept after it switched to another branch.
-fn add_refuses(repository: &Path, git: &GitScope, branch: &str) -> Result<bool, String> {
+fn add_refuses(repository: &Path, git: &GitScope, branch: &str) -> Result<Option<Holder>, String> {
     if checked_out(repository, git, branch)? {
-        return Ok(true);
+        return Ok(Some(Holder::CheckedOut));
     }
     for git_dir in git_dirs(repository, git)? {
-        if operation_started_on(&git_dir, branch)?.is_none() {
+        let Some(operation) = operation_started_on(&git_dir, branch)? else {
             continue;
-        }
+        };
         let mut git_dir_option = std::ffi::OsString::from("--git-dir=");
         git_dir_option.push(&git_dir);
         let Some(git_dir_option) = git_dir_option.to_str() else {
@@ -559,10 +559,10 @@ fn add_refuses(repository: &Path, git: &GitScope, branch: &str) -> Result<bool, 
             &[git_dir_option, "rev-parse", "--symbolic-full-name", "HEAD"],
         )?;
         if head == "HEAD" {
-            return Ok(true);
+            return Ok(Some(Holder::Operation(operation)));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Whether a worktree, the main checkout included, has `branch` checked out.
@@ -608,8 +608,15 @@ fn refuse_held_branch(
 ) -> Result<(), ProtocolError> {
     match branch_holder(repository, git, branch).map_err(|message| inspect_error(&message))? {
         None => Ok(()),
-        Some(Holder::CheckedOut) => Err(branch_in_use_error(branch)),
-        Some(Holder::Operation(operation)) => Err(error(
+        Some(holder) => Err(held_error(branch, holder)),
+    }
+}
+
+/// The `worktree_branch_in_use` refusal of a branch held by `holder`.
+fn held_error(branch: &str, holder: Holder) -> ProtocolError {
+    match holder {
+        Holder::CheckedOut => branch_in_use_error(branch),
+        Holder::Operation(operation) => error(
             ErrorClass::Runtime,
             "worktree_branch_in_use",
             format!(
@@ -620,12 +627,12 @@ fn refuse_held_branch(
                 "finish or abort the {} there, or use a different branch for this session",
                 operation.noun()
             )),
-        )),
+        ),
     }
 }
 
 /// How another worktree holds a branch.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Holder {
     /// The branch is the worktree's checked-out HEAD.
     CheckedOut,

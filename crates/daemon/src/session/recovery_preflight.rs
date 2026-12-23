@@ -270,7 +270,8 @@ impl SessionRegistry {
     /// What `session.resume` would do for `id`, decided without a launch.
     ///
     /// Runs [`Self::recovery_preflight`] and the native reference check the
-    /// launch runs, without the lifecycle guard the launch holds.
+    /// launch runs. Takes no lifecycle guard itself; a caller that needs a
+    /// settled state holds it.
     ///
     /// # Errors
     ///

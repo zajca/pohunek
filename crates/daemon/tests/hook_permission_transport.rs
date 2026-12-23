@@ -2,15 +2,19 @@
 
 // Rust guideline compliant 2026-06-26
 
+use std::os::unix::fs::PermissionsExt as _;
+use std::time::Duration;
+
 use protocol::method;
 use serde_json::json;
 
 use pohunek_daemon::catalog_anchor::CatalogTrust;
+use pohunek_test_support::wait::wait_until;
 
 use crate::package_methods::{
     call, checkout, connect_tcp, connect_unix, host_trusting, install_trusting_runtime, refused,
-    spawn_servers_over, spawn_servers_trusting_repositories, start_named_session, DaemonLog,
-    RUNTIME,
+    spawn_servers_configured, spawn_servers_over, spawn_servers_trusting_repositories,
+    start_named_session, DaemonLog, RUNTIME,
 };
 
 /// Error code of a method the remote transport does not serve.
@@ -188,6 +192,85 @@ async fn a_resume_records_the_line_about_scripts_that_are_off() {
     let _: serde_json::Value = call(&mut local, method::SESSION_REMOVE, json!(session)).await;
 
     drop(local);
+    servers.stop().await;
+}
+
+/// A resume that can ask, sent while a stop of the session is under way, waits
+/// for the stop and then asks.
+#[tokio::test]
+async fn a_resume_sent_during_a_stop_asks_after_it() {
+    // Longer than any hang guard, so the stop ends only when the test lets it.
+    const HELD: Duration = Duration::from_secs(600);
+    let servers = spawn_servers_configured("hooks-stop", Some(""), |config| {
+        config.trusted_repositories = host_trusting(&[]);
+        config.stop_grace = HELD;
+        config.kill_reap_deadline = HELD;
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    install_trusting_runtime(&servers, &mut local).await;
+    let root = servers.plugins.parent().expect("the socket directory");
+    // `agent-argv` is the program that runtime launches.
+    let [program, started, stopping, release] =
+        ["agent-argv", "started", "stopping", "release"].map(|name| root.join(name));
+    nix::unistd::mkfifo(&release, nix::sys::stat::Mode::S_IRWXU).expect("create the FIFO");
+    // On the stop signal the program says so and waits to be released.
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\ntrap ': > \"{}\"; read -r _ < \"{}\"; exit 0' TERM\n\
+             : > \"{}\"\nsleep 900 &\nwait\n",
+            stopping.display(),
+            release.display(),
+            started.display(),
+        ),
+    )
+    .expect("write the program");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+        .expect("make the program executable");
+    let directory = checkout(root, "stopped", "https://github.com/acme/widgets.git");
+    let session = start_named_session(&mut local, RUNTIME, &directory, None).await;
+    let hooks = directory.join(".pohunek/hooks");
+    std::fs::create_dir_all(&hooks).expect("create the hook directory");
+    std::fs::write(hooks.join("session-start"), "true\n").expect("write the hook");
+    wait_until("the program traps the stop signal", || async {
+        started.exists().then_some(())
+    })
+    .await;
+
+    let mut other = connect_unix(&servers.socket).await;
+    let mut stop = Box::pin(call::<_, protocol::SessionStopResult>(
+        &mut local,
+        method::SESSION_STOP,
+        json!(session),
+    ));
+    tokio::select! {
+        _ = &mut stop => panic!("the stop answered while the program holds it"),
+        () = wait_until("the stop signals the program", || async {
+            stopping.exists().then_some(())
+        }) => {}
+    }
+    assert_eq!(servers.registry.lifecycle_claims(&session), 1, "the stop");
+    let asking = json!({ "session_id": session, "ask_repo_hooks": true });
+    let mut resume = Box::pin(refusal(&mut other, method::SESSION_RESUME, asking));
+    tokio::select! {
+        code = &mut resume => panic!("the resume answered during the stop: {code}"),
+        () = wait_until("the resume waits behind the stop", || async {
+            (servers.registry.lifecycle_claims(&session) == 2).then_some(())
+        }) => {}
+    }
+
+    let released = tokio::task::spawn_blocking(move || std::fs::write(release, "\n"));
+    let (stopped, code) = tokio::join!(stop, resume);
+    released
+        .await
+        .expect("the release runs")
+        .expect("release the program");
+    assert!(stopped.stopped, "the stop ended the session");
+    assert_eq!(code, protocol::HOOK_ANSWER_NEEDED_CODE);
+    let _: serde_json::Value = call(&mut local, method::SESSION_REMOVE, json!(session)).await;
+
+    drop((local, other));
     servers.stop().await;
 }
 

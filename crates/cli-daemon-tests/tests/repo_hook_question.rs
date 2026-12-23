@@ -303,6 +303,10 @@ async fn a_start_on_a_held_branch_asks_nothing() {
     let (status, shown) = start_on(&scene, "upper", &[], None);
     assert_ne!(status, 0, "{shown}");
     assert!(shown.contains("worktree_branch_in_use"), "{shown}");
+    assert!(
+        shown.contains("is being rebased in another worktree"),
+        "{shown}"
+    );
 
     for branch in ["lower", "stale"] {
         let (status, shown) = start_on(&scene, branch, &[], Some(b"y"));
