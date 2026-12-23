@@ -105,38 +105,65 @@ async fn a_seed_is_built_within_a_deadline_under_any_setting_of_the_owner() {
     .await;
     let repository = directory.path().join("repository");
     repository_with_history(&repository);
-    let mut settings = config(directory.path(), supervisor, guest);
+    // The short deadline is for the git that never ends alone: what must
+    // succeed has the ordinary one.
+    let mut settings = config(directory.path(), supervisor.clone(), guest.clone());
     settings.build_deadline = SHORT_DEADLINE;
-    let host = std::sync::Arc::new(SandboxHost::new(settings));
+    let hurried = SandboxHost::new(settings);
+    let host = std::sync::Arc::new(SandboxHost::new(config(
+        directory.path(),
+        supervisor,
+        guest,
+    )));
 
     // A git that never ends, as one on a mount or remote that does not answer.
-    let started = directory.path().join("started");
     let stalls = git_that(
         directory.path(),
         "git-stalls",
+        "for argument; do [ \"$argument\" = pack-objects ] && exec sleep 600; done\n\
+         exec /usr/bin/git \"$@\"",
+    );
+    let refused = hurried
+        .prepare("s-01STALLED", &work(&stalls, &repository))
+        .await
+        .expect_err("a build that does not end");
+    assert!(refused.msg.contains("not built within"), "{refused:?}");
+
+    // A build that waits for the scenario holds up no status.
+    let gated = directory.path().join("gated");
+    repository_with_history(&gated);
+    git(&gated, &["commit", "-q", "--allow-empty", "-m", "gated"]);
+    let started = directory.path().join("started");
+    let open = directory.path().join("open");
+    let waits = git_that(
+        directory.path(),
+        "git-waits",
         &format!(
-            "for argument; do [ \"$argument\" = pack-objects ] && touch {} && exec sleep 600; \
-             done\nexec /usr/bin/git \"$@\"",
-            started.display()
+            "for argument; do if [ \"$argument\" = pack-objects ]; then touch {}; \
+             while [ ! -e {} ]; do sleep 0.05; done; fi; done\nexec /usr/bin/git \"$@\"",
+            started.display(),
+            open.display()
         ),
     );
-    let stalled = work(&stalls, &repository);
+    let waiting = work(&waits, &gated);
     let preparing = tokio::spawn({
         let host = std::sync::Arc::clone(&host);
-        async move { host.prepare("s-01STALLED", &stalled).await }
+        async move { host.prepare("s-01WAITING", &waiting).await }
     });
-    pohunek_test_support::wait::wait_until("the stalled git", || async {
+    pohunek_test_support::wait::wait_until("the waiting git", || async {
         started.exists().then_some(())
     })
     .await;
     let status = host.status().await.expect("a status during a build");
     assert_eq!(status.state, SandboxSetupState::Ready, "{status:?}");
     assert!(!preparing.is_finished(), "the build still runs");
-    let refused = preparing
+    std::fs::write(&open, "").expect("open the gate");
+    preparing
         .await
         .expect("the prepare ends")
-        .expect_err("a build that does not end");
-    assert!(refused.msg.contains("not built within"), "{refused:?}");
+        .expect("a seed once the gate is open");
+
+    no_room_for_the_seed_is_named(&host, directory.path()).await;
 
     // Settings an owner can have, given here as git takes them from anywhere.
     let settings = git_that(
@@ -187,6 +214,39 @@ async fn a_seed_is_built_within_a_deadline_under_any_setting_of_the_owner() {
     host.prepare("s-01PARTIAL", &wanted)
         .await
         .expect("a seed after the remedy");
+}
+
+/// A disk that fills while the seed is built: the refusal gives the error of
+/// the git that met it, not of the one that lost its reader, and the room left.
+async fn no_room_for_the_seed_is_named(host: &SandboxHost, directory: &Path) {
+    let full = directory.join("full");
+    repository_with_history(&full);
+    // Incompressible and far above what a pipe holds.
+    let mut noise = vec![0; 4 * 1024 * 1024];
+    std::io::Read::read_exact(
+        &mut std::fs::File::open("/dev/urandom").expect("open the source of noise"),
+        &mut noise,
+    )
+    .expect("read noise");
+    std::fs::write(full.join("noise"), noise).expect("write a file");
+    git(&full, &["add", "noise"]);
+    git(&full, &["commit", "-q", "-m", "noise"]);
+    let fills = git_that(
+        directory,
+        "git-fills",
+        "for argument; do if [ \"$argument\" = index-pack ]; then head -c 4096 >/dev/null; \
+         echo 'fatal: write error: No space left on device' >&2; exit 128; fi; done\n\
+         exec /usr/bin/git \"$@\"",
+    );
+    let refused = host
+        .prepare("s-01FULL", &work(&fills, &full))
+        .await
+        .expect_err("no room for the seed");
+    for said in ["index-pack", "No space left on device", "MiB free"] {
+        assert!(refused.msg.contains(said), "{said}: {refused:?}");
+    }
+    let remedy = refused.recover.expect("a remedy");
+    assert!(remedy.starts_with("free space"), "{remedy}");
 }
 
 /// What the guest's program says of the history it was given.

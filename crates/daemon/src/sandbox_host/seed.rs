@@ -151,11 +151,16 @@ pub(super) async fn repository(
     drop(wanted);
     let copied = tokio::io::copy(&mut packed, &mut received).await;
     drop((packed, received));
-    for (child, what, said) in [
-        (&mut pack, "pack-objects", pack_said),
-        (&mut index, "index-pack", index_said),
-    ] {
-        let status = child.wait().await?;
+    let mut ends = [
+        (pack.wait().await?, "pack-objects", pack_said),
+        (index.wait().await?, "index-pack", index_said),
+    ];
+    // A broken pipe says that `index-pack` went away, and `pack-objects` ended
+    // for that reason alone.
+    if matches!(&copied, Err(error) if error.kind() == io::ErrorKind::BrokenPipe) {
+        ends.reverse();
+    }
+    for (status, what, said) in ends {
         if !status.success() {
             let said = said.await.map_err(io::Error::other)?;
             return Err(failed_with(what, status, &said));
