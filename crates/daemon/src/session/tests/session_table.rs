@@ -21,6 +21,9 @@ async fn let_spawned_tasks_park() {
 async fn read_requests_answer_while_another_reader_holds_the_session_table() {
     let (registry, _data, _logs) = retention_registry("read-beside-reader");
     let session = exited_session(&registry, None).await;
+    // Recording an exit goes on after the state turns terminal and takes the
+    // table for writing, and a queued writer holds back every later reader.
+    registry.settled(&session.id).await;
     let reader = registry.inner.sessions.read().await;
 
     let listed = guard(
