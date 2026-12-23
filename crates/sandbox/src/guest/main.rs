@@ -20,19 +20,23 @@ mod tools;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod user;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn main() -> std::process::ExitCode {
-    // The installer checks each program it copies by this answer.
+    // The installer checks each program it copies by this answer, and a
+    // workspace build has this program on every platform.
     if std::env::args_os()
         .nth(1)
         .is_some_and(|name| name == "--version")
     {
         return print_version();
     }
-    machine::main()
+    run()
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run() -> std::process::ExitCode {
+    machine::main()
+}
+
 fn print_version() -> std::process::ExitCode {
     use std::io::Write as _;
 
@@ -44,7 +48,7 @@ fn print_version() -> std::process::ExitCode {
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn main() -> std::process::ExitCode {
+fn run() -> std::process::ExitCode {
     use std::io::Write as _;
 
     // A closed standard error leaves only the exit status to report with.

@@ -111,6 +111,8 @@ mod service_launchd;
 mod service_lock;
 #[path = "service_lock_terminal.rs"]
 mod service_lock_terminal;
+#[path = "service_stage_helpers.rs"]
+mod service_stage_helpers;
 #[path = "service_systemd.rs"]
 mod service_systemd;
 #[path = "service_upgrade.rs"]
