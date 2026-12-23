@@ -252,7 +252,6 @@ enum Commands {
     },
 
     /// Which hosts sessions may move to and come from.
-    #[command(hide = true)]
     Move {
         #[command(subcommand)]
         action: commands::move_hosts::MoveAction,
@@ -955,10 +954,6 @@ enum DaemonAction {
 
 #[derive(Debug, Subcommand)]
 enum SessionAction {
-    /// Move a session to another host, or take it back.
-    #[command(flatten)]
-    Moving(commands::session_move::MoveCommand),
-
     /// Start a new session.
     New {
         /// Agent name to start: an installed runtime (the built-in `shell`, or a package runtime such as `codex`, `claude` or `hermes`) or a host
@@ -1160,7 +1155,6 @@ enum SessionAction {
         /// part in, without the table.
         #[arg(
             long = "moved",
-            hide = true,
             conflicts_with_all = [
                 "json", "quiet", "tree", "all_hosts", "filters", "metadata_eq",
                 "metadata_has", "spawned_by", "top_level",
@@ -1492,6 +1486,10 @@ enum SessionAction {
         #[command(subcommand)]
         action: SessionRetentionAction,
     },
+
+    /// Move a session to another host, or take it back.
+    #[command(flatten)]
+    Moving(commands::session_move::MoveCommand),
 }
 
 #[derive(Debug, Subcommand)]

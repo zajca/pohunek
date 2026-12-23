@@ -704,6 +704,7 @@ async fn run() -> Result<(), DaemonError> {
         worker_runtime_root: Some(paths.runtime_dir.join(WORKERS_SUBDIR)),
         worker_state_root: Some(paths.state_dir.join(WORKERS_SUBDIR)),
         move_staging_root: Some(paths.state_dir.join("moves")),
+        session_move: true,
         ..SessionRegistryConfig::default()
     };
     let (sessions, shutdown_plan, memory_runtime) =

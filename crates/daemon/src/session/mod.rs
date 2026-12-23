@@ -785,7 +785,8 @@ pub struct SessionRegistryConfig {
     pub create_drain_timeout: Duration,
     /// Limits of session moves (`[move]` in `service.toml`).
     pub move_limits: pohunek_service_config::MoveLimits,
-    /// Whether `session.move` is served. The daemon leaves it off.
+    /// Whether sessions move to and from other hosts. It needs
+    /// [`Self::move_staging_root`], which a registry of a test may not have.
     pub session_move: bool,
     /// Longest run of the login check a move asks of the agent program.
     pub move_login_check_timeout: Duration,

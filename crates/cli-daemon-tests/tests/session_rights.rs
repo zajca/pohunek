@@ -330,6 +330,13 @@ fn assert_denied(result: &(i32, String), reason: &str) {
 /// Rows 1-4, 8 and 9: a worker is confined to its descendants, the owner is
 /// not, a manager reaches its worker, and a worker answers its manager.
 #[test]
+fn the_daemon_says_that_it_moves_sessions() {
+    let scenario = Scenario::start();
+    let inspected = scenario.host.ok(&["host", "inspect", "local"]);
+    assert_eq!(inspected["session_move_supported"], true, "{inspected}");
+}
+
+#[test]
 fn a_session_reaches_its_descendants_and_its_parent_only() {
     let scenario = Scenario::start();
     let manager = scenario.spawn(AGENT_PROFILE, "manager", None);

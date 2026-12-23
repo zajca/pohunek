@@ -20,7 +20,8 @@ export type MoveSendEntry = {
    */
   session_may_move?: SessionMovePolicy;
   /**
-   * Whether closing the lid moves sessions there.
+   * Whether a lid-close helper may move sessions there. It is stored for
+   * that helper; the daemon does nothing on it.
    */
   on_lid_close?: boolean;
   /**

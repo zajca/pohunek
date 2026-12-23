@@ -20,7 +20,7 @@ export type MoveAllowTargetParams = {
    */
   session_may_move?: SessionMovePolicy;
   /**
-   * Whether closing the lid moves sessions there.
+   * Whether a lid-close helper may move sessions there; stored for it.
    */
   on_lid_close?: boolean;
   /**

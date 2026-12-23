@@ -49,7 +49,8 @@ pub struct MoveSendEntry {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<SessionMovePolicy>", optional))]
     pub session_may_move: SessionMovePolicy,
-    /// Whether closing the lid moves sessions there.
+    /// Whether a lid-close helper may move sessions there. It is stored for
+    /// that helper; the daemon does nothing on it.
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub on_lid_close: bool,
@@ -74,7 +75,7 @@ pub struct MoveAllowTargetParams {
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<SessionMovePolicy>", optional))]
     pub session_may_move: SessionMovePolicy,
-    /// Whether closing the lid moves sessions there.
+    /// Whether a lid-close helper may move sessions there; stored for it.
     #[serde(default)]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub on_lid_close: bool,

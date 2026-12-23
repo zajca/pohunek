@@ -62,10 +62,13 @@ const MAX_REDIRECTS: usize = 4;
 /// The `session` subcommands of a move.
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum MoveCommand {
-    /// Move a session to another host. Inside a session or its worktree the
-    /// session need not be named. A working agent is waited for. Run by a
-    /// session for itself, it asks and returns: the move follows its turn.
-    #[command(hide = true)]
+    /// Move a session to another host
+    ///
+    /// Inside a session or its worktree the session need not be named. A
+    /// working agent is waited for. Run by a session for itself, it asks and
+    /// returns: the move follows its turn. The other host accepts this one
+    /// once with `pohunek move allow-from`, and the command to run there is
+    /// printed.
     Move {
         /// Host the session moves to, as `pohunek host list` names it.
         #[arg(value_name = "HOST")]
@@ -100,7 +103,6 @@ pub(crate) enum MoveCommand {
 
     /// Start a session here from what its host sent ahead, when that host
     /// does not answer.
-    #[command(hide = true)]
     TakeOver {
         /// The session's name or id; not needed when only one can be started.
         session: Option<String>,
@@ -115,14 +117,12 @@ pub(crate) enum MoveCommand {
 
     /// Stop showing that another host has newer work of a session. Nothing is
     /// deleted on either host.
-    #[command(hide = true)]
     Keep {
         /// Session target: `session-id` or `<host>/<session-id>`.
         target: Target,
     },
 
     /// Own a moved session again when its other host is gone.
-    #[command(hide = true)]
     TakeBack {
         /// Session target: `session-id` or `<host>/<session-id>`.
         target: Target,
