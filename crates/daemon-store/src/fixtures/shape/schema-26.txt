@@ -298,6 +298,8 @@ session.info.warnings[].kind=fetch
 session.info.warnings[].kind=hook
 session.info.warnings[].kind=native_recovery
 session.info.warnings[].kind=runtime_version_untested
+session.info.warnings[].kind=sandbox_starts_at_root
+session.info.warnings[].kind=sandbox_tool_left_out
 session.info.warnings[].kind=setup_script
 session.info.warnings[].kind=uncommitted_outside
 session.info.warnings[].message
