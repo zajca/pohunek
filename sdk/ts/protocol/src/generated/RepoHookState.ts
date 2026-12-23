@@ -3,4 +3,4 @@
 /**
  * What the owner answered for one repository hook script.
  */
-export type RepoHookState = "allowed" | "declined" | "new" | "changed" | "unusable";
+export type RepoHookState = "allowed" | "declined" | "new" | "changed" | "unusable" | "checkout_only";

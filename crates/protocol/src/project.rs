@@ -134,6 +134,9 @@ pub enum RepoHookState {
     Changed,
     /// The script can never run.
     Unusable,
+    /// Git rewrites the script on checkout, so a commit does not show what
+    /// would run.
+    CheckoutOnly,
     /// A value a newer daemon sent that this build does not know. Only the
     /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
     /// rejects the value and the daemon never holds or emits one.
@@ -207,6 +210,11 @@ pub struct HookReview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub kept_branch: Option<String>,
+    /// The ref that keeps the previous head of a branch a refused create had
+    /// already reset to the remote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub backup_ref: Option<String>,
     /// Whether this start cannot go without a script it asks about: the host's
     /// `hooks.required` names `post-create` and the start runs it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

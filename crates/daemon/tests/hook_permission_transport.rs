@@ -5,8 +5,12 @@
 use protocol::method;
 use serde_json::json;
 
+use pohunek_daemon::catalog_anchor::CatalogTrust;
+
 use crate::package_methods::{
-    call, connect_tcp, connect_unix, refused, spawn_servers_over, DaemonLog,
+    call, checkout, connect_tcp, connect_unix, host_trusting, install_trusting_runtime, refused,
+    spawn_servers_over, spawn_servers_trusting_repositories, start_named_session, DaemonLog,
+    RUNTIME,
 };
 
 /// Error code of a method the remote transport does not serve.
@@ -134,6 +138,45 @@ async fn a_remote_start_is_never_refused_for_an_answer() {
     );
 
     drop(remote);
+    drop(local);
+    servers.stop().await;
+}
+
+/// A resume that cannot ask records its line with the session, so a later
+/// inspect shows it too.
+#[tokio::test]
+async fn a_resume_records_the_line_about_scripts_that_are_off() {
+    let servers = spawn_servers_trusting_repositories(
+        "hooks-resume",
+        Some(""),
+        CatalogTrust::Absent,
+        host_trusting(&[]),
+    )
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    install_trusting_runtime(&servers, &mut local).await;
+    let root = servers.plugins.parent().expect("the socket directory");
+    let directory = checkout(root, "resumed", "https://github.com/acme/widgets.git");
+    let session = start_named_session(&mut local, RUNTIME, &directory, None).await;
+    let hooks = directory.join(".pohunek/hooks");
+    std::fs::create_dir_all(&hooks).expect("create the hook directory");
+    std::fs::write(hooks.join("session-start"), "true\n").expect("write the hook");
+
+    let _: protocol::SessionStopResult =
+        call(&mut local, method::SESSION_STOP, json!(session)).await;
+    let _: protocol::SessionResumeResult =
+        call(&mut local, method::SESSION_RESUME, json!(session)).await;
+    let inspected: protocol::SessionInfo =
+        call(&mut local, method::SESSION_INSPECT, json!(session)).await;
+    assert!(
+        inspected.warnings.iter().any(|warning| warning
+            .message
+            .contains("Repository scripts are off until you allow them: session-start.")),
+        "{:?}",
+        inspected.warnings
+    );
+    let _: serde_json::Value = call(&mut local, method::SESSION_REMOVE, json!(session)).await;
+
     drop(local);
     servers.stop().await;
 }

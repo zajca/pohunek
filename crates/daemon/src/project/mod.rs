@@ -26,14 +26,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use protocol::{
-    ErrorClass, HookReview, ProjectHookScriptsParams, ProjectInfo, ProjectListFilter,
-    ProjectShowResult, ProjectSource, ProjectWorktree, ProtocolError, RepoHookKind, RepoHookScript,
-    MAX_PROJECT_NAME_BYTES,
+    ErrorClass, HookReview, HookReviewScript, ProjectHookScriptsParams, ProjectInfo,
+    ProjectListFilter, ProjectShowResult, ProjectSource, ProjectWorktree, ProtocolError,
+    RepoHookKind, RepoHookScript, RepoHookState, MAX_PROJECT_NAME_BYTES,
 };
 
 use crate::store::{ProjectRecord, ProjectResolution, Store, StoreMutation, WorktreeStatus};
 use crate::time::now_rfc3339;
-use crate::worktree::{canonical_or_original, commit_candidates, file_candidates, Gate};
+use crate::worktree::{canonical_or_original, commit_id, file_candidates, read_commit, Gate};
 
 /// Scripts one list of a project's answers holds at most. An older entry is
 /// dropped first: it lets the hooks of long-lived worktrees keep running across
@@ -213,11 +213,20 @@ impl ProjectManager {
         search_path: &crate::runtime::SearchPath,
     ) -> Result<HookReview, ProtocolError> {
         let project = self.resolve(&params.reference)?;
+        let mut converted = Vec::new();
         let candidates = match (&params.commit, &params.checkout) {
-            (Some(revision), None) => commit_candidates(&project.repo_root, revision, search_path)
-                .map_err(|reason| {
+            (Some(revision), None) => {
+                // Git reports every path of an unknown revision as missing,
+                // which would read as a commit without scripts.
+                let id = commit_id(&project.repo_root, revision, search_path).ok_or_else(|| {
+                    hooks_unreadable(format!("{revision:?} names no commit of the repository"))
+                })?;
+                let read = read_commit(&project.repo_root, &id, search_path).map_err(|reason| {
                     hooks_unreadable(format!("cannot read the commit {revision:?}: {reason}"))
-                })?,
+                })?;
+                converted = read.converted;
+                read.candidates
+            }
             (None, checkout) => {
                 if checkout.is_none() && project.is_bare {
                     return Err(hooks_unreadable(
@@ -244,7 +253,20 @@ impl ProjectManager {
             project: &project,
             requires_post_create,
         };
-        Ok(gate.review(candidates))
+        let mut review = gate.review(candidates);
+        review
+            .scripts
+            .extend(converted.into_iter().map(|(event, path)| HookReviewScript {
+                event,
+                path: path.into(),
+                state: RepoHookState::CheckoutOnly,
+                sha256: None,
+                content_base64: None,
+                reason: None,
+                required: requires_post_create && event == RepoHookKind::PostCreate,
+            }));
+        review.scripts.sort_by_key(|script| script.event);
+        Ok(review)
     }
 
     /// Writes the outcome of a project's takeover: `hooks`, oldest first, join

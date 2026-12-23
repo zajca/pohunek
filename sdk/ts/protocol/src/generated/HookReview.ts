@@ -26,6 +26,11 @@ export type HookReview = {
    */
   kept_branch?: string;
   /**
+   * The ref that keeps the previous head of a branch a refused create had
+   * already reset to the remote.
+   */
+  backup_ref?: string;
+  /**
    * Whether this start cannot go without a script it asks about: the host's
    * `hooks.required` names `post-create` and the start runs it.
    */

@@ -264,6 +264,11 @@ impl Scene {
         self.harness.json(&args).await
     }
 
+    /// Any command through the harness, with its exit status.
+    pub(crate) async fn harness_json(&self, args: &[&str]) -> (i32, Value) {
+        self.harness.json(args).await
+    }
+
     pub(crate) async fn created_on(&self, branch: &str) -> Value {
         let (code, created) = self.new_on(branch, &[]).await;
         assert_eq!(code, 0, "{created}");

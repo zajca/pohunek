@@ -20,10 +20,10 @@ const ROOT_NEW_SESSION_INDEX: usize = 3;
 const ROOT_RENAME_INDEX: usize = 4;
 /// Root row for taking the session's ownership from this attach.
 const ROOT_CLAIM_OWNERSHIP_INDEX: usize = 5;
-/// Cursor row of the rename input, relative to the first body line.
 /// Width a notice is broken at, so the dialog fits an 80-column terminal.
 const NOTICE_LINE_CHARS: usize = 48;
 
+/// Cursor row of the rename input, relative to the first body line.
 const RENAME_INPUT_CURSOR_ROW: u16 = 0;
 /// Visible prompt before the editable rename buffer.
 const RENAME_INPUT_PREFIX: &str = "Name: ";

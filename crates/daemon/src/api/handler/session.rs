@@ -230,13 +230,15 @@ pub(super) async fn handle_session_resume(request: &Request, state: &DaemonState
         };
     match state
         .sessions
-        .resume_configured(params.session_id(), change, params.recovery_note())
+        .resume_noting_scripts(
+            params.session_id(),
+            change,
+            params.recovery_note(),
+            hooks_off,
+        )
         .await
     {
-        Ok(mut session) => {
-            session.warnings.extend(hooks_off);
-            ok_value(request, &SessionResumeResult { session })
-        }
+        Ok(session) => ok_value(request, &SessionResumeResult { session }),
         Err(err) => error_value(request, err),
     }
 }

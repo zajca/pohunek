@@ -73,7 +73,7 @@ use fetch::{fetch_origin, FetchedBase};
 pub(crate) use fetch_ref::check_session_fetch_request;
 use fetch_ref::delete_session_fetched_ref;
 pub(crate) use hook_gate::{
-    check_directory, commit_candidates, file_candidates, Gate, IN_PLACE_EVENTS,
+    check_directory, commit_id, file_candidates, read_commit, Gate, IN_PLACE_EVENTS,
     RESUMED_WORKTREE_EVENTS,
 };
 pub(crate) use hook_review::{
@@ -696,17 +696,13 @@ impl WorktreeManager {
             git.layer,
             self.config_dir.as_deref(),
         )
-        .map_err(|err| {
-            match source
-                .as_ref()
-                .and_then(|source| source.backup_ref.as_deref())
-            {
-                Some(backup) => note_backup(err, &req.branch, backup),
-                None => err,
-            }
-        })?;
+        .map_err(|err| noting_backup(err, req, source.as_ref()))?;
         if let Some(gate) = &gate {
-            gate.after_checkout(&path, &repository, new_branch, &mut warnings)?;
+            let backup = source
+                .as_ref()
+                .and_then(|source| source.backup_ref.as_deref());
+            gate.after_checkout(&path, &repository, new_branch, backup, &mut warnings)
+                .map_err(|err| noting_backup(err, req, source.as_ref()))?;
         }
         // Post-create hook (replaces the legacy `.pohunek/setup` script, which it
         // still falls back to): runs IN the freshly created worktree.
@@ -721,8 +717,10 @@ impl WorktreeManager {
             &mut warnings,
             &mut stderr_tails,
         ) {
+            let held = hook_gate::held_by_branch(&repository, &req.branch, &path, &git.search_path);
             return Err(post_create_error(
                 &failure,
+                held,
                 &warnings,
                 &stderr_tails,
                 req,
@@ -2250,6 +2248,18 @@ fn last_warning_detail(warnings: &[SessionWarning], outcome: HookRunOutcome) -> 
         .unwrap_or_else(|| format!("the hook {}", outcome.as_str()))
 }
 
+/// `err`, naming the ref that keeps the head a remote-sourced create reset.
+fn noting_backup(
+    err: ProtocolError,
+    req: &WorktreeRequest,
+    source: Option<&WorktreeSource>,
+) -> ProtocolError {
+    match source.and_then(|source| source.backup_ref.as_deref()) {
+        Some(backup) => note_backup(err, &req.branch, backup),
+        None => err,
+    }
+}
+
 /// The `hook_required_failed` error of a required `post-create` hook, with the
 /// stderr tail of the script that failed (the last warning's).
 ///
@@ -2257,6 +2267,7 @@ fn last_warning_detail(warnings: &[SessionWarning], outcome: HookRunOutcome) -> 
 /// and runs the remove hooks.
 fn post_create_error(
     failure: &RequiredHookFailure,
+    held: bool,
     warnings: &[SessionWarning],
     stderr_tails: &[HookStderrTail],
     req: &WorktreeRequest,
@@ -2270,11 +2281,9 @@ fn post_create_error(
             reason,
             req.project_id.as_deref(),
             &req.branch,
+            held,
         );
-        return match backup {
-            Some(backup) => note_backup(err, &req.branch, backup),
-            None => err,
-        };
+        return noting_backup(err, req, source);
     }
     let tail = stderr_tails
         .iter()

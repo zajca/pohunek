@@ -6,12 +6,9 @@
 
 // Rust guideline compliant 2026-06-26
 
-use std::io::{self, IsTerminal as _};
 use std::path::{Path, PathBuf};
 
-use protocol::{
-    method, ErrorClass, HookReview, ProjectHookScriptsParams, ProtocolError, RepoHookState,
-};
+use protocol::{method, ErrorClass, HookReview, ProjectHookScriptsParams, ProtocolError};
 
 use crate::client::Client;
 use crate::commands::hooks_question::{self, escaped, Reply};
@@ -38,6 +35,10 @@ pub(crate) struct HooksArgs {
     pub(crate) json: bool,
 }
 
+/// Printed when no shown script takes an answer.
+const NOTHING_TO_ANSWER: &str = "Nothing to allow: none of these can be answered. A script \
+that cannot run stays off; change it, or use a host script.";
+
 /// Run `project hooks` against the daemon for `host`.
 pub(crate) async fn run(host: &str, paths: &Paths, args: HooksArgs) -> Result<(), CliError> {
     if !is_local_host(host) {
@@ -54,9 +55,16 @@ pub(crate) async fn run(host: &str, paths: &Paths, args: HooksArgs) -> Result<()
         commit: args.commit,
     };
     let review = scripts(&mut client, params.clone()).await?;
-    let answerable = review.answerable && !review.scripts.is_empty();
-    let interactive = !args.json && io::stdin().is_terminal() && io::stderr().is_terminal();
-    if args.yes {
+    // A script without a digest cannot be answered: it can never run, or a
+    // commit does not show what would.
+    let answered = review
+        .scripts
+        .iter()
+        .filter(|script| script.sha256.is_some())
+        .count();
+    let answerable = review.answerable && answered > 0;
+    let interactive = !args.json && hooks_question::at_terminal();
+    if args.yes && answered > 0 {
         hooks_question::answer(&mut client, &review, true).await?;
     } else if interactive && answerable {
         return ask(&mut client, &review).await;
@@ -80,7 +88,9 @@ pub(crate) async fn run(host: &str, paths: &Paths, args: HooksArgs) -> Result<()
         review
     };
     print!("{}", hooks_question::render(&shown.scripts, true).0);
-    if args.yes {
+    if answered == 0 {
+        eprintln!("{NOTHING_TO_ANSWER}");
+    } else if args.yes {
         println!(
             "Every script shown as allowed runs. post-create does not run for worktrees that \
              already exist."
@@ -94,10 +104,14 @@ pub(crate) async fn run(host: &str, paths: &Paths, args: HooksArgs) -> Result<()
     Ok(())
 }
 
-/// Asks about every script shown: yes allows all of them, no turns all of them
-/// off, and leaving keeps the answers on record.
+/// Asks about every script shown that can be answered: yes allows all of them,
+/// no turns all of them off, and leaving keeps the answers on record.
 async fn ask(client: &mut Client, review: &HookReview) -> Result<(), CliError> {
-    let count = review.scripts.len();
+    let count = review
+        .scripts
+        .iter()
+        .filter(|script| script.sha256.is_some())
+        .count();
     let intro = if count == 1 {
         "This repository has a script that runs on this computer as you:".to_owned()
     } else {
@@ -105,22 +119,19 @@ async fn ask(client: &mut Client, review: &HookReview) -> Result<(), CliError> {
     };
     let them = if count == 1 { "it" } else { "them" };
     let question = format!("Run {them}?  y = yes   n = no, turn {them} off");
-    let off_for_good = review
-        .scripts
-        .iter()
-        .all(|script| script.state != RepoHookState::Unusable);
+    let left = if count < review.scripts.len() {
+        " A script without an answer above stays off."
+    } else {
+        ""
+    };
     match hooks_question::ask(intro, review.scripts.clone(), question, "keep").await? {
         Reply::Yes => {
             hooks_question::answer(client, review, true).await?;
-            println!("Allowed. A changed script is asked about again.");
+            println!("Allowed. A changed script is asked about again.{left}");
         }
         Reply::No => {
             hooks_question::answer(client, review, false).await?;
-            if off_for_good {
-                println!("Turned off.");
-            } else {
-                println!("Turned off; a script that cannot run stays off.");
-            }
+            println!("Turned off.{left}");
         }
         Reply::Cancelled | Reply::Silent => println!("Nothing changed."),
     }

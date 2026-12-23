@@ -56,10 +56,20 @@ pub(crate) enum Reply {
     Silent,
 }
 
-/// Whether this invocation can ask: both ends of the question are a terminal,
-/// the output is for a person and the daemon is on this host.
+/// Whether this invocation can ask: a person is at its terminal and the daemon
+/// is on this host.
 pub(crate) fn can_ask(host: &str, json: bool) -> bool {
-    !json && is_local_host(host) && io::stdin().is_terminal() && io::stderr().is_terminal()
+    !json && is_local_host(host) && at_terminal()
+}
+
+/// Whether both ends of a question are a terminal that this process is in the
+/// foreground of. A background job, also one started by `timeout`, would be
+/// stopped by the kernel when it changes the terminal.
+pub(crate) fn at_terminal() -> bool {
+    let stdin = io::stdin();
+    stdin.is_terminal()
+        && io::stderr().is_terminal()
+        && nix::unistd::tcgetpgrp(&stdin).is_ok_and(|group| group == nix::unistd::getpgrp())
 }
 
 /// The scripts a refused start asks about.
@@ -85,6 +95,14 @@ pub(crate) async fn settle(
     review: &HookReview,
     cancelled: &str,
 ) -> Result<bool, CliError> {
+    // Printed once, whatever the reply: the old head is reachable only
+    // through the ref, and the repeated request does not report it.
+    if let Some(backup) = &review.backup_ref {
+        eprintln!(
+            "The branch was reset to the remote; its previous head is kept as {}.",
+            escaped(backup.as_bytes())
+        );
+    }
     let count = review.scripts.len();
     let (it, them) = if count == 1 {
         ("a script that", "it")
@@ -215,6 +233,10 @@ enum Key {
 /// among them, do nothing: both answers last, so a pasted newline must give
 /// neither.
 fn read_reply(screen: &str) -> Result<Key, CliError> {
+    // The job may have left the foreground since it was judged.
+    if !at_terminal() {
+        return Ok(Key::Reply(Reply::Silent));
+    }
     let stdin = io::stdin();
     // Raw before the screen, discarding what was typed ahead: a key typed
     // once the question shows is kept.
@@ -343,6 +365,7 @@ pub(crate) fn state_label(script: &HookReviewScript) -> String {
         RepoHookState::Declined => "declined",
         RepoHookState::New => "new",
         RepoHookState::Changed => "changed since you allowed it",
+        RepoHookState::CheckoutOnly => "git rewrites it on checkout; read it with --checkout <dir>",
         RepoHookState::Unusable => {
             return format!(
                 "cannot run: it {}",

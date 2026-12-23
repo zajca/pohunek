@@ -40,7 +40,7 @@ use pohunek_test_support::time::{AutoAdvanceInhibitor, TIMER_TICK};
 use pohunek_test_support::worker_binary;
 
 /// Runtime id of the fixture package.
-const RUNTIME: &str = "pi";
+pub(crate) const RUNTIME: &str = "pi";
 
 /// Wire code of a package method refused on a remote connection.
 const LOCAL_ONLY: &str = "local_only_method";
@@ -99,7 +99,7 @@ pub(crate) struct Servers {
     pub(crate) socket: PathBuf,
     /// The metadata store, when the registry owns one.
     pub(crate) store: Option<PathBuf>,
-    plugins: PathBuf,
+    pub(crate) plugins: PathBuf,
     /// Directory the daemon reads host profiles from.
     agents: PathBuf,
     shutdown: oneshot::Sender<()>,
@@ -154,7 +154,7 @@ async fn spawn_servers_trusting(
 
 /// [`spawn_servers_trusting`] over a host whose `checkout_trust` lists
 /// `trusted_repositories`.
-async fn spawn_servers_trusting_repositories(
+pub(crate) async fn spawn_servers_trusting_repositories(
     tag: &str,
     store_content: Option<&str>,
     trust: CatalogTrust,
@@ -3128,7 +3128,7 @@ where
 }
 
 /// Starts a session of `agent` named `name` and returns its id.
-async fn start_named_session<S>(
+pub(crate) async fn start_named_session<S>(
     framed: &mut Framed<S, LinesCodec>,
     agent: &str,
     cwd: &Path,
@@ -4931,7 +4931,7 @@ fn git_stdin(dir: &Path, args: &[&str], input: &str) -> String {
 /// branch `origin/HEAD` holds the one commit it has, with `.muse` and
 /// `.agents` tracked. No network is involved: the remote-tracking refs are
 /// written directly.
-fn checkout(parent: &Path, name: &str, origin: &str) -> PathBuf {
+pub(crate) fn checkout(parent: &Path, name: &str, origin: &str) -> PathBuf {
     let dir = parent.join(name);
     std::fs::create_dir_all(dir.join(".muse")).expect("create .muse");
     std::fs::create_dir_all(dir.join(".agents")).expect("create .agents");
@@ -4955,8 +4955,10 @@ fn checkout(parent: &Path, name: &str, origin: &str) -> PathBuf {
 }
 
 /// Installs the argv-printing runtime that declares the trusted-checkout keys.
-async fn install_trusting_runtime<S>(servers: &Servers, local: &mut Framed<S, LinesCodec>)
-where
+pub(crate) async fn install_trusting_runtime<S>(
+    servers: &Servers,
+    local: &mut Framed<S, LinesCodec>,
+) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let program = argv_program(&servers.plugins);
@@ -5033,7 +5035,7 @@ fn carries_trust_arg(argv: &[String]) -> bool {
 }
 
 /// The host's trusted repositories in the form the config file records.
-fn host_trusting(names: &[&str]) -> Vec<String> {
+pub(crate) fn host_trusting(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
 }
 

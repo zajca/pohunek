@@ -48,6 +48,12 @@ struct Terminal {
 
 impl Terminal {
     fn start(scene: &Scene, arguments: &[&str], extra: &[(&str, &str)]) -> Self {
+        Self::under(scene, arguments, extra, "\"$0\" \"$@\"")
+    }
+
+    /// Runs the client the way the shell line `run` does, with `$0` and
+    /// `$@` naming it and its arguments.
+    fn under(scene: &Scene, arguments: &[&str], extra: &[(&str, &str)], run: &str) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: TERMINAL_ROWS,
@@ -59,7 +65,7 @@ impl Terminal {
         let std_command = scene.env().command(bin_exe("pohunek"));
         let mut command = CommandBuilder::new("/bin/sh");
         command.arg("-c");
-        command.arg(format!("\"$0\" \"$@\"; echo \"{EXITED}$?:\"; read release"));
+        command.arg(format!("{run}; echo \"{EXITED}$?:\"; read release"));
         command.arg(std_command.get_program());
         command.args(arguments);
         command.env_clear();
@@ -634,5 +640,220 @@ async fn a_keyed_start_stays_one_session_across_the_question() {
     assert_eq!(status, 0, "{shown}");
     assert_eq!(scene.session_count().await, 1);
     assert_eq!(scene.ran("post-create"), ["v1"]);
+    scene.stop_all().await;
+}
+
+/// A client outside the terminal's foreground process group, as a background
+/// job or under `timeout`, starts without the scripts and is never stopped.
+#[tokio::test]
+async fn a_background_start_is_not_asked() {
+    let scene = Scene::start(Vec::new(), &[]).await;
+    scene.init_repo(&[post_create(&scene, "v1")]);
+    let repo = path_str(&scene.repo).to_owned();
+    let arguments = [
+        "session", "new", "--agent", "toggler", "--repo", &repo, "--branch", "bg",
+    ];
+    // Job control gives the job its own process group and leaves it the
+    // terminal as its input.
+    let run = "set -m; \"$0\" \"$@\" & wait $!";
+    let (status, shown) = Terminal::under(&scene, &arguments, &[], run).finish();
+    assert_eq!(status, 0, "{shown}");
+    assert!(!shown.contains(QUESTION), "{shown}");
+    assert!(
+        shown.contains("Repository scripts are off until you allow them: post-create."),
+        "{shown}"
+    );
+    assert_eq!(scene.session_count().await, 1);
+    scene.stop_all().await;
+}
+
+/// Line-ending attributes that leave the committed text as it is do not defer
+/// the question: it comes once, before anything is made.
+#[tokio::test]
+async fn lf_line_endings_ask_before_anything_is_made() {
+    let scene = Scene::start(Vec::new(), &["pre-create", "post-create"]).await;
+    scene.init_repo(&[]);
+    let pre = (
+        ".pohunek/hooks/pre-create".to_owned(),
+        scene.script("pre-create", "v1"),
+    );
+    let attributes = (
+        ".gitattributes".to_owned(),
+        "* text=auto eol=lf\n".to_owned(),
+    );
+    scene.commit(&[attributes, pre, post_create(&scene, "v1")], "lf endings");
+
+    let (status, shown) = start_on(&scene, "feature/cancelled", &[], Some(CTRL_C));
+    assert_ne!(status, 0, "{shown}");
+    assert!(!shown.contains("was kept"), "{shown}");
+    assert_eq!(scene.git(&["branch", "--list", "feature/cancelled"]), "");
+    assert_eq!(scene.ran("pre-create"), Vec::<String>::new());
+
+    let (status, shown) = start_on(&scene, "feature/lf", &[], Some(b"y"));
+    assert_eq!(status, 0, "{shown}");
+    assert_eq!(shown.matches(QUESTION).count(), 1, "{shown}");
+    assert_eq!(scene.ran("pre-create"), ["v1"]);
+    assert_eq!(scene.ran("post-create"), ["v1"]);
+    scene.stop_all().await;
+}
+
+/// With such attributes a required script is refused before any side effect,
+/// and the command the refusal names answers it.
+#[tokio::test]
+async fn a_required_script_under_lf_endings_is_answered_by_its_hint() {
+    let scene = Scene::start(vec![RequiredHook::PostCreate], &["post-create"]).await;
+    scene.init_repo(&[]);
+    let attributes = (
+        ".gitattributes".to_owned(),
+        "* text=auto eol=lf\n".to_owned(),
+    );
+    scene.commit(&[attributes, post_create(&scene, "v1")], "lf endings");
+
+    let (code, refused) = scene.new_on("feature/unattended", &[]).await;
+    assert_ne!(code, 0, "{refused}");
+    assert_eq!(scene.git(&["branch", "--list", "feature/unattended"]), "");
+    let head = scene.git(&["rev-parse", "HEAD"]);
+    let project = scene.project_add().await;
+    let recover = refused["err"]["recover"].as_str().expect("a hint");
+    assert!(
+        recover.contains(&format!("pohunek project hooks {project} --commit {head}")),
+        "{recover}"
+    );
+    let allowed = scene
+        .ok(&["project", "hooks", &project, "--commit", &head, "--yes"])
+        .await;
+    assert_eq!(allowed["scripts"][0]["state"], "allowed", "{allowed}");
+    scene.created_on("feature/unattended").await;
+    assert_eq!(scene.ran("post-create"), ["v1"]);
+    scene.stop_all().await;
+}
+
+/// Commits a `post-create` script a filter rewrites on checkout.
+fn commit_filtered_post_create(scene: &Scene) {
+    scene.git(&[
+        "config",
+        "filter.tag.smudge",
+        "sed s/committed/checked-out/",
+    ]);
+    scene.git(&["config", "filter.tag.clean", "sed s/checked-out/committed/"]);
+    let attributes = (
+        ".gitattributes".to_owned(),
+        ".pohunek/hooks/post-create filter=tag\n".to_owned(),
+    );
+    scene.commit(&[attributes, post_create(scene, "checked-out")], "filtered");
+}
+
+/// A required script only a checkout shows: a start that cannot ask names a
+/// start in a terminal, which answers it for the next start that cannot.
+#[tokio::test]
+async fn a_required_filtered_script_is_answered_by_the_start_its_hint_names() {
+    let scene = Scene::start(vec![RequiredHook::PostCreate], &["post-create"]).await;
+    scene.init_repo(&[]);
+    commit_filtered_post_create(&scene);
+
+    let (code, refused) = scene.new_on("feature/filtered", &[]).await;
+    assert_ne!(code, 0, "{refused}");
+    let recover = refused["err"]["recover"].as_str().expect("a hint");
+    assert!(
+        recover.contains("start a session on branch feature/filtered in a terminal"),
+        "{recover}"
+    );
+    let project = scene.project_add().await;
+    let shown = scene
+        .ok(&["project", "hooks", &project, "--commit", "HEAD"])
+        .await;
+    assert_eq!(shown["scripts"][0]["state"], "checkout_only", "{shown}");
+
+    let (status, shown) = start_on(&scene, "feature/filtered", &[], Some(b"y"));
+    assert_eq!(status, 0, "{shown}");
+    scene.created_on("feature/again").await;
+    assert_eq!(scene.ran("post-create"), ["checked-out", "checked-out"]);
+    scene.stop_all().await;
+}
+
+/// A revision that names no commit is an error, not a commit without scripts.
+#[tokio::test]
+async fn project_hooks_refuses_an_unknown_revision() {
+    let scene = Scene::start(Vec::new(), &[]).await;
+    scene.init_repo(&[post_create(&scene, "v1")]);
+    let project = scene.project_add().await;
+    let (code, document) = scene
+        .harness_json(&["project", "hooks", &project, "--commit", "no-such-revision"])
+        .await;
+    assert_ne!(code, 0, "{document}");
+    assert!(
+        document.to_string().contains("names no commit"),
+        "{document}"
+    );
+    scene.stop_all().await;
+}
+
+/// A script that can never run is shown with its reason and is no part of the
+/// question; with nothing else there is no question.
+#[tokio::test]
+async fn a_script_that_cannot_run_is_not_asked_about() {
+    let scene = Scene::start(Vec::new(), &[]).await;
+    let unusable = (".pohunek/hooks/post-create".to_owned(), "-x\n".to_owned());
+    scene.init_repo(std::slice::from_ref(&unusable));
+    let project = scene.project_add().await;
+    let arguments = ["project", "hooks", &project];
+
+    let (status, shown) = answer(&scene, &arguments, None);
+    assert_eq!(status, 0, "{shown}");
+    assert!(shown.contains("cannot run"), "{shown}");
+    assert!(shown.contains("Nothing to allow"), "{shown}");
+    let (status, shown) = answer(&scene, &["project", "hooks", &project, "--yes"], None);
+    assert_eq!(status, 0, "{shown}");
+    assert!(!shown.contains("Allowed"), "{shown}");
+    assert!(shown.contains("Nothing to allow"), "{shown}");
+
+    scene.commit(
+        &[(
+            ".pohunek/hooks/pre-remove".to_owned(),
+            scene.script("pre-remove", "v1"),
+        )],
+        "a script that runs",
+    );
+    let (status, shown) = answer(&scene, &arguments, Some(b"y"));
+    assert_eq!(status, 0, "{shown}");
+    assert!(
+        shown.contains("a script that runs on this computer"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("A script without an answer above stays off."),
+        "{shown}"
+    );
+    scene.stop_all().await;
+}
+
+/// The question after a reset of a diverged branch names the ref that keeps
+/// its previous head, also when the start is cancelled.
+#[tokio::test]
+async fn a_question_after_a_branch_reset_names_the_backup_ref() {
+    let scene = Scene::start(Vec::new(), &[]).await;
+    scene.init_repo(&[]);
+    commit_filtered_post_create(&scene);
+    let origin = scene.env().root().join("origin.git");
+    let origin = path_str(&origin).to_owned();
+    scene.git(&["clone", "-q", "--bare", ".", &origin]);
+    scene.git(&["remote", "add", "origin", &origin]);
+    // The remote's branch and the local one each hold a commit of their own.
+    for target in ["remote", "local"] {
+        scene.git(&["checkout", "-q", "-B", "shared", "main"]);
+        scene.commit(&[(format!("{target}.txt"), "content\n".to_owned())], target);
+        if target == "remote" {
+            scene.git(&["push", "-q", "origin", "shared"]);
+        }
+        scene.git(&["checkout", "-q", "main"]);
+    }
+
+    let extra = ["--from-remote", "--reset-diverged"];
+    let (status, shown) = start_on(&scene, "shared", &extra, Some(CTRL_C));
+    assert_ne!(status, 0, "{shown}");
+    assert!(
+        shown.contains("its previous head is kept as backup/shared-"),
+        "{shown}"
+    );
     scene.stop_all().await;
 }

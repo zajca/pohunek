@@ -9,6 +9,7 @@
 
 // Rust guideline compliant 2026-06-26
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -45,9 +46,10 @@ pub(crate) const RESUMED_WORKTREE_EVENTS: [RepoHookKind; 5] = [
     RepoHookKind::PostRemove,
 ];
 
-/// The attributes that make a checked-out file differ from its committed
-/// content.
-const CONVERTING_ATTRIBUTES: [&str; 4] = ["filter", "eol", "ident", "working-tree-encoding"];
+/// The attributes that decide whether a checked-out file differs from its
+/// committed content.
+const CONVERSION_ATTRIBUTES: [&str; 5] =
+    ["filter", "ident", "working-tree-encoding", "eol", "text"];
 
 /// One script found for a start, with its path below what it was read from.
 #[derive(Debug)]
@@ -146,7 +148,8 @@ impl CreateGate {
     }
 
     /// Judges the checked-out files, just before `post-create`. `new_branch`
-    /// names the branch this create made, which outlives its refusal.
+    /// names the branch this create made, which outlives its refusal, and
+    /// `backup_ref` the ref that keeps the head this create reset.
     ///
     /// # Errors
     ///
@@ -156,6 +159,7 @@ impl CreateGate {
         worktree: &Path,
         repository: &Path,
         new_branch: Option<&str>,
+        backup_ref: Option<&str>,
         warnings: &mut Vec<SessionWarning>,
     ) -> Result<(), ProtocolError> {
         let line = check_directory(
@@ -173,6 +177,7 @@ impl CreateGate {
                 .and_then(|details| details.hook_review.as_mut())
             {
                 review.kept_branch = new_branch.map(str::to_owned);
+                review.backup_ref = backup_ref.map(str::to_owned);
             }
             refusal
         })?;
@@ -220,7 +225,7 @@ pub(crate) fn file_candidates(checkout: &Path, repository: &Path) -> Vec<Candida
 /// repository's own `pre-create` and `post-remove` files.
 ///
 /// A script whose checkout differs from its committed content (a filter, a
-/// line-ending conversion) is left out: it is judged on the checked-out file.
+/// conversion to CRLF) is left out: it is judged on the checked-out file.
 ///
 /// # Errors
 ///
@@ -230,24 +235,123 @@ pub(crate) fn commit_candidates(
     revision: &str,
     search_path: &SearchPath,
 ) -> Result<Vec<Candidate>, String> {
+    Ok(read_commit(repository, revision, search_path)?.candidates)
+}
+
+/// What a commit says about the hook scripts of a worktree of it.
+#[derive(Debug)]
+pub(crate) struct CommitRead {
+    pub(crate) candidates: Vec<Candidate>,
+    /// The scripts a checkout rewrites, with their paths.
+    pub(crate) converted: Vec<(RepoHookKind, String)>,
+}
+
+/// [`commit_candidates`] and the scripts it leaves out.
+///
+/// # Errors
+///
+/// Git cannot read the revision.
+pub(crate) fn read_commit(
+    repository: &Path,
+    revision: &str,
+    search_path: &SearchPath,
+) -> Result<CommitRead, String> {
     let reader = RepositoryReader::new(
         repository,
         search_path,
         Instant::now() + GIT_COMMAND_TIMEOUT,
         LazyFetch::Allow,
     );
-    let converted = converted_paths(&reader)?;
-    let mut candidates: Vec<Candidate> = reader
-        .commit_scripts(revision)?
-        .into_iter()
-        .filter(|(_, path, _)| !converted.contains(path))
-        .map(|(event, _, script)| Candidate { event, script })
-        .collect();
+    let conversions = conversions(&reader)?;
+    let mut candidates = Vec::new();
+    let mut converted = Vec::new();
+    for (event, path, script) in reader.commit_scripts(revision)? {
+        let changes = match conversions.get(&path) {
+            Some(Conversion::Always) => true,
+            Some(Conversion::WithCr) => {
+                matches!(&script, Script::Ready { bytes, .. } if bytes.contains(&b'\r'))
+            }
+            None => false,
+        };
+        if changes {
+            converted.push((event, path));
+        } else {
+            candidates.push(Candidate { event, script });
+        }
+    }
     candidates.extend(repo_hooks::FROM_REPOSITORY.map(|event| Candidate {
         event,
         script: relative(repo_hooks::read(repository, event), &[repository]),
     }));
-    Ok(candidates)
+    Ok(CommitRead {
+        candidates,
+        converted,
+    })
+}
+
+/// When the checkout of a hook path differs from its committed content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Conversion {
+    Always,
+    /// Only for content that already holds a carriage return.
+    WithCr,
+}
+
+/// The conversion of each hook path, by the attributes and the line-ending
+/// settings of the repository.
+fn conversions(reader: &RepositoryReader) -> Result<HashMap<String, Conversion>, String> {
+    let paths: Vec<String> = super::hook_places().map(|(_, path)| path).collect();
+    let mut args = vec!["check-attr", "-z"];
+    args.extend(CONVERSION_ATTRIBUTES);
+    args.push("--");
+    args.extend(paths.iter().map(String::as_str));
+    let output = reader.run(&args, None)?;
+    let fields: Vec<&[u8]> = output.split(|byte| *byte == 0).collect();
+    let mut attributes: HashMap<&[u8], HashMap<&[u8], &[u8]>> = HashMap::new();
+    // Each entry is a path, an attribute and its value.
+    for [path, name, value] in fields.as_chunks::<3>().0 {
+        if *value != b"unspecified" {
+            attributes.entry(path).or_default().insert(name, value);
+        }
+    }
+    // An unset key makes git fail; it then decides nothing.
+    let setting = |key: &str| {
+        reader
+            .run(&["config", "--get", key], None)
+            .map(|value| String::from_utf8_lossy(&value).trim().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let autocrlf = matches!(
+        setting("core.autocrlf").as_str(),
+        "true" | "yes" | "on" | "1"
+    );
+    let crlf_by_default = autocrlf || setting("core.eol") == "crlf";
+    let none = HashMap::new();
+    Ok(paths
+        .iter()
+        .filter_map(|path| {
+            let found = attributes.get(path.as_bytes()).unwrap_or(&none);
+            let value = |name: &str| found.get(name.as_bytes()).copied();
+            let set = |name: &str| value(name).is_some_and(|value| value != b"unset");
+            let eol = value("eol");
+            let text = value("text");
+            let conversion = if set("filter") || set("ident") || set("working-tree-encoding") {
+                Conversion::Always
+            } else if text == Some(b"unset".as_slice()) {
+                return None;
+            } else if eol == Some(b"crlf".as_slice())
+                || (eol != Some(b"lf".as_slice())
+                    && (autocrlf || (crlf_by_default && text.is_some())))
+            {
+                Conversion::Always
+            } else if eol.is_some() || text.is_some() {
+                Conversion::WithCr
+            } else {
+                return None;
+            };
+            Some((path.clone(), conversion))
+        })
+        .collect())
 }
 
 /// The full id of the commit `revision` of `repository` names.
@@ -272,26 +376,6 @@ pub(crate) fn commit_id(
             None
         }
     }
-}
-
-/// The hook paths whose checked-out content differs from the committed one, by
-/// the attributes of the repository.
-fn converted_paths(reader: &RepositoryReader) -> Result<Vec<String>, String> {
-    let paths: Vec<String> = super::hook_places().map(|(_, path)| path).collect();
-    let mut args = vec!["check-attr", "-z"];
-    args.extend(CONVERTING_ATTRIBUTES);
-    args.push("--");
-    args.extend(paths.iter().map(String::as_str));
-    let output = reader.run(&args, None)?;
-    let fields: Vec<&[u8]> = output.split(|byte| *byte == 0).collect();
-    // Each entry is a path, an attribute and its value.
-    Ok(fields
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .filter(|entry| entry[2] != b"unspecified" && entry[2] != b"unset")
-        .map(|entry| String::from_utf8_lossy(entry[0]).into_owned())
-        .collect())
 }
 
 /// `script` with its path below the first of `bases` that holds it.
@@ -367,6 +451,7 @@ impl Gate<'_> {
             scripts,
             answerable: false,
             kept_branch: None,
+            backup_ref: None,
             requires_post_create: false,
         }
     }
@@ -399,7 +484,10 @@ fn unanswered(script: &HookReviewScript) -> bool {
     match script.state {
         RepoHookState::New | RepoHookState::Changed => true,
         RepoHookState::Declined => script.required,
-        RepoHookState::Allowed | RepoHookState::Unusable | RepoHookState::Unknown => false,
+        RepoHookState::Allowed
+        | RepoHookState::Unusable
+        | RepoHookState::CheckoutOnly
+        | RepoHookState::Unknown => false,
     }
 }
 
@@ -424,6 +512,7 @@ pub(crate) fn answer_needed(review: &HookReview, events: &[RepoHookKind]) -> Opt
             .collect(),
         answerable: true,
         kept_branch: None,
+        backup_ref: None,
         requires_post_create: false,
     };
     Some(
@@ -431,10 +520,11 @@ pub(crate) fn answer_needed(review: &HookReview, events: &[RepoHookKind]) -> Opt
             ErrorClass::Configuration,
             HOOK_ANSWER_NEEDED_CODE,
             "repository scripts of this checkout have no answer".to_owned(),
-            Some(format!(
-                "in a terminal on this host, outside pohunek sessions: pohunek project hooks {}",
-                review.project_id
-            )),
+            Some(
+                "start the session in a terminal on this host, outside pohunek sessions, and \
+                 answer the question"
+                    .to_owned(),
+            ),
         )
         .with_details(ErrorDetails {
             hook_review: Some(asked),
@@ -482,6 +572,29 @@ pub(crate) fn required_refusal(review: &HookReview, revision: &str) -> Option<Pr
         ),
         Some(recover),
     ))
+}
+
+/// Whether the commit of `branch` holds the `post-create` script that
+/// `checkout` holds, so `project hooks --commit` can answer it.
+pub(super) fn held_by_branch(
+    repository: &Path,
+    branch: &str,
+    checkout: &Path,
+    search_path: &SearchPath,
+) -> bool {
+    let digest = |script: &Script| match script {
+        Script::Ready { sha256, .. } => Some(sha256.clone()),
+        Script::Absent | Script::Unusable { .. } => None,
+    };
+    let Some(run) = digest(&repo_hooks::read(checkout, RepoHookKind::PostCreate)) else {
+        return false;
+    };
+    commit_candidates(repository, branch, search_path).is_ok_and(|candidates| {
+        candidates.iter().any(|candidate| {
+            candidate.event == RepoHookKind::PostCreate
+                && digest(&candidate.script).as_ref() == Some(&run)
+        })
+    })
 }
 
 /// The line of a start that goes on without scripts that can fire on one of

@@ -170,20 +170,28 @@ pub(super) fn removal_off_detail(event: HookEvent, hook: &RepoHook) -> Option<St
 /// The `hook_required_not_allowed` error of a create whose required `event`
 /// hook has a script that may not run.
 ///
-/// The failed create removes its checkout and keeps `branch`, so the hint names
-/// a second checkout of it to read the script from.
+/// The failed create removes its checkout and keeps `branch`. `held` says the
+/// commit of the branch has the refused content, so the hint names the command
+/// that answers it from there; content that only a checkout has is answered by
+/// a start that asks.
 pub(super) fn required_not_allowed(
     event: HookEvent,
     script: &Path,
     reason: &Off,
     project_id: Option<&str>,
     branch: &str,
+    held: bool,
 ) -> ProtocolError {
     let recover = match reason {
         Off::Unusable(_) => format!("fix {} on branch {branch}, then retry", script.display()),
-        _ => format!(
+        _ if held => format!(
             "in a terminal on this host: pohunek project hooks {} --commit {}, then retry",
             project_id.unwrap_or("<project>"),
+            shell_word(branch)
+        ),
+        _ => format!(
+            "start a session on branch {} in a terminal on this host and answer the \
+             question, then retry",
             shell_word(branch)
         ),
     };
