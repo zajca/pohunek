@@ -151,19 +151,23 @@ impl SessionRegistry {
         let expired = self.move_root()?.join(format!("{EXPIRED_PREFIX}{move_id}"));
         let record = self.find_move(move_id).await?;
         // A take-back reads the archive under the same lock.
-        let _guard = match &record {
-            Some(record) => Some(
-                self.lock_lifecycle(&SessionId(record.session_id.clone()))
-                    .await,
-            ),
+        let session = record.map(|record| SessionId(record.session_id));
+        let _guard = match &session {
+            Some(id) => Some(self.lock_lifecycle(id).await),
             None => None,
         };
         let changed = match self.find_move(move_id).await? {
-            // Still being put away: the next attempt finishes it.
-            Some(record) if !record.archived => return Ok(()),
-            Some(record) => OffsetDateTime::parse(&record.updated_at, &Rfc3339)
-                .ok()
-                .map(SystemTime::from),
+            Some(record) => {
+                // Still being put away: the next attempt finishes it. A take-back
+                // leaves the archive behind, without the mark.
+                let id = SessionId(record.session_id.clone());
+                if awaits_archive(self.entry_custody(&id).await?.as_ref(), &record) {
+                    return Ok(());
+                }
+                OffsetDateTime::parse(&record.updated_at, &Rfc3339)
+                    .ok()
+                    .map(SystemTime::from)
+            }
             None => None,
         };
         blocking(move || {

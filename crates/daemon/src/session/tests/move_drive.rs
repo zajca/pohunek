@@ -385,6 +385,16 @@ async fn taking_a_session_back_restores_its_conversation() {
     assert_eq!(live_conversations(&source), 1);
     assert!(!record_of(&source, &moved).archived);
     assert_eq!(custody(&source), Some((CustodyState::Owner, 3)));
+    // What the take-back emptied expires like any archive.
+    let archive = source.root.join("moves").join(format!("archive-{moved}"));
+    let mut record = record_of(&source, &moved);
+    "2026-01-01T00:00:00Z".clone_into(&mut record.updated_at);
+    Store::new(source.root.join("metadata.jsonl"))
+        .record_move(&record)
+        .expect("back-dated");
+    source.registry.expire_archives().await;
+    assert!(!archive.exists(), "the emptied archive goes");
+    assert_eq!(live_conversations(&source), 1);
 }
 
 /// Says the running agent of `host` waits for input, as its detector would.
