@@ -133,8 +133,8 @@ use crate::store::{
 };
 use crate::time::now_rfc3339;
 use crate::worktree::{
-    canonical_or_original, note_backup, run_hook, HookContext, HookEvent, HookStderrCapture,
-    HookStderrTail, WorktreeCleanup, WorktreeManager, WorktreeRequest,
+    canonical_or_original, run_hook, HookContext, HookEvent, HookStderrCapture, WorktreeCleanup,
+    WorktreeManager, WorktreeRequest,
 };
 use native_attestation::{attest_report_caller, unattested, NativeReportRefusal};
 use reconcile::LossClassification;
@@ -189,11 +189,17 @@ pub(crate) use native_attestation::PeerStanding;
 pub use reconcile::upgrade_preflight;
 pub(crate) use rejected_lines::RejectedLinesState;
 pub(crate) mod adopt;
+mod messages;
 pub(crate) mod remove_tree;
 mod resume;
 mod retention;
 pub(crate) mod rights;
+use messages::{
+    note_kept_backup, unfinished_compensation_message, untested_version_warning,
+    with_hook_stderr_tails,
+};
 mod sandbox;
+mod sandbox_create;
 mod settle;
 mod supervision;
 mod target;
@@ -3909,7 +3915,7 @@ impl SessionRegistry {
         // only in the launch carrier and never reach a record, hook or event.
         let secret_env = std::mem::take(&mut params.secret_env);
         validate_new_params(&params)?;
-        sandbox::admit(&params)?;
+        sandbox::admit(&params, self.sandbox_host().is_some())?;
         let id = Self::allocate_session_id();
         // Claimed before agent resolution and the executable probe, so an exact
         // replay never fails because a profile changed or a binary went missing.
@@ -3935,6 +3941,9 @@ impl SessionRegistry {
         // cannot key revisions launches no profile-backed session.
         let profile_revision = self.inner.profiles.revision_of(&resolved)?;
         let secret_env = LaunchEnv::new(resolved.bind_secret_env(secret_env)?);
+        if params.sandbox {
+            sandbox_create::check_agent_of(&resolved, !secret_env.is_empty())?;
+        }
         let profile_env = resolved
             .profile
             .as_ref()
@@ -4874,6 +4883,7 @@ impl SessionRegistry {
         if let Some(digest) = params.context_package_digest.as_ref() {
             self.verify_context_pin(digest).await?;
         }
+        self.require_ready_sandbox(&params).await?;
         let guard = self.lock_lifecycle(&id).await;
         let intent = create_intent_record(
             &id,
@@ -4888,7 +4898,7 @@ impl SessionRegistry {
         let mut worktree_source = None;
         let mut fetched_ref = None;
         let prepared = match self
-            .resolve_target(&id, &params, fallback_cwd, search_path)
+            .target_of(&id, &params, fallback_cwd, search_path)
             .await
         {
             Ok(mut target) => {
@@ -5420,6 +5430,7 @@ impl SessionRegistry {
             project_id,
             is_linked_worktree,
             warnings,
+            sandbox,
             ..
         } = target;
         let base = RuntimeRef::from(resolved.base.clone());
@@ -5560,6 +5571,7 @@ impl SessionRegistry {
             prompt_in_argv: plan.prompt_in_argv,
             package_authority: None,
             search_path: search_path.clone(),
+            sandbox,
         };
         Ok((spec, plan.pending_initial_input))
     }
@@ -9611,6 +9623,9 @@ fn apply_cwd_change(
     source: CwdSource,
     association: Option<CwdAssociation>,
 ) -> SessionInfo {
+    if entry.info.sandbox.is_some() {
+        return entry.info.clone();
+    }
     entry.info.cwd = cwd;
     entry.info.cwd_source = Some(source);
     if let Some(association) = association {
@@ -9957,7 +9972,7 @@ fn create_intent_record(
         updated_at: created_at,
         ended_at: None,
         exit_code: None,
-        sandbox: None,
+        sandbox: params.sandbox.then(|| Box::new(sandbox_create::pending())),
     };
     Ok(SessionRecord {
         schema_version: SESSION_RECORD_SCHEMA_VERSION,
@@ -9988,71 +10003,6 @@ fn create_intent_record(
             reason: None,
         },
     })
-}
-
-/// `err` plus the backup ref of a `branch_source: remote` reset, when the request
-/// made one: the failed create leaves the branch at the remote head, so the old
-/// head is reachable only through that ref.
-fn note_kept_backup(
-    err: ProtocolError,
-    branch: Option<&str>,
-    source: Option<&protocol::WorktreeSource>,
-) -> ProtocolError {
-    match (
-        branch,
-        source.and_then(|source| source.backup_ref.as_deref()),
-    ) {
-        (Some(branch), Some(backup)) => note_backup(err, branch, backup),
-        _ => err,
-    }
-}
-
-/// Extends a failed create's error `msg` with the compensation it left
-/// pending for the supervision retry.
-fn unfinished_compensation_message(msg: &str, id: &SessionId) -> String {
-    format!(
-        "{msg}; session {} keeps its create record until its worktree is removed, \
-         and stays listed as create_compensation_pending while the daemon retries the removal",
-        id.0
-    )
-}
-
-/// The one warning a launch on a forward-compatible untested release
-/// carries (#2917): the probed release is newer than the declared range, so
-/// it launches untested. `None` for an in-range release or no probe.
-fn untested_version_warning(
-    program: Option<&crate::agent::ValidatedLaunchProgram>,
-) -> Option<SessionWarning> {
-    let program = program?;
-    let (min, below) = program.untested_range()?;
-    let version = program.version()?;
-    Some(SessionWarning {
-        kind: protocol::SessionWarningKind::RuntimeVersionUntested,
-        message: format!(
-            "runtime version {version} is newer than the declared range [{min}, {below}) and launches untested"
-        ),
-        detail: None,
-    })
-}
-
-/// Appends each failing create hook's stderr tail to its `hook` warning in the
-/// `session.new` result.
-///
-/// `info` is the caller's copy: the stored session, `session.list`, and the logs
-/// keep the warning without the tail, which bounds what every listing carries.
-fn with_hook_stderr_tails(mut info: SessionInfo, tails: Vec<HookStderrTail>) -> SessionInfo {
-    for tail in tails {
-        let Some(warning) = info.warnings.get_mut(tail.warning) else {
-            continue;
-        };
-        if warning.kind != protocol::SessionWarningKind::Hook {
-            continue;
-        }
-        let detail = warning.detail.get_or_insert_with(String::new);
-        detail.push_str("; stderr tail:\n");
-        detail.push_str(&tail.text);
-    }
-    info
 }
 
 /// Normalize and validate an owner-set session name.

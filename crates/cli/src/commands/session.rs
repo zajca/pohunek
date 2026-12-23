@@ -40,6 +40,7 @@ pub(crate) use super::session_detection::run_detection;
 use crate::client::{Client, PinnedHost};
 #[cfg(test)]
 use crate::commands::request_with_params;
+use crate::commands::session_warning::warning_kind_label;
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::target::{is_local_host, Target};
@@ -3733,19 +3734,6 @@ fn placement_label(placement: &protocol::SessionPlacement) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!("placement_escape: {processes}")
-}
-
-fn warning_kind_label(kind: SessionWarningKind) -> &'static str {
-    match kind {
-        SessionWarningKind::Fetch => "fetch",
-        SessionWarningKind::BaseBranchFallback => "base_branch_fallback",
-        SessionWarningKind::SetupScript => "setup_script",
-        SessionWarningKind::Hook => "hook",
-        SessionWarningKind::NativeRecovery => "native_recovery",
-        SessionWarningKind::BranchAheadOfRemote => "branch_ahead_of_remote",
-        SessionWarningKind::RuntimeVersionUntested => "runtime_version_untested",
-        SessionWarningKind::Unknown => "unknown",
-    }
 }
 
 #[cfg(test)]

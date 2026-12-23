@@ -10,6 +10,7 @@ use pohunek_worker_protocol::{
 };
 
 use super::rights::launched_bare;
+use super::sandbox_create::{self, SandboxStart};
 use super::settle::RescanSignal;
 use super::{
     build_pty_command, debug, detect_at, event, host, mpsc, plan_initial_input_delivery,
@@ -143,6 +144,8 @@ pub(super) struct PtySessionSpec {
     /// registration; the worker's base environment follows its manager
     /// `PATH`.
     pub(super) search_path: crate::runtime::SearchPath,
+    /// The sandbox this launch runs in.
+    pub(super) sandbox: Option<Box<SandboxStart>>,
 }
 
 /// The canonical form of `path` when it is an absolute path of an existing
@@ -278,6 +281,8 @@ pub(super) struct TargetResolution {
     /// The extra ref a `fetch_ref` request pinned, for the `session.new`
     /// result only. Never persisted: binding cleanup deletes the ref.
     pub(super) fetched_ref: Option<protocol::FetchedRef>,
+    /// The sandbox of a sandboxed session, whose `launch_cwd` is a path in it.
+    pub(super) sandbox: Option<Box<SandboxStart>>,
 }
 
 impl TargetResolution {
@@ -488,6 +493,7 @@ impl SessionRegistry {
             hook_stderr_tails: bound.stderr_tails,
             worktree_source: bound.source,
             fetched_ref: bound.fetched,
+            sandbox: None,
         })
     }
 
@@ -531,6 +537,7 @@ impl SessionRegistry {
             hook_stderr_tails: Vec::new(),
             worktree_source: None,
             fetched_ref: None,
+            sandbox: None,
         }
     }
 
@@ -546,7 +553,7 @@ impl SessionRegistry {
     /// whereas an **implicit** non-git `--cwd` is the normal plain-shell case.
     /// Returns the record and, when detection ran, the [`DetectedProject`] (the
     /// in-place path needs its `checkout_path`/`is_linked_worktree`).
-    async fn resolve_project(
+    pub(super) async fn resolve_project(
         &self,
         params: &SessionNewParams,
         search_path: &crate::runtime::SearchPath,
@@ -844,7 +851,12 @@ impl SessionRegistry {
             prompt_in_argv,
             package_authority: _package_authority,
             search_path,
+            sandbox,
         } = spec;
+        let command = match &sandbox {
+            Some(start) => sandboxed_command(command, start),
+            None => command,
+        };
 
         // A relaunch keeps the key of the session's creating request, which the
         // session's live entry and its durable record both hold.
@@ -1004,7 +1016,7 @@ impl SessionRegistry {
             ended_at: None,
             exit_code: None,
             agent_options: snapshot.agent_options.clone(),
-            sandbox: None,
+            sandbox: sandbox.as_ref().map(|start| Box::new(start.info.clone())),
         };
         // The rights are read once, before any runtime exists, so every record
         // of this launch carries the snapshot its entry will hold.
@@ -1234,7 +1246,7 @@ impl SessionRegistry {
             ended_at: None,
             exit_code: None,
             agent_options: snapshot.agent_options.clone(),
-            sandbox: None,
+            sandbox: sandbox.as_ref().map(|start| Box::new(start.info.clone())),
         };
 
         let entry = SessionEntry {
@@ -1549,8 +1561,11 @@ impl SessionRegistry {
         runtime_generation: protocol::RuntimeGeneration,
         search_path: &crate::runtime::SearchPath,
     ) -> Result<StartedRuntime, ProtocolError> {
-        // Every launch passes here.
-        self.refuse_sandboxed_launch(id).await?;
+        // Every launch passes here: one that carries no sandbox runs on the
+        // host, which a sandboxed session never does.
+        if command.sandbox.is_none() {
+            self.refuse_host_launch(id).await?;
+        }
         let worker_id = worker.worker_id().await;
         let dimensions = Dimensions::new(command.cols, command.rows)
             .map_err(|error| runtime_error("worker_initialize_invalid", error.to_string()))?;
@@ -1583,6 +1598,21 @@ impl SessionRegistry {
             search_path.manager(),
         )
         .map_err(|error| runtime_error("worker_initialize_invalid", error.to_string()))?;
+        // A guest gets the allowed variables of both and nothing else.
+        let (environment, base_environment) = match command.sandbox {
+            Some(_) => {
+                let guest = sandbox_create::guest_environment(&base_environment, &command.env);
+                (
+                    SecretEnv::new(BTreeMap::new()).map_err(|error| {
+                        runtime_error("worker_initialize_invalid", error.to_string())
+                    })?,
+                    pohunek_worker_protocol::BaseEnv::new(guest).map_err(|error| {
+                        runtime_error("worker_initialize_invalid", error.to_string())
+                    })?,
+                )
+            }
+            None => (environment, base_environment),
+        };
         let transaction_id = TransactionId::new(transaction_id)
             .map_err(|error| runtime_error("worker_initialize_invalid", error.to_string()))?;
         let worker_session_id = WorkerSessionId::new(&id.0)
@@ -1627,7 +1657,7 @@ impl SessionRegistry {
                     })?,
                 placement_owned_helpers: owned_helpers,
                 handshake_file: command.worker_file,
-                sandbox: None,
+                sandbox: command.sandbox.map(|launch| *launch),
             })
             .await
             .map_err(|error| match error {
@@ -1693,6 +1723,16 @@ impl SessionRegistry {
 /// The refusal of a launch whose working directory does not exist. The hint
 /// names the directory; the assistant working directory also names the
 /// command that creates it.
+/// `command` as a sandboxed `shell` session runs it: the shell of the guest,
+/// with the launch of its instance.
+fn sandboxed_command(mut command: LaunchCommand, start: &SandboxStart) -> LaunchCommand {
+    sandbox_create::GUEST_SHELL.clone_into(&mut command.program);
+    command.args = Vec::new();
+    command.worker_file = None;
+    command.sandbox = Some(Box::new(start.launch.clone()));
+    command
+}
+
 fn launch_cwd_missing_error(cwd: &Path, assistant_workdir: Option<&Path>) -> ProtocolError {
     let mut hint = format!(
         "the working directory {} does not exist; nothing was started",

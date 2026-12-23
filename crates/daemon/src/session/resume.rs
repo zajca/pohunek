@@ -579,7 +579,7 @@ impl SessionRegistry {
     ) -> Result<SessionInfo, ProtocolError> {
         self.ensure_not_external(id).await?;
         // Refused before anything of the lost runtime is touched.
-        self.refuse_sandboxed_launch(id).await?;
+        self.refuse_sandboxed_resume(id).await?;
         // The resume resolves and launches on the `PATH` the manager holds now,
         // and every step of it runs on this one snapshot.
         let search_path = self.refreshed_search_path().await;
@@ -1291,6 +1291,7 @@ impl SessionRegistry {
                     prompt_in_argv: false,
                     package_authority,
                     search_path,
+                    sandbox: None,
                 },
                 guard,
             )

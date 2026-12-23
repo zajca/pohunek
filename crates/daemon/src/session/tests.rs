@@ -4267,6 +4267,7 @@ fn pty_command<'a>(program: &str, args: impl IntoIterator<Item = &'a str>) -> La
         rows: 24,
         runtime_version: None,
         worker_file: None,
+        sandbox: None,
     }
 }
 
@@ -27164,8 +27165,7 @@ pub(super) async fn terminal_resumable_session(
         ))
         .await;
     assert!(recorded.recorded, "native id captured");
-    // A native reference the fixture reports for the created session needs a
-    // transcript in the fixture config home before the recovery preflight.
+    // The recovery preflight needs a transcript of the reported reference.
     write_claude_transcript(claude_home, &reference);
     exit_gate
         .write_all(b"go\n")

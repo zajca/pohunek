@@ -7,7 +7,6 @@
 # raised: crates/cli-daemon-tests/tests/claude_package.rs 6306 #2762 moved unchanged from crates/cli/tests/claude_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 3.x as a different major than min and refuses it
 # raised: crates/cli-daemon-tests/tests/codex_package.rs 5535 #2762 moved unchanged from crates/cli/tests/codex_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 1.x and 2.x as different majors than min and refuses them
 # raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
-# raised: crates/cli/src/commands/session.rs 5035 #2917 the warning kind label gains the untested runtime version row
 # raised: crates/cli/src/service/engine_tests.rs 13440 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439
 # raised: crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252 #424 the scenario drives a note for a packaged agent
 # raised: crates/daemon/src/session/reconcile.rs 3456 #2929 the connect error classification covers the refused sandbox launch
@@ -19,7 +18,7 @@ crates/cli-daemon-tests/tests/codex_package.rs 5535
 crates/cli-daemon-tests/tests/hermes_package.rs 3947
 crates/cli-daemon-tests/tests/pi_package.rs 3682
 crates/cli/src/commands/attach.rs 3824
-crates/cli/src/commands/session.rs 5035
+crates/cli/src/commands/session.rs 5023
 crates/cli/src/lib.rs 3111
 crates/cli/src/service/engine.rs 4799
 crates/cli/src/service/engine_tests.rs 13440
@@ -31,7 +30,7 @@ crates/daemon/src/integration/removal_tests.rs 3471
 crates/daemon/src/integration/worker_hook_tests.rs 8571
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4165
-crates/daemon/src/session/mod.rs 11565
+crates/daemon/src/session/mod.rs 11515
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252
 crates/daemon/src/session/reconcile.rs 3456
 crates/daemon/src/session/reconcile/tests.rs 19252
@@ -44,7 +43,7 @@ crates/daemon/tests/program_status_session.rs 3436
 crates/daemon/tests/remote_tcp.rs 3627
 crates/daemon/tests/upgrade_preflight.rs 3999
 crates/platform/src/filesystem.rs 5810
-crates/protocol/src/session.rs 5367
+crates/protocol/src/session.rs 5295
 crates/protocol/tests/roundtrip.rs 6907
 crates/service-config/src/lib.rs 4326
 crates/service-config/tests/service_config.rs 3538

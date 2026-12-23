@@ -1,0 +1,336 @@
+//! Creating a sandboxed session: what it works on in place of a host worktree,
+//! and what its worker launches.
+
+// Rust guideline compliant 2026-12-23
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use pohunek_sandbox::Checkout;
+use pohunek_worker_protocol::{BaseEnv, SandboxLaunch};
+use protocol::{
+    ErrorClass, ProtocolError, SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider,
+    SessionId, SessionNewParams, SessionSandbox, SessionWarning, SessionWarningKind,
+    SANDBOX_AGENT_UNSUPPORTED_CODE, SANDBOX_UNAVAILABLE_CODE,
+};
+
+use super::target::TargetResolution;
+use super::{runtime_error, SessionRegistry};
+use crate::agent::ResolvedAgent;
+use crate::sandbox_host::Work;
+use crate::store::ProjectRecord;
+
+/// The one runtime a sandboxed session runs.
+const SHELL_RUNTIME: &str = "shell";
+/// The shell of the root image, which a sandboxed `shell` session runs.
+pub(super) const GUEST_SHELL: &str = "/bin/bash";
+/// Where the root image keeps its programs.
+const GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Host variables the guest gets, beside those whose name starts with
+/// [`LOCALE_PREFIX`]. Nothing else of the host's environment enters; the worker
+/// adds the session's `POHUNEK_*` identity itself.
+const GUEST_VARIABLES: [&str; 4] = ["TERM", "COLORTERM", "LANG", "TZ"];
+const LOCALE_PREFIX: &str = "LC_";
+
+/// What a launch of a sandboxed session carries beside its command.
+#[derive(Debug, Clone)]
+pub(super) struct SandboxStart {
+    /// What the session record says of its sandbox.
+    pub(super) info: SessionSandbox,
+    /// What the worker starts.
+    pub(super) launch: SandboxLaunch,
+}
+
+/// The record of a sandboxed session before its instance is prepared, so that
+/// no record of it ever reads as a host session.
+pub(super) fn pending() -> SessionSandbox {
+    SessionSandbox {
+        provider: SandboxProvider::Firecracker,
+        kind: SandboxKind::Vm,
+        network: SandboxNetwork::Public,
+        attestation: SandboxAttestation::Channel,
+        login: None,
+        image: String::new(),
+        base_commit: String::new(),
+        branch: String::new(),
+        result: None,
+        fully_exported: false,
+        taken: None,
+    }
+}
+
+/// The variables of `entries` a guest gets.
+pub(super) fn guest_variables<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Vec<(String, String)> {
+    entries
+        .filter(|(name, _)| GUEST_VARIABLES.contains(name) || name.starts_with(LOCALE_PREFIX))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// The environment of a sandboxed program: the allowed host variables of
+/// `base` and `launch`, and the guest's own paths.
+pub(super) fn guest_environment(
+    base: &BaseEnv,
+    launch: &[(String, String)],
+) -> BTreeMap<String, String> {
+    let mut environment: BTreeMap<String, String> = guest_variables(base.iter())
+        .into_iter()
+        .chain(guest_variables(
+            launch
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        ))
+        .collect();
+    environment.insert("PATH".to_owned(), GUEST_PATH.to_owned());
+    environment.insert("SHELL".to_owned(), GUEST_SHELL.to_owned());
+    environment
+}
+
+fn unavailable(message: impl Into<String>, remedy: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorClass::Daemon,
+        SANDBOX_UNAVAILABLE_CODE,
+        message,
+        Some(remedy.to_owned()),
+    )
+}
+
+/// Refuses what only a session on the host can have.
+///
+/// # Errors
+///
+/// Returns `sandbox_agent_unsupported`, naming what is not supported.
+pub(super) fn check_agent(
+    shell: bool,
+    secret_env: bool,
+    profile_key: Option<&str>,
+) -> Result<(), ProtocolError> {
+    let what = if !shell {
+        "an agent runtime".to_owned()
+    } else if secret_env {
+        "secret_env".to_owned()
+    } else if let Some(key) = profile_key {
+        format!("the profile's {key}")
+    } else {
+        return Ok(());
+    };
+    Err(ProtocolError::new(
+        ErrorClass::Daemon,
+        SANDBOX_AGENT_UNSUPPORTED_CODE,
+        format!("a sandboxed session does not support {what}"),
+        Some("start a shell session in the sandbox".to_owned()),
+    ))
+}
+
+/// [`check_agent`] for a resolved agent.
+pub(super) fn check_agent_of(
+    resolved: &ResolvedAgent,
+    secret_env: bool,
+) -> Result<(), ProtocolError> {
+    let profile = resolved.profile.as_ref();
+    let key = profile.and_then(|profile| (!profile.env.is_empty()).then_some("env"));
+    check_agent(resolved.base.as_str() == SHELL_RUNTIME, secret_env, key)
+}
+
+impl SessionRegistry {
+    /// [`Self::resolve_target`] of a host session, [`Self::sandbox_target`] of
+    /// a sandboxed one.
+    pub(super) async fn target_of(
+        &self,
+        id: &SessionId,
+        params: &SessionNewParams,
+        fallback_cwd: PathBuf,
+        search_path: &crate::runtime::SearchPath,
+    ) -> Result<TargetResolution, ProtocolError> {
+        if params.sandbox {
+            self.sandbox_target(id, params, search_path).await
+        } else {
+            self.resolve_target(id, params, fallback_cwd, search_path)
+                .await
+        }
+    }
+
+    /// Requires a sandbox that can start, before anything of the session is
+    /// written.
+    ///
+    /// # Errors
+    ///
+    /// Returns `sandbox_unavailable` with what is missing.
+    pub(super) async fn require_ready_sandbox(
+        &self,
+        params: &SessionNewParams,
+    ) -> Result<(), ProtocolError> {
+        let Some(host) = self.sandbox_host().filter(|_| params.sandbox) else {
+            return Ok(());
+        };
+        let status = host.status().await?;
+        if status.state == protocol::SandboxSetupState::Ready {
+            return Ok(());
+        }
+        Err(unavailable(
+            status.what.as_deref().unwrap_or("the sandbox is not ready"),
+            status
+                .remedy
+                .as_deref()
+                .unwrap_or("run `pohunek sandbox setup`"),
+        ))
+    }
+
+    /// What a new sandboxed session works on: a base commit of the repository
+    /// and its prepared instance. No worktree is made and no hook runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of project resolution, of a request without a git
+    /// repository and of the instance.
+    pub(super) async fn sandbox_target(
+        &self,
+        id: &SessionId,
+        params: &SessionNewParams,
+        search_path: &crate::runtime::SearchPath,
+    ) -> Result<TargetResolution, ProtocolError> {
+        let host = self.sandbox_host().ok_or_else(|| {
+            unavailable(
+                "this daemon runs no sandboxed sessions",
+                "start the session without a sandbox",
+            )
+        })?;
+        let (project, _detected) = self.resolve_project(params, search_path).await?;
+        let repo = params
+            .repo
+            .clone()
+            .or_else(|| project.as_ref().map(|record| record.repo_root.clone()))
+            .ok_or_else(|| {
+                crate::project::not_a_git_repo(
+                    params.cwd.as_deref().unwrap_or_else(|| Path::new(".")),
+                )
+            })?;
+        let branch = params
+            .branch
+            .clone()
+            .unwrap_or_else(|| format!("sandbox/{}", params.name.as_deref().unwrap_or(&id.0)));
+        crate::worktree::validate_git_ref_arg(&branch, "branch")?;
+        let commit = base_commit(&repo, params, project.as_ref()).await?;
+        let uncommitted = git_line(&repo, &["status", "--porcelain"]).await?.is_some();
+        let manager = self.inner.worktree.clone().ok_or_else(|| {
+            runtime_error(
+                "worktree_not_configured",
+                "the daemon is not configured for worktree binding",
+            )
+        })?;
+        let path = manager.worktree_path(&id.0, &repo, &branch)?;
+        let checkout = Checkout {
+            path: path.to_string_lossy().into_owned(),
+            commit: commit.clone(),
+            branch: branch.clone(),
+            author_name: git_line(&repo, &["config", "user.name"])
+                .await?
+                .unwrap_or_default(),
+            author_email: git_line(&repo, &["config", "user.email"])
+                .await?
+                .unwrap_or_default(),
+        };
+        let prepared = host
+            .prepare(
+                &id.0,
+                &Work {
+                    repository: repo.clone(),
+                    checkout,
+                },
+            )
+            .await?;
+        let warnings = uncommitted
+            .then(|| SessionWarning {
+                kind: SessionWarningKind::UncommittedOutside,
+                message: "uncommitted files of the checkout are not inside the sandbox".to_owned(),
+                detail: None,
+            })
+            .into_iter()
+            .collect();
+        Ok(TargetResolution {
+            launch_cwd: path,
+            repo: Some(repo),
+            branch: Some(branch.clone()),
+            worktree_path: None,
+            project_id: project.as_ref().map(ProjectRecord::id),
+            is_linked_worktree: None,
+            warnings,
+            reference_outside_repository: false,
+            hook_stderr_tails: Vec::new(),
+            worktree_source: None,
+            fetched_ref: None,
+            sandbox: Some(Box::new(SandboxStart {
+                info: SessionSandbox {
+                    image: prepared.image,
+                    base_commit: commit,
+                    branch,
+                    ..pending()
+                },
+                launch: prepared.launch,
+            })),
+        })
+    }
+}
+
+/// The commit a session of `repo` starts from: the requested base branch, the
+/// project's default one, or what is checked out.
+///
+/// # Errors
+///
+/// Returns `invalid_base_branch` for a name that is no commit.
+async fn base_commit(
+    repo: &Path,
+    params: &SessionNewParams,
+    project: Option<&ProjectRecord>,
+) -> Result<String, ProtocolError> {
+    let base = params
+        .base_branch
+        .clone()
+        .or_else(|| project.and_then(|record| record.default_base_branch.clone()))
+        .unwrap_or_else(|| "HEAD".to_owned());
+    crate::worktree::validate_git_ref_arg(&base, "base branch")?;
+    let commit = format!("{base}^{{commit}}");
+    git_line(repo, &["rev-parse", "--verify", &commit])
+        .await?
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ErrorClass::Runtime,
+                "invalid_base_branch",
+                format!("{base} names no commit of the repository"),
+                Some("name a branch or commit that exists".to_owned()),
+            )
+        })
+}
+
+/// The first line git answers in `repository`, or `None` when it answers
+/// nothing or refuses.
+///
+/// # Errors
+///
+/// Returns an error when git cannot run.
+async fn git_line(repository: &Path, arguments: &[&str]) -> Result<Option<String>, ProtocolError> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(arguments)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| runtime_error("git_failed", format!("git cannot run: {error}")))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .map(str::to_owned)
+        .filter(|line| !line.is_empty()))
+}

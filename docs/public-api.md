@@ -2457,6 +2457,9 @@ Important fields:
   and `runtime_version_untested` for a launch on a forward-compatible release
   newer than the declared range (#2917; `message` names the probed release and
   the declared `[min, below)` range).
+  `uncommitted_outside` marks a sandboxed session of a repository with
+  uncommitted or untracked files: its checkout starts from the base commit, so
+  those files stay outside the sandbox.
   `session.list` (not the stored record) adds a `hook`-kind warning to a
   session launched from a package digest that a recorded catalog revoked; its
   `detail` is `package_revoked digest=<digest>`. The session keeps running and stays controllable, but cannot be

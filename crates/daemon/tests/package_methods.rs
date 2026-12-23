@@ -101,7 +101,7 @@ pub(crate) struct Servers {
     store: Option<PathBuf>,
     plugins: PathBuf,
     /// Directory the daemon reads host profiles from.
-    agents: PathBuf,
+    pub(crate) agents: PathBuf,
     shutdown: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
     /// The path of the repository the checkout-trust predicate fetches the
@@ -168,7 +168,7 @@ async fn spawn_servers_trusting_repositories(
 }
 
 /// [`spawn_servers_over`] with `configure` applied to the registry config.
-async fn spawn_servers_configured(
+pub(crate) async fn spawn_servers_configured(
     tag: &str,
     store_content: Option<&str>,
     configure: impl FnOnce(&mut SessionRegistryConfig),

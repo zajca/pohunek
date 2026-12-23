@@ -14,7 +14,9 @@ use serde_json::json;
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
-use crate::package_methods::{call, connect_tcp, connect_unix, refused, spawn_servers_over};
+use crate::package_methods::{
+    call, connect_tcp, connect_unix, refused, spawn_servers_configured, spawn_servers_over,
+};
 
 /// The outcome of the `sandbox` check of `daemon.doctor`, when it has one.
 async fn doctor_sandbox(local: &mut Framed<UnixStream, LinesCodec>) -> Option<DoctorStatus> {
@@ -234,4 +236,190 @@ async fn a_setup_installs_only_the_pinned_files_and_makes_the_host_ready() {
     let params = json!({ "source_directory": source });
     let repaired: SandboxStatus = call(&mut local, method::SANDBOX_SETUP, params).await;
     assert_eq!(repaired.state, SandboxSetupState::Ready, "{repaired:?}");
+}
+
+/// A sandboxed `shell` session through the daemon: the program runs in the
+/// guest, in a clone of the repository, with nothing of the host's environment
+/// beyond the allowed names.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
+    let files = [
+        std::env::var_os("POHUNEK_SANDBOX_KERNEL"),
+        std::env::var_os("POHUNEK_SANDBOX_ROOTFS"),
+        std::env::var_os("POHUNEK_SANDBOX_FIRECRACKER"),
+        std::env::var_os("POHUNEK_SANDBOX_CPU_HELPER"),
+        std::env::var_os("POHUNEK_SANDBOX_GUEST"),
+        std::env::var_os("POHUNEK_SANDBOX_SUPERVISOR"),
+    ]
+    .map(|value| value.map(PathBuf::from));
+    let [Some(kernel), Some(rootfs), Some(monitor), Some(helper), Some(guest), Some(supervisor)] =
+        files
+    else {
+        assert!(
+            std::env::var_os("POHUNEK_SANDBOX_E2E").is_none(),
+            "this host must run the machine scenarios, but its files are not named"
+        );
+        eprintln!("SKIPPED, needs KVM and the POHUNEK_SANDBOX_* files");
+        return;
+    };
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let worktrees = directory.path().join("worktrees");
+    let servers = spawn_servers_configured("sandbox-run", Some(""), |config| {
+        config.worktree_root = Some(worktrees);
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    servers
+        .registry
+        .enable_sandbox(config(directory.path(), supervisor, guest));
+    set_up(
+        &mut local,
+        directory.path(),
+        [&monitor, &helper, &rootfs, &kernel],
+    )
+    .await;
+
+    offers_sandboxes(&mut local).await;
+
+    let repository = directory.path().join("repository");
+    std::fs::create_dir(&repository).expect("create the repository");
+    git(&repository, &["init", "-q", "-b", "main"]);
+    git(&repository, &["config", "user.name", "Owner"]);
+    git(
+        &repository,
+        &["config", "user.email", "owner@example.invalid"],
+    );
+    git(
+        &repository,
+        &["commit", "-q", "--allow-empty", "-m", "from the host"],
+    );
+    std::fs::write(repository.join("uncommitted"), "stays outside").expect("write a file");
+
+    // A profile that sets a host variable is for a session on the host.
+    std::fs::write(
+        servers.agents.join("tuned.toml"),
+        "base = \"shell\"\n\n[env]\nMARK = \"from-the-host\"\n",
+    )
+    .expect("write the profile");
+    let refusal = refused(
+        &mut local,
+        method::SESSION_NEW,
+        json!({"agent": "tuned", "cols": 100, "rows": 30, "sandbox": true, "repo": repository}),
+    )
+    .await;
+    assert_eq!(refusal.code, "sandbox_agent_unsupported", "{refusal:?}");
+
+    let created: protocol::SessionNewResult = call(
+        &mut local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true, "repo": repository,
+               "name": "scenario"}),
+    )
+    .await;
+    let session = created.session;
+    let sandbox = session.sandbox.as_deref().expect("a sandboxed session");
+    assert_eq!(sandbox.branch, "sandbox/scenario");
+    assert!(session.worktree_path.is_none(), "{session:?}");
+    assert!(!session.cwd.exists(), "the directory is in the guest");
+    assert!(
+        session
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == protocol::SessionWarningKind::UncommittedOutside),
+        "{:?}",
+        session.warnings
+    );
+
+    let script = "git log -1 --format=seen:%s:%an; test -e uncommitted || echo absent:yes; \
+                  echo where:$(pwd); echo leaked:$(env | grep -c -e '^XDG' -e '^POHUNEK_SOCKET')";
+    let _: serde_json::Value = call(
+        &mut local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id, "text": script}),
+    )
+    .await;
+    let wanted = ["seen:from the host:Owner", "absent:yes", "leaked:0"];
+    let shown = pohunek_test_support::wait::wait_until("the guest's answers", || {
+        read_screen(&servers.socket, &session.id, &wanted)
+    })
+    .await;
+    assert!(
+        shown.contains(&format!("where:{}", session.cwd.display())),
+        "{shown}"
+    );
+
+    let _: serde_json::Value = call(&mut local, method::SESSION_STOP, json!(session.id)).await;
+}
+
+/// Both forms of the host's answer say that a sandbox can be asked for.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn offers_sandboxes(client: &mut Framed<UnixStream, LinesCodec>) {
+    for params in [json!({}), json!({"skip_runtime_probes": true})] {
+        let inspected: serde_json::Value = call(client, method::HOST_INSPECT, params).await;
+        assert_eq!(
+            inspected["session_new_sandbox_supported"], true,
+            "{inspected}"
+        );
+    }
+}
+
+/// Sets the sandbox up from the released files, in the order monitor, helper,
+/// root image, kernel.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn set_up(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    directory: &Path,
+    files: [&PathBuf; 4],
+) {
+    let names = [
+        "firecracker",
+        "cpu-template-helper",
+        "rootfs-x86_64.ext4",
+        "kernel-x86_64",
+    ];
+    let source = directory.join("source");
+    std::fs::create_dir(&source).expect("create the source directory");
+    for (name, path) in names.into_iter().zip(files) {
+        std::os::unix::fs::symlink(path, source.join(name)).expect("link a file");
+    }
+    let params = json!({ "source_directory": source });
+    let ready: SandboxStatus = call(local, method::SANDBOX_SETUP, params).await;
+    assert_eq!(ready.state, SandboxSetupState::Ready, "{ready:?}");
+}
+
+/// The recent text of session `id`, once it holds every one of `wanted`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn read_screen(socket: &Path, id: &protocol::SessionId, wanted: &[&str]) -> Option<String> {
+    let mut local = connect_unix(socket).await;
+    let read: protocol::SessionReadResult = call(
+        &mut local,
+        method::SESSION_READ,
+        json!({"session_id": id, "source": "recent_unwrapped"}),
+    )
+    .await;
+    wanted
+        .iter()
+        .all(|wanted| read.text.contains(wanted))
+        .then_some(read.text)
+}
+
+/// Runs the host's git over `repository`, without the owner's configuration.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn git(repository: &Path, arguments: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args([
+            "-c",
+            "user.name=Owner",
+            "-c",
+            "user.email=owner@example.invalid",
+        ])
+        .args(arguments)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .status()
+        .expect("run git");
+    assert!(status.success(), "{arguments:?}");
 }

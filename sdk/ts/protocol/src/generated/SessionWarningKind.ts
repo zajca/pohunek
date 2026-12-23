@@ -15,4 +15,5 @@ export type SessionWarningKind =
   | "hook"
   | "native_recovery"
   | "branch_ahead_of_remote"
-  | "runtime_version_untested";
+  | "runtime_version_untested"
+  | "uncommitted_outside";

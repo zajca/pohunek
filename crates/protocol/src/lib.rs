@@ -50,6 +50,7 @@ mod secret_env;
 mod session;
 mod session_diff;
 mod session_tree;
+mod session_warning;
 mod setup;
 mod store;
 mod subscription;
@@ -261,16 +262,18 @@ pub use session::{
     SessionScreenResult, SessionSearchHit, SessionSearchParams, SessionSearchResult,
     SessionSearchSkip, SessionSearchSkipReason, SessionSetMetadataParams, SessionSetMetadataResult,
     SessionState, SessionStopResult, SessionTreeKeepReason, SessionTreeOutcome, SessionTreeRemoval,
-    SessionWaitParams, SessionWaitReason, SessionWaitResult, SessionWarning, SessionWarningKind,
-    SpawnedBy, SubagentInfo, SubagentLifecycle, SubagentStateEvent, TerminalCursor,
-    TerminalDimensions, TerminalDimensionsError, UnconfirmedProcess, WorktreeSource,
-    ATTENTION_CHILDREN_ISOLATE, ATTENTION_CHILDREN_METADATA_KEY, MAX_CLIENT_REQUEST_ID_BYTES,
-    MAX_RETENTION_SELECTOR_IDS, MAX_SESSION_REMOVE_TREE_SESSIONS,
+    SessionWaitParams, SessionWaitReason, SessionWaitResult, SpawnedBy, SubagentInfo,
+    SubagentLifecycle, SubagentStateEvent, TerminalCursor, TerminalDimensions,
+    TerminalDimensionsError, UnconfirmedProcess, WorktreeSource, ATTENTION_CHILDREN_ISOLATE,
+    ATTENTION_CHILDREN_METADATA_KEY, MAX_CLIENT_REQUEST_ID_BYTES, MAX_RETENTION_SELECTOR_IDS,
+    MAX_SESSION_REMOVE_TREE_SESSIONS,
 };
 #[doc(inline)]
 pub use session_diff::{SessionDiffParams, SessionDiffResult};
 #[doc(inline)]
 pub use session_tree::{SessionTree, TreeNode};
+#[doc(inline)]
+pub use session_warning::{SessionWarning, SessionWarningKind};
 #[doc(inline)]
 pub use setup::{SetupInfo, SetupResolveParams, SetupResolveResult};
 #[doc(inline)]
