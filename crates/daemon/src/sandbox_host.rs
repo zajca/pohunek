@@ -6,6 +6,7 @@
 
 // Rust guideline compliant 2026-12-22
 
+mod kernel;
 mod pins;
 mod results;
 mod seed;
@@ -18,6 +19,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use pohunek_sandbox::control::GuestUser;
@@ -28,7 +30,7 @@ use pohunek_sandbox::{initrd, Artifact, Checkout, Digest, InstanceId, Plan, Vsoc
 use pohunek_worker_protocol::SandboxLaunch;
 use protocol::{
     DoctorCheck, DoctorStatus, ErrorClass, ProtocolError, SandboxDownload, SandboxFile,
-    SandboxSetupState, SandboxStatus, SANDBOX_UNAVAILABLE_CODE,
+    SandboxLimits, SandboxSetupState, SandboxStatus, SANDBOX_UNAVAILABLE_CODE,
 };
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
@@ -52,6 +54,9 @@ const INITRD: &str = "initrd";
 const SETUP_RECORD: &str = "setup.json";
 /// Name under which a file is written before its digest is known to be right.
 const PARTIAL_EXTENSION: &str = "partial";
+/// Least room a new session needs before anything of it is built: the
+/// session disk and the images are sparse, and grow past this at once.
+const MIN_FREE_BYTES: u64 = 256 * 1024 * 1024;
 /// Owner-only modes of what is installed.
 const DIRECTORY_MODE: u32 = 0o700;
 const PROGRAM_MODE: u32 = 0o500;
@@ -77,6 +82,12 @@ pub struct SandboxHostConfig {
     pub home: PathBuf,
     /// Folders the owner adds to what a session sees, read only.
     pub read: Vec<PathBuf>,
+    /// Longest each build of a create may take: the seed, reading the tool
+    /// folders, and copying one of them. A repository or folder on a mount that
+    /// does not answer would otherwise hold every later create.
+    pub build_deadline: Duration,
+    /// Root of the host's file system, below which its kernel release is read.
+    pub host_root: PathBuf,
 }
 
 /// What a session's machine is given.
@@ -119,6 +130,14 @@ pub struct SandboxHost {
     downloads: Vec<SandboxDownload>,
     /// One status or setup at a time: both may install and check files.
     turn: tokio::sync::Mutex<()>,
+    /// One build of seeds and tool disks at a time, held until the instance
+    /// that names them is recorded. Apart from `turn`, so that a slow build
+    /// holds up no status, resume or removal. Never taken under `turn` but
+    /// without waiting.
+    build: tokio::sync::Mutex<()>,
+    /// Numbers the staging directories, so that a copy that was given up on
+    /// writes into none of a later build.
+    staged: AtomicU64,
 }
 
 /// The files of one setup, as the provider takes them.
@@ -158,6 +177,8 @@ impl SandboxHost {
             config,
             downloads: pins::downloads(),
             turn: tokio::sync::Mutex::new(()),
+            build: tokio::sync::Mutex::new(()),
+            staged: AtomicU64::new(0),
         }
     }
 
@@ -168,6 +189,75 @@ impl SandboxHost {
     ///
     /// Returns a `sandbox_unavailable` error when the host cannot be asked.
     pub async fn status(&self) -> Result<SandboxStatus, ProtocolError> {
+        let status = self.standing().await?;
+        Ok(self.described(status))
+    }
+
+    /// [`Self::status`] of a host about to start a session: one that was set up
+    /// has its checks run again first, where they no longer hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error when the host cannot be asked or
+    /// a check fails.
+    pub(crate) async fn status_for_launch(&self) -> Result<SandboxStatus, ProtocolError> {
+        {
+            let _turn = self.turn.lock().await;
+            if let Ok(files) = self.files().await {
+                self.recheck(&files).await?;
+            }
+        }
+        self.status().await
+    }
+
+    /// Runs the checks of the setup again when the host was set up and they no
+    /// longer hold, as after an update of its kernel or of Pohunek. Nothing is
+    /// fetched: the files are those that are installed.
+    async fn recheck(&self, files: &Files) -> Result<(), ProtocolError> {
+        if !self.state_directory().join(SETUP_RECORD).is_file() || !self.absent().is_empty() {
+            return Ok(());
+        }
+        if matches!(
+            self.ask(&files.images, Action::Probe).await?,
+            Reply::Ready { .. }
+        ) {
+            return Ok(());
+        }
+        let status = self.check(files).await?;
+        if status.state == SandboxSetupState::Ready {
+            return Ok(());
+        }
+        Err(unavailable(
+            status.what.as_deref().unwrap_or("the sandbox is not ready"),
+            status
+                .remedy
+                .as_deref()
+                .unwrap_or("run `pohunek sandbox setup`"),
+        ))
+    }
+
+    /// `status` with what this host gives a session and what to know of it.
+    fn described(&self, status: SandboxStatus) -> SandboxStatus {
+        let size = self.config.machine;
+        let image = self
+            .downloads
+            .iter()
+            .flat_map(|download| &download.files)
+            .find(|file| file.name == pins::ROOT_DISK)
+            .map(|file| file.sha256.clone());
+        SandboxStatus {
+            limits: Some(SandboxLimits {
+                cpus: size.cpus,
+                memory_mib: size.memory_mib,
+                disk_mib: size.disk_mib,
+            }),
+            image,
+            kernel_warning: kernel::warning(&self.config.host_root),
+            ..status
+        }
+    }
+
+    async fn standing(&self) -> Result<SandboxStatus, ProtocolError> {
         let _turn = self.turn.lock().await;
         let files = match self.files().await {
             Ok(files) => files,
@@ -208,6 +298,9 @@ impl SandboxHost {
             version: None,
             tools_left_out: Vec::new(),
             downloads: missing,
+            limits: None,
+            image: None,
+            kernel_warning: None,
         })
     }
 
@@ -218,7 +311,7 @@ impl SandboxHost {
     /// Returns a `sandbox_unavailable` error for a host that is not ready or a
     /// file that cannot be written.
     pub async fn prepare(&self, id: &str, work: &Work) -> Result<Prepared, ProtocolError> {
-        let _turn = self.turn.lock().await;
+        let turn = self.turn.lock().await;
         let not_ready = |status: Box<SandboxStatus>| {
             unavailable(
                 status.what.as_deref().unwrap_or("the sandbox is not ready"),
@@ -235,31 +328,14 @@ impl SandboxHost {
                 "run `pohunek sandbox setup`",
             ));
         }
+        self.recheck(&files).await?;
+        drop(turn);
+        let _build = self.build.lock().await;
         let failed = |what: String| {
             unavailable(&what, "run `pohunek sandbox status` to see what is missing")
         };
         let instance = InstanceId::new(id).map_err(|error| failed(error.to_string()))?;
-        let seeds = self.config.directory.join(SEEDS);
-        create_private_directory(&seeds).map_err(|error| failed(error.to_string()))?;
-        let commit = &work.checkout.commit;
-        let extra = work
-            .checkout
-            .extra_ref
-            .as_ref()
-            .map(|extra| extra.commit.as_str());
-        let repository = seed::repository(&work.git, &seeds, &work.repository, commit, extra)
-            .await
-            .map_err(|error| failed(format!("the seed cannot be built: {error}")))?;
-        let disk = seeds.join(format!("{}.ext4", seed::name_of(commit, extra)));
-        let request = Action::Seed {
-            repository,
-            disk: disk.clone(),
-        };
-        match self.ask(&files.images, request).await? {
-            Reply::Done => {}
-            reply => return Err(refused(reply)),
-        }
-        let seed = self.hashed(disk).await?;
+        let seed = self.seed(&files.images, work).await?;
         let mut notes = Vec::new();
         let pinned = self.pinned_toolchain(work).await;
         let tool_disks = self.tool_disks(&files.images, pinned, &mut notes).await?;
@@ -307,6 +383,49 @@ impl SandboxHost {
         }
     }
 
+    /// The disk of the seed of `work`, built where the host has none. The
+    /// caller holds `build`.
+    async fn seed(&self, images: &Images, work: &Work) -> Result<Artifact, ProtocolError> {
+        let failed = |what: String| {
+            unavailable(&what, "run `pohunek sandbox status` to see what is missing")
+        };
+        let seeds = self.config.directory.join(SEEDS);
+        create_private_directory(&seeds).map_err(|error| failed(error.to_string()))?;
+        require_room(&seeds)?;
+        let commit = &work.checkout.commit;
+        let extra = work
+            .checkout
+            .extra_ref
+            .as_ref()
+            .map(|extra| extra.commit.as_str());
+        let built = seed::repository(&work.git, &seeds, &work.repository, commit, extra);
+        let repository = tokio::time::timeout(self.config.build_deadline, built)
+            .await
+            .map_err(|_elapsed| {
+                unavailable(
+                    &format!(
+                        "the seed was not built within {} s",
+                        self.config.build_deadline.as_secs()
+                    ),
+                    &format!(
+                        "see that `git -C {} rev-list --objects {commit}` ends, then start the \
+                         session again",
+                        work.repository.display()
+                    ),
+                )
+            })?
+            .map_err(|error| seed_refusal(&work.repository, &error))?;
+        let disk = repository.with_extension("ext4");
+        let request = Action::Seed {
+            repository,
+            disk: disk.clone(),
+        };
+        match self.ask(images, request).await? {
+            Reply::Done => self.hashed(disk).await,
+            reply => Err(refused(reply)),
+        }
+    }
+
     /// The launch that runs session `id` again on its session disk.
     ///
     /// # Errors
@@ -316,6 +435,7 @@ impl SandboxHost {
     pub async fn resume(&self, id: &str) -> Result<SandboxLaunch, ProtocolError> {
         let _turn = self.turn.lock().await;
         let (files, instance) = self.addressed(id).await?;
+        self.recheck(&files).await?;
         let request = Action::Resume {
             instance: instance.clone(),
         };
@@ -380,15 +500,19 @@ impl SandboxHost {
         if let Err(error) = self.discard_results(&instance) {
             tracing::warn!(error = %error, "the sandbox result of a removed session is kept");
         }
-        let seeds = self.config.directory.join(SEEDS);
-        let instances = self.state_directory().join("instances");
-        // A seed left behind costs room only; the removal is done.
-        match tokio::task::spawn_blocking(move || seed::prune(&seeds, &instances)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(error = %error, "unused sandbox seeds are kept"),
-            Err(error) => tracing::warn!(error = %error, "unused sandbox seeds are kept"),
+        // A build in progress has disks no record names yet; a later removal
+        // takes what is left.
+        if let Ok(_build) = self.build.try_lock() {
+            let seeds = self.config.directory.join(SEEDS);
+            let instances = self.state_directory().join("instances");
+            // A seed left behind costs room only; the removal is done.
+            match tokio::task::spawn_blocking(move || seed::prune(&seeds, &instances)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(error = %error, "unused sandbox seeds are kept"),
+                Err(error) => tracing::warn!(error = %error, "unused sandbox seeds are kept"),
+            }
+            self.prune_tools().await;
         }
-        self.prune_tools().await;
         Ok(())
     }
 
@@ -474,10 +598,10 @@ impl SandboxHost {
     /// Returns a `sandbox_unavailable` error for a file that is absent from
     /// `source` or is not the pinned one, or that cannot be installed.
     pub async fn setup(&self, source: Option<&Path>) -> Result<SandboxStatus, ProtocolError> {
-        let _turn = self.turn.lock().await;
+        let turn = self.turn.lock().await;
         let files = match self.files().await {
             Ok(files) => files,
-            Err(status) => return Ok(*status),
+            Err(status) => return Ok(self.described(*status)),
         };
         let missing = self.broken().await?;
         let preflight = Action::Preflight {
@@ -485,7 +609,7 @@ impl SandboxHost {
         };
         match self.ask(&files.images, preflight).await? {
             Reply::Done => {}
-            reply => return stopped(reply),
+            reply => return stopped(reply).map(|status| self.described(status)),
         }
         if !missing.is_empty() {
             let Some(source) = source.filter(|source| source.is_absolute()) else {
@@ -512,14 +636,17 @@ impl SandboxHost {
             .await?;
         }
         let status = self.check(&files).await?;
+        drop(turn);
         if status.state != SandboxSetupState::Ready {
-            return Ok(status);
+            return Ok(self.described(status));
         }
+        let build = self.build.lock().await;
         self.build_known_tools(&files.images).await;
-        Ok(SandboxStatus {
+        drop(build);
+        Ok(self.described(SandboxStatus {
             tools_left_out: self.left_out_tools(),
             ..status
-        })
+        }))
     }
 
     /// Writes the ramdisk and runs the provider's setup over the installed
@@ -555,6 +682,9 @@ impl SandboxHost {
                 version: None,
                 tools_left_out: Vec::new(),
                 downloads: Vec::new(),
+                limits: None,
+                image: None,
+                kernel_warning: None,
             }));
         }
         let absent = |program: &Path| {
@@ -567,6 +697,9 @@ impl SandboxHost {
                 version: None,
                 tools_left_out: Vec::new(),
                 downloads: Vec::new(),
+                limits: None,
+                image: None,
+                kernel_warning: None,
             })
         };
         if !self.config.supervisor.is_file() {
@@ -687,7 +820,47 @@ fn ready(version: String) -> SandboxStatus {
         version: Some(version),
         tools_left_out: Vec::new(),
         downloads: Vec::new(),
+        limits: None,
+        image: None,
+        kernel_warning: None,
     }
+}
+
+/// Refuses a session where its files would fill the disk at once.
+fn require_room(directory: &Path) -> Result<(), ProtocolError> {
+    let shown = directory.display();
+    let space = rustix::fs::statvfs(directory).map_err(|error| {
+        unavailable(
+            &format!("the room in {shown} cannot be read: {error}"),
+            "run `pohunek doctor`",
+        )
+    })?;
+    let free = space.f_bavail.saturating_mul(space.f_frsize);
+    if free >= MIN_FREE_BYTES {
+        return Ok(());
+    }
+    Err(unavailable(
+        &format!(
+            "{shown} has {} MiB free and a session takes at least {} MiB",
+            free / (1024 * 1024),
+            MIN_FREE_BYTES / (1024 * 1024)
+        ),
+        &format!("free space on the file system of {shown}, then start the session again"),
+    ))
+}
+
+/// Why no seed of `repository` was built, with the step that helps.
+fn seed_refusal(repository: &Path, error: &io::Error) -> ProtocolError {
+    let said = error.to_string();
+    let remedy = if said.contains("lazy fetching disabled") || said.contains("promisor") {
+        format!(
+            "run `git -C {} fetch --refetch --no-filter origin` to complete this partial clone",
+            repository.display()
+        )
+    } else {
+        "run `pohunek sandbox status` to see what is missing".to_owned()
+    };
+    unavailable(&format!("the seed cannot be built: {said}"), &remedy)
 }
 
 /// The error of a request the provider did not carry out.
@@ -727,6 +900,9 @@ fn stopped(reply: Reply) -> Result<SandboxStatus, ProtocolError> {
         version: None,
         tools_left_out: Vec::new(),
         downloads: Vec::new(),
+        limits: None,
+        image: None,
+        kernel_warning: None,
     })
 }
 

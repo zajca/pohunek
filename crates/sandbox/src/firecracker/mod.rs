@@ -146,7 +146,7 @@ impl Firecracker {
             Err(SandboxError::Unavailable { what, remedy }) => Readiness::Missing { what, remedy },
             Err(error) => Readiness::Missing {
                 what: error.to_string(),
-                remedy: "Set the sandbox up again".to_owned(),
+                remedy: "run `pohunek sandbox setup` again".to_owned(),
             },
         }
     }
@@ -288,7 +288,7 @@ impl Firecracker {
         let (vendor, bubblewrap, version) = self.check_machine()?;
         let not_set_up = |what: &str| SandboxError::Unavailable {
             what: what.to_owned(),
-            remedy: "Run the sandbox setup".to_owned(),
+            remedy: "run `pohunek sandbox setup`".to_owned(),
         };
         let record: SetupRecord = read_json(&self.state_directory.join(SETUP_RECORD))
             .map_err(|_unread| not_set_up("the sandbox is not set up"))?;
@@ -576,6 +576,21 @@ impl Firecracker {
         let mib = u32::try_from(mib).map_err(|_overflow| {
             io_error(repository, io::Error::other("the repository is too large"))
         })?;
+        let free = free_bytes(disk).map_err(|source| io_error(disk, source))?;
+        // The image is sparse: what it takes is about what it holds.
+        if free < size.saturating_add(MIN_SEED_MIB * MIB) {
+            let directory = disk.parent().unwrap_or(disk).display();
+            return Err(SandboxError::Unavailable {
+                what: format!(
+                    "{directory} has {} MiB free and the seed takes {} MiB",
+                    free / MIB,
+                    size.div_ceil(MIB).saturating_add(MIN_SEED_MIB)
+                ),
+                remedy: format!(
+                    "free space on the file system of {directory}, then start the session again"
+                ),
+            });
+        }
         format_disk(disk, mib, Some(repository))
     }
 
@@ -850,7 +865,7 @@ fn jail_error(error: &JailError) -> SandboxError {
              another user's directory: install bubblewrap 0.11 or newer, which binds \
              opened files"
             .to_owned(),
-        _ => "Run the sandbox setup".to_owned(),
+        _ => "run `pohunek sandbox setup`".to_owned(),
     };
     SandboxError::Unavailable {
         what: error.to_string(),
@@ -946,14 +961,27 @@ fn format_disk(path: &Path, mib: u32, content: Option<&Path>) -> Result<(), Sand
         command.arg("-N").arg(inodes.to_string());
         command.arg("-d").arg(content);
     }
-    let status = command
+    let output = command
         .arg(&staged)
         .env_clear()
         .stdin(Stdio::null())
-        .status()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
         .map_err(failed)?;
-    if !status.success() {
-        return Err(failed(io::Error::other(format!("mke2fs ended: {status}"))));
+    if !output.status.success() {
+        // Its last words say which it was, as a full disk.
+        let said = String::from_utf8_lossy(&output.stderr);
+        let shown = path.parent().unwrap_or(path).display();
+        return Err(SandboxError::Unavailable {
+            what: format!(
+                "mke2fs cannot write {}: {} ({})",
+                path.display(),
+                said.trim(),
+                output.status
+            ),
+            remedy: format!("see that {shown} has free space, then try again"),
+        });
     }
     fs::rename(&staged, path).map_err(failed)
 }

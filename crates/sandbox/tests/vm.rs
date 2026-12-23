@@ -274,12 +274,16 @@ fn a_program_in_the_machine_gets_a_terminal_input_resizes_and_a_stop() {
     let plan = host.plan("s-terminal");
     let mut session = host.start(
         &plan,
-        "stty size; echo kept > /kept; echo ready; read line; echo \"got:$line\"; \
+        "stty size; echo cache:$(tr ' ' - < /sys/block/vdb/queue/write_cache); \
+         echo kept > /kept; echo ready; read line; echo \"got:$line\"; \
          while [ \"$(stty size)\" != '40 120' ]; do sleep 0.05; done; echo resized; exit 7",
         30,
         100,
     );
     session.expect("30 100");
+    // The session disk takes flushes, so what the guest syncs reaches the
+    // host's disk.
+    session.expect("cache:write-back");
     session.expect("ready");
     session.terminal.write_all(b"hello\r").expect("type");
     session.expect("got:hello");

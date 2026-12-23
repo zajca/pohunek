@@ -13,6 +13,8 @@ use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use pohunek_sandbox::firecracker::Images;
 use pohunek_sandbox::host_command::{Action, Reply};
@@ -31,6 +33,8 @@ const PIN_FILES: [&str; 2] = ["rust-toolchain", "rust-toolchain.toml"];
 
 /// Largest one disk's files may be; a larger tool is left out and named.
 const MAX_TOOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// How much of a file is copied between two looks at the deadline.
+const COPY_CHUNK_BYTES: u64 = 8 * MIB;
 /// Room left free beyond what a tool disk takes.
 const SPARE_BYTES: u64 = 1024 * MIB;
 const MIB: u64 = 1024 * 1024;
@@ -69,19 +73,33 @@ const SECRETS: &[&str] = &[
     ".local/state/pohunek",
 ];
 
-/// Files of the known tool folders that may hold a credential, below the home.
-/// `*` stands for one component.
+/// The places of the known tool folders that may hold a credential, below the
+/// home: a file, or a folder with all in it. `*` stands for one component.
+/// Whatever is at one of them stays out, also through `[sandbox] read`.
+///
+/// Exact places only: a pattern over names would also remove program files
+/// such as `credentials.py`.
 const EXCLUDED: &[&str] = &[
     ".cargo/credentials.toml",
     ".cargo/credentials",
     ".cargo/config.toml",
     ".cargo/config",
+    // npm's global and per-version settings, where `npm login` keeps a token.
     ".nvm/versions/node/*/etc/npmrc",
     ".nvm/versions/node/*/.npmrc",
     ".bun/install/global/.npmrc",
     ".bun/install/global/bunfig.toml",
+    ".bunfig.toml",
     ".local/share/uv/credentials",
+    // A receipt repeats the index address of its install, with its password.
     ".local/share/uv/tools/*/uv-receipt.toml",
+    ".config/mise",
+    // mise lays one folder per tool and version: what Node's and npm's tools
+    // have as their prefix, and uv and pipx put their environments into.
+    ".local/share/mise/installs/*/*/etc/npmrc",
+    ".local/share/mise/installs/*/*/.npmrc",
+    ".local/share/mise/installs/*/*/*/uv-receipt.toml",
+    ".local/share/mise/installs/*/*/venvs/*/pipx_metadata.json",
 ];
 
 /// One disk to be built: folders of the host, and of each the entries that go.
@@ -89,10 +107,51 @@ const EXCLUDED: &[&str] = &[
 pub(super) struct Source {
     /// Names the disk and what is said about it.
     name: &'static str,
-    /// Each folder and its entries; no entry means the whole folder.
+    /// Each folder and its entries; no entry means nothing but what `added`
+    /// puts there.
     folders: Vec<(PathBuf, Vec<PathBuf>)>,
+    /// What of `[sandbox] read` goes into the folders.
+    added: Vec<Added>,
     /// Directories of programs.
     bins: Vec<PathBuf>,
+}
+
+/// A folder of `[sandbox] read`, or a part of one, in a folder of a source. It
+/// is judged alone: what cannot go leaves the rest of the disk as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Added {
+    /// The place of its folder in the source.
+    folder: usize,
+    /// Below that folder; empty for the whole of it.
+    entry: PathBuf,
+    /// The folder as the owner is told of it.
+    named: PathBuf,
+}
+
+/// When a build of a tool disk is given up.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Deadline {
+    at: Instant,
+    allowed: Duration,
+}
+
+impl Deadline {
+    fn after(allowed: Duration) -> Self {
+        Self {
+            at: Instant::now() + allowed,
+            allowed,
+        }
+    }
+
+    fn check(self) -> io::Result<()> {
+        if Instant::now() < self.at {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("it was not read within {} s", self.allowed.as_secs()),
+        ))
+    }
 }
 
 /// What a source holds now.
@@ -133,15 +192,10 @@ pub(super) fn sources(
     ));
     found.extend(uv(home));
     found.extend(plain(home, "mise", ".local/share/mise", &["installs"], &[]));
-    let mut added = Vec::new();
+    let mut folders = Vec::new();
     for folder in read {
         match added_folder(home, private, folder)? {
-            // 4. Two mounts over one path would share what is written there.
-            Some(folder) if mounted(&found, &folder) => notes.push(format!(
-                "`[sandbox] read` names {}, which a tool folder covers already",
-                folder.display()
-            )),
-            Some(folder) => added.push(folder),
+            Some(folder) => folders.push(folder),
             // Not there on this host is no reason to start no session.
             None => notes.push(format!(
                 "`[sandbox] read` names {}, which is not there",
@@ -149,22 +203,103 @@ pub(super) fn sources(
             )),
         }
     }
-    if added.len() > MAX_TOOL_FOLDERS {
+    if folders.len() > MAX_TOOL_FOLDERS {
         return Err(format!(
             "`[sandbox] read` names more than {MAX_TOOL_FOLDERS} folders"
         ));
     }
-    if !added.is_empty() {
-        found.push(Source {
-            name: "read",
-            folders: added
-                .into_iter()
-                .map(|folder| (folder, Vec::new()))
-                .collect(),
-            bins: Vec::new(),
-        });
-    }
+    add_folders(&mut found, folders, notes);
     Ok(found)
+}
+
+/// Puts the folders of `[sandbox] read` where the guest sees them.
+///
+/// Each path belongs to the deepest folder a disk mounts over it, so that no
+/// mount hides what another one brought: a folder inside a tool's mount goes
+/// into that tool's disk, and a tool's mount inside an added folder gets the
+/// rest of that folder's part below it.
+fn add_folders(found: &mut Vec<Source>, mut folders: Vec<PathBuf>, notes: &mut Vec<String>) {
+    // An outer folder before an inner one.
+    folders.sort();
+    folders.dedup();
+    let resolved = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_gone| path.to_path_buf());
+    let tops: Vec<(usize, usize, PathBuf)> = found
+        .iter()
+        .enumerate()
+        .flat_map(|(source, found)| {
+            found
+                .folders
+                .iter()
+                .enumerate()
+                .map(move |(folder, (top, _))| (source, folder, resolved(top)))
+        })
+        .collect();
+    let mut read = Source {
+        name: "read",
+        folders: Vec::new(),
+        added: Vec::new(),
+        bins: Vec::new(),
+    };
+    for folder in folders {
+        let covered = found.iter().any(|source| {
+            source.folders.iter().any(|(top, entries)| {
+                entries
+                    .iter()
+                    .any(|entry| folder.starts_with(resolved(&top.join(entry))))
+            })
+        });
+        if covered {
+            notes.push(format!(
+                "`[sandbox] read` names {}, which a tool folder covers already",
+                folder.display()
+            ));
+            continue;
+        }
+        let holding = tops
+            .iter()
+            .filter(|(_, _, top)| folder.starts_with(top))
+            .max_by_key(|(_, _, top)| top.components().count());
+        if let Some((source, place, top)) = holding {
+            let entry = folder.strip_prefix(top).map(Path::to_path_buf);
+            found[*source].added.push(Added {
+                folder: *place,
+                entry: entry.unwrap_or_default(),
+                named: folder.clone(),
+            });
+        } else {
+            // Inside another added folder, it shares that folder's mount.
+            let outer = read
+                .folders
+                .iter()
+                .position(|(top, _)| folder.starts_with(top));
+            let place = outer.unwrap_or_else(|| {
+                read.folders.push((folder.clone(), Vec::new()));
+                read.folders.len() - 1
+            });
+            let entry = folder
+                .strip_prefix(&read.folders[place].0)
+                .map(Path::to_path_buf);
+            read.added.push(Added {
+                folder: place,
+                entry: entry.unwrap_or_default(),
+                named: folder.clone(),
+            });
+        }
+        // Tool mounts inside the folder hide what its own mount has there.
+        for (source, place, top) in &tops {
+            if top.starts_with(&folder) && *top != folder {
+                found[*source].added.push(Added {
+                    folder: *place,
+                    entry: PathBuf::new(),
+                    named: folder.clone(),
+                });
+            }
+        }
+    }
+    if !read.added.is_empty() {
+        // Mounted first: a later mount lies on an earlier one.
+        found.insert(0, read);
+    }
 }
 
 /// The folder `[sandbox] read` names, resolved, unless it holds or lies in one
@@ -207,17 +342,6 @@ fn added_folder(
         )),
         None => Ok(Some(resolved)),
     }
-}
-
-/// Whether `folder` is, holds or lies in a folder of `sources`.
-fn mounted(sources: &[Source], folder: &Path) -> bool {
-    sources
-        .iter()
-        .flat_map(|source| &source.folders)
-        .any(|(top, _)| {
-            let top = fs::canonicalize(top).unwrap_or_else(|_missing| top.clone());
-            folder.starts_with(&top) || top.starts_with(folder)
-        })
 }
 
 /// Where the environment moves agent homes and Pohunek's folders.
@@ -268,6 +392,7 @@ fn plain(
     Some(Source {
         name,
         folders: vec![(top, entries)],
+        added: Vec::new(),
         bins,
     })
 }
@@ -317,6 +442,7 @@ fn rust(home: &Path, pinned: Option<&str>) -> Option<Source> {
     (!folders.is_empty()).then_some(Source {
         name: "rust",
         folders,
+        added: Vec::new(),
         bins,
     })
 }
@@ -348,6 +474,7 @@ fn node(home: &Path) -> Option<Source> {
         name: "node",
         bins: vec![nvm.join(&entry).join("bin")],
         folders: vec![(nvm, vec![entry])],
+        added: Vec::new(),
     })
 }
 
@@ -377,6 +504,7 @@ fn uv(home: &Path) -> Option<Source> {
         let source = source.get_or_insert_with(|| Source {
             name: "uv",
             folders: Vec::new(),
+            added: Vec::new(),
             bins: Vec::new(),
         });
         source.bins.push(bin.clone());
@@ -407,50 +535,114 @@ fn children(directory: &Path) -> Vec<String> {
     names
 }
 
-fn excluded(home: &Path, path: &Path) -> bool {
-    // An added folder is named by its resolved path, a known one by the home's.
+/// The places of [`EXCLUDED`] under `home`, each as it is named and, where a
+/// folder on the way is a link, as it resolves.
+fn excluded_places(home: &Path) -> Vec<PathBuf> {
     let resolved = fs::canonicalize(home).ok();
-    let Some(below) = std::iter::once(home)
-        .chain(resolved.as_deref())
-        .find_map(|home| path.strip_prefix(home).ok())
-    else {
-        return false;
-    };
-    EXCLUDED.iter().any(|pattern| {
-        let pattern = Path::new(pattern);
-        pattern.components().count() == below.components().count()
-            && pattern
+    let mut places = Vec::new();
+    for pattern in EXCLUDED {
+        for home in std::iter::once(home).chain(resolved.as_deref()) {
+            let place = home.join(pattern);
+            let fixed: PathBuf = place
                 .components()
-                .zip(below.components())
-                .all(|(wanted, part)| wanted.as_os_str() == "*" || wanted == part)
+                .take_while(|part| part.as_os_str() != "*")
+                .collect();
+            // Where a link leads is kept out too: `[sandbox] read` can name
+            // the target itself. The parent counts for a place that is not
+            // there yet.
+            for part in std::iter::once(fixed.as_path()).chain(fixed.parent()) {
+                let real = fs::canonicalize(part).ok();
+                let rest = place.strip_prefix(part).ok();
+                if let (Some(real), Some(rest)) = (real, rest) {
+                    places.push(if rest.as_os_str().is_empty() {
+                        real
+                    } else {
+                        real.join(rest)
+                    });
+                }
+            }
+            places.push(place);
+        }
+    }
+    places.sort();
+    places.dedup();
+    places
+}
+
+/// Whether `path` is one of `places` or lies in one.
+fn excluded(places: &[PathBuf], path: &Path) -> bool {
+    places.iter().any(|place| {
+        let mut parts = path.components();
+        place.components().all(|wanted| {
+            parts
+                .next()
+                .is_some_and(|part| wanted.as_os_str() == "*" || wanted == part)
+        })
     })
 }
 
 /// Walks `source` and says what it holds now. `notes` takes what is left out.
 ///
-/// `None` when the tool is left out as a whole.
-pub(super) fn scan(home: &Path, source: &Source, notes: &mut Vec<String>) -> Option<Scanned> {
+/// `None` when nothing of the disk is left.
+pub(super) fn scan(
+    home: &Path,
+    source: &Source,
+    deadline: Deadline,
+    notes: &mut Vec<String>,
+) -> Option<Scanned> {
     let mut walk = Walk {
         home,
+        deadline,
+        excluded: excluded_places(home),
         tops: source.folders.iter().map(|(top, _)| top.clone()).collect(),
         hash: Sha256::new(),
         bytes: 0,
         entries: Vec::new(),
+        walked: HashSet::new(),
         left_out: Vec::new(),
     };
-    for (index, (top, entries)) in source.folders.iter().enumerate() {
+    for (top, _) in &source.folders {
         walk.hash.update(top.as_os_str().as_encoded_bytes());
-        let listed = if entries.is_empty() {
-            vec![PathBuf::new()]
-        } else {
-            entries.clone()
-        };
-        for entry in listed {
-            if let Err(error) = walk.visit(index, top, &entry) {
-                notes.push(format!("{} is left out: {error}", source.name));
-                return None;
+        walk.hash.update([0]);
+    }
+    let tool = walk.judged(|walk| {
+        for (index, (top, entries)) in source.folders.iter().enumerate() {
+            for entry in entries {
+                walk.visit(index, top, entry)?;
             }
         }
+        Ok(())
+    });
+    let mut total = walk.bytes;
+    let mut mounted = HashSet::new();
+    match tool {
+        Ok(()) => mounted.extend(
+            source
+                .folders
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, entries))| !entries.is_empty())
+                .map(|(index, _)| index),
+        ),
+        Err(error) => notes.push(format!("{} is left out: {error}", source.name)),
+    }
+    for added in &source.added {
+        let top = &source.folders[added.folder].0;
+        // Each has the whole limit for itself.
+        walk.bytes = 0;
+        match walk.judged(|walk| walk.visit(added.folder, top, &added.entry)) {
+            Ok(()) => {
+                total = total.saturating_add(walk.bytes);
+                mounted.insert(added.folder);
+            }
+            Err(error) => notes.push(format!(
+                "`[sandbox] read` names {}, which is left out: {error}",
+                added.named.display()
+            )),
+        }
+    }
+    if mounted.is_empty() {
+        return None;
     }
     if !walk.left_out.is_empty() {
         let more = walk.left_out.len().saturating_sub(MAX_NAMED);
@@ -461,12 +653,33 @@ pub(super) fn scan(home: &Path, source: &Source, notes: &mut Vec<String>) -> Opt
         }
         notes.push(format!("not in the sandbox, of {}: {said}", source.name));
     }
+    // A folder of which nothing goes is not mounted: its overlay would hide
+    // what the guest has there.
+    let places: Vec<usize> = (0..source.folders.len())
+        .filter(|index| mounted.contains(index))
+        .collect();
+    let folders: Vec<PathBuf> = places
+        .iter()
+        .map(|index| walk.tops[*index].clone())
+        .collect();
+    let entries = walk
+        .entries
+        .into_iter()
+        .filter_map(|(folder, entry)| {
+            let place = places.iter().position(|index| *index == folder)?;
+            Some((place, entry))
+        })
+        .collect();
+    let bins = source
+        .bins
+        .iter()
+        .filter(|bin| folders.iter().any(|folder| bin.starts_with(folder)));
     let text = |path: &PathBuf| path.to_str().map(str::to_owned);
     Some(Scanned {
         name: source.name,
         mounts: ToolFolders {
-            folders: walk.tops.iter().filter_map(text).collect(),
-            bins: source.bins.iter().filter_map(text).collect(),
+            folders: folders.iter().filter_map(text).collect(),
+            bins: bins.filter_map(text).collect(),
         },
         digest: walk
             .hash
@@ -476,34 +689,58 @@ pub(super) fn scan(home: &Path, source: &Source, notes: &mut Vec<String>) -> Opt
             .map(|byte| format!("{byte:02x}"))
             .collect::<Vec<_>>()
             .concat(),
-        bytes: walk.bytes,
-        entries: walk.entries,
-        folders: walk.tops,
+        bytes: total,
+        entries,
+        folders,
     })
 }
 
 struct Walk<'a> {
     home: &'a Path,
+    deadline: Deadline,
+    excluded: Vec<PathBuf>,
     tops: Vec<PathBuf>,
     hash: Sha256,
     bytes: u64,
     entries: Vec<(usize, PathBuf)>,
+    /// What `entries` holds, so that nothing is taken twice.
+    walked: HashSet<(usize, PathBuf)>,
     left_out: Vec<String>,
 }
 
 impl Walk<'_> {
+    /// Runs `walk` and takes back all it recorded when it fails.
+    fn judged(&mut self, walk: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<()> {
+        let (hash, entries, left_out) =
+            (self.hash.clone(), self.entries.len(), self.left_out.len());
+        let walked = walk(self);
+        if walked.is_err() {
+            self.hash = hash;
+            for taken in self.entries.drain(entries..) {
+                self.walked.remove(&taken);
+            }
+            self.left_out.truncate(left_out);
+        }
+        walked
+    }
+
     fn visit(&mut self, folder: usize, top: &Path, entry: &Path) -> io::Result<()> {
+        // An empty entry leaves a separator at the end, so that a tool's folder
+        // that is a link is walked as the folder it leads to.
         let path = top.join(entry);
-        if excluded(self.home, &path) {
+        if excluded(&self.excluded, &path) || self.walked.contains(&(folder, entry.to_path_buf())) {
             return Ok(());
         }
+        let named =
+            |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
+        self.deadline.check().map_err(named)?;
         let metadata = match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            metadata => metadata?,
+            metadata => metadata.map_err(named)?,
         };
         let kind = metadata.file_type();
         if kind.is_symlink() {
-            let target = fs::read_link(&path)?;
+            let target = fs::read_link(&path).map_err(named)?;
             if self.leads_to_what_stays(&path, &target) {
                 self.left_out.push(format!(
                     "{} (a link to {})",
@@ -521,18 +758,23 @@ impl Walk<'_> {
             self.bytes = self.bytes.saturating_add(metadata.len());
             if self.bytes > MAX_TOOL_BYTES {
                 return Err(io::Error::other(format!(
-                    "it is above {MAX_TOOL_BYTES} bytes"
+                    "it is above {MAX_TOOL_BYTES} bytes at {}",
+                    path.display()
                 )));
             }
+            // A file the copy could not read would take the whole disk with it.
+            fs::File::open(&path).map_err(named)?;
             self.record(folder, entry, &metadata, &[]);
         } else if kind.is_dir() {
             self.record(folder, entry, &metadata, &[]);
-            let mut names = fs::read_dir(&path)?
+            let mut children = fs::read_dir(&path)
+                .map_err(named)?
                 .map(|child| Ok(child?.file_name()))
-                .collect::<io::Result<Vec<_>>>()?;
-            names.sort();
-            for name in names {
-                self.visit(folder, top, &entry.join(name))?;
+                .collect::<io::Result<Vec<_>>>()
+                .map_err(named)?;
+            children.sort();
+            for child in children {
+                self.visit(folder, top, &entry.join(child))?;
             }
         } else {
             self.left_out.push(format!("{} (no file)", path.display()));
@@ -570,6 +812,7 @@ impl Walk<'_> {
         }
         self.hash.update(target);
         self.hash.update([0]);
+        self.walked.insert((folder, entry.to_path_buf()));
         self.entries.push((folder, entry.to_path_buf()));
     }
 }
@@ -580,7 +823,7 @@ impl Walk<'_> {
 /// # Errors
 ///
 /// Returns the error of a file that cannot be copied.
-pub(super) fn stage(scanned: &Scanned, staged: &Path) -> io::Result<()> {
+pub(super) fn stage(scanned: &Scanned, staged: &Path, deadline: Deadline) -> io::Result<()> {
     fs::create_dir_all(staged)?;
     for (index, top) in scanned.folders.iter().enumerate() {
         let into = staged.join(index.to_string());
@@ -590,6 +833,9 @@ pub(super) fn stage(scanned: &Scanned, staged: &Path) -> io::Result<()> {
             .iter()
             .filter(|(folder, _)| *folder == index)
         {
+            if entry.as_os_str().is_empty() {
+                continue;
+            }
             let (from, to) = (top.join(entry), into.join(entry));
             if let Some(parent) = to.parent() {
                 fs::create_dir_all(parent)?;
@@ -600,11 +846,28 @@ pub(super) fn stage(scanned: &Scanned, staged: &Path) -> io::Result<()> {
             } else if metadata.is_dir() {
                 fs::create_dir_all(&to)?;
             } else {
-                fs::copy(&from, &to)?;
+                copy(&from, &to, &metadata, deadline)?;
             }
         }
     }
     Ok(())
+}
+
+/// [`fs::copy`] that stops at `deadline`.
+fn copy(from: &Path, to: &Path, metadata: &Metadata, deadline: Deadline) -> io::Result<()> {
+    let mut input = fs::File::open(from)?;
+    let mut output = fs::File::create(to)?;
+    loop {
+        deadline.check()?;
+        let copied = io::copy(
+            &mut io::Read::take(&mut input, COPY_CHUNK_BYTES),
+            &mut output,
+        )?;
+        if copied == 0 {
+            break;
+        }
+    }
+    output.set_permissions(metadata.permissions())
 }
 
 /// The channel a `rust-toolchain` file of a project pins, when it is one
@@ -670,16 +933,26 @@ impl SandboxHost {
         let home = self.config.home.clone();
         let read = self.config.read.clone();
         let private = vec![self.config.directory.clone()];
+        let allowed = self.config.build_deadline;
         let found = tokio::task::spawn_blocking(move || {
+            let deadline = Deadline::after(allowed);
             let mut notes = Vec::new();
             let sources = sources(&home, pinned.as_deref(), &read, &private, &mut notes)?;
             let scanned: Vec<Scanned> = sources
                 .iter()
-                .filter_map(|source| scan(&home, source, &mut notes))
+                .filter_map(|source| scan(&home, source, deadline, &mut notes))
                 .collect();
             Ok::<_, String>((scanned, notes))
-        })
-        .await;
+        });
+        // The walk looks at the deadline itself; this bounds a call into a
+        // mount that does not answer, whose thread is left behind.
+        let Ok(found) = tokio::time::timeout(allowed.saturating_mul(2), found).await else {
+            notes.push(format!(
+                "no tool is inside: the folders were not read within {} s",
+                allowed.as_secs()
+            ));
+            return Ok(Vec::new());
+        };
         let (scanned, left_out) = match found {
             Ok(Ok(found)) => found,
             Ok(Err(refusal)) => {
@@ -701,9 +974,10 @@ impl SandboxHost {
         let mut disks = Vec::new();
         for scanned in scanned {
             let name = scanned.name;
+            let folders = scanned.mounts.folders.join(", ");
             match self.tool_disk(images, &directory, scanned).await {
                 Ok(disk) => disks.push(disk),
-                Err(reason) => notes.push(format!("{name} is left out: {reason}")),
+                Err(reason) => notes.push(format!("{name} ({folders}) is left out: {reason}")),
             }
         }
         keep_notes(&directory, notes);
@@ -740,15 +1014,19 @@ impl SandboxHost {
                 free / MIB
             ));
         }
-        let staged = directory.join(format!("{stem}.tree"));
+        let number = self.staged.fetch_add(1, Ordering::Relaxed);
+        let staged = directory.join(format!("{stem}.tree-{number}"));
         let copied = staged.clone();
-        tokio::task::spawn_blocking(move || {
+        let allowed = self.config.build_deadline;
+        let copy = tokio::task::spawn_blocking(move || {
             remove_tree(&copied)?;
-            stage(&scanned, &copied)
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| format!("it cannot be copied: {error}"))?;
+            stage(&scanned, &copied, Deadline::after(allowed))
+        });
+        tokio::time::timeout(allowed.saturating_mul(2), copy)
+            .await
+            .map_err(|_elapsed| format!("it was not copied within {} s", allowed.as_secs()))?
+            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("it cannot be copied: {error}"))?;
         let request = Action::Seed {
             repository: staged.clone(),
             disk: disk.clone(),
@@ -769,14 +1047,15 @@ impl SandboxHost {
     pub(super) async fn pinned_toolchain(&self, work: &Work) -> Option<String> {
         for name in PIN_FILES {
             let file = format!("{}:{name}", work.checkout.commit);
-            let size = git_blob(work, &["cat-file", "-s", &file]).await;
+            let allowed = self.config.build_deadline;
+            let size = git_blob(work, allowed, &["cat-file", "-s", &file]).await;
             let Some(size) = size.and_then(|size| size.trim().parse::<u64>().ok()) else {
                 continue;
             };
             if size > MAX_SETTING_BYTES {
                 return None;
             }
-            return pinned_channel(&git_blob(work, &["cat-file", "blob", &file]).await?);
+            return pinned_channel(&git_blob(work, allowed, &["cat-file", "blob", &file]).await?);
         }
         None
     }
@@ -796,13 +1075,12 @@ impl SandboxHost {
 
 /// What `git` prints of the repository of `work`, or nothing when it has none
 /// to print.
-async fn git_blob(work: &Work, arguments: &[&str]) -> Option<String> {
-    let output = super::seed::host_git(&work.git)
-        .arg("-C")
-        .arg(&work.repository)
-        .args(arguments)
-        .output()
+async fn git_blob(work: &Work, allowed: Duration, arguments: &[&str]) -> Option<String> {
+    let mut command = super::seed::host_git(&work.git);
+    command.arg("-C").arg(&work.repository).args(arguments);
+    let output = tokio::time::timeout(allowed, command.output())
         .await
+        .ok()?
         .ok()?;
     output
         .status

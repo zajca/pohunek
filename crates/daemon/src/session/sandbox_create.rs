@@ -3,7 +3,7 @@
 
 // Rust guideline compliant 2026-12-23
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -29,6 +29,8 @@ const SHELL_RUNTIME: &str = "shell";
 pub(super) const GUEST_SHELL: &str = "/bin/bash";
 /// Where the root image keeps its programs.
 const GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Most ignored entries of a checkout that a warning names.
+const MAX_NAMED_IGNORED: usize = 8;
 /// Host variables the guest gets, beside those whose name starts with
 /// [`LOCALE_PREFIX`]. Nothing else of the host's environment enters; the worker
 /// adds the session's `POHUNEK_*` identity itself.
@@ -179,7 +181,7 @@ impl SessionRegistry {
         let Some(host) = self.sandbox_host().filter(|_| params.sandbox) else {
             return Ok(());
         };
-        let status = host.status().await?;
+        let status = host.status_for_launch().await?;
         if status.state == protocol::SandboxSetupState::Ready {
             return Ok(());
         }
@@ -269,9 +271,7 @@ impl SessionRegistry {
             )
             .await?;
         let commit = start.commit.clone();
-        let uncommitted = git_line(&git, &checked_out, &["status", "--porcelain"])
-            .await?
-            .is_some();
+        let outside = left_outside(&git, &checked_out).await?;
         let path_of = self.worktree_manager()?;
         let path = path_of.worktree_path(&id.0, &repo, &branch)?;
         let checkout = guest_checkout(&git, &repo, &path, &branch, &start).await?;
@@ -286,9 +286,9 @@ impl SessionRegistry {
             )
             .await?;
         let mut warnings = start.warnings.clone();
-        warnings.extend(uncommitted.then(|| SessionWarning {
+        warnings.extend(outside.map(|message| SessionWarning {
             kind: SessionWarningKind::UncommittedOutside,
-            message: "uncommitted files of the checkout are not inside the sandbox".to_owned(),
+            message,
             detail: None,
         }));
         warnings.extend(prepared.notes.iter().map(|note| SessionWarning {
@@ -423,6 +423,76 @@ async fn checked_out_at(
         ));
     }
     Ok(cwd.to_path_buf())
+}
+
+/// The sentence that says which files of `checkout` stay on the host, or
+/// `None` when the guest gets all of it. Ignored entries are named by their
+/// top level.
+///
+/// # Errors
+///
+/// Returns an error when git cannot run.
+async fn left_outside(git: &Path, checkout: &Path) -> Result<Option<String>, ProtocolError> {
+    let output = tokio::process::Command::from(crate::git::command_of(git))
+        .arg("-C")
+        .arg(checkout)
+        .args([
+            "status",
+            "--porcelain",
+            "-z",
+            "--ignored",
+            "--untracked-files=normal",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| runtime_error("git_failed", format!("git cannot run: {error}")))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let mut entries = listed.split('\0').filter(|entry| !entry.is_empty());
+    let mut uncommitted = false;
+    let mut ignored = BTreeSet::new();
+    while let Some(entry) = entries.next() {
+        let Some((state, path)) = entry.split_at_checked(3) else {
+            continue;
+        };
+        if state.starts_with("!!") {
+            ignored.insert(path.split('/').next().unwrap_or(path));
+        } else {
+            uncommitted = true;
+            // A rename or copy is followed by the path it came from.
+            if state.contains(['R', 'C']) {
+                entries.next();
+            }
+        }
+    }
+    let more = ignored.len().saturating_sub(MAX_NAMED_IGNORED);
+    let mut named = ignored
+        .iter()
+        .take(MAX_NAMED_IGNORED)
+        .map(|name| name.escape_debug().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if more > 0 {
+        named = format!("{named} and {more} more");
+    }
+    Ok(match (uncommitted, ignored.is_empty()) {
+        (false, true) => None,
+        (true, true) => {
+            Some("uncommitted files of the checkout are not inside the sandbox".to_owned())
+        }
+        (false, false) => Some(format!(
+            "ignored files of the checkout are not inside the sandbox: {named}"
+        )),
+        (true, false) => Some(format!(
+            "uncommitted and ignored files of the checkout are not inside the sandbox; \
+             ignored: {named}"
+        )),
+    })
 }
 
 /// The first line git answers in `repository`, or `None` when it answers

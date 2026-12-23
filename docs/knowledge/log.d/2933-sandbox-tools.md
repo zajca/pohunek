@@ -6,3 +6,12 @@ overlay of a tool disk built on the host; what it writes stays on its session
 disk. `crates/daemon/src/sandbox_host/tools.rs` holds the include list. Of
 `~/.local/bin` it takes the links that lead into uv's folder, and `uv` and
 `uvx` where they are regular files of the owner.
+
+The places of the tool folders that can hold a credential never go in, also
+through `[sandbox] read`: Cargo's `credentials` and `config` files, npm's
+`etc/npmrc` and `.npmrc` of every Node version of nvm and mise, Bun's
+`.npmrc` and `bunfig.toml`, uv's credential store and tool receipts (also
+those below mise), pipx's metadata below mise, and `~/.config/mise`. Each
+folder of `[sandbox] read` is judged alone: one that is too large or cannot
+be read is left out and named, and one inside a tool's folder goes in beside
+what the tool brings.

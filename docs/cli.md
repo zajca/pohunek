@@ -591,6 +591,11 @@ downloads. It runs only on that computer: with a remote `--host` it refuses and
 names the command to run there. Both exit 0 only for a ready sandbox. No
 released daemon runs sandboxed sessions: it reports `off`.
 
+A ready `status` also prints the limits of a new session and the root image,
+and warns about a host kernel older than the upstream fixes of known KVM
+escapes. A host that was set up runs its checks again by itself when a session
+starts or resumes after an update of its kernel or of Pohunek.
+
 ### Projects that require a sandbox
 
 A project requires a sandbox when the owner sets it (`pohunek project set

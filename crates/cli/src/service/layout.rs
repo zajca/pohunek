@@ -82,7 +82,10 @@ pub const BINARIES: [&str; 3] = [CLI_NAME, DAEMON_EXECUTABLE_NAME, WORKER_EXECUT
 
 /// The programs of sandboxed sessions. Only `x86_64` Linux releases ship them,
 /// and a version directory may lack them.
-const SANDBOX_HELPERS: [&str; 2] = ["pohunek-sandbox", "pohunek-sandbox-guest"];
+pub(super) const SANDBOX_HELPERS: [&str; 2] = ["pohunek-sandbox", "pohunek-sandbox-guest"];
+
+/// Whether this platform's installation holds [`SANDBOX_HELPERS`].
+const SHIPS_HELPERS: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
 
 /// Mode of installed binaries and of the directories holding them.
 ///
@@ -403,21 +406,46 @@ async fn fill(staging: &TrustedDir, from: &Path, version: &str) -> Result<(), Er
     }
     copy_runtime(from, staging.path())?;
     let mut helpers = Vec::new();
-    for helper in SANDBOX_HELPERS {
+    // Elsewhere nothing runs them, and a build directory still holds some.
+    for helper in SANDBOX_HELPERS.into_iter().filter(|_| SHIPS_HELPERS) {
         let source = from.join(helper);
         if source.symlink_metadata().is_ok() {
             copy_binary(&source, &staging.path().join(helper))?;
             helpers.push(helper);
         }
     }
-    for binary in BINARIES.into_iter().chain(helpers) {
+    for binary in BINARIES {
         probe(&staging.path().join(binary), binary, version).await?;
+    }
+    for helper in helpers {
+        probe(&staging.path().join(helper), helper, version)
+            .await
+            .map_err(|error| about_source(error, from.join(helper)))?;
     }
     std::fs::set_permissions(staging.path(), Permissions::from_mode(PUBLIC_MODE))
         .map_err(io_error("set the mode of", staging.path()))?;
     staging
         .sync()
         .map_err(|source| fs_error("synchronize staging directory", source))
+}
+
+/// A failed probe of a helper, naming the file it was copied from: the staged
+/// copy is gone by the time the refusal is read.
+fn about_source(error: Error, source: PathBuf) -> Error {
+    match error {
+        Error::VersionProbe { detail, .. } => Error::VersionProbe {
+            binary: source,
+            detail,
+        },
+        Error::VersionMismatch {
+            expected, found, ..
+        } => Error::VersionMismatch {
+            binary: source,
+            expected,
+            found,
+        },
+        other => other,
+    }
 }
 
 /// Publishes a staged directory as `version` without replacing anything.

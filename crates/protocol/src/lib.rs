@@ -232,8 +232,8 @@ pub use sandbox::{
 };
 #[doc(inline)]
 pub use sandbox_setup::{
-    SandboxDownload, SandboxFile, SandboxPacking, SandboxSetupParams, SandboxSetupState,
-    SandboxStatus,
+    SandboxDownload, SandboxFile, SandboxLimits, SandboxPacking, SandboxSetupParams,
+    SandboxSetupState, SandboxStatus,
 };
 #[doc(inline)]
 pub use sandbox_take::{

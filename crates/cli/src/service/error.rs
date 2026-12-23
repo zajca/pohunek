@@ -1295,6 +1295,13 @@ impl Error {
             Self::OutdatedJournals { .. } => Some(
                 "end those sessions with the pohunek version that started them, or terminate the listed worker pids, then retry; a journal whose worker pid is unreadable blocks until you delete it after confirming no older pohunek-sessiond runs",
             ),
+            Self::VersionProbe { binary, .. } | Self::VersionMismatch { binary, .. }
+                if is_sandbox_helper(binary) =>
+            {
+                Some(
+                    "build it with `cargo build --release --target x86_64-unknown-linux-musl -p pohunek-sandbox --bin pohunek-sandbox --bin pohunek-sandbox-guest`, or remove the file",
+                )
+            }
             Self::VersionMismatch { .. } | Self::StagedBinary { .. } => Some(
                 "pass --from with a directory holding pohunek, pohunekd, and pohunek-sessiond of one build",
             ),
@@ -1574,6 +1581,15 @@ pub(crate) fn io_error(
         path,
         source,
     }
+}
+
+/// Whether `binary` is one of the programs of sandboxed sessions.
+fn is_sandbox_helper(binary: &Path) -> bool {
+    binary.file_name().is_some_and(|name| {
+        super::layout::SANDBOX_HELPERS
+            .iter()
+            .any(|helper| name == *helper)
+    })
 }
 
 #[cfg(test)]

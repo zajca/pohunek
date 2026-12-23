@@ -86,6 +86,19 @@ pub struct SandboxDownload {
     pub files: Vec<SandboxFile>,
 }
 
+/// What the machine of a new session is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SandboxLimits.ts"))]
+pub struct SandboxLimits {
+    /// Virtual processors.
+    pub cpus: u8,
+    /// Memory in MiB.
+    pub memory_mib: u32,
+    /// Size of the sparse session disk in MiB.
+    pub disk_mib: u32,
+}
+
 /// Answer of `sandbox.status` and of a `sandbox.setup` that ran.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -113,6 +126,20 @@ pub struct SandboxStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts", ts(as = "Option<Vec<String>>", optional))]
     pub tools_left_out: Vec<String>,
+    /// What the machine of a new session is given; absent where this daemon
+    /// runs no sandboxed sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub limits: Option<SandboxLimits>,
+    /// SHA-256 of the root image a new session boots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub image: Option<String>,
+    /// What to know of the host's kernel, when its version predates fixes a
+    /// sandbox relies on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub kernel_warning: Option<String>,
 }
 
 /// Parameters of `sandbox.setup`.
