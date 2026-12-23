@@ -9,9 +9,7 @@
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
-use std::time::Duration;
 
-use pohunek_client::SESSION_NEW_REQUEST_BUDGET_MS;
 use protocol::{method, PreparedSession, SessionInfo, SessionTakeOverParams};
 use serde::Serialize;
 
@@ -25,10 +23,6 @@ use crate::client::{map_client_error, Client};
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::target::{prime_local_aliases, NameCheckBudget, Target, LOCAL_HOST};
-
-/// Taking over imports the state and starts the agent: it is given as long as
-/// creating a session is.
-const LIMIT: Duration = Duration::from_millis(SESSION_NEW_REQUEST_BUDGET_MS as u64);
 
 /// How a `session take-over` ended, as `--json` names it.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -173,7 +167,7 @@ async fn drive(
     yes: bool,
     json: bool,
 ) -> Result<Done, CliError> {
-    let mut client = connect(host, paths, LIMIT).await?;
+    let mut client = Client::connect(host, paths).await?.into_sdk();
     let prepared = client
         .call::<method::SessionPrepared>(())
         .await
@@ -239,17 +233,6 @@ async fn drive(
     }
 
     start(&mut client, paths, &one, &prepared).await
-}
-
-/// Connects for a take-over, which may take `limit`.
-async fn connect(
-    host: &str,
-    paths: &Paths,
-    limit: Duration,
-) -> Result<pohunek_client::Client, CliError> {
-    Ok(Client::connect_with_request_timeout(host, paths, limit)
-        .await?
-        .into_sdk())
 }
 
 /// The take-over the person agreed to.
@@ -519,7 +502,7 @@ async fn refusal(
 ) -> Result<Ending, CliError> {
     let unanswered = matches!(
         error,
-        CliError::Client(pohunek_client::ClientError::RequestTimeout { .. })
+        CliError::Client(pohunek_client::ClientError::SessionTakeOverOutcomeUnknown { .. })
     );
     let reason = if unanswered {
         "outcome_unknown".to_owned()
@@ -593,7 +576,8 @@ mod tests {
     use protocol::PreparedSession;
     use serde_json::json;
 
-    use super::{connect, start, Done, Outcome, LIMIT};
+    use super::{start, Done, Outcome};
+    use crate::client::Client;
     use crate::test_daemon::HeldDaemon;
 
     fn prepared() -> PreparedSession {
@@ -605,9 +589,9 @@ mod tests {
         .expect("a prepared session")
     }
 
-    /// The take-over with `limit`, answered only after the deadline of an
-    /// ordinary request has passed.
-    async fn answered_late(limit: Duration) -> (Outcome, String) {
+    /// The take-over with the request timeout the caller set, when it set one,
+    /// answered only after the deadline of an ordinary request has passed.
+    async fn answered_late(limit: Option<Duration>) -> (Outcome, String) {
         let mut daemon = HeldDaemon::start(json!({
             "peer": prepared().peer,
             "captured_at": "2026-12-23T13:24:00Z",
@@ -616,7 +600,11 @@ mod tests {
         let paths = daemon.paths.clone();
         let run = tokio::spawn(async move {
             let one = prepared();
-            let mut client = connect("local", &paths, limit).await?;
+            let client = match limit {
+                Some(limit) => Client::connect_with_request_timeout("local", &paths, limit).await?,
+                None => Client::connect("local", &paths).await?,
+            };
+            let mut client = client.into_sdk();
             start(&mut client, &paths, &one, std::slice::from_ref(&one)).await
         });
         daemon.request().await;
@@ -632,7 +620,7 @@ mod tests {
     async fn a_slow_import_succeeds_past_the_deadline_of_an_ordinary_request() {
         let inhibitor = AutoAdvanceInhibitor::new();
 
-        let (outcome, message) = answered_late(LIMIT).await;
+        let (outcome, message) = answered_late(None).await;
 
         assert!(matches!(outcome, Outcome::TakenOver), "{message}");
         inhibitor.release().await;
@@ -642,7 +630,7 @@ mod tests {
     async fn a_take_over_that_is_not_answered_says_the_start_may_still_run() {
         let inhibitor = AutoAdvanceInhibitor::new();
 
-        let (outcome, message) = answered_late(DEFAULT_REQUEST_TIMEOUT).await;
+        let (outcome, message) = answered_late(Some(DEFAULT_REQUEST_TIMEOUT)).await;
 
         assert!(matches!(outcome, Outcome::Refused), "{message}");
         assert!(message.contains("it may still be starting"), "{message}");

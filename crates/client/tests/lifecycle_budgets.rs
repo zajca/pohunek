@@ -6,10 +6,7 @@ use std::path::PathBuf;
 
 use pohunek_client::protocol as client_protocol;
 use pohunek_client::{
-    LIFECYCLE_STEP_BOUND_MS, RESUME_SWEEP_PASSES, SANDBOX_TAKE_REQUEST_BUDGET_MS,
-    SESSION_NEW_REQUEST_BUDGET_MS, SESSION_REMOVE_REQUEST_BUDGET_MS,
-    SESSION_REMOVE_TREE_REQUEST_BUDGET_MS, SESSION_RESUME_REQUEST_BUDGET_MS,
-    SESSION_STOP_REQUEST_BUDGET_MS, WORKTREE_HOOK_TIMEOUT_MS,
+    LIFECYCLE_STEP_BOUND_MS, RESUME_SWEEP_PASSES, SANDBOX_TAKE_REQUEST_BUDGET_MS, SESSION_NEW_REQUEST_BUDGET_MS, SESSION_REMOVE_REQUEST_BUDGET_MS, SESSION_REMOVE_TREE_REQUEST_BUDGET_MS, SESSION_RESUME_REQUEST_BUDGET_MS, SESSION_STOP_REQUEST_BUDGET_MS, WORKTREE_HOOK_TIMEOUT_MS, SESSION_TAKE_OVER_REQUEST_BUDGET_MS,
 };
 use serde_json::{json, Value};
 
@@ -28,6 +25,7 @@ fn the_typescript_sdk_fixture_matches_the_client_budgets() {
         "session_stop_request_budget_ms": SESSION_STOP_REQUEST_BUDGET_MS,
         "worktree_hook_timeout_ms": WORKTREE_HOOK_TIMEOUT_MS,
         "session_remove_request_budget_ms": SESSION_REMOVE_REQUEST_BUDGET_MS,
+        "session_take_over_request_budget_ms": SESSION_TAKE_OVER_REQUEST_BUDGET_MS,
         "session_remove_tree_request_budget_ms": SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
     });
     // A removal waits for the stop it performs and for four hook runs (the

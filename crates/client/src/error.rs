@@ -323,6 +323,16 @@ pub enum ClientError {
         timeout: Duration,
     },
 
+    /// A confirmed `session.take_over` exceeded its response deadline, so the
+    /// daemon may still start the session.
+    #[error("timed out after {timeout:?} waiting for the result of a session take-over")]
+    SessionTakeOverOutcomeUnknown {
+        /// Remote host involved in the request, or `None` for the local daemon.
+        host: Option<String>,
+        /// Configured response deadline that elapsed.
+        timeout: Duration,
+    },
+
     /// A `session.remove_tree` call elapsed its response budget, so the
     /// cascade may still be removing sessions on the daemon.
     #[error("the daemon did not answer `session.remove_tree` within {timeout:?}")]
@@ -690,6 +700,15 @@ impl ClientError {
                 lifecycle_timeout_message(host.as_deref(), *timeout, "remove the session"),
                 Some(
                     "the removal may still complete: run `pohunek session list` to see whether the session is gone before retrying"
+                        .to_owned(),
+                ),
+            ),
+            ClientError::SessionTakeOverOutcomeUnknown { host, timeout } => ProtocolError::new(
+                ErrorClass::Transport,
+                "session_take_over_outcome_unknown",
+                lifecycle_timeout_message(host.as_deref(), *timeout, "start the session"),
+                Some(
+                    "the start may still complete: run `pohunek session inspect <session>` on that host before retrying"
                         .to_owned(),
                 ),
             ),

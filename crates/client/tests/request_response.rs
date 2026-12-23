@@ -1189,6 +1189,66 @@ async fn session_remove_past_its_deadline_reports_an_unknown_outcome() {
     }
 }
 
+fn take_over_result() -> serde_json::Value {
+    serde_json::json!({
+        "peer": {"host_id": "h-source", "overlay": "netbird", "peer_id": "p-source", "label": "source"},
+        "captured_at": "2026-07-08T00:00:00Z",
+        "age_seconds": 60,
+    })
+}
+
+fn take_over(confirm: bool) -> protocol::SessionTakeOverParams {
+    protocol::SessionTakeOverParams {
+        session_id: source_session(),
+        confirm,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_take_over_through_the_generic_call_outlasts_the_default_deadline() {
+    let (mut client, mut fixture) =
+        LifecycleFixture::start(take_over_result(), no_origin_options()).await;
+    let taken = tokio::spawn(async move {
+        client
+            .call::<protocol::method::SessionTakeOver>(take_over(true))
+            .await
+    });
+    let (request, dedicated) = fixture.request().await;
+    assert_eq!(request.method(), protocol::method::SESSION_TAKE_OVER);
+    assert!(dedicated, "a take-over runs on a dedicated connection");
+    tokio::time::advance(SLOW_LIFECYCLE).await;
+    fixture.release();
+    let taken = taken
+        .await
+        .expect("take-over task completed")
+        .expect("the client waits for the daemon's reply instead of timing out");
+    assert_eq!(taken.age_seconds, 60);
+    fixture.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_confirmed_take_over_past_its_deadline_has_an_unknown_outcome() {
+    let explicit = Duration::from_millis(200);
+    for (confirm, code) in [
+        (true, "session_take_over_outcome_unknown"),
+        (false, "request_timeout"),
+    ] {
+        let (mut client, mut fixture) =
+            LifecycleFixture::start(take_over_result(), explicit_options(explicit)).await;
+        let taken = tokio::spawn(async move { client.session_take_over(take_over(confirm)).await });
+        fixture.request().await;
+        tokio::time::advance(explicit + TIMER_TICK).await;
+
+        let error = taken
+            .await
+            .expect("take-over task completed")
+            .expect_err("the explicit deadline elapses before the daemon answers");
+        assert_eq!(error.to_protocol_error().code, code, "confirm={confirm}");
+        fixture.release();
+        fixture.finish().await;
+    }
+}
+
 /// Daemon-side duration of each turn wait the fixture answers, far above the
 /// client's 5 s default request timeout and the 30 min default ceiling.
 const TURN_WAIT_FIXTURE_DELAY: Duration = Duration::from_mins(45);

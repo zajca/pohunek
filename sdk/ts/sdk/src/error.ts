@@ -37,6 +37,7 @@ export const ClientErrorCode = {
   SessionStopOutcomeUnknown: "session_stop_outcome_unknown",
   SessionRemoveOutcomeUnknown: "session_remove_outcome_unknown",
   SessionRemoveTreeOutcomeUnknown: "session_remove_tree_outcome_unknown",
+  SessionTakeOverOutcomeUnknown: "session_take_over_outcome_unknown",
   Io: "io_error",
   Json: "json_error",
   InputWaitContract: "session_input_wait_contract_mismatch",
@@ -72,6 +73,7 @@ export type ClientErrorKind =
   | "sessionStopOutcomeUnknown"
   | "sessionRemoveOutcomeUnknown"
   | "sessionRemoveTreeOutcomeUnknown"
+  | "sessionTakeOverOutcomeUnknown"
   | "remoteProtocol"
   | "io"
   | "json"
@@ -644,7 +646,7 @@ export class ClientError extends Error {
 }
 
 /** Lifecycle requests whose elapsed deadline leaves the outcome unknown. */
-export type LifecycleOperation = "resume" | "stop" | "remove" | "remove_tree";
+export type LifecycleOperation = "resume" | "stop" | "remove" | "remove_tree" | "take_over";
 
 const LIFECYCLE_OUTCOME_UNKNOWN: Record<
   LifecycleOperation,
@@ -673,6 +675,12 @@ const LIFECYCLE_OUTCOME_UNKNOWN: Record<
     code: ClientErrorCode.SessionRemoveTreeOutcomeUnknown,
     action: "remove the session tree",
     recover: "the cascade may still complete: run `pohunek session list` to see which sessions are gone before retrying",
+  },
+  take_over: {
+    kind: "sessionTakeOverOutcomeUnknown",
+    code: ClientErrorCode.SessionTakeOverOutcomeUnknown,
+    action: "start the session",
+    recover: "the start may still complete: run `pohunek session inspect <session>` on that host before retrying",
   },
 };
 
