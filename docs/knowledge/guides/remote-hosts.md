@@ -322,6 +322,12 @@ turn ahead, so that `pohunek session take-over` on the receiver can start the
 session while the sender is off. `pohunek
 session move --help` lists the options.
 
+A command that `pohunek` prints about a moved session is complete: it names the
+host with `--host`, or reads `on <host>, run: <command>` when that host takes it
+only from itself (`move allow-to`, `move allow-from`, `session take-back`,
+`session take-over`). Pairing a host again, after a reinstall, replaces its
+earlier entry, and what that entry allowed is added again with `--project`.
+
 ## SSH hosts
 
 A machine the owner already reaches with `ssh` needs no overlay. The

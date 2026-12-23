@@ -42,7 +42,8 @@ export type ErrorDetails = {
    */
   holder?: PackageId;
   /**
-   * The host that owns the session, on `session_moved`.
+   * The host that owns the session, on `session_moved` and
+   * `session_remove_newer_work`.
    */
   owner_host?: HostRef;
   /**

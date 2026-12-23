@@ -1530,7 +1530,8 @@ answer `session_moving`; once another host owns the session (`away`,
 `superseded`) or two hosts claim it (`conflict`) they answer `session_moved`.
 `releasing` ends only with the other host's answer: nothing times out. A person
 may call `session.take_back` on the local control socket when that host cannot
-answer; the other copy may run until it learns of it (`pohunek session
+answer (over an overlay it is refused, so for another host the person runs
+`pohunek session take-back` there); the other copy may run until it learns of it (`pohunek session
 take-back`). `pohunek session move <host>` moves a session
 ([Remote hosts](../guides/remote-hosts.md#moving-a-session-to-another-host)).
 

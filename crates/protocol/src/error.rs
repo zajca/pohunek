@@ -220,7 +220,8 @@ pub struct ErrorDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub holder: Option<PackageId>,
-    /// The host that owns the session, on `session_moved`.
+    /// The host that owns the session, on `session_moved` and
+    /// `session_remove_newer_work`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub owner_host: Option<crate::HostRef>,

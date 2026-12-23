@@ -5,6 +5,7 @@
  * One value for each sentence the command line prints.
  */
 export type MoveSituation =
+  | "awaiting_approval"
   | "moves_after_turn"
   | "moving"
   | "awaiting_target"
