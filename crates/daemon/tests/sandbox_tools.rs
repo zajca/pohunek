@@ -438,3 +438,74 @@ async fn an_added_folder_that_does_not_go_never_costs_the_tool() {
     );
     assert!(copies.is_empty(), "{copies:?}");
 }
+
+/// The owner moves a folder away and leaves a link to it while a tool disk is
+/// built: the copy writes through no link, so the owner's files stay whole.
+#[tokio::test]
+async fn a_folder_that_became_a_link_is_not_written_through() {
+    let Some([kernel, rootfs, monitor, helper, guest, supervisor]) = machine_files() else {
+        return;
+    };
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let home = directory.path().join("home");
+    write(&home.join(".cargo/bin/tool"), "tool-arrived");
+    let registry = home.join(".cargo/registry");
+    write(&registry.join("crate"), "owners-own-content");
+    // Larger than the registry, so that it is the one dropped for the disk
+    // that could not be written.
+    let ballast = home.join(".cargo/ballast");
+    write(&ballast.join("weight"), &"w".repeat(4096));
+    let moved = directory.path().join("moved-registry");
+    let swapped = directory.path().join("swapped");
+    // The first disk of the Rust tool is refused, after the owner moved the
+    // folder; the next one is copied from what was read before that.
+    let wrapper = directory.path().join("supervisor");
+    write(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = host ] || exec {supervisor} \"$@\"\n\
+             request=$(cat)\n\
+             case \"$request\" in *'\"seed\"'*/rust-*)\n\
+             if [ ! -e {swapped} ]; then touch {swapped}; mv {registry} {moved}; \
+             ln -s {moved} {registry}; exit 1; fi ;;\n\
+             esac\n\
+             printf %s \"$request\" | {supervisor} \"$@\"\n",
+            supervisor = supervisor.display(),
+            swapped = swapped.display(),
+            registry = registry.display(),
+            moved = moved.display(),
+        ),
+    );
+    std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("make the wrapper run");
+
+    let servers = spawn_servers_configured("swapped", Some(""), |_config| {}).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let mut host = config(directory.path(), wrapper, guest);
+    host.read = vec![registry.clone(), ballast];
+    servers.registry.enable_sandbox(host);
+    // The setup builds the tool disks ahead of any session.
+    set_up(
+        &mut local,
+        directory.path(),
+        [&monitor, &helper, &rootfs, &kernel],
+    )
+    .await;
+    assert!(swapped.exists(), "the folder was not moved");
+    assert_eq!(
+        std::fs::read_to_string(moved.join("crate")).expect("read the owner's file"),
+        "owners-own-content"
+    );
+    let status: protocol::SandboxStatus =
+        call(&mut local, method::SANDBOX_STATUS, json!(null)).await;
+    let named = registry.display().to_string();
+    assert!(
+        status
+            .tools_left_out
+            .iter()
+            .any(|note| note.contains(&named) && note.contains("changed while")),
+        "{:?}",
+        status.tools_left_out
+    );
+}

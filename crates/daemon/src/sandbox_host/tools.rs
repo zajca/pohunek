@@ -9,9 +9,9 @@
 // Rust guideline compliant 2026-12-23
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{self, Metadata};
+use std::fs::{self, FileType, Metadata};
 use std::io;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -184,6 +184,16 @@ impl Deadline {
     }
 }
 
+/// One entry of a walk, below a folder of its source.
+#[derive(Debug, Clone)]
+struct Entry {
+    folder: usize,
+    path: PathBuf,
+    /// What it was when it was read: the copy takes nothing else for it.
+    kind: FileType,
+    size: u64,
+}
+
 /// What one walk found: the tool itself, or one folder added to it. Each is
 /// judged alone.
 #[derive(Debug)]
@@ -192,8 +202,8 @@ struct Part {
     added: Option<PathBuf>,
     /// The folders, by their place, that it needs mounted.
     places: Vec<usize>,
-    /// What goes: the folder's place, the path below it and its size.
-    entries: Vec<(usize, PathBuf, u64)>,
+    /// What goes.
+    entries: Vec<Entry>,
     /// Changes with every path, size, time and link target.
     digest: Vec<u8>,
     left_out: Vec<String>,
@@ -201,7 +211,7 @@ struct Part {
 
 impl Part {
     fn bytes(&self) -> u64 {
-        self.entries.iter().map(|(_, _, size)| size).sum()
+        self.entries.iter().map(|entry| entry.size).sum()
     }
 }
 
@@ -212,8 +222,9 @@ struct Planned {
     digest: String,
     bytes: u64,
     folders: Vec<PathBuf>,
-    /// The entries to copy of each part, nothing twice.
-    entries: Vec<Vec<(usize, PathBuf)>>,
+    /// The entries to copy of each part, nothing twice, each with the place of
+    /// its folder among `folders`.
+    entries: Vec<Vec<Entry>>,
 }
 
 impl Planned {
@@ -242,12 +253,15 @@ impl Planned {
             .map(|part| {
                 hash.update(&part.digest);
                 let mut copied = Vec::new();
-                for (folder, entry, size) in &part.entries {
-                    let place = places.iter().position(|index| index == folder);
-                    let Some(place) = place else { continue };
-                    if taken.insert((place, entry.clone())) {
-                        bytes = bytes.saturating_add(*size);
-                        copied.push((place, entry.clone()));
+                for entry in &part.entries {
+                    let place = places.iter().position(|index| *index == entry.folder);
+                    let Some(folder) = place else { continue };
+                    if taken.insert((folder, entry.path.clone())) {
+                        bytes = bytes.saturating_add(entry.size);
+                        copied.push(Entry {
+                            folder,
+                            ..entry.clone()
+                        });
                     }
                 }
                 copied
@@ -746,7 +760,7 @@ struct Walk<'a> {
     tops: Vec<PathBuf>,
     hash: Sha256,
     bytes: u64,
-    entries: Vec<(usize, PathBuf, u64)>,
+    entries: Vec<Entry>,
     /// What `entries` holds, so that nothing is taken twice.
     walked: HashSet<(usize, PathBuf)>,
     left_out: Vec<String>,
@@ -847,7 +861,12 @@ impl Walk<'_> {
         } else {
             0
         };
-        self.entries.push((folder, entry.to_path_buf(), size));
+        self.entries.push(Entry {
+            folder,
+            path: entry.to_path_buf(),
+            kind: metadata.file_type(),
+            size,
+        });
     }
 }
 
@@ -868,33 +887,42 @@ impl Drop for Staged {
 /// Copies `entries` of `folders` into `staged`, folder `i` into its directory
 /// `i`, keeping modes and links.
 ///
+/// Nothing is written through a link: the owner may change the folders after
+/// they were read, and a link of the copy can lead back to the owner's files.
+///
 /// # Errors
 ///
-/// Returns the error of a file that cannot be copied, with its path.
+/// Returns the error of a file that cannot be copied or is no longer what was
+/// read, with its path.
 fn stage(
     folders: &[PathBuf],
-    entries: &[(usize, PathBuf)],
+    entries: &[Entry],
     staged: &Path,
     deadline: Deadline,
 ) -> io::Result<()> {
     for index in 0..folders.len() {
         fs::create_dir_all(staged.join(index.to_string()))?;
     }
-    for (index, entry) in entries {
-        if entry.as_os_str().is_empty() {
+    for entry in entries {
+        if entry.path.as_os_str().is_empty() {
             continue;
         }
-        let from = folders[*index].join(entry);
-        let to = staged.join(index.to_string()).join(entry);
+        let from = folders[entry.folder].join(&entry.path);
+        let top = staged.join(entry.folder.to_string());
+        let to = top.join(&entry.path);
         let copied = (|| {
-            if let Some(parent) = to.parent() {
-                fs::create_dir_all(parent)?;
+            let parents: Vec<&Path> = entry.path.ancestors().skip(1).collect();
+            for parent in parents.into_iter().rev() {
+                directory_of_the_copy(&top.join(parent))?;
             }
             let metadata = fs::symlink_metadata(&from)?;
+            if metadata.file_type() != entry.kind {
+                return Err(io::Error::other("it changed while the folders were read"));
+            }
             if metadata.is_symlink() {
                 std::os::unix::fs::symlink(fs::read_link(&from)?, &to)
             } else if metadata.is_dir() {
-                fs::create_dir_all(&to)
+                directory_of_the_copy(&to)
             } else {
                 copy(&from, &to, &metadata, deadline)
             }
@@ -906,10 +934,23 @@ fn stage(
     Ok(())
 }
 
-/// [`fs::copy`] that stops at `deadline`.
+/// Makes the directory `path` of the copy, unless one is there; a link is none.
+fn directory_of_the_copy(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && is_directory(path) => Ok(()),
+        made => made,
+    }
+}
+
+/// [`fs::copy`] that stops at `deadline`, follows no link at `from` and writes
+/// a file of its own at `to`.
 fn copy(from: &Path, to: &Path, metadata: &Metadata, deadline: Deadline) -> io::Result<()> {
-    let mut input = fs::File::open(from)?;
-    let mut output = fs::File::create(to)?;
+    let no_follow = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
+    let mut input = fs::File::options()
+        .read(true)
+        .custom_flags(no_follow)
+        .open(from)?;
+    let mut output = fs::File::options().write(true).create_new(true).open(to)?;
     loop {
         deadline.check()?;
         let copied = io::copy(
@@ -1082,8 +1123,8 @@ impl SandboxHost {
             let brought = added.is_some_and(|added| {
                 parts.iter().any(|part| {
                     part.added.is_none()
-                        && part.entries.iter().any(|(folder, entry, _)| {
-                            *folder == added.folder && *entry == added.entry
+                        && part.entries.iter().any(|entry| {
+                            entry.folder == added.folder && entry.path == added.entry
                         })
                 })
             });
