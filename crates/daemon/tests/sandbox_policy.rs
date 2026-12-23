@@ -699,7 +699,9 @@ async fn a_main_policy_that_is_a_link_is_refused() {
         &["worktree", "add", "-q", "-b", "other", linked_path],
     );
     std::fs::create_dir(project.join(".pohunek")).expect("create .pohunek");
-    std::os::unix::fs::symlink("elsewhere.toml", project.join(".pohunek/sandbox.toml"))
+    // Git stores a link as its target, which here reads as a policy that
+    // requires nothing.
+    std::os::unix::fs::symlink("required = false", project.join(".pohunek/sandbox.toml"))
         .expect("make a link");
     git(&project, &["add", "--all"]);
     git(&project, &["commit", "-q", "-m", "a link"]);
