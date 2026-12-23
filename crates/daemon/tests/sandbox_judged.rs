@@ -936,12 +936,14 @@ async fn compares_with_the_commit_below_a_taken_snapshot(asked: &mut Asked<'_>) 
 }
 
 /// A diff is read from the result repository: a repository of the owner that
-/// was moved away costs it only the command that names its branch.
+/// was moved away, or whose mount is gone, costs it only the command that names
+/// its branch.
 async fn diffs_without_the_owners_repository(asked: &mut Asked<'_>) {
     let away = asked.repository.with_extension("away");
-    for (file, content) in [
-        ("ordinary-file", "plain-line\n"),
-        (".envrc", "flagged-line\n"),
+    for (file, content, emptied) in [
+        ("ordinary-file", "plain-line\n", false),
+        (".envrc", "flagged-line\n", false),
+        (".envrc", "unmounted-line\n", true),
     ] {
         let guest = &asked.guest;
         guest.reset();
@@ -950,9 +952,13 @@ async fn diffs_without_the_owners_repository(asked: &mut Asked<'_>) {
         guest.export(&commit, None, SystemTime::now());
 
         std::fs::rename(asked.repository, &away).expect("move the repository away");
-        let mut answered: Value = Value::Null;
-        answered["session_id"] = json!(asked.id);
-        let diff: SessionDiffResult = call(asked.local, method::SESSION_DIFF, answered).await;
+        if emptied {
+            std::fs::create_dir(asked.repository).expect("leave an empty folder");
+        }
+        let diff = asked.diff().await;
+        if emptied {
+            std::fs::remove_dir(asked.repository).expect("remove the folder");
+        }
         std::fs::rename(&away, asked.repository).expect("move the repository back");
         assert!(diff.diff.contains(content.trim()), "{}", diff.diff);
         let note = diff.note.unwrap_or_default();
