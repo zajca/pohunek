@@ -110,22 +110,41 @@ fn git_reports_no_repository(cwd: &Path, search_path: &SearchPath) -> bool {
     git_complaint(cwd, search_path).is_some_and(|message| message.contains(NO_REPOSITORY))
 }
 
+/// Git's refusal to open a directory.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NotOpened {
+    /// The first line of what git says.
+    pub(crate) reason: String,
+    /// The command git names to allow the directory, for another user's one.
+    pub(crate) allow: Option<String>,
+}
+
+/// The start of the command git prints for a directory of another user.
+const ALLOW_COMMAND: &str = "git config --global --add safe.directory ";
+
 /// Why git does not open `cwd` although something is there, such as
 /// `safe.bareRepository` or the ownership of the directory. `None` when git
 /// opens it, sees no repository or cannot be asked.
-pub(crate) fn why_git_does_not_open(cwd: &Path, search_path: &SearchPath) -> Option<String> {
+pub(crate) fn why_git_does_not_open(cwd: &Path, search_path: &SearchPath) -> Option<NotOpened> {
     let message = git_complaint(cwd, search_path)?;
     if message.contains(NO_REPOSITORY) {
         return None;
     }
-    let first = message.lines().find(|line| !line.trim().is_empty())?;
-    Some(
-        first
-            .trim()
+    let shown = |line: &str| -> String {
+        line.trim()
             .chars()
             .filter(|character| !character.is_control())
-            .collect(),
-    )
+            .collect()
+    };
+    let first = message.lines().find(|line| !line.trim().is_empty())?;
+    Some(NotOpened {
+        reason: shown(first),
+        allow: message
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with(ALLOW_COMMAND))
+            .map(shown),
+    })
 }
 
 /// What git wrote, in the C locale, when its first question about `cwd` failed.

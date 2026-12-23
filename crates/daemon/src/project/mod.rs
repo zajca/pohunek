@@ -688,20 +688,23 @@ pub(crate) fn not_a_git_repo(
     search_path: &crate::runtime::SearchPath,
 ) -> ProtocolError {
     let (message, recover) = match detect::why_git_does_not_open(path, search_path) {
-        Some(reason) => (
-            format!("git does not open {}: {reason}", path.display()),
-            "point at a checkout git opens, or change the git setting it names",
+        Some(refused) => (
+            format!("git does not open {}: {}", path.display(), refused.reason),
+            refused.allow.map_or_else(
+                || "point at a checkout git opens, or change the git setting it names".to_owned(),
+                |command| format!("if you trust that directory, run `{command}`"),
+            ),
         ),
         None => (
             format!("{} is not a git repository", path.display()),
-            "point at a git work tree, or omit the path to use the current directory",
+            "point at a git work tree, or omit the path to use the current directory".to_owned(),
         ),
     };
     ProtocolError::new(
         ErrorClass::Runtime,
         "not_a_git_repo",
         message,
-        Some(recover.to_owned()),
+        Some(recover),
     )
 }
 
@@ -1008,6 +1011,42 @@ mod tests {
             )
             .expect_err("over-cap add name");
         assert_eq!(err.code, "bad_request", "got: {err:?}");
+    }
+
+    /// Git's refusal of another user's repository names the command that allows
+    /// it, further down than its first line.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_repository_of_another_user_is_refused_with_the_command_that_allows_it() {
+        let directory = pohunek_test_support::tempdir().expect("fixture directory");
+        let repository = init_repo("foreign");
+        let wrapper = directory.path().join("git");
+        pohunek_test_support::fs::write_file(
+            &wrapper,
+            "#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 GIT_CONFIG_GLOBAL=/dev/null \
+             GIT_CONFIG_NOSYSTEM=1 exec /usr/bin/git \"$@\"\n",
+        )
+        .expect("write the wrapper");
+        std::fs::set_permissions(
+            &wrapper,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("make it runnable");
+        let search_path =
+            crate::runtime::SearchPath::new(Some(directory.path().as_os_str().to_owned()), None);
+
+        let refused = super::not_a_git_repo(&repository, &search_path);
+
+        assert!(refused.msg.contains("dubious ownership"), "{refused:?}");
+        let remedy = refused.recover.expect("a remedy");
+        assert!(
+            remedy.contains("git config --global --add safe.directory "),
+            "{remedy}"
+        );
+        assert!(
+            remedy.contains(&repository.display().to_string()),
+            "{remedy}"
+        );
     }
 
     #[test]

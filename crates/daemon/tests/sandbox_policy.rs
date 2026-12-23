@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use pohunek_test_support::process_env::{in_own_process, ProcessEnv};
 use protocol::{method, ProjectInfo, RepoHookScript, SandboxStatus};
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
@@ -528,6 +529,137 @@ async fn a_required_sandbox_keeps_the_repositorys_hooks_off_the_host() {
         removed.to_string().contains("requires a sandbox"),
         "{removed}"
     );
+
+    drop(local);
+    servers.stop().await;
+}
+
+/// The command a remedy names between its first backticks, run by the shell.
+fn run_named(remedy: &str) {
+    let command = remedy.split('`').nth(1).expect("a command to run");
+    let completed = std::process::Command::new("sh")
+        .args(["-c", command])
+        .status()
+        .expect("run the remedy");
+    assert!(completed.success(), "{remedy}");
+}
+
+/// A worktree of a bare repository is judged by what it holds: the repository
+/// has nothing checked out, whatever its `HEAD` lacks and however git is set.
+#[tokio::test]
+async fn a_worktree_of_a_bare_repository_starts_whatever_the_repository_lacks() {
+    if !in_own_process() {
+        return;
+    }
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let settings = directory.path().join("gitconfig");
+    std::fs::write(&settings, "").expect("write the settings");
+    let mut environment = ProcessEnv::lock();
+    environment.set("GIT_CONFIG_GLOBAL", &settings);
+    let servers = spawn_servers_over("policy-bare", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+
+    let origin = repository(directory.path(), "origin");
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    git(&origin, &["checkout", "-q", "-b", "other"]);
+    std::fs::write(origin.join("other"), "other").expect("write a file");
+    git(&origin, &["add", "--all"]);
+    git(&origin, &["commit", "-q", "-m", "other"]);
+    git(&origin, &["checkout", "-q", "main"]);
+    std::fs::write(origin.join("main"), "main").expect("write a file");
+    git(&origin, &["add", "--all"]);
+    git(&origin, &["commit", "-q", "-m", "main"]);
+    let url = format!("file://{}", origin.display());
+    let bare = directory.path().join("bare.git");
+    let cloned = bare.to_str().expect("a UTF-8 path");
+    git(
+        directory.path(),
+        &["clone", "-q", "--bare", "--filter=tree:0", &url, cloned],
+    );
+    let worktree = directory.path().join("worktree");
+    let added = worktree.to_str().expect("a UTF-8 path");
+    git(&bare, &["worktree", "add", "-q", added, "other"]);
+    std::fs::rename(&origin, directory.path().join("gone")).expect("take the origin away");
+
+    starts(&mut local, json!({"cwd": worktree})).await;
+    std::fs::write(&settings, "[safe]\n\tbareRepository = explicit\n").expect("set the setting");
+    starts(&mut local, json!({"cwd": worktree})).await;
+
+    drop(local);
+    servers.stop().await;
+}
+
+/// A policy file a partial clone never downloaded may require a sandbox, so
+/// nothing starts; the refusal names the command that fetches it.
+#[tokio::test]
+async fn a_policy_file_that_is_not_downloaded_is_refused_with_the_fetch() {
+    let servers = spawn_servers_over("policy-blob", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let origin = repository(directory.path(), "origin");
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    commit_policy(&origin, "required = false\n");
+    let url = format!("file://{}", origin.display());
+    let clone = directory.path().join("clone");
+    let cloned = clone.to_str().expect("a UTF-8 path");
+    git(
+        directory.path(),
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--sparse",
+            &url,
+            cloned,
+        ],
+    );
+
+    let refusal = refused(
+        &mut local,
+        method::SESSION_NEW,
+        plain(&json!({"cwd": clone})),
+    )
+    .await;
+    assert_eq!(refusal.code, "sandbox_required", "{refusal:?}");
+    let remedy = refusal.recover.expect("a remedy");
+    assert!(
+        remedy.contains("show HEAD:.pohunek/sandbox.toml"),
+        "{remedy}"
+    );
+    assert!(remedy.contains("--sandbox off"), "{remedy}");
+    assert_no_session(&mut local).await;
+
+    run_named(&remedy);
+    starts(&mut local, json!({"cwd": clone})).await;
+
+    drop(local);
+    servers.stop().await;
+}
+
+/// A directory that is no repository and holds the file, as an unpacked archive
+/// of one that commits it, is refused with a command that settles it.
+#[tokio::test]
+async fn a_policy_file_outside_any_repository_is_refused_with_its_removal() {
+    let servers = spawn_servers_over("policy-loose", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let unpacked = directory.path().join("unpacked archive");
+    write_policy(&unpacked, REQUIRED);
+
+    let refusal = refused(
+        &mut local,
+        method::SESSION_NEW,
+        plain(&json!({"cwd": unpacked})),
+    )
+    .await;
+    assert_eq!(refusal.code, "sandbox_required", "{refusal:?}");
+    let remedy = refusal.recover.expect("a remedy");
+    assert!(remedy.contains("git init"), "{remedy}");
+    assert!(!remedy.contains("status"), "{remedy}");
+    assert_no_session(&mut local).await;
+
+    run_named(&remedy);
+    starts(&mut local, json!({"cwd": unpacked})).await;
 
     drop(local);
     servers.stop().await;

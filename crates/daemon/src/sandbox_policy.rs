@@ -75,6 +75,8 @@ pub(crate) enum Requirer {
     Unread(PathBuf),
     /// A repository that has no project record.
     Unrecorded(PathBuf),
+    /// A directory in no repository that holds the policy file itself.
+    Loose(PathBuf),
 }
 
 /// Who requires a sandbox for `subject`, or `None`.
@@ -138,8 +140,7 @@ pub(crate) fn requires(
     };
     match found {
         Ok(_) => Ok(Some(requirer)),
-        Err(error) if error.code == SANDBOX_REQUIRED_CODE => Err(or_way_out(error, &requirer)),
-        Err(error) => Err(error),
+        Err(error) => Err(or_way_out(error, &requirer)),
     }
 }
 
@@ -181,27 +182,19 @@ fn files_require(
     revisions: &[&String],
     search_path: &SearchPath,
 ) -> Result<bool, ProtocolError> {
-    let mut checkouts: Vec<&PathBuf> = vec![&detected.checkout_path];
-    if detected.repo_root != detected.checkout_path {
-        checkouts.push(&detected.repo_root);
-    }
     let deadline = Instant::now() + READ_TIMEOUT;
-    for checkout in checkouts {
-        if !detected.is_bare && checkout_requires(checkout)? {
-            return Ok(true);
-        }
-        let commits = Commits::new(checkout, search_path, deadline, LazyFetch::Never);
-        // A bare repository has nothing checked out.
-        if commits.require("HEAD", !detected.is_bare)? {
-            return Ok(true);
-        }
+    let checkout = &detected.checkout_path;
+    if !detected.is_bare && checkout_requires(checkout)? {
+        return Ok(true);
     }
-    let commits = Commits::new(
-        &detected.checkout_path,
-        search_path,
-        deadline,
-        LazyFetch::Never,
-    );
+    let commits = Commits::new(checkout, search_path, deadline, LazyFetch::Never);
+    // A bare repository has nothing checked out.
+    if commits.require("HEAD", !detected.is_bare)? {
+        return Ok(true);
+    }
+    if main_requires(detected, &commits)? {
+        return Ok(true);
+    }
     for revision in revisions {
         // A branch may be known only as the one `origin` has.
         for name in [
@@ -214,6 +207,24 @@ fn files_require(
         }
     }
     Ok(false)
+}
+
+/// Whether the main checkout of a linked worktree requires a sandbox. A bare
+/// repository has none. What cannot be read there refuses nothing: the
+/// worktree's own files were read, and `commits` reads the main `HEAD` through
+/// the worktree.
+fn main_requires(detected: &DetectedProject, commits: &Commits) -> Result<bool, ProtocolError> {
+    let main = &detected.repo_root;
+    if *main == detected.checkout_path || main.join(".git").symlink_metadata().is_err() {
+        return Ok(false);
+    }
+    if let Ok(Some(content)) = read_in_checkout(main) {
+        let path = main.join(DIRECTORY).join(FILE);
+        if parse(&content, &path.display().to_string())? {
+            return Ok(true);
+        }
+    }
+    commits.require("main-worktree/HEAD", false)
 }
 
 /// [`requires`] where git names no repository, which it also does when it
@@ -229,7 +240,7 @@ fn requires_without_git(
         .find(|ancestor| ancestor.join(".git").symlink_metadata().is_ok());
     let Some(root) = root else {
         let required = checkout_requires(&directory)?;
-        return Ok(required.then_some(Requirer::Unread(directory)));
+        return Ok(required.then_some(Requirer::Loose(directory)));
     };
     let common = common_directory(root);
     let main = common
@@ -416,10 +427,7 @@ pub(crate) fn refuse_required_commit(
     let commits = Commits::new(repository, search_path, deadline, LazyFetch::Allow);
     let found = commits
         .require(revision, true)
-        .map_err(|error| match error.code.as_str() {
-            SANDBOX_REQUIRED_CODE => or_way_out(error, &requirer),
-            _ => error,
-        })?;
+        .map_err(|error| or_way_out(error, &requirer))?;
     if found {
         return Err(required(
             "the commit this session would check out requires a sandbox",
@@ -443,6 +451,11 @@ pub(crate) fn way_out(requirer: &Requirer) -> String {
             "add the repository with `pohunek project add {}` and try again",
             word(root)
         ),
+        Requirer::Loose(directory) => format!(
+            "run `rm {}`, or make the directory a repository with `git init {}`",
+            word(&directory.join(DIRECTORY).join(FILE)),
+            word(directory)
+        ),
     }
 }
 
@@ -458,6 +471,7 @@ pub(crate) fn required(message: &str, remedy: &str) -> ProtocolError {
 
 /// The committed policy files of one repository.
 struct Commits {
+    repository: PathBuf,
     reader: RepositoryReader,
     deadline: Instant,
 }
@@ -470,6 +484,7 @@ impl Commits {
         lazy_fetch: LazyFetch,
     ) -> Self {
         Self {
+            repository: repository.to_path_buf(),
             reader: RepositoryReader::new(repository, search_path, deadline, lazy_fetch),
             deadline,
         }
@@ -508,6 +523,16 @@ impl Commits {
         let size = self
             .reader
             .run(&["--no-replace-objects", "cat-file", "-s", &object], None);
+        // The entry is there and its content is not, as in a partial clone.
+        if size.is_err() && checked_out && Instant::now() < self.deadline {
+            let fetch = format!(
+                "run `git -C {} show {revision}:{path}` to fetch it",
+                shell_word(&self.repository.to_string_lossy())
+            );
+            let mut error = unreadable(&place, "git has no copy of it here");
+            error.recover = Some(fetch);
+            return Err(error);
+        }
         let Some(size) = self.read(size, checked_out)? else {
             return Ok(false);
         };
@@ -587,5 +612,9 @@ fn unreadable(place: &str, why: &str) -> ProtocolError {
 }
 
 fn git_failed(message: impl Into<String>) -> ProtocolError {
-    ProtocolError::new(ErrorClass::Runtime, "git_failed", message.into(), None)
+    let message = format!(
+        "cannot check the repository for a sandbox policy: {}",
+        message.into()
+    );
+    ProtocolError::new(ErrorClass::Runtime, "git_failed", message, None)
 }
