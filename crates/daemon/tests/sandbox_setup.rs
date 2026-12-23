@@ -1204,8 +1204,13 @@ pub(crate) fn file_on_disk(
         .join("sandbox/state/instances")
         .join(&session.id.0)
         .join("session.ext4");
+    // A checkout whose path lies in the guest's memory is kept aside.
+    let kept = ["/tmp", "/run", "/dev/shm"]
+        .iter()
+        .any(|memory| session.cwd.starts_with(memory));
+    let tree = if kept { "/kept" } else { "/upper" };
     let read = std::process::Command::new("debugfs")
-        .args(["-R", &format!("cat /upper{}/{name}", session.cwd.display())])
+        .args(["-R", &format!("cat {tree}{}/{name}", session.cwd.display())])
         .arg(&disk)
         .output()
         .expect("run debugfs");

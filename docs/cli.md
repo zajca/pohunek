@@ -591,6 +591,10 @@ downloads. It runs only on that computer: with a remote `--host` it refuses and
 names the command to run there. Both exit 0 only for a ready sandbox. No
 released daemon runs sandboxed sessions: it reports `off`.
 
+Inside a sandbox `/tmp`, `/run` and `/dev/shm` are memory and empty after a
+stop. The checkout and the home stay on the session's disk, also where their
+paths lie below one of them.
+
 A ready `status` also prints the limits of a new session and the root image,
 and warns about a host kernel older than the upstream fixes of known KVM
 escapes. A host that was set up runs its checks again by itself when a session

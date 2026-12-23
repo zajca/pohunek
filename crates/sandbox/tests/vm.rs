@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
-use pohunek_sandbox::control::Program;
+use pohunek_sandbox::control::{GuestUser, Program};
 use pohunek_sandbox::egress::Policy;
 use pohunek_sandbox::firecracker::{run, Firecracker, Images, Session};
 use pohunek_sandbox::host_command::{Action, Reply, Request};
@@ -430,6 +430,91 @@ fn a_checkout_from_the_seed_disk_takes_commits_that_survive_a_launch() {
     session.expect("kept:3:change");
     let (code, output) = session.exit_code();
     assert_eq!(code, Some(0), "{output}");
+}
+
+/// The guest's `/tmp`, `/run` and `/dev/shm` are memory. A checkout or a home
+/// whose host path lies below one of them is kept on the session disk all the
+/// same: everything in it is there after a stop and the next launch.
+#[test]
+fn work_whose_path_lies_in_the_guests_memory_outlasts_a_stop() {
+    let Some(host) = Host::set_up() else {
+        return;
+    };
+    let source = host.directory.path().join("source");
+    std::fs::create_dir(&source).expect("create the repository");
+    host_git(&source, &["init", "-q", "-b", "main"]);
+    std::fs::write(source.join("tracked"), "from the host\n").expect("write a file");
+    host_git(&source, &["add", "tracked"]);
+    host_git(
+        &source,
+        &[
+            "-c",
+            "user.name=Host",
+            "-c",
+            "user.email=host@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    let commit = host_git(&source, &["rev-parse", "HEAD"]);
+    let seed = host.directory.path().join("seed.git");
+    let bare = seed.to_str().expect("UTF-8 path");
+    host_git(&source, &["clone", "-q", "--bare", ".", bare]);
+    let image = host.directory.path().join("seed.ext4");
+    host.provider
+        .seed(&seed, &image)
+        .expect("write the seed disk");
+
+    // Below a memory mount; directly in one; inside a home that is in one.
+    for (number, (path, home)) in [
+        ("/dev/shm/owner/work/project", "/home/owner"),
+        ("/tmp/project", "/home/owner"),
+        ("/run/owner/work/project", "/run/owner"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut plan = host.plan(&format!("s-memory-{number}"));
+        plan.read_only_disks.push(artifact(image.clone()));
+        plan.vsock.push(VsockPort::Git);
+        plan.user = GuestUser::of("owner", 1000, 1000, home);
+        plan.checkout = Some(Checkout {
+            path: path.to_owned(),
+            commit: commit.clone(),
+            branch: "sandbox/scenario".to_owned(),
+            author_name: "Inside".to_owned(),
+            author_email: "inside@example.invalid".to_owned(),
+            extra_ref: None,
+        });
+        // An ignored file, a stash, a second branch and a file written last.
+        let mut session = host.start(
+            &plan,
+            &format!(
+                "cd {path} && echo '*.ignored' >> .git/info/exclude && echo kept > a.ignored \
+                 && echo more >> tracked && git stash -q && git branch second \
+                 && echo in-home > $HOME/note && echo last-words > last && echo wr\"\"ote"
+            ),
+            24,
+            100,
+        );
+        session.expect("wrote");
+        let (code, output) = session.exit_code();
+        assert_eq!(code, Some(0), "{path}: {output}");
+
+        let mut session = host.start(
+            &plan,
+            &format!(
+                "cd {path} && echo all:$(cat a.ignored):$(git stash list | wc -l):$(git rev-parse \
+                 --abbrev-ref second):$(cat $HOME/note):$(cat last)"
+            ),
+            24,
+            100,
+        );
+        session.expect("all:kept:1:second:in-home:last-words");
+        let (code, output) = session.exit_code();
+        assert_eq!(code, Some(0), "{path}: {output}");
+    }
 }
 
 /// A first launch that cannot finish its checkout, which the next one must

@@ -260,6 +260,11 @@ fn enter_root(seeded: bool, tools: bool) -> io::Result<()> {
     mounted("tmpfs", "/root/dev/shm", "tmpfs", MsFlags::MS_NOSUID, None)?;
     mounted("tmpfs", "/root/tmp", "tmpfs", MsFlags::MS_NOSUID, None)?;
     mounted("tmpfs", "/root/run", "tmpfs", MsFlags::MS_NOSUID, None)?;
+    // What has to outlast a stop and lies below one of those goes here.
+    crate::memory::bind(
+        Path::new(crate::memory::STORE),
+        Path::new(&format!("/root{}", crate::memory::INSIDE)),
+    )?;
     if seeded {
         // Mounted at one path on every launch, which the clone's alternate names.
         // The devices moved into the new root with `/dev`.
@@ -313,11 +318,32 @@ fn end_other_processes() {
     }
 }
 
+/// Puts the checkout at its path, on the session disk. One whose path lies in
+/// memory is made in the disk's directory for it and shown at the path, unless
+/// the home around it is kept there already.
+fn check_out(checkout: &Checkout, user: Option<&GuestUser>) -> io::Result<()> {
+    let path = Path::new(&checkout.path);
+    let in_kept_home = user.is_some_and(|user| {
+        let home = Path::new(&user.home);
+        crate::memory::lies_in_memory(home) && path.starts_with(home)
+    });
+    if crate::memory::lies_in_memory(path) && !in_kept_home {
+        let stored = crate::memory::stored(path);
+        let mut on_disk = checkout.clone();
+        on_disk.path = stored.to_string_lossy().into_owned();
+        clone_once(&on_disk, user)?;
+        crate::memory::bind(&stored, path)?;
+    } else {
+        clone_once(checkout, user)?;
+    }
+    crate::memory::require_disk(path)
+}
+
 /// Clones the seed at the checkout's path, unless an earlier launch did: the
 /// work on the session disk stays as it was left. The clone is made aside and
 /// moved there when it is complete, so one that failed or was cut off is made
 /// again.
-fn check_out(checkout: &Checkout, user: Option<&GuestUser>) -> io::Result<()> {
+fn clone_once(checkout: &Checkout, user: Option<&GuestUser>) -> io::Result<()> {
     if Path::new(&checkout.path).join(".git").exists() {
         return Ok(());
     }
@@ -425,6 +451,10 @@ fn serve(
     enter_root(checkout.is_some(), !tools.is_empty())?;
     crate::user::name_machine()?;
     if let Some(user) = user {
+        let home = Path::new(&user.home);
+        if crate::memory::lies_in_memory(home) {
+            crate::memory::bind(&crate::memory::stored(home), home)?;
+        }
         crate::user::set_up(user)?;
     }
     // The root image and the seed come before the tool disks.
