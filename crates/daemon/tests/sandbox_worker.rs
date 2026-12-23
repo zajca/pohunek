@@ -389,6 +389,27 @@ async fn a_killed_worker_leaves_no_process_and_a_refused_launch_no_session() {
 
     println!("own template: {}", guest_report(&host, session).1);
 
+    // A launch that fails before anything runs leaves a worker that a stop of
+    // its job ends at once.
+    let session = "s-2929004";
+    let mut launch = host.prepare(session);
+    launch.supervisor = host.provider.state_directory.join("no-such-supervisor");
+    let (mut process, worker, _root) = host.worker(session).await;
+    let request = initialize(&worker, session, "echo ran", launch).await;
+    worker
+        .initialize(request)
+        .await
+        .expect_err("nothing to run");
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &process.id().expect("worker pid").to_string()])
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "{status}");
+    tokio::time::timeout(Duration::from_secs(20), process.wait())
+        .await
+        .expect("the worker ends on the signal")
+        .expect("wait for the worker");
+
     // The template of the other vendor refuses the launch on both. Intel's
     // leaves SVM visible on AMD, so the guest reports and is not let on. AMD's
     // names CPUID leaf 0x8000000a, which Intel processors lack, so the monitor

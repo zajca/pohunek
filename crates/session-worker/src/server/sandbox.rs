@@ -337,13 +337,8 @@ fn stop_with_the_service(shared: &Arc<Shared>) -> Result<(), ControlError> {
             _ = terminate.recv() => {}
             _ = hangup.recv() => {}
         }
-        // A stop during the launch waits for the program to exist.
-        let mut initialized = shared.initialized_tx.subscribe();
-        let _ = tokio::time::timeout(
-            SANDBOX_CONFIRM_DEADLINE,
-            initialized.wait_for(|initialized| *initialized),
-        )
-        .await;
+        // The program is stored under the lock it is spawned in, so none here
+        // means there is no machine to end.
         let (pty, grace, kill_reap) = {
             let state = shared.state.lock().await;
             (
@@ -360,14 +355,28 @@ fn stop_with_the_service(shared: &Arc<Shared>) -> Result<(), ControlError> {
                     super::wait_for_terminal_commit(&shared),
                 )
                 .await;
-                // A daemon that still runs takes the outcome and
-                // acknowledges it, which ends the worker.
-                let _ = tokio::time::timeout(kill_reap, shared.shutdown.cancelled()).await;
+                let _ = tokio::time::timeout(kill_reap, acknowledged_or_alone(&shared)).await;
             }
         }
         shared.shutdown.cancel();
     });
     Ok(())
+}
+
+/// Returns once a daemon acknowledged the outcome, or none is connected to do
+/// so.
+async fn acknowledged_or_alone(shared: &Shared) {
+    let mut epoch = shared.lease_epoch_tx.subscribe();
+    while shared.lease.is_active() {
+        tokio::select! {
+            () = shared.shutdown.cancelled() => return,
+            changed = epoch.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 // The peer of a closed connection still has its process id on Linux only, and

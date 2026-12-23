@@ -39,10 +39,13 @@ impl SessionRegistryConfig {
     }
 
     /// How long the service manager leaves the worker of a sandbox to stop it:
-    /// the stop's grace and the wait for the root after a forced kill.
+    /// the stop's grace, the wait for the root after a forced kill, the
+    /// terminal commit, and as long again as the kill wait for a connected
+    /// daemon to acknowledge.
     pub(super) fn sandbox_exit_timeout(&self) -> Duration {
-        let grace = self.stop_grace_of(true);
-        grace.saturating_add(self.kill_reap_deadline.max(grace))
+        self.stop_grace_of(true)
+            .saturating_add(self.kill_reap_deadline.saturating_mul(2))
+            .saturating_add(self.terminal_commit_wait)
     }
 
     /// Longest the daemon waits for a worker to answer a stop.
