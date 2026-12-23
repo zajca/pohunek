@@ -9,14 +9,18 @@ use std::time::Duration;
 
 use pohunek_test_support::wait::{guard, wait_until};
 use protocol::{
-    CustodyState, MoveSituation, SessionState, SessionTakeOverParams, SessionTakeOverResult,
+    CustodyState, MoveSituation, MoveStep, SessionState, SessionTakeOverParams,
+    SessionTakeOverResult,
 };
 use tokio_util::sync::CancellationToken;
 
-use super::move_drive::{driver, ended, idle, owner, private, serve, serve_as, with_session};
-use super::move_import::{session, started, SESSION};
+use super::move_drive::{
+    driver, ended, idle, owner, private, running, serve, serve_as, with_session,
+};
+use super::move_import::{record_of, session, started, SESSION};
 use super::move_preflight::{Target, JSON_TRUST};
-use crate::session::UnconfirmedCleanup;
+use crate::session::{Owed, UnconfirmedCleanup};
+use crate::session_move::drive::Halt;
 use crate::session_move::peer::PeerLinks;
 use crate::session_move::prepare::Preparer;
 use crate::session_move::settle::Settler;
@@ -29,6 +33,8 @@ struct Pair {
     target: Target,
     preparer: Preparer,
     target_id: String,
+    /// Where the source reaches the target.
+    port: u16,
     stop: CancellationToken,
 }
 
@@ -73,6 +79,7 @@ async fn prepared(tag: &str) -> Pair {
         target,
         preparer,
         target_id,
+        port,
         stop,
     }
 }
@@ -728,4 +735,242 @@ async fn owed_to(host: &Target, peer: &str) -> Vec<crate::session::custody::Pend
         .into_iter()
         .filter(|notice| notice.peer.host_id == peer)
         .collect()
+}
+
+/// Starts a move of the pair's session and ends the source's daemon at `halt`.
+async fn dies_moving(pair: &Pair, halt: Halt) -> String {
+    let mut dying = driver(&pair.source, &pair.target_id, pair.port);
+    dying.halt = Some(halt);
+    let moved = dying
+        .move_session(session(), &pair.target_id, false, owner(false, false))
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    let reached = match halt {
+        Halt::Uploaded => MoveStep::Captured,
+        Halt::Staged => MoveStep::Staged,
+        _ => MoveStep::Releasing,
+    };
+    wait_until("the driver to reach its halt", || async {
+        (record_of(&pair.source, &moved).step == reached).then_some(())
+    })
+    .await;
+    dying.sessions.wait_for_driver(&moved).await;
+    moved
+}
+
+/// The source's daemon comes back and settles what it left open.
+async fn source_returns(pair: &mut Pair) {
+    pair.source.restart().await;
+    let settler = Settler::new(
+        pair.source.registry.clone(),
+        PeerLinks::new(super::move_drive::overlays(
+            "peer-b",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            pair.port,
+        )),
+        "h-a".to_owned(),
+    );
+    wait_until("the source to know how its move ended", || async {
+        // A third host of the fixture session is gone and stays owed a word.
+        Box::pin(settler.pass()).await;
+        pair.source
+            .registry
+            .unsettled_source_moves()
+            .await
+            .expect("moves")
+            .iter()
+            .all(|unsettled| unsettled.owed != Owed::Outcome)
+            .then_some(())
+    })
+    .await;
+}
+
+/// Nothing about its moves is left open on the source.
+async fn nothing_left_to_settle(pair: &Pair) {
+    let settler = Settler::new(
+        pair.source.registry.clone(),
+        PeerLinks::new(super::move_drive::overlays(
+            "peer-b",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            pair.port,
+        )),
+        "h-a".to_owned(),
+    );
+    wait_until("nothing to be left open", || async {
+        Box::pin(settler.pass()).await;
+        pair.source
+            .registry
+            .unsettled_source_moves()
+            .await
+            .expect("moves")
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+}
+
+/// The target daemon comes back and serves its peers again.
+async fn target_restarts(pair: &mut Pair) {
+    pair.target.restart().await;
+    pair.port = serve(&pair.target, &pair.stop).await.1;
+}
+
+/// The source comes back and hears of the take-over, in either order.
+async fn both_meet_again(pair: &mut Pair, claim_first: bool) {
+    if !claim_first {
+        source_returns(pair).await;
+    }
+    let (_, back) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+    tell_the_source(pair, back).await;
+    if claim_first {
+        source_returns(pair).await;
+    }
+    nothing_left_to_settle(pair).await;
+}
+
+/// A move that the target staged completely and that was never committed holds
+/// the newest state: the take-over starts from it, and the source that returns
+/// ends without a second running copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_over_starts_from_a_move_that_is_staged_completely() {
+    for (halt, claim_first) in [
+        (Halt::Releasing, true),
+        (Halt::Releasing, false),
+        (Halt::Staged, true),
+        (Halt::Staged, false),
+    ] {
+        let case = format!("{halt:?}-{claim_first}");
+        let mut pair = prepared(&format!("staged-{case}")).await;
+        let captured = take(&pair, &silent(), false).await.expect("plan");
+        let left = worktree(&pair.source).await;
+        fs::write(left.join("later.txt"), "after the capture\n").expect("write");
+        let moved = dies_moving(&pair, halt).await;
+
+        // The owner that answers finishes its own move.
+        let (_, port) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+        let refused = take(&pair, &towards_source(port), true)
+            .await
+            .expect_err("the source is there");
+        assert!(refused.contains("reason=move_running"), "{case}: {refused}");
+
+        let plan = take(&pair, &silent(), false).await.expect("plan");
+        assert!(plan.captured_at > captured.captured_at, "{case}: {plan:?}");
+        let taken = take(&pair, &silent(), true).await.expect("take over");
+        let here = taken.session.expect("a session");
+        assert!(Path::new(&here.cwd).join("later.txt").exists(), "{case}");
+        assert_eq!(
+            custody(&pair.target),
+            Some((CustodyState::Owner, 2)),
+            "{case}"
+        );
+        started(&pair.target, &moved).await;
+
+        both_meet_again(&mut pair, claim_first).await;
+
+        // A source that had asked to commit hears that it did; one that had
+        // not rolls its move back and is then told of the take-over.
+        let gone = if halt == Halt::Releasing {
+            CustodyState::Away
+        } else {
+            CustodyState::Superseded
+        };
+        wait_until("one owner", || async {
+            (custody(&pair.source) == Some((gone, 2)) && !running(&pair.source).await).then_some(())
+        })
+        .await;
+        assert_eq!(
+            custody(&pair.target),
+            Some((CustodyState::Owner, 2)),
+            "{case}"
+        );
+        pair.target.registry.stop(&session()).await.expect("stop");
+        pair.stop.cancel();
+    }
+}
+
+/// A move whose content is not staged completely is ended, and the take-over
+/// starts from what was sent ahead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_over_ends_a_move_that_is_not_staged_and_uses_the_capture() {
+    for claim_first in [true, false] {
+        let mut pair = prepared(&format!("unstaged-{claim_first}")).await;
+        let left = worktree(&pair.source).await;
+        fs::write(left.join("later.txt"), "after the capture\n").expect("write");
+        let moved = dies_moving(&pair, Halt::Uploaded).await;
+
+        let taken = take(&pair, &silent(), true).await.expect("take over");
+        let here = taken.session.expect("a session");
+        assert!(!Path::new(&here.cwd).join("later.txt").exists());
+        assert_eq!(custody(&pair.target), Some((CustodyState::Owner, 2)));
+        assert_eq!(
+            record_of(&pair.target, &moved).outcome,
+            Some(crate::store::MoveOutcome::Revoked)
+        );
+        // The target daemon that restarts keeps what it decided.
+        stop_taken(&pair).await;
+        target_restarts(&mut pair).await;
+
+        both_meet_again(&mut pair, claim_first).await;
+
+        wait_until("one owner", || async {
+            (custody(&pair.source) == Some((CustodyState::Superseded, 2))
+                && !running(&pair.source).await)
+                .then_some(())
+        })
+        .await;
+        assert_eq!(custody(&pair.target), Some((CustodyState::Owner, 2)));
+        assert!(worktree(&pair.source).await.join("later.txt").exists());
+        pair.stop.cancel();
+    }
+}
+
+/// The target revoked the move and the source never heard it: the source still
+/// waits to have committed when it hears of the take-over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_over_while_the_source_is_releasing_leaves_one_owner() {
+    for claim_first in [true, false] {
+        let mut pair = prepared(&format!("releasing-{claim_first}")).await;
+        let moved = dies_moving(&pair, Halt::Releasing).await;
+        let record = record_of(&pair.target, &moved);
+        let answered = pair
+            .target
+            .registry
+            .resolve_incoming_move(&session(), &moved, record.epoch_to, record.peer)
+            .await
+            .expect("revoked");
+        assert_eq!(answered, Some(protocol::HandoverOutcome::Revoked));
+        pair.target
+            .registry
+            .discard_incoming(&moved)
+            .await
+            .expect("discarded");
+        target_restarts(&mut pair).await;
+
+        take(&pair, &silent(), true).await.expect("take over");
+        assert_eq!(custody(&pair.target), Some((CustodyState::Owner, 2)));
+
+        both_meet_again(&mut pair, claim_first).await;
+
+        wait_until("one owner", || async {
+            (custody(&pair.source) == Some((CustodyState::Superseded, 2))
+                && !running(&pair.source).await)
+                .then_some(())
+        })
+        .await;
+        assert_eq!(custody(&pair.target), Some((CustodyState::Owner, 2)));
+        assert!(
+            pair.source
+                .registry
+                .pending_notices()
+                .await
+                .expect("notices")
+                .iter()
+                .all(|notice| notice.peer.host_id != pair.target_id),
+            "nothing is left to say"
+        );
+        stop_taken(&pair).await;
+        pair.stop.cancel();
+    }
 }

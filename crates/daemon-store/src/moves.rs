@@ -452,13 +452,7 @@ impl Store {
         committed.step = MoveStep::Committed;
         // The host a session is taken over from does not know yet; the word it
         // is owed is part of the commit.
-        if committed.checkpoint_id.is_some() {
-            committed.notice_epoch = Some(committed.epoch_to);
-            committed.peer_acknowledged = false;
-        }
-        // The host a session is taken over from does not know yet; the word it
-        // is owed is part of the commit.
-        if committed.checkpoint_id.is_some() {
+        if committed.checkpoint_id.is_some() || committed.notice_owner.is_some() {
             committed.notice_epoch = Some(committed.epoch_to);
             committed.peer_acknowledged = false;
         }

@@ -1,13 +1,16 @@
-//! Starting a session here from the checkpoint its owner sent ahead.
+//! Starting a session here while the host that owns it does not answer.
 //!
-//! It is an incoming move without a source: the files this host holds are
-//! staged and committed as a move's are, at an epoch above everything known,
-//! and the commit leaves the owner a notice that it was superseded.
+//! The newest state this host holds of it is used: a move of that host that was
+//! staged completely and never committed, or else the checkpoint it sent ahead.
+//! A staged move is committed as it stands. A checkpoint is an incoming move
+//! without a source: its files are staged and committed as a move's are, at an
+//! epoch above everything known. Either way the commit leaves the owner a notice
+//! that it was superseded, and no other move of that host can commit any more.
 
 // Rust guideline compliant 2026-12-23
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use protocol::{
     CustodyState, HandoverOutcome, HostRef, MoveStep, PreparedSession, ProtocolError, SessionId,
@@ -27,14 +30,30 @@ use crate::store::{MoveOutcome, MoveRecord, MoveRequester, MoveRole};
 #[derive(Debug, Clone)]
 pub(crate) struct Held {
     pub(crate) peer: HostRef,
-    pub(crate) checkpoint_id: String,
     pub(crate) captured_at: String,
     pub(crate) name: Option<String>,
+    from: From,
+    /// Moves of `peer` that brought the session here and have no outcome.
+    open: Vec<String>,
     epoch: u64,
     manifest_digest: String,
 }
 
+/// Where the state a take-over starts from lies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum From {
+    /// A checkpoint sent ahead.
+    Checkpoint(String),
+    /// A move that is staged and was never committed.
+    Staged(String),
+}
+
 impl Held {
+    /// Whether the owner has a move here that has no outcome.
+    pub(crate) fn moving(&self) -> bool {
+        !self.open.is_empty()
+    }
+
     /// How old the state is by this host's clock.
     pub(crate) fn age_seconds(&self) -> u64 {
         OffsetDateTime::parse(&self.captured_at, &Rfc3339).map_or(0, |captured| {
@@ -45,6 +64,16 @@ impl Held {
 
 fn refused(reason: &'static str) -> ProtocolError {
     ProtocolError::session_take_over_refused(reason)
+}
+
+/// This host as the take-over names it to the owner.
+fn own_ref(host_id: &str, overlay: &str) -> HostRef {
+    HostRef {
+        host_id: host_id.to_owned(),
+        overlay: overlay.to_owned(),
+        peer_id: String::new(),
+        label: host_id.to_owned(),
+    }
 }
 
 /// Copies what a preparation holds into the directory of the move that uses it,
@@ -66,7 +95,7 @@ fn copy_files(from: &Path, into: &Path) -> Result<(), ContentError> {
 }
 
 impl SessionRegistry {
-    /// The newest checkpoint this host could start `id` from.
+    /// The newest state this host could start `id` from.
     ///
     /// # Errors
     ///
@@ -83,16 +112,62 @@ impl SessionRegistry {
         if here {
             return Err(refused("owned_here"));
         }
-        let arriving = self.load_moves().await?.into_iter().any(|record| {
-            record.session_id == id.0
-                && record.role == MoveRole::Target
-                && record.outcome.is_none()
-                && record.checkpoint_id.is_none()
-        });
-        if arriving {
+        let incoming: Vec<MoveRecord> = self
+            .load_moves()
+            .await?
+            .into_iter()
+            .filter(|record| {
+                record.session_id == id.0
+                    && record.role == MoveRole::Target
+                    && record.outcome.is_none()
+                    && record.checkpoint_id.is_none()
+            })
+            .collect();
+        let staged = self.staged_of(&incoming).await?;
+        let sent_ahead = self.sent_ahead_of(id).await?;
+        let mut held = match (staged, sent_ahead) {
+            (Some(staged), Some(sent)) if sent.captured_at > staged.captured_at => sent,
+            (Some(staged), _) => staged,
+            (None, Some(sent)) => sent,
+            (None, None) => return Err(refused("not_prepared")),
+        };
+        // Only the host that was asked and did not answer is given up on.
+        if incoming
+            .iter()
+            .any(|record| record.peer.host_id != held.peer.host_id)
+        {
             return Err(refused("move_running"));
         }
-        let (peer, slot) = self
+        held.open = incoming.into_iter().map(|record| record.move_id).collect();
+        Ok(held)
+    }
+
+    /// The newest of `incoming` whose content is here and verified.
+    async fn staged_of(&self, incoming: &[MoveRecord]) -> Result<Option<Held>, ProtocolError> {
+        let Some((record, digest)) = incoming
+            .iter()
+            .filter(|record| record.step == MoveStep::Staged)
+            .filter_map(|record| Some((record, record.manifest_digest.clone()?)))
+            .max_by(|(one, _), (other, _)| one.created_at.cmp(&other.created_at))
+        else {
+            return Ok(None);
+        };
+        let directory = self.move_root()?.join(&record.move_id);
+        let held = self
+            .held_in(
+                directory,
+                digest,
+                From::Staged(record.move_id.clone()),
+                record.peer.clone(),
+                record.epoch_from,
+            )
+            .await?;
+        Ok(Some(held))
+    }
+
+    /// The newest complete checkpoint of `id`.
+    async fn sent_ahead_of(&self, id: &SessionId) -> Result<Option<Held>, ProtocolError> {
+        let Some((peer, slot)) = self
             .checkpoint_records()
             .await?
             .into_iter()
@@ -101,24 +176,47 @@ impl SessionRegistry {
             .max_by(|(_, one), (_, other)| {
                 (one.epoch, &one.captured_at).cmp(&(other.epoch, &other.captured_at))
             })
-            .ok_or_else(|| refused("not_prepared"))?;
-        let manifest_digest = slot
-            .manifest_digest
-            .clone()
-            .ok_or_else(|| refused("not_prepared"))?;
+        else {
+            return Ok(None);
+        };
+        let Some(digest) = slot.manifest_digest.clone() else {
+            return Ok(None);
+        };
         let directory = self.prepared_root()?.join(&slot.checkpoint_id);
+        let mut held = self
+            .held_in(
+                directory,
+                digest,
+                From::Checkpoint(slot.checkpoint_id),
+                peer,
+                slot.epoch,
+            )
+            .await?;
+        held.captured_at = slot.captured_at;
+        Ok(Some(held))
+    }
+
+    async fn held_in(
+        &self,
+        directory: PathBuf,
+        manifest_digest: String,
+        from: From,
+        peer: HostRef,
+        epoch: u64,
+    ) -> Result<Held, ProtocolError> {
         let digest = manifest_digest.clone();
         let manifest = blocking(move || stored_manifest_in(&directory, &digest)).await?;
         Ok(Held {
             peer,
-            checkpoint_id: slot.checkpoint_id,
-            captured_at: slot.captured_at,
+            captured_at: manifest.created_at,
             name: manifest
                 .record
                 .get("name")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
-            epoch: slot.epoch,
+            from,
+            open: Vec::new(),
+            epoch,
             manifest_digest,
         })
     }
@@ -182,13 +280,30 @@ impl SessionRegistry {
         held: &Held,
         own_host_id: &str,
     ) -> Result<SessionInfo, ProtocolError> {
-        let move_id = ulid::Ulid::new().to_string();
         let source = held.peer.clone();
-        self.open_take_over(id, held, &move_id, own_host_id).await?;
         let digest = held.manifest_digest.clone();
+        let move_id = match &held.from {
+            From::Staged(move_id) => {
+                self.adopt_staged(id, held, move_id, own_host_id).await?;
+                move_id.clone()
+            }
+            From::Checkpoint(checkpoint_id) => {
+                let move_id = ulid::Ulid::new().to_string();
+                self.open_take_over(id, held, checkpoint_id, &move_id, own_host_id)
+                    .await?;
+                move_id
+            }
+        };
         let made = async {
-            self.stage_incoming_move(id.clone(), move_id.clone(), digest.clone(), source.clone())
+            if matches!(held.from, From::Checkpoint(_)) {
+                self.stage_incoming_move(
+                    id.clone(),
+                    move_id.clone(),
+                    digest.clone(),
+                    source.clone(),
+                )
                 .await?;
+            }
             self.commit_incoming_move(id.clone(), move_id.clone(), digest, source.clone())
                 .await
         };
@@ -233,23 +348,20 @@ impl SessionRegistry {
         &self,
         id: &SessionId,
         held: &Held,
+        checkpoint_id: &str,
         move_id: &str,
         own_host_id: &str,
     ) -> Result<(), ProtocolError> {
         let root = self.move_root()?;
-        // One that a daemon which ended left open would block this one.
-        for stale in self.load_moves().await?.into_iter().filter(|record| {
-            record.session_id == id.0
-                && record.role == MoveRole::Target
-                && record.outcome.is_none()
-                && record.checkpoint_id.is_some()
-        }) {
-            self.abandon_take_over(id, &stale.move_id).await?;
-        }
+        self.end_open_moves(id, &held.open).await?;
         let _guard = self.lock_lifecycle(id).await;
         let now_held = self.take_over_plan(id).await?;
-        if now_held.checkpoint_id != held.checkpoint_id {
+        if now_held.from != held.from {
             return Err(refused("preparation_changed"));
+        }
+        // A revocation that did not reach the disk ends nothing.
+        if now_held.moving() {
+            return Err(refused("move_running"));
         }
         let session_id = id.0.clone();
         let owned = self
@@ -261,20 +373,30 @@ impl SessionRegistry {
             .ok()
             .flatten()
             .map_or(0, |custody| custody.epoch);
-        let epoch_to = held.epoch.max(owned).max(custody).saturating_add(1);
+        // Also a move of the owner that was revoked here: it may still wait
+        // there for an answer, under the epoch it was to have.
+        let moved = self
+            .load_moves()
+            .await?
+            .into_iter()
+            .filter(|record| record.session_id == id.0 && record.role == MoveRole::Target)
+            .map(|record| record.epoch_to)
+            .max()
+            .unwrap_or(0);
+        let epoch_to = held
+            .epoch
+            .saturating_add(1)
+            .max(moved)
+            .max(owned.saturating_add(1))
+            .max(custody.saturating_add(1));
         checked_move_ids(id, move_id, epoch_to)?;
-        let from = self.prepared_root()?.join(&held.checkpoint_id);
+        let from = self.prepared_root()?.join(checkpoint_id);
         let staging = Staging::open(&root, self.inner.config.move_limits)
             .map_err(|error| content_error(&error))?;
         let area_of = move_id.to_owned();
         blocking(move || copy_files(&from, staging.area(&area_of)?.path())).await?;
         let now = timestamp_now();
-        let own = HostRef {
-            host_id: own_host_id.to_owned(),
-            overlay: held.peer.overlay.clone(),
-            peer_id: String::new(),
-            label: own_host_id.to_owned(),
-        };
+        let own = own_ref(own_host_id, &held.peer.overlay);
         self.write_incoming(MoveRecord {
             schema_version: crate::store::STORE_SCHEMA_VERSION,
             move_id: move_id.to_owned(),
@@ -301,13 +423,58 @@ impl SessionRegistry {
             post_create: None,
             forgotten: false,
             peer_newer_work: false,
-            checkpoint_id: Some(held.checkpoint_id.clone()),
+            checkpoint_id: Some(checkpoint_id.to_owned()),
         })
         .await
     }
 
-    /// Revokes the take-over `move_id` that did not commit and removes what it
-    /// staged.
+    /// Marks the staged move `move_id` as taken over: its commit then owes the
+    /// owner the word that it was superseded.
+    async fn adopt_staged(
+        &self,
+        id: &SessionId,
+        held: &Held,
+        move_id: &str,
+        own_host_id: &str,
+    ) -> Result<(), ProtocolError> {
+        let others: Vec<String> = held
+            .open
+            .iter()
+            .filter(|open| *open != move_id)
+            .cloned()
+            .collect();
+        self.end_open_moves(id, &others).await?;
+        let _guard = self.lock_lifecycle(id).await;
+        if self.take_over_plan(id).await?.from != held.from {
+            return Err(refused("preparation_changed"));
+        }
+        let Some(mut record) = self.find_move(move_id).await? else {
+            return Err(refused("preparation_changed"));
+        };
+        record.notice_owner = Some(own_ref(own_host_id, &held.peer.overlay));
+        record.updated_at = timestamp_now();
+        self.write_incoming(record).await
+    }
+
+    /// Ends the moves `open` of a host that does not answer: none of them can
+    /// commit any more, and what they brought is removed.
+    async fn end_open_moves(&self, id: &SessionId, open: &[String]) -> Result<(), ProtocolError> {
+        // Also a take-over a daemon which ended left open would block this one.
+        let stale = self.load_moves().await?.into_iter().filter(|record| {
+            record.session_id == id.0
+                && record.role == MoveRole::Target
+                && record.outcome.is_none()
+                && record.checkpoint_id.is_some()
+        });
+        let stale: Vec<String> = stale.map(|record| record.move_id).collect();
+        for move_id in open.iter().chain(&stale) {
+            self.abandon_take_over(id, move_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Revokes the incoming move `move_id` that did not commit and removes
+    /// what it staged.
     async fn abandon_take_over(&self, id: &SessionId, move_id: &str) -> Result<(), ProtocolError> {
         {
             let _guard = self.lock_lifecycle(id).await;

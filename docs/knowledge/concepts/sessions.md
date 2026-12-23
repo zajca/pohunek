@@ -1528,7 +1528,8 @@ list` and `inspect` JSON: the owning host's epoch and a state. Only `owner` may
 run here. While a move runs (`fenced`, `releasing`) resume, input and attach
 answer `session_moving`; once another host owns the session (`away`,
 `superseded`) or two hosts claim it (`conflict`) they answer `session_moved`.
-`releasing` ends only with the other host's answer: nothing times out. A person
+`releasing` ends only with the other host's answer or its word that it took the
+session over: nothing times out. A person
 may call `session.take_back` on the local control socket when that host cannot
 answer; the other copy may run until it learns of it (`pohunek session
 take-back`). `pohunek session move <host>` moves a session

@@ -110,6 +110,56 @@ enum Held<'a> {
     Removed,
 }
 
+/// The custody a claim leaves a registered session with, when it changes it.
+/// `arriving` is the record of a take-over the claim tells of.
+fn custody_after(
+    claim: &OwnerClaim,
+    known: &OwnerClaim,
+    custody: Option<&Custody>,
+    arriving: Option<&MoveRecord>,
+    own: &HostRef,
+) -> Option<Custody> {
+    let claims_another = claim.owner.host_id != known.owner.host_id;
+    let state = custody.map_or(CustodyState::Owner, |custody| custody.state);
+    let changed = |state, peer: HostRef| Custody {
+        epoch: claim.epoch,
+        state,
+        // A take-over is the move with the host it names.
+        move_id: arriving
+            .filter(|record| record.peer.host_id == peer.host_id)
+            .map(|record| record.move_id.clone())
+            .or_else(|| custody.and_then(|custody| custody.move_id.clone()))
+            .or_else(|| arriving.map(|record| record.move_id.clone())),
+        peer: Some(peer),
+        since: timestamp_now(),
+    };
+    if claim.epoch > known.epoch {
+        // Nobody else may hand this host ownership it does not know of.
+        let state = if claim.owner.host_id == own.host_id {
+            CustodyState::Conflict
+        } else {
+            CustodyState::Superseded
+        };
+        Some(changed(state, claim.owner.clone()))
+    } else if claim.epoch < known.epoch {
+        None
+    } else if arriving.is_some() && state == CustodyState::Releasing && !claims_another {
+        // The target started the session from what was sent ahead, not from
+        // the move that waits here: that move cannot commit.
+        Some(changed(CustodyState::Superseded, claim.owner.clone()))
+    } else if claims_another && state != CustodyState::Conflict {
+        // The custody names the claimant that is not this host.
+        let other = if known.owner.host_id == own.host_id {
+            claim.owner.clone()
+        } else {
+            known.owner.clone()
+        };
+        Some(changed(CustodyState::Conflict, other))
+    } else {
+        None
+    }
+}
+
 /// `claim` with the owner named as this host reaches it: a sender does not
 /// know its own peer id, so the recorded reference of the caller or of another
 /// peer of the session replaces the one it sent.
@@ -702,38 +752,7 @@ impl SessionRegistry {
         let state = custody
             .as_ref()
             .map_or(CustodyState::Owner, |custody| custody.state);
-        let changed = |state, peer: HostRef| Custody {
-            epoch: claim.epoch,
-            state,
-            // A take-over is the move with the host it names.
-            move_id: arriving
-                .as_ref()
-                .filter(|record| record.peer.host_id == peer.host_id)
-                .map(|record| record.move_id.clone())
-                .or_else(|| custody.as_ref().and_then(|custody| custody.move_id.clone()))
-                .or_else(|| arriving.as_ref().map(|record| record.move_id.clone())),
-            peer: Some(peer),
-            since: timestamp_now(),
-        };
-        let next = if claim.epoch > known.epoch {
-            // Nobody else may hand this host ownership it does not know of.
-            let state = if claim.owner.host_id == own.host_id {
-                CustodyState::Conflict
-            } else {
-                CustodyState::Superseded
-            };
-            Some(changed(state, claim.owner.clone()))
-        } else if claim.epoch == known.epoch && claims_another && state != CustodyState::Conflict {
-            // The custody names the claimant that is not this host.
-            let other = if known.owner.host_id == own.host_id {
-                claim.owner.clone()
-            } else {
-                known.owner.clone()
-            };
-            Some(changed(CustodyState::Conflict, other))
-        } else {
-            None
-        };
+        let next = custody_after(&claim, &known, custody.as_ref(), arriving.as_ref(), own);
 
         let mut records = next
             .as_ref()
@@ -786,6 +805,20 @@ impl SessionRegistry {
         matches!(
             self.entry_custody(id).await,
             Ok(Some(custody)) if custody.state == CustodyState::Superseded
+        )
+    }
+
+    /// Whether `id` is `peer`'s here, at `epoch` or later.
+    pub(crate) async fn is_taken_over(&self, id: &SessionId, peer: &HostRef, epoch: u64) -> bool {
+        matches!(
+            self.entry_custody(id).await,
+            Ok(Some(custody))
+                if custody.state == CustodyState::Superseded
+                    && custody.epoch >= epoch
+                    && custody
+                        .peer
+                        .as_ref()
+                        .is_some_and(|owner| owner.host_id == peer.host_id)
         )
     }
 

@@ -232,6 +232,20 @@ impl Settler {
                 (Owed::Revocation, MoveOutcome::Revoked) => {
                     self.sessions.acknowledge_move(&unsettled.move_id).await?;
                 }
+                // The target started the session from this move after it was
+                // given up here, and this host has heard that it did.
+                (Owed::Revocation, MoveOutcome::Committed)
+                    if self
+                        .sessions
+                        .is_taken_over(
+                            &SessionId(unsettled.session_id.clone()),
+                            &unsettled.peer,
+                            unsettled.epoch_to,
+                        )
+                        .await =>
+                {
+                    self.sessions.acknowledge_move(&unsettled.move_id).await?;
+                }
                 (Owed::Receipt | Owed::Revocation, _) => {
                     warn!(
                         move_id = %unsettled.move_id,

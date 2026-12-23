@@ -2685,9 +2685,37 @@ change of ownership replaces the session record and the move record in one
 rewrite. Each step is durable before the action it names. At startup the daemon
 stops the agent of a `releasing`, `away` or `superseded` copy, rolls back a
 move that sent no commit, and leaves a `releasing` one alone: it ends only with
-the target's answer or a person's `session.take_back`. A custody state this
+the target's answer, its claim of a take-over, or a person's
+`session.take_back`. A custody state this
 build does not know refuses the whole line, so the session is not loaded and
 nothing can start it.
+
+### Sending ahead and take-over
+
+A `send` entry names in `prepare` the repositories whose sessions are sent to
+that host after each finished turn. What is sent is a capture without a ref: it
+makes no branch, file or session on the receiver, holds at most
+`[move] max_prepared_bytes` on each end, and expires
+`[move] prepared_max_age_days` after the receiver last wrote it. A new full
+chain is sent once the captures grow past twice the first bundle. A later move
+to that host sends only what changed.
+
+A take-over starts a session on the receiver from the newest state it holds: a
+move of the owner that was staged completely and never committed, else the last
+capture. Only a
+person on that host asks for it: never a timer, never all sessions at once, and
+not while the owner answers, because a move then carries everything. The new
+copy gets an epoch above every one known, and a move of the owner that was open
+on the receiver is ended. A source that still waits for the answer to its commit
+is superseded by the claim of the take-over. When the old owner is reached it
+stops its agent and keeps its files. Work it did after the capture is not
+lost: both hosts say where it is, and removing that copy needs an explicit
+acknowledgement that the daemon itself enforces.
+
+### Moving every session of a host
+
+`session move <host> --all` moves the running sessions of this host. Stopped
+sessions stay and are counted in the result.
 
 ## Configuration, State, and Log Storage
 

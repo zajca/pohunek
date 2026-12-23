@@ -39,7 +39,13 @@ pub(crate) async fn take_over(
 ) -> Result<SessionTakeOverResult, ProtocolError> {
     let held = sessions.take_over_plan(&params.session_id).await?;
     if source_answers(sessions, peers, &held.peer).await {
-        return Err(ProtocolError::session_take_over_refused("source_answers"));
+        // A host that answers finishes its own move, or moves again.
+        let reason = if held.moving() {
+            "move_running"
+        } else {
+            "source_answers"
+        };
+        return Err(ProtocolError::session_take_over_refused(reason));
     }
     let mut result = SessionTakeOverResult {
         peer: held.peer.clone(),

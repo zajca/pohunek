@@ -61,6 +61,8 @@ pub(crate) enum Halt {
     Stopping,
     Stopped,
     Captured,
+    /// The parts are on the target and it was not asked to stage them.
+    Uploaded,
     Sent,
     Staged,
     Releasing,
@@ -929,6 +931,7 @@ impl Driver {
         for part in &departing.parts {
             self.send_part(&mut target, &opener, part).await?;
         }
+        self.reach(Halt::Uploaded)?;
         target
             .call::<method::HandoverStage>(HandoverStageParams {
                 move_id: move_id.to_owned(),

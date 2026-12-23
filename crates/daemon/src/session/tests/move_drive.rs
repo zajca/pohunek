@@ -570,7 +570,7 @@ fn launches(host: &Target) -> usize {
     fs::read_to_string(host.root.join("resumed")).map_or(0, |runs| runs.lines().count())
 }
 
-async fn running(host: &Target) -> bool {
+pub(super) async fn running(host: &Target) -> bool {
     !host
         .registry
         .inspect(&session())
@@ -683,7 +683,7 @@ async fn a_source_that_dies_at(halt: Halt, tag: &str) {
     let reached = match halt {
         Halt::Fenced => MoveStep::Fenced,
         Halt::Stopping | Halt::Stopped => MoveStep::Stopping,
-        Halt::Captured | Halt::Sent => MoveStep::Captured,
+        Halt::Captured | Halt::Uploaded | Halt::Sent => MoveStep::Captured,
         Halt::Staged => MoveStep::Staged,
         Halt::Releasing | Halt::Committed => MoveStep::Releasing,
         Halt::PromptAtFence => unreachable!("a prompt does not end the daemon"),
