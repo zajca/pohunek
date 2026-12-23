@@ -320,8 +320,8 @@ async fn remove_descendant(
 fn removal_refusal(id: &protocol::SessionId, mut error: ProtocolError) -> ProtocolError {
     if error.code == "session_moved" {
         error.recover = Some(format!(
-            "another host owns this session; to delete only the copy here, run `pohunek \
-             session rm {}` without --with-children",
+            "another host owns {}; to delete only the copy on this host, remove it here without \
+             its children",
             id.0
         ));
     }

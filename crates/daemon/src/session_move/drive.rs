@@ -600,7 +600,7 @@ impl Driver {
         if self.sessions.has_outgoing_move(id).await && requester == MoveRequester::Owner {
             return Ok(refused(vec![finding(
                 "move_running",
-                "a move of the session is running; watch it with `pohunek session inspect`",
+                "a move of the session is running; `pohunek session list` shows how it stands",
             )]));
         }
         let departure = match self.sessions.departure(id, end_background).await {

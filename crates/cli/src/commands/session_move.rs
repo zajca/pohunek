@@ -577,11 +577,25 @@ async fn approve(
         .run(&["session", "move", to, &run.named(id), "--cancel"]);
     let busy = !session.state.is_terminal() && session.activity != Some(AgentActivity::Idle);
     if run.args.no_wait && busy {
-        let screen = Screen::says(format!(
-            "Not moved, nothing changed: the agent of {name} is working."
-        ))
-        .step("run again when it has finished", Effect::Move, run.again());
-        return Ok(run.ending(Outcome::Refused, Some(id), screen));
+        let screen = if plan.awaits == Some(MoveAwaits::Approval) {
+            Screen::says(format!(
+                "Not moved, nothing changed: the agent of {name} is working."
+            ))
+            .step("run again when it has finished", Effect::Move, run.again())
+        } else {
+            // Approved earlier, so the daemon moves it whatever is said here.
+            Screen::says(format!(
+                "Not moved yet: the agent of {name} is working. The move is approved and goes \
+                 when its turn ends."
+            ))
+            .step("to stay", Effect::CancelRequest, withdraw)
+        };
+        let outcome = if plan.awaits == Some(MoveAwaits::Approval) {
+            Outcome::Refused
+        } else {
+            Outcome::StillWaiting
+        };
+        return Ok(run.ending(outcome, Some(id), screen));
     }
     for warning in &plan.warnings {
         run.say(&format!("  note: {}", text_of(run, warning)));
@@ -1345,6 +1359,12 @@ async fn refusal(run: &Run<'_>, id: &SessionId, error: &ProtocolError) -> Option
                 Effect::AllowTarget,
                 run.place().only_there(&["move", "allow-to", to]),
             ),
+            Some(reason) if reason != "not_listed" && !CALLER_UNKNOWN.contains(&reason) => {
+                Screen::says(format!(
+                    "Not moved, nothing changed: {to} refused this host ({reason})."
+                ))
+                .step("then", Effect::Move, again)
+            }
             Some(reason) if CALLER_UNKNOWN.contains(&reason) => Screen::says(format!(
                 "Not moved, nothing changed: {to} cannot tell which host is calling ({reason})."
             ))
@@ -1425,9 +1445,10 @@ fn text_of(run: &Run<'_>, finding: &MoveFinding) -> String {
     let detail = sanitize(&finding.detail).replace("<host>", to);
     if finding.on_target {
         format!("on {to}: {detail}")
-    } else if CONSENT_HERE.contains(&finding.code.as_str()) && !is_local_host(run.host) {
-        // The list to widen is the one of the host that owns the session.
-        format!("on {}: {detail}", run.host)
+    } else if let Some(host) = run.place().host() {
+        // Commands and lists it names are those of the host that owns the
+        // session.
+        format!("on {host}: {detail}")
     } else {
         detail
     }
@@ -1466,7 +1487,13 @@ async fn refused(run: &Run<'_>, name: &str, plan: &SessionMoveResult) -> Screen 
         screen = screen.step("then", Effect::Move, run.again());
     }
     if has(&FOLDER_TRUST) {
-        screen = screen.step("in a terminal, run", Effect::Move, run.again());
+        // A session that asked for itself has no terminal to answer from.
+        let how = if plan.own_session {
+            "the owner runs it in a terminal outside this session"
+        } else {
+            "in a terminal, run"
+        };
+        screen = screen.step(how, Effect::Move, run.again());
     }
     if has(&[BACKGROUND_WORK]) {
         screen = screen.step(

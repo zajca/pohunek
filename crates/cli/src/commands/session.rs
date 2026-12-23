@@ -34,6 +34,7 @@ use protocol::{
 
 use serde::Serialize;
 
+use super::command_line::Place;
 mod launch_dir;
 mod remove;
 
@@ -1380,13 +1381,39 @@ pub(crate) async fn run_remove_tree(
             session_id: SessionId(target.session_id.clone()),
             accept_unconfirmed_cleanup,
         })
-        .await?;
+        .await;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return Err(removal_elsewhere(error, host, target)),
+    };
     if json {
         print!("{}", crate::commands::render_json(&result)?);
     } else {
         print!("{}", render_remove_tree_human(&result));
     }
     Ok(remove_tree_succeeded(&result, &target.session_id))
+}
+
+/// The refusal to cascade over a copy another host owns, with the command that
+/// deletes the copy on the host that was asked. The general advice, the same
+/// command with `--host`, would remove the copy the other host runs.
+fn removal_elsewhere(mut error: CliError, host: &PinnedHost, target: &Target) -> CliError {
+    if let CliError::Protocol(refused)
+    | CliError::Client(pohunek_client::ClientError::RemoteProtocol {
+        source: refused, ..
+    }) = &mut error
+    {
+        if refused.code == "session_moved" {
+            let alone = Place::new(host.label(), None).run(&["session", "rm", &target.session_id]);
+            refused.recover = Some(format!(
+                "to delete only the copy {}, run `{alone}`",
+                Place::new(host.label(), None)
+                    .host()
+                    .map_or_else(|| "here".to_owned(), |host| format!("on {host}"))
+            ));
+        }
+    }
+    error
 }
 
 /// Renders one `session.remove_tree` node: the session, its outcome and the

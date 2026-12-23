@@ -320,6 +320,51 @@ fn session(custody: &Value) -> Value {
     session
 }
 
+/// A host that removes a session with its descendants.
+fn cascading_host() -> Value {
+    let mut host = json!({
+        "daemon_version": "fixture",
+        "protocol_version": PROTOCOL_VERSION.get(),
+        "supported_agents": ["codex"],
+        "runtimes": [],
+        "session_remove_tree_supported": true,
+    });
+    for flag in [
+        "git_available",
+        "worktree_supported",
+        "terminal_read_supported",
+        "output_read_supported",
+        "session_wait_supported",
+        "session_wait_turn_supported",
+        "session_new_cwd_supported",
+        "session_new_input_ack_supported",
+        "session_new_secret_env_supported",
+        "session_new_request_id_supported",
+        "session_new_context_pin_supported",
+        "session_new_fetch_ref_supported",
+        "session_attention_isolation_supported",
+        "session_list_tree_filters_supported",
+        "session_retention_selector_supported",
+        "session_adopt_supported",
+        "package_install_commands_supported",
+        "package_install_index_supported",
+        "package_bind_profile_expected_supported",
+        "package_install_index_context_supported",
+        "package_create_profile_supported",
+        "package_create_profile_options_supported",
+        "package_create_preset_supported",
+        "package_remove_profile_supported",
+        "integration_agent_skill_supported",
+        "package_index_apply_supported",
+        "session_new_branch_source_supported",
+        "session_new_agent_options_supported",
+        "session_new_skip_repo_hooks_supported",
+    ] {
+        host[flag] = json!(false);
+    }
+    host
+}
+
 /// The answers a take-over and the list of moved sessions ask for.
 fn take_over_answer(script: &Script, request: &Request) -> Option<Result<Value, ProtocolError>> {
     Some(Ok(match request.method() {
@@ -362,6 +407,13 @@ fn take_over_answer(script: &Script, request: &Request) -> Option<Result<Value, 
                 .expect("written")
                 .push((request.method().to_owned(), request.params().clone()));
             json!({"removed": true, "stopped": false, "worktrees_removed": 0, "worktrees_failed": 0})
+        }
+        "host.inspect" => return Some(Ok(cascading_host())),
+        "session.remove_tree" => {
+            let peer = script.listed.first()?["custody"]["peer"].clone();
+            return Some(Err(ProtocolError::session_moved(Some(
+                &serde_json::from_value(peer).expect("a host"),
+            ))));
         }
         "session.take_back" => {
             if let Some(refusal) = &script.refused_take_back {
@@ -759,7 +811,7 @@ fn a_refused_move_names_every_reason_and_what_to_do() {
 fn a_host_that_is_no_target_yet_gets_the_commands_that_make_it_one() {
     let machines = Machines::new(
         Script {
-            plan: Some(refused("move_peer_not_allowed")),
+            plan: Some(Err(ProtocolError::move_peer_not_allowed("not_listed"))),
             ..Script::default()
         },
         Script::default(),
@@ -2681,7 +2733,7 @@ fn a_name_two_sessions_have_is_refused_by_attach_and_take_back() {
 fn json_of_a_move_gives_every_next_step_as_a_command_with_its_effect() {
     let machines = Machines::new(
         Script {
-            plan: Some(refused("move_peer_not_allowed")),
+            plan: Some(Err(ProtocolError::move_peer_not_allowed("not_listed"))),
             ..Script::default()
         },
         Script::default(),
@@ -3273,4 +3325,128 @@ fn a_take_over_that_cannot_be_chosen_says_why_to_a_program() {
 
     let printed: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
     assert_eq!(printed["ok"]["reason"], "not_prepared", "{printed}");
+}
+
+#[test]
+fn a_cascade_refused_for_a_moved_copy_names_the_host_that_was_asked() {
+    let machines = Machines::new(
+        Script::default(),
+        Script {
+            listed: vec![moved_to("away", None, false, "desktop")],
+            ..Script::default()
+        },
+    );
+
+    let (text, code) = ran(
+        &machines,
+        &[
+            "--host",
+            TARGET,
+            "session",
+            "rm",
+            "fix-login",
+            "--with-children",
+        ],
+    );
+
+    assert_ne!(code, Some(0), "{text}");
+    assert!(
+        text.contains(&format!("pohunek --host mac-mini session rm {SESSION}`")),
+        "{text}"
+    );
+    assert!(!text.contains("--host desktop"), "{text}");
+}
+
+#[test]
+fn a_refusal_the_command_line_has_no_steps_for_shows_its_reason() {
+    let machines = Machines::new(
+        Script {
+            plan: Some(Err(ProtocolError::move_peer_not_allowed(
+                "not_the_move_source",
+            ))),
+            before: custody("owner", "running", None),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+
+    let (text, code) = screen(&machines.run());
+
+    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(
+        text,
+        "Not moved, nothing changed: mac-mini refused this host (not_the_move_source).\n\
+         \x20 then: pohunek session move mac-mini\n"
+    );
+}
+
+#[test]
+fn not_waiting_for_an_approved_move_says_that_it_still_stands() {
+    let written = Written::default();
+    let machines = Machines::new(
+        Script {
+            plan: Some(Ok(planned_with(&[], &json!({"awaits": "turn_end"})))),
+            before: custody("owner", "waiting", None),
+            activities: vec!["working"],
+            written: Arc::clone(&written),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+
+    let (text, code) = ends(machines.command().arg("--no-wait"));
+
+    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(
+        text,
+        "Not moved yet: the agent of fix-login is working. The move is approved and goes when its \
+         turn ends.\n\
+         \x20 to stay: pohunek session move mac-mini fix-login --cancel\n"
+    );
+}
+
+#[test]
+fn a_session_of_its_own_is_told_that_the_owner_answers_the_folder_question() {
+    let machines = asking(
+        planned_with(
+            &[finding("folder_trust_missing", "nobody can answer")],
+            &json!({"own_session": true}),
+        ),
+        "turn_end",
+    );
+
+    let (text, code) = inside(&machines);
+
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.ends_with(
+            "  the owner runs it in a terminal outside this session: pohunek session move mac-mini\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_reason_found_on_another_host_says_which_host_its_commands_are_for() {
+    let child = "a session it created still runs; stop it first: pohunek session stop s-child";
+    let machines = Machines::of_three(
+        Script::default(),
+        Script::default(),
+        Script {
+            plan: Some(Ok(planned(&[finding("live_child", child)], &[]))),
+            before: custody("owner", "running", None),
+            ..Script::default()
+        },
+    );
+
+    let (text, code) = ran(
+        &machines,
+        &["--host", "desktop", "session", "move", TARGET, SESSION],
+    );
+
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains(&format!("  - on desktop: {child}\n")),
+        "{text}"
+    );
 }
