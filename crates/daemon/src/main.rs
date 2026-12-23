@@ -801,7 +801,16 @@ async fn run() -> Result<(), DaemonError> {
     // What earlier moves still owe their other host is asked for in the
     // background; a daemon without overlays reaches none.
     if !arguments.local_only {
-        pohunek_daemon::session_move::settle::spawn(&sessions, &registry, &governance, &tasks)?;
+        sessions.bind_move_notice_sink(pohunek_daemon::notifications::MoveNoticeSink::new(
+            notifications.clone(),
+        ));
+        pohunek_daemon::session_move::settle::spawn(
+            &sessions,
+            &registry,
+            &governance,
+            &tasks,
+            &paths.config_home.join(pohunek_platform::paths::APP_DIR),
+        )?;
     }
 
     // 9. Keep attempting to bind every configured overlay listener alongside

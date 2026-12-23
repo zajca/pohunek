@@ -10,18 +10,21 @@
 
 // Rust guideline compliant 2026-06-26
 
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use overlay::OverlayRegistry;
 use protocol::{
-    method, HandoverOutcome, HandoverResolveParams, HandoverSupersedeParams, SessionId,
+    method, HandoverOutcome, HandoverResolveParams, HandoverSupersedeParams, MoveStep, SessionId,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use super::drive::{past_deadline, Driver};
 use super::peer::{call_error, PeerLinks};
 use crate::governance::{HostGovernanceError, HostGovernanceService};
-use crate::session::{Owed, OwnerClaim, PendingNotice, SessionRegistry, UnsettledMove};
+use crate::session::{Owed, OwnerClaim, PendingNotice, SessionRegistry, TurnState, UnsettledMove};
 use crate::shutdown::{DaemonShutdown, Stage};
 use crate::store::MoveOutcome;
 
@@ -35,12 +38,14 @@ pub fn spawn(
     overlays: &OverlayRegistry,
     governance: &HostGovernanceService,
     tasks: &DaemonShutdown,
+    config_dir: &Path,
 ) -> Result<(), HostGovernanceError> {
     let settler = Settler::new(
         sessions.clone(),
         PeerLinks::new(overlays.clone()),
         governance.host_id()?.to_string(),
-    );
+    )
+    .with_config_dir(config_dir);
     let stop = CancellationToken::new();
     let stopping = stop.clone();
     tasks.spawn(
@@ -58,6 +63,8 @@ pub(crate) struct Settler {
     sessions: SessionRegistry,
     peers: PeerLinks,
     host_id: String,
+    /// The directory of `move.toml`; without one no requested move is carried.
+    config_dir: Option<Arc<Path>>,
 }
 
 impl Settler {
@@ -66,6 +73,7 @@ impl Settler {
             sessions,
             peers,
             host_id,
+            config_dir: None,
         }
     }
 
@@ -91,9 +99,56 @@ impl Settler {
         }
     }
 
+    /// Lets the settlement carry out what sessions asked for, with the
+    /// `move.toml` of `config_dir`.
+    pub(crate) fn with_config_dir(mut self, config_dir: &Path) -> Self {
+        self.config_dir = Some(Arc::from(config_dir));
+        self
+    }
+
+    /// Starts a waiter for every requested move nobody carries, and ends the
+    /// requests that lapsed or lost their session. Whether a request stands.
+    async fn carry_requests(&self) -> bool {
+        let Some(config_dir) = &self.config_dir else {
+            return false;
+        };
+        let requests = match self.sessions.pending_requests().await {
+            Ok(requests) => requests,
+            Err(error) => {
+                warn!(code = %error.code, "requested moves cannot be read");
+                return true;
+            }
+        };
+        let standing = !requests.is_empty();
+        for record in requests {
+            let driver = Driver {
+                sessions: self.sessions.clone(),
+                peers: self.peers.clone(),
+                host_id: self.host_id.clone(),
+                config_dir: Arc::clone(config_dir),
+                #[cfg(test)]
+                halt: None,
+            };
+            if record.step == MoveStep::Requested {
+                let id = SessionId(record.session_id.clone());
+                if past_deadline(&record) {
+                    driver.give_up(&record, "request_expired").await;
+                } else if self.sessions.turn_state(&id).await == TurnState::Gone {
+                    driver.give_up(&record, "session_stopped").await;
+                }
+            } else if let Some(driven) = self.sessions.try_drive_move(&record.move_id) {
+                self.sessions.spawn_move(async move {
+                    Box::pin(driver.carry_waiting(&record.move_id)).await;
+                    drop(driven);
+                });
+            }
+        }
+        standing
+    }
+
     /// Asks every peer once about what is owed. Whether something still is.
     pub(crate) async fn pass(&self) -> bool {
-        let mut owed = false;
+        let mut owed = self.carry_requests().await;
         match self.sessions.unsettled_source_moves().await {
             Ok(moves) => {
                 for unsettled in moves {

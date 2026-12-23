@@ -231,8 +231,12 @@ host of a move for an answer it owes, doubling from the first to the second) and
 `stream_idle_timeout_ms = 30000` (`1000..=3600000`, silence that ends a part
 stream), `record_max_age_days = 90` (`1..=3650`, how long a settled move stays
 recorded once the other host is known to hold its outcome; an unacknowledged one
-is never forgotten) and `max_records = 1000` (`10..=100000`; above it the oldest
-revoked and rolled back moves are forgotten early). A byte limit is `1048576..=1099511627776`, and
+is never forgotten) `max_records = 1000` (`10..=100000`; above it the oldest
+revoked and rolled back moves are forgotten early), `turn_settle_ms = 10000`
+(`100..=600000`, how long an agent that asked to move itself has to stay idle
+before its turn counts as ended) and `request_max_age_ms = 86400000`
+(`1000..=604800000`, after which such a request that was not approved or whose
+turn did not end lapses). A byte limit is `1048576..=1099511627776`, and
 each of the three is at least the one before it. The writer omits a key while
 it equals its default, so a previous release still reads the file.
 The optional `[worker_journals]` table holds `max_age_days = 7` (`1..=365`): how

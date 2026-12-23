@@ -145,6 +145,8 @@ fn registry_over(
     config.worker_runtime_root = Some(runtime_root);
     config.worker_state_root = Some(state_root);
     config.session_move = true;
+    // A scenario of a requested move waits this long for the turn to end.
+    config.move_limits.turn_settle = std::time::Duration::from_millis(200);
     configure(&mut config);
     SessionRegistry::new_with_runtimes_and_launcher(
         config,
@@ -324,6 +326,16 @@ impl Target {
     }
 
     /// The clone as the trust record names it.
+    /// Records that the agent trusts the main checkout, in both places its
+    /// profiles read.
+    pub(super) fn trust_main_checkout(&self) {
+        let record = json_trust(&self.main_checkout());
+        fs::write(self.user_home().join(".agent-trust.json"), &record).expect("trust");
+        let relocated = self.root.join("relocated-home");
+        fs::create_dir_all(&relocated).expect("relocated home");
+        fs::write(relocated.join("trust.json"), record).expect("trust");
+    }
+
     fn main_checkout(&self) -> String {
         fs::canonicalize(&self.repo)
             .expect("canonical clone")

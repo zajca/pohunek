@@ -667,7 +667,8 @@ async fn handle_negotiated(
                 .expect("deserialized request ids satisfy response validation"),
         },
         method::SESSION_ADOPT => session::handle_session_adopt(request, &state.sessions).await,
-        method::SESSION_MOVE => handover::handle_session_move(request, state).await,
+        method::SESSION_MOVE => Box::pin(handover::handle_session_move(request, state)).await,
+        method::SESSION_MOVE_CANCEL => handover::handle_session_move_cancel(request, state).await,
         method::SESSION_TAKE_BACK => session::handle_session_take_back(request, state).await,
         method::MOVE_PEERS => handover::handle_move_peers(request, state).await,
         method::MOVE_ALLOW_TARGET => handover::handle_move_allow_target(request, state).await,
@@ -1031,7 +1032,6 @@ fn mutation_target(request: &Request) -> Option<&str> {
     let nested = matches!(
         request.method(),
         method::SESSION_REMOVE_TREE
-            | method::SESSION_MOVE
             | method::SESSION_TAKE_BACK
             | method::SESSION_RESIZE
             | method::SESSION_SET_METADATA

@@ -1,6 +1,7 @@
 //! Durable daemon notification service.
 
 mod coordinator;
+mod move_notices;
 mod notice_sink;
 mod projector;
 mod retention;
@@ -32,6 +33,7 @@ use crate::session::TurnId;
 pub use coordinator::AttentionCoordinator;
 pub(crate) use coordinator::ResolveAsOf;
 #[doc(inline)]
+pub use move_notices::MoveNoticeSink;
 pub use notice_sink::ApprovalNoticeSink;
 #[doc(inline)]
 pub use projector::{

@@ -34,6 +34,9 @@ pub(super) enum CallerRule {
     SpawnAttested,
     /// The owner and the owner's shells.
     OwnerOnly,
+    /// The owner, or the one session the request names, placed by its process
+    /// and not by what the request says about itself.
+    OwnerOrSelf,
     /// The owner on the local control socket, outside every session tree.
     OwnerTerminal,
     /// Changes state of the host beyond one session: refused to a session whose
@@ -97,7 +100,6 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         method::SESSION_RETENTION_SWEEP | method::WORKTREE_REMOVE => CallerRule::OwnTree,
         method::SESSION_NEW => CallerRule::SpawnAttested,
         method::SESSION_ADOPT
-        | method::SESSION_MOVE
         | method::SESSION_TAKE_BACK
         | method::MOVE_ALLOW_TARGET
         | method::MOVE_ALLOW_SOURCE
@@ -106,6 +108,7 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         | method::PACKAGE_CREATE_PRESET
         | method::PACKAGE_REMOVE_PROFILE
         | method::PACKAGE_SETUP_RESOLVE => CallerRule::OwnerOnly,
+        method::SESSION_MOVE | method::SESSION_MOVE_CANCEL => CallerRule::OwnerOrSelf,
         method::PROJECT_ALLOW_HOOKS | method::PROJECT_REVOKE_HOOKS => CallerRule::OwnerTerminal,
         method::PACKAGE_INSTALL
         | method::PACKAGE_LINK
@@ -155,7 +158,10 @@ pub(super) async fn check_caller(
 ) -> Result<(), Response> {
     if !matches!(
         rule,
-        CallerRule::OwnerOnly | CallerRule::OwnerTerminal | CallerRule::HostMutating
+        CallerRule::OwnerOnly
+            | CallerRule::OwnerOrSelf
+            | CallerRule::OwnerTerminal
+            | CallerRule::HostMutating
     ) {
         return Ok(());
     }
@@ -184,6 +190,10 @@ pub(super) async fn check_caller(
         }
         CallerClass::Owner | CallerClass::OwnerShell(_) => None,
         CallerClass::Session(_) if rule == CallerRule::OwnerOnly => Some("owner_only"),
+        // A session asks about itself alone, not about the rest of its tree.
+        CallerClass::Session(caller) if rule == CallerRule::OwnerOrSelf => {
+            (requested_session(request) != caller.0).then_some("owner_only")
+        }
         CallerClass::Session(caller) => match state.sessions.session_profile_rights(caller).await {
             None => Some("unknown_caller"),
             Some(rights) if rights.is_limited() => Some("profile_limited"),

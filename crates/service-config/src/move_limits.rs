@@ -13,6 +13,8 @@
 //! retry_max_ms = 300000                            # longest wait between two asks
 //! record_max_age_days = 90                         # a settled move is recorded this long
 //! max_records = 1000                               # move records kept at most
+//! turn_settle_ms = 10000                           # idle this long ends a turn
+//! request_max_age_ms = 86400000                    # an unanswered request lapses
 //! ```
 
 // Rust guideline compliant 2026-12-22
@@ -33,6 +35,10 @@ const AGE_DAYS: std::ops::RangeInclusive<u64> = 1..=365;
 const RECORD_AGE_DAYS: std::ops::RangeInclusive<u64> = 1..=3650;
 /// Smallest and largest accepted `move.max_records`.
 const RECORDS: std::ops::RangeInclusive<u64> = 10..=100_000;
+/// Smallest and largest accepted `move.turn_settle_ms`.
+const SETTLE_MS: std::ops::RangeInclusive<u64> = 100..=600_000;
+/// Smallest and largest accepted `move.request_max_age_ms`.
+const REQUEST_AGE_MS: std::ops::RangeInclusive<u64> = 1_000..=604_800_000;
 /// Smallest and largest accepted `move.git_timeout_ms`.
 const GIT_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=86_400_000;
 
@@ -64,6 +70,11 @@ pub struct MoveLimits {
     pub record_max_age: Duration,
     /// Move records above which the oldest harmless ones are forgotten early.
     pub max_records: u64,
+    /// How long an agent that asked to move has to stay idle before its turn
+    /// counts as ended.
+    pub turn_settle: Duration,
+    /// How long a requested move waits for approval or for its turn to end.
+    pub request_max_age: Duration,
 }
 
 /// The limits of a host whose `service.toml` names none: a part fits a large
@@ -79,6 +90,8 @@ pub const DEFAULT_MOVE_LIMITS: MoveLimits = MoveLimits {
     retry_max: Duration::from_mins(5),
     record_max_age: Duration::from_secs(90 * SECONDS_PER_DAY),
     max_records: 1000,
+    turn_settle: Duration::from_secs(10),
+    request_max_age: Duration::from_hours(24),
 };
 
 /// The optional `[move]` table: a key is omitted while it equals its default.
@@ -122,6 +135,13 @@ pub(crate) struct RawMoveLimits {
         skip_serializing_if = "is_default_records"
     )]
     max_records: u64,
+    #[serde(default = "default_settle", skip_serializing_if = "is_default_settle")]
+    turn_settle_ms: u64,
+    #[serde(
+        default = "default_request_age",
+        skip_serializing_if = "is_default_request_age"
+    )]
+    request_max_age_ms: u64,
 }
 
 impl RawMoveLimits {
@@ -144,6 +164,8 @@ impl RawMoveLimits {
             retry_max_ms: default_retry_max() + 1,
             record_max_age_days: default_record_age() + 1,
             max_records: default_records() + 1,
+            turn_settle_ms: default_settle() + 1,
+            request_max_age_ms: default_request_age() + 1,
         }
     }
 
@@ -181,6 +203,12 @@ impl RawMoveLimits {
                 RECORD_AGE_DAYS,
             ),
             ("move.max_records", self.max_records, RECORDS),
+            ("move.turn_settle_ms", self.turn_settle_ms, SETTLE_MS),
+            (
+                "move.request_max_age_ms",
+                self.request_max_age_ms,
+                REQUEST_AGE_MS,
+            ),
         ] {
             if !range.contains(&value) {
                 return Err(ConfigError::OutOfRange {
@@ -202,6 +230,8 @@ impl RawMoveLimits {
             retry_max: Duration::from_millis(self.retry_max_ms),
             record_max_age: Duration::from_secs(self.record_max_age_days * SECONDS_PER_DAY),
             max_records: self.max_records,
+            turn_settle: Duration::from_millis(self.turn_settle_ms),
+            request_max_age: Duration::from_millis(self.request_max_age_ms),
         })
     }
 }
@@ -225,6 +255,8 @@ impl From<MoveLimits> for RawMoveLimits {
             retry_max_ms: millis(limits.retry_max),
             record_max_age_days: limits.record_max_age.as_secs() / SECONDS_PER_DAY,
             max_records: limits.max_records,
+            turn_settle_ms: millis(limits.turn_settle),
+            request_max_age_ms: millis(limits.request_max_age),
         }
     }
 }
@@ -259,6 +291,12 @@ fn default_record_age() -> u64 {
 }
 fn default_records() -> u64 {
     DEFAULT_MOVE_LIMITS.max_records
+}
+fn default_settle() -> u64 {
+    millis(DEFAULT_MOVE_LIMITS.turn_settle)
+}
+fn default_request_age() -> u64 {
+    millis(DEFAULT_MOVE_LIMITS.request_max_age)
 }
 
 #[expect(
@@ -330,4 +368,18 @@ fn is_default_record_age(value: &u64) -> bool {
 )]
 fn is_default_records(value: &u64) -> bool {
     *value == default_records()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_settle(value: &u64) -> bool {
+    *value == default_settle()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_request_age(value: &u64) -> bool {
+    *value == default_request_age()
 }

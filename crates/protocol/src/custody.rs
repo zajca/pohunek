@@ -186,6 +186,37 @@ pub struct SessionMoveParams {
     pub unattended: bool,
 }
 
+/// What a move that was asked for waits on before the daemon carries it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "MoveAwaits.ts"))]
+#[serde(rename_all = "snake_case")]
+pub enum MoveAwaits {
+    /// The owner approves it with the move command.
+    Approval,
+    /// The end of the agent's turn.
+    TurnEnd,
+}
+
+/// Parameters of `session.move_cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionMoveCancelParams.ts"))]
+#[serde(deny_unknown_fields)]
+pub struct SessionMoveCancelParams {
+    /// Session whose move is withdrawn.
+    pub session_id: SessionId,
+}
+
+/// Result of `session.move_cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionMoveCancelResult.ts"))]
+pub struct SessionMoveCancelResult {
+    /// The move that was withdrawn.
+    pub move_id: String,
+}
+
 /// Result of `session.move`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -209,4 +240,13 @@ pub struct SessionMoveResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional, type = "number"))]
     pub retry_max_ms: Option<u64>,
+    /// The caller is the session it names: nothing is asked of it, and the
+    /// daemon carries the move out after its turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub own_session: bool,
+    /// What a requested move waits on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub awaits: Option<MoveAwaits>,
 }

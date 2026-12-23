@@ -69,6 +69,7 @@
 use custody::CustodyUse;
 pub use custody::{ClaimAnswer, OwnerClaim, PendingNotice, SourceMoveRequest, SourceProgress};
 pub(crate) use move_departure::{prefix_digest, Departing, Departure, OutgoingPart};
+pub(crate) use move_source::TurnState;
 pub use move_source::{Owed, UnsettledMove};
 pub(crate) use move_stream::{content_error, OpenStream, MOVE_STREAM_PREFIX};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -985,6 +986,8 @@ struct SessionRegistryInner {
     /// Where an approval notice on a session's terminal becomes attention;
     /// bound once by the daemon after the notification components exist.
     approval_notice_sink: std::sync::OnceLock<crate::notifications::ApprovalNoticeSink>,
+    /// Where the owner is told about requested moves.
+    move_notice_sink: std::sync::OnceLock<crate::notifications::MoveNoticeSink>,
     /// The verdict read from the failed job of a session's worker whose `Lost`
     /// classification is not committed yet. Retiring the job destroys the
     /// service manager's copy, so a repeated classification takes it from here.
@@ -3262,6 +3265,7 @@ impl SessionRegistry {
                 unpersisted_classifications: std::sync::Mutex::new(HashMap::new()),
                 loss_groups: loss_group::LossGroups::new(config.loss_group_window),
                 approval_notice_sink: std::sync::OnceLock::new(),
+                move_notice_sink: std::sync::OnceLock::new(),
                 unrecorded_exits: std::sync::Mutex::new(HashMap::new()),
                 pending_attaches: Mutex::new(HashMap::new()),
                 active_attaches: Mutex::new(HashMap::new()),

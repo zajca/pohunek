@@ -6,7 +6,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use overlay::{ConfiguredTransport, OverlayRegistry, OverlayTransport};
-use protocol::{CustodyState, MoveStep, SessionMoveResult};
+use protocol::{CustodyState, MoveAwaits, MoveStep, SessionMoveResult};
 use tokio_util::sync::CancellationToken;
 
 use super::move_import::{capture, commit, record_of, send, stage, started, REFERENCE, SESSION};
@@ -14,13 +14,22 @@ use super::move_preflight::Target;
 use super::*;
 use crate::api::{ControlTransport, OverlaySource};
 use crate::governance::HostGovernanceService;
-use crate::session_move::drive::{Driver, Halt};
+use crate::session_move::drive::{Asked, Driver, Halt};
 use crate::session_move::peer::PeerLinks;
 use crate::session_move::settle::Settler;
 use crate::session_move::tests::{peer, ScriptedOverlay, CALLER};
-use crate::store::{MoveOutcome, MoveRole, Store};
+use crate::store::{MoveOutcome, MoveRequester, MoveRole, Store};
 
 const SOURCE: &str = "h-a";
+
+/// What the owner asks of a move.
+pub(super) fn owner(end_background: bool, unattended: bool) -> Asked {
+    Asked {
+        end_background,
+        unattended,
+        requester: MoveRequester::Owner,
+    }
+}
 
 pub(super) fn session() -> SessionId {
     SessionId(SESSION.to_owned())
@@ -136,12 +145,12 @@ async fn an_ended_session_moves_to_the_other_host_and_starts_there() {
 
     // A running agent that is not idle is left alone.
     let planned = driver
-        .move_session(session(), &host_id, true, false, false)
+        .move_session(session(), &host_id, true, owner(false, false))
         .await
         .expect("plan");
     assert_eq!(codes(&planned), ["session_not_idle"]);
     let refused = driver
-        .move_session(session(), &host_id, false, false, false)
+        .move_session(session(), &host_id, false, owner(false, false))
         .await
         .expect_err("refused");
     assert_eq!(refused.code, "move_blocked");
@@ -149,7 +158,7 @@ async fn an_ended_session_moves_to_the_other_host_and_starts_there() {
 
     source.registry.stop(&session()).await.expect("stop");
     let planned = driver
-        .move_session(session(), &host_id, true, false, false)
+        .move_session(session(), &host_id, true, owner(false, false))
         .await
         .expect("plan");
     assert_eq!(codes(&planned), [] as [&str; 0]);
@@ -157,7 +166,7 @@ async fn an_ended_session_moves_to_the_other_host_and_starts_there() {
     assert_eq!(custody(&source), Some((CustodyState::Owner, 1)));
 
     let moved = driver
-        .move_session(session(), &host_id, false, false, false)
+        .move_session(session(), &host_id, false, owner(false, false))
         .await
         .expect("move");
     let move_id = moved.move_id.expect("a move");
@@ -196,7 +205,7 @@ async fn a_move_the_target_cannot_stage_returns_the_session_to_the_source() {
     let driver = driver(&source, &host_id, port);
 
     let moved = driver
-        .move_session(session(), &host_id, false, false, false)
+        .move_session(session(), &host_id, false, owner(false, false))
         .await
         .expect("move");
     let move_id = moved.move_id.expect("a move");
@@ -254,7 +263,7 @@ async fn a_sent_conversation_leaves_the_store_and_returns_with_the_session() {
     with_session(&source).await;
     source.registry.stop(&session()).await.expect("stop");
     let outward = driver(&source, &target_id, target_port)
-        .move_session(session(), &target_id, false, false, false)
+        .move_session(session(), &target_id, false, owner(false, false))
         .await
         .expect("move")
         .move_id
@@ -277,7 +286,7 @@ async fn a_sent_conversation_leaves_the_store_and_returns_with_the_session() {
     let mut homeward = driver(&target, &source_id, source_port);
     homeward.host_id.clone_from(&target_id);
     let back = homeward
-        .move_session(session(), &source_id, false, false, false)
+        .move_session(session(), &source_id, false, owner(false, false))
         .await
         .expect("move back")
         .move_id
@@ -309,7 +318,7 @@ async fn an_archived_conversation_expires_and_a_take_back_says_so() {
     with_session(&source).await;
     source.registry.stop(&session()).await.expect("stop");
     let moved = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, false, false, false)
+        .move_session(session(), &target_id, false, owner(false, false))
         .await
         .expect("move")
         .move_id
@@ -401,7 +410,7 @@ async fn a_departed_session_is_swept_only_when_settled_and_still_redirects() {
     source.registry.stop(&session()).await.expect("stop");
     let driving = driver(&source, &target_id, port);
     let moved = driving
-        .move_session(session(), &target_id, false, false, false)
+        .move_session(session(), &target_id, false, owner(false, false))
         .await
         .expect("move")
         .move_id
@@ -469,7 +478,7 @@ async fn taking_a_session_back_restores_its_conversation() {
     with_session(&source).await;
     source.registry.stop(&session()).await.expect("stop");
     let moved = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, false, false, false)
+        .move_session(session(), &target_id, false, owner(false, false))
         .await
         .expect("move")
         .move_id
@@ -569,7 +578,7 @@ async fn a_live_idle_agent_is_stopped_and_starts_on_the_target() {
 
     // Work left running is named, and only the request to end it moves.
     let refused = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, true, false, false)
+        .move_session(session(), &target_id, true, owner(false, false))
         .await
         .expect("a plan");
     assert_eq!(codes(&refused), ["background_work"]);
@@ -577,7 +586,7 @@ async fn a_live_idle_agent_is_stopped_and_starts_on_the_target() {
     assert!(running(&source).await, "a plan stops nothing");
 
     let moved = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, false, true, false)
+        .move_session(session(), &target_id, false, owner(true, false))
         .await
         .expect("move")
         .move_id
@@ -620,7 +629,7 @@ async fn a_failed_move_of_a_live_agent_resumes_it_once() {
     idle(&source).await;
 
     let moved = driver(&source, &target_id, port)
-        .move_session(session(), &target_id, false, false, false)
+        .move_session(session(), &target_id, false, owner(false, false))
         .await
         .expect("move")
         .move_id
@@ -650,7 +659,7 @@ async fn a_source_that_dies_at(halt: Halt, tag: &str) {
     let mut dying = driver(&source, &target_id, port);
     dying.halt = Some(halt);
     let moved = dying
-        .move_session(session(), &target_id, false, false, false)
+        .move_session(session(), &target_id, false, owner(false, false))
         .await
         .expect("move")
         .move_id
@@ -820,7 +829,7 @@ async fn a_commit_that_loses(lost: Lost, tag: &str) {
 
     let driving = driver(&source, &target_id, lossy_port);
     let moved = driving
-        .move_session(session(), &target_id, false, false, false)
+        .move_session(session(), &target_id, false, owner(false, false))
         .await
         .expect("move")
         .move_id
@@ -893,7 +902,7 @@ async fn a_target_is_named_as_its_overlay_names_it() {
     let driving = driver(&source, &target_id, port);
     for name in ["Laptop", "peer-b", target_id.as_str()] {
         let planned = driving
-            .move_session(session(), name, true, false, false)
+            .move_session(session(), name, true, owner(false, false))
             .await
             .expect("a plan");
         assert!(
@@ -905,20 +914,20 @@ async fn a_target_is_named_as_its_overlay_names_it() {
     // An unlisted host is a finding of the plan, with the repository the
     // list would need, and an error of the move.
     let unlisted = driving
-        .move_session(session(), "desktop", true, false, false)
+        .move_session(session(), "desktop", true, owner(false, false))
         .await
         .expect("a plan");
     assert_eq!(codes(&unlisted), ["target_not_allowed"]);
     assert_eq!(unlisted.repository.as_deref(), Some("github.com/acme/app"));
     let refused = driving
-        .move_session(session(), "desktop", false, false, false)
+        .move_session(session(), "desktop", false, owner(false, false))
         .await
         .expect_err("no such target");
     assert_eq!(refused.code, "move_peer_not_allowed");
     // The target that does not list this host says so, and only that waits.
     fs::write(target.root.join("move.toml"), "").expect("an empty list");
     let unwelcome = driving
-        .move_session(session(), &target_id, true, false, false)
+        .move_session(session(), &target_id, true, owner(false, false))
         .await
         .expect("a plan");
     assert_eq!(codes(&unwelcome), ["source_not_allowed"]);
@@ -938,7 +947,7 @@ async fn a_session_is_taken_back_while_its_handover_is_unanswered() {
     let lossy_port = lossy(port, Lost::Request, &stop).await;
     let driving = driver(&source, &target_id, lossy_port);
     let moved = driving
-        .move_session(session(), &target_id, false, false, false)
+        .move_session(session(), &target_id, false, owner(false, false))
         .await
         .expect("move")
         .move_id
@@ -963,5 +972,200 @@ async fn a_session_is_taken_back_while_its_handover_is_unanswered() {
         Some(CustodyState::Owner)
     );
     assert_eq!(record_of(&source, &moved).step, MoveStep::TakenBack);
+    stop.cancel();
+}
+
+/// The agent of `host` is in a turn, as its detector would say.
+async fn working(host: &Target) {
+    host.registry
+        .inner
+        .sessions
+        .write()
+        .await
+        .get_mut(&session())
+        .expect("a session")
+        .info
+        .activity = Some(protocol::AgentActivity::Working);
+}
+
+/// What a session asks of its own move.
+fn own() -> Asked {
+    Asked {
+        end_background: false,
+        unattended: true,
+        requester: MoveRequester::Session,
+    }
+}
+
+/// A running session in its turn on a source that lists the target with
+/// `policy`, and a target that can take it.
+async fn asking(tag: &str, policy: &str, stop: &CancellationToken) -> (Target, Target, Driver) {
+    let source = Target::new(&format!("{tag}-source"));
+    let target = Target::new(&format!("{tag}-target"));
+    target.trust_main_checkout();
+    let (target_id, port) = serve(&target, stop).await;
+    with_session(&source).await;
+    wait_for_file_contains(&source.root.join("resumed"), REFERENCE).await;
+    working(&source).await;
+    let driving = driver(&source, &target_id, port);
+    let list = fs::read_to_string(source.root.join("move.toml")).expect("move.toml");
+    private(
+        &source.root.join("move.toml"),
+        &format!("{list}session_may_move = \"{policy}\"\n"),
+    );
+    (source, target, driving)
+}
+
+fn settler_of(source: &Target, driving: &Driver) -> Settler {
+    Settler::new(
+        source.registry.clone(),
+        driving.peers.clone(),
+        SOURCE.to_owned(),
+    )
+    .with_config_dir(&source.root)
+}
+
+/// The step `session.inspect` shows of the move of `host`'s session.
+async fn shown_step(host: &Target) -> Option<MoveStep> {
+    host.registry
+        .inspect(&session())
+        .await
+        .expect("inspect")
+        .custody
+        .and_then(|custody| custody.move_step)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_asks_moves_only_once_the_owner_approved() {
+    let stop = CancellationToken::new();
+    let (source, target, driving) = asking("ask", "ask", &stop).await;
+    let to = driving
+        .move_session(session(), "Laptop", true, own())
+        .await
+        .expect("a plan");
+    assert!(to.own_session && to.blockers.is_empty(), "{to:?}");
+
+    let asked = driving
+        .move_session(session(), "Laptop", false, own())
+        .await
+        .expect("asked");
+    assert_eq!(asked.awaits, Some(MoveAwaits::Approval));
+    let moved = asked.move_id.expect("a move");
+    assert_eq!(shown_step(&source).await, Some(MoveStep::Requested));
+    let again = driving
+        .move_session(session(), "Laptop", false, own())
+        .await
+        .expect("asked again");
+    assert_eq!(again.move_id.as_deref(), Some(moved.as_str()));
+
+    // Nothing happens before the approval, however idle the agent is.
+    idle(&source).await;
+    let settler = settler_of(&source, &driving);
+    settler.pass().await;
+    assert_eq!(record_of(&source, &moved).step, MoveStep::Requested);
+    assert!(running(&source).await);
+
+    working(&source).await;
+    let approved = driving
+        .move_session(session(), "Laptop", false, owner(false, false))
+        .await
+        .expect("approved");
+    assert_eq!(approved.awaits, Some(MoveAwaits::TurnEnd));
+    settler.pass().await;
+    assert_eq!(record_of(&source, &moved).step, MoveStep::Waiting);
+
+    idle(&source).await;
+    assert_eq!(ended(&source, &moved).await, MoveStep::Away);
+    assert_eq!(started(&target, &moved).await, MoveStep::Running);
+    assert!(!running(&source).await);
+    target.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allowed_request_waits_for_the_turn_across_a_restart() {
+    let stop = CancellationToken::new();
+    let (mut source, target, driving) = asking("allow", "allow", &stop).await;
+    let asked = driving
+        .move_session(session(), "Laptop", false, own())
+        .await
+        .expect("asked");
+    assert_eq!(asked.awaits, Some(MoveAwaits::TurnEnd));
+    let moved = asked.move_id.expect("a move");
+
+    // The next daemon waits on, and the agent is still in its turn.
+    source.restart().await;
+    working(&source).await;
+    assert_eq!(record_of(&source, &moved).step, MoveStep::Waiting);
+    assert_eq!(shown_step(&source).await, Some(MoveStep::Waiting));
+    let settler = settler_of(&source, &driving_from(&source, &driving));
+    settler.pass().await;
+    assert_eq!(record_of(&source, &moved).step, MoveStep::Waiting);
+
+    idle(&source).await;
+    assert_eq!(ended(&source, &moved).await, MoveStep::Away);
+    assert_eq!(started(&target, &moved).await, MoveStep::Running);
+    target.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// `driving` over the registry of a restarted `source`.
+fn driving_from(source: &Target, driving: &Driver) -> Driver {
+    let mut next = driving.clone();
+    next.sessions = source.registry.clone();
+    next
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_is_refused_or_withdrawn_without_touching_the_session() {
+    let stop = CancellationToken::new();
+    let (source, target, driving) = asking("refused", "allow", &stop).await;
+    let unlisted = driving
+        .move_session(session(), "desktop", false, own())
+        .await
+        .expect_err("unlisted");
+    assert_eq!(unlisted.code, "move_peer_not_allowed");
+    // Nobody would answer the trust question of the target's agent.
+    fs::remove_file(target.root.join("relocated-home/trust.json")).expect("untrusted");
+    let untrusted = driving
+        .move_session(session(), "Laptop", true, own())
+        .await
+        .expect("a plan");
+    assert!(
+        codes(&untrusted)
+            .iter()
+            .any(|code| code.starts_with("folder_trust")),
+        "{untrusted:?}"
+    );
+    let refused = driving
+        .move_session(session(), "Laptop", false, own())
+        .await
+        .expect_err("untrusted");
+    assert_eq!(refused.code, "move_blocked");
+
+    target.trust_main_checkout();
+    let moved = driving
+        .move_session(session(), "Laptop", false, own())
+        .await
+        .expect("asked")
+        .move_id
+        .expect("a move");
+    let cancelled = source
+        .registry
+        .cancel_move(&session())
+        .await
+        .expect("withdrawn");
+    assert_eq!(cancelled, moved);
+    assert_eq!(record_of(&source, &moved).step, MoveStep::RolledBack);
+    assert_eq!(shown_step(&source).await, None);
+    assert_eq!(custody(&source), Some((CustodyState::Owner, 1)));
+    let gone = source
+        .registry
+        .cancel_move(&session())
+        .await
+        .expect_err("nothing waits");
+    assert_eq!(gone.code, "move_not_cancellable");
+    assert!(running(&source).await, "the session was touched");
+    source.registry.stop(&session()).await.expect("stop");
     stop.cancel();
 }

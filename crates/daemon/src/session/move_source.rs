@@ -4,12 +4,26 @@
 // Rust guideline compliant 2026-06-26
 
 use pohunek_service_config::MoveLimits;
-use protocol::{CustodyState, HostRef, MoveStep, ProtocolError, SessionId};
+use protocol::{
+    AgentActivity, CustodyState, ErrorClass, HostRef, MoveStep, ProtocolError, SessionId,
+    SessionState,
+};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
-use super::custody::custody_is_of;
+use super::custody::{custody_is_of, is_pending};
 use super::move_archive::awaits_archive;
 use super::{timestamp_now, SessionRegistry};
-use crate::store::{BackgroundPolicy, MoveOutcome, MoveRecord, MoveRole};
+use crate::store::{BackgroundPolicy, MoveOutcome, MoveRecord, MoveRequester, MoveRole};
+
+/// What the agent of a session that asked to move is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnState {
+    /// Not running, or not registered.
+    Gone,
+    Busy,
+    Idle,
+}
 
 /// What a source move still needs from its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +50,9 @@ pub struct UnsettledMove {
     /// What the target is asked for.
     pub owed: Owed,
 }
+
+/// Why a withdrawn move ended.
+pub(crate) const MOVE_CANCELLED: &str = "cancelled";
 
 /// Whether the target still has to learn that this host knows of the commit.
 fn owes_receipt(record: &MoveRecord) -> bool {
@@ -162,6 +179,122 @@ impl SessionRegistry {
             && !self.moves_with_an_archive().await.contains(move_id)
     }
 
+    /// The move of `id` that was asked for and has not started.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error.
+    pub(crate) async fn pending_move(
+        &self,
+        id: &SessionId,
+    ) -> Result<Option<MoveRecord>, ProtocolError> {
+        if self.inner.store.is_none() {
+            return Ok(None);
+        }
+        Ok(self
+            .load_moves()
+            .await?
+            .into_iter()
+            .find(|record| record.session_id == id.0 && is_pending(record)))
+    }
+
+    /// Every move a session asked for that has not started.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error.
+    pub(crate) async fn pending_requests(&self) -> Result<Vec<MoveRecord>, ProtocolError> {
+        if self.inner.store.is_none() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .load_moves()
+            .await?
+            .into_iter()
+            .filter(|record| is_pending(record) && record.requested_by == MoveRequester::Session)
+            .collect())
+    }
+
+    /// The record of the move `move_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error.
+    pub(crate) async fn move_record(
+        &self,
+        move_id: &str,
+    ) -> Result<Option<MoveRecord>, ProtocolError> {
+        self.find_move(move_id).await
+    }
+
+    /// Withdraws the pending move of `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `move_not_cancellable` when no move waits, also one that has
+    /// started, or the store error.
+    pub(crate) async fn cancel_move(&self, id: &SessionId) -> Result<String, ProtocolError> {
+        let not_cancellable = || {
+            ProtocolError::new(
+                ErrorClass::Daemon,
+                "move_not_cancellable",
+                "no move of the session is waiting to start",
+                Some("see it with `pohunek session inspect`".to_owned()),
+            )
+        };
+        let record = self.pending_move(id).await?.ok_or_else(not_cancellable)?;
+        self.rollback_source_move(&record.move_id, MOVE_CANCELLED)
+            .await
+            .map_err(|_started| not_cancellable())?;
+        self.clear_move_notice(id);
+        Ok(record.move_id)
+    }
+
+    pub(crate) async fn turn_state(&self, id: &SessionId) -> TurnState {
+        let sessions = self.inner.sessions.read().await;
+        match sessions.get(id) {
+            Some(entry) if entry.info.state == SessionState::Running => {
+                if entry.info.activity == Some(AgentActivity::Idle) {
+                    TurnState::Idle
+                } else {
+                    TurnState::Busy
+                }
+            }
+            _ => TurnState::Gone,
+        }
+    }
+
+    /// When a move requested now lapses.
+    pub(crate) fn request_deadline(&self) -> String {
+        let deadline = OffsetDateTime::now_utc() + self.inner.config.move_limits.request_max_age;
+        deadline
+            .format(&Rfc3339)
+            .unwrap_or_else(|_unformatted| timestamp_now())
+    }
+
+    /// Gives the registry the place its move notices go.
+    pub fn bind_move_notice_sink(&self, sink: crate::notifications::MoveNoticeSink) {
+        let _ = self.inner.move_notice_sink.set(sink);
+    }
+
+    pub(crate) fn notify_move_request(&self, id: &SessionId, target: &str) {
+        if let Some(sink) = self.inner.move_notice_sink.get() {
+            sink.requested(id, target);
+        }
+    }
+
+    pub(crate) fn clear_move_notice(&self, id: &SessionId) {
+        if let Some(sink) = self.inner.move_notice_sink.get() {
+            sink.cleared(id);
+        }
+    }
+
+    pub(crate) fn notify_move_failed(&self, id: &SessionId, target: &str, reason: &str) {
+        if let Some(sink) = self.inner.move_notice_sink.get() {
+            sink.failed(id, target, reason);
+        }
+    }
+
     /// Removes what a move the settlement ended had staged here.
     pub async fn discard_settled_move(&self, move_id: &str) {
         self.discard_outgoing(move_id).await;
@@ -258,7 +391,7 @@ impl SessionRegistry {
     }
 
     /// [`Self::drive_move`] unless the move is carried out already.
-    pub(super) fn try_drive_move(&self, move_id: &str) -> Option<DrivenMove> {
+    pub(crate) fn try_drive_move(&self, move_id: &str) -> Option<DrivenMove> {
         self.driven()
             .insert(move_id.to_owned())
             .then(|| DrivenMove {

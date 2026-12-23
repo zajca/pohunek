@@ -10,13 +10,17 @@
 use std::io::SeekFrom;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use pohunek_client::Client;
 use protocol::{
     method, ErrorClass, HandoverCheckParams, HandoverCheckResult, HandoverOpenParams,
-    HandoverOutcome, HandoverStageParams, HostRef, LaunchBinding, MoveFinding, MoveRequestedBy,
-    MoveSendEntry, MoveStep, ProtocolError, SessionId, SessionMoveResult,
+    HandoverOutcome, HandoverStageParams, HostRef, LaunchBinding, MoveAwaits, MoveFinding,
+    MoveRequestedBy, MoveSendEntry, MoveStep, ProtocolError, SessionId, SessionMovePolicy,
+    SessionMoveResult,
 };
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 use tokio::io::AsyncSeekExt as _;
 use tracing::{info, warn};
 
@@ -25,10 +29,10 @@ use super::peer::{call_error, PeerLinks};
 use crate::checkpoint::HostRef as ManifestHost;
 use crate::session::{
     prefix_digest, Departing, Departure, OutgoingPart, SessionRegistry, SourceMoveRequest,
-    SourceProgress,
+    SourceProgress, TurnState,
 };
 use crate::store::{
-    BackgroundPolicy, MoveOutcome, MoveRecord, MoveRequest, MoveRequester, MoveWhen,
+    BackgroundPolicy, MoveOutcome, MoveRecord, MoveRequest, MoveRequester, MoveRole, MoveWhen,
 };
 
 /// What this daemon drives a move with.
@@ -67,9 +71,31 @@ const NOT_ALLOWED: &str = "move_peer_not_allowed";
 
 /// What the person asked of the move.
 #[derive(Debug, Clone, Copy)]
-struct Asked {
-    end_background: bool,
-    unattended: bool,
+pub(crate) struct Asked {
+    pub(crate) end_background: bool,
+    /// Nobody can answer a question of the agent on the target.
+    pub(crate) unattended: bool,
+    /// The owner, or the session itself.
+    pub(crate) requester: MoveRequester,
+}
+
+/// What of the busy findings stands in the way of `requester`: the turn that
+/// asks is the one a session's own move waits for.
+fn waited_for(busy: &[MoveFinding], requester: MoveRequester) -> Vec<MoveFinding> {
+    busy.iter()
+        .filter(|finding| requester == MoveRequester::Owner || finding.code != "session_not_idle")
+        .cloned()
+        .collect()
+}
+
+/// Whether the deadline of the requested move `record` has passed.
+pub(crate) fn past_deadline(record: &MoveRecord) -> bool {
+    record
+        .request
+        .as_ref()
+        .and_then(|request| request.deadline_at.as_deref())
+        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+        .is_some_and(|deadline| OffsetDateTime::now_utc() > deadline)
 }
 
 /// What a plan found: the facts to move, when nothing stands in the way.
@@ -97,6 +123,13 @@ fn on_target(found: &[MoveFinding]) -> impl Iterator<Item = MoveFinding> + '_ {
         on_target: true,
         ..finding
     })
+}
+
+fn requested_by(requester: MoveRequester) -> MoveRequestedBy {
+    match requester {
+        MoveRequester::Session => MoveRequestedBy::Session,
+        _ => MoveRequestedBy::Owner,
+    }
 }
 
 fn failed(code: &'static str, message: impl Into<String>) -> ProtocolError {
@@ -135,9 +168,9 @@ impl Driver {
         id: SessionId,
         to: &str,
         plan_only: bool,
-        end_background: bool,
-        unattended: bool,
+        asked: Asked,
     ) -> Result<SessionMoveResult, ProtocolError> {
+        let own_session = asked.requester == MoveRequester::Session;
         let move_id = ulid::Ulid::new().to_string();
         let entry = match self.send_entry(to).await {
             Ok(entry) => Some(entry),
@@ -146,12 +179,15 @@ impl Driver {
             Err(error) if plan_only && error.code == NOT_ALLOWED => None,
             Err(error) => return Err(error),
         };
-        let asked = Asked {
-            end_background,
-            unattended,
-        };
-        let plan = self.plan(&id, &move_id, entry.as_ref(), asked).await?;
+        if let Some(pending) = self.sessions.pending_move(&id).await? {
+            return self
+                .answer_pending(pending, entry.as_ref(), plan_only, own_session)
+                .await;
+        }
+        // Boxed: what a plan holds would otherwise be carried by every caller.
+        let plan = Box::pin(self.plan(&id, &move_id, entry.as_ref(), asked)).await?;
         let mut result = plan.findings;
+        result.own_session = own_session;
         if plan_only {
             return Ok(result);
         }
@@ -163,6 +199,39 @@ impl Driver {
                 .collect();
             return Err(failed("move_blocked", reasons.join("; ")));
         };
+        let on_background = if asked.end_background {
+            BackgroundPolicy::End
+        } else {
+            BackgroundPolicy::Refuse
+        };
+        if own_session {
+            let ask = entry.is_none_or(|entry| entry.session_may_move == SessionMovePolicy::Ask);
+            let target = ready.peer.label.clone();
+            self.sessions
+                .begin_source_move(SourceMoveRequest {
+                    move_id: move_id.clone(),
+                    session_id: id.clone(),
+                    peer: ready.peer,
+                    requested_by: MoveRequester::Session,
+                    awaits_approval: ask,
+                    request: Some(MoveRequest {
+                        when: MoveWhen::WaitTurn,
+                        on_background,
+                        deadline_at: Some(self.sessions.request_deadline()),
+                    }),
+                })
+                .await?;
+            if ask {
+                self.sessions.notify_move_request(&id, &target);
+            }
+            result.move_id = Some(move_id);
+            result.awaits = Some(if ask {
+                MoveAwaits::Approval
+            } else {
+                MoveAwaits::TurnEnd
+            });
+            return Ok(result);
+        }
         let driven = self.sessions.drive_move(&move_id);
         self.sessions
             .begin_source_move(SourceMoveRequest {
@@ -173,11 +242,7 @@ impl Driver {
                 awaits_approval: false,
                 request: Some(MoveRequest {
                     when: MoveWhen::Idle,
-                    on_background: if end_background {
-                        BackgroundPolicy::End
-                    } else {
-                        BackgroundPolicy::Refuse
-                    },
+                    on_background,
                     deadline_at: None,
                 }),
             })
@@ -190,6 +255,176 @@ impl Driver {
         });
         result.move_id = Some(move_id);
         Ok(result)
+    }
+
+    /// A move of the session already waits. The owner's command for the same
+    /// target approves a request; the session's own gets the same answer
+    /// again.
+    async fn answer_pending(
+        &self,
+        pending: MoveRecord,
+        entry: Option<&MoveSendEntry>,
+        plan_only: bool,
+        own_session: bool,
+    ) -> Result<SessionMoveResult, ProtocolError> {
+        if entry.is_none_or(|entry| entry.peer.host_id != pending.peer.host_id) {
+            return Err(failed(
+                "move_request_open",
+                format!(
+                    "a move of the session to {} waits already; withdraw it first with \
+                     `pohunek session move --cancel`",
+                    pending.peer.label
+                ),
+            ));
+        }
+        let mut awaits = if pending.step == MoveStep::Requested {
+            MoveAwaits::Approval
+        } else {
+            MoveAwaits::TurnEnd
+        };
+        if awaits == MoveAwaits::Approval && !own_session && !plan_only {
+            self.sessions
+                .advance_source_move(
+                    &pending.move_id,
+                    MoveStep::Waiting,
+                    SourceProgress::default(),
+                )
+                .await?;
+            self.sessions
+                .clear_move_notice(&SessionId(pending.session_id.clone()));
+            awaits = MoveAwaits::TurnEnd;
+        }
+        Ok(SessionMoveResult {
+            move_id: (!plan_only).then_some(pending.move_id),
+            blockers: Vec::new(),
+            warnings: Vec::new(),
+            repository: None,
+            retry_max_ms: None,
+            own_session,
+            awaits: Some(awaits),
+        })
+    }
+
+    /// Waits for the turn of a session that asked to move to end, then
+    /// carries the move out. The plan is made afresh: the list, the session
+    /// and the target may all have changed since the request.
+    pub(crate) async fn carry_waiting(&self, move_id: &str) {
+        let mut events = self.sessions.subscribe();
+        let settle = self.sessions.move_limits().turn_settle;
+        let mut idle_since: Option<Instant> = None;
+        let record = loop {
+            let Ok(Some(record)) = self.sessions.move_record(move_id).await else {
+                return;
+            };
+            if record.role != MoveRole::Source || record.step != MoveStep::Waiting {
+                return;
+            }
+            if past_deadline(&record) {
+                return self.give_up(&record, "request_expired").await;
+            }
+            match self
+                .sessions
+                .turn_state(&SessionId(record.session_id.clone()))
+                .await
+            {
+                TurnState::Gone => return self.give_up(&record, "session_stopped").await,
+                TurnState::Busy => idle_since = None,
+                TurnState::Idle => {
+                    let since = *idle_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= settle {
+                        break record;
+                    }
+                }
+            }
+            let look_again =
+                idle_since.map_or(settle, |since| settle.saturating_sub(since.elapsed()));
+            tokio::select! {
+                // A lagged or closed stream only means: look again.
+                _event = events.recv() => {}
+                () = tokio::time::sleep(look_again) => {}
+            }
+        };
+        let id = SessionId(record.session_id.clone());
+        let asked = Asked {
+            end_background: record
+                .request
+                .as_ref()
+                .is_some_and(|request| request.on_background == BackgroundPolicy::End),
+            unattended: true,
+            requester: MoveRequester::Session,
+        };
+        let plan = match self.send_entry(&record.peer.host_id).await {
+            Ok(entry) => self.plan(&id, move_id, Some(&entry), asked).await,
+            Err(error) => Err(error),
+        };
+        let ready = match plan {
+            Ok(Plan {
+                ready: Some(ready), ..
+            }) => ready,
+            Ok(plan) => {
+                let code = plan
+                    .findings
+                    .blockers
+                    .first()
+                    .map_or("move_blocked", |blocker| blocker.code.as_str())
+                    .to_owned();
+                return self.give_up(&record, &code).await;
+            }
+            Err(error) => return self.give_up(&record, &error.code).await,
+        };
+        self.run(move_id, ready).await;
+        self.after_requested(&record).await;
+    }
+
+    /// A prompt that arrived before the stop put the agent back to work: the
+    /// request stands and waits again. Any other failure is told to the owner.
+    async fn after_requested(&self, record: &MoveRecord) {
+        let Ok(Some(ended)) = self.sessions.move_record(&record.move_id).await else {
+            return;
+        };
+        if ended.step != MoveStep::RolledBack {
+            return;
+        }
+        let reason = ended.reason.unwrap_or_default();
+        let id = SessionId(record.session_id.clone());
+        if reason != "session_not_idle" {
+            self.sessions
+                .notify_move_failed(&id, &record.peer.label, &reason);
+            return;
+        }
+        let again = self
+            .sessions
+            .begin_source_move(SourceMoveRequest {
+                move_id: ulid::Ulid::new().to_string(),
+                session_id: id.clone(),
+                peer: record.peer.clone(),
+                requested_by: MoveRequester::Session,
+                awaits_approval: false,
+                request: record.request.clone(),
+            })
+            .await;
+        if let Err(error) = again {
+            warn!(session_id = %id.0, code = %error.code, "a requested move was not kept");
+        }
+    }
+
+    /// Ends a requested move that cannot run and tells the owner why.
+    pub(crate) async fn give_up(&self, record: &MoveRecord, reason: &str) {
+        let id = SessionId(record.session_id.clone());
+        match self
+            .sessions
+            .rollback_source_move(&record.move_id, reason)
+            .await
+        {
+            Ok(()) => {
+                self.sessions.clear_move_notice(&id);
+                self.sessions
+                    .notify_move_failed(&id, &record.peer.label, reason);
+            }
+            Err(error) => {
+                warn!(session_id = %id.0, code = %error.code, "a requested move was not ended");
+            }
+        }
     }
 
     /// The `send` entry of the host `to`, read afresh. `to` is its stable id,
@@ -233,6 +468,7 @@ impl Driver {
         let Asked {
             end_background,
             unattended,
+            requester,
         } = asked;
         let retry = self.sessions.move_limits().retry_max;
         let retry_max_ms = Some(u64::try_from(retry.as_millis()).unwrap_or(u64::MAX));
@@ -242,12 +478,14 @@ impl Driver {
             warnings,
             repository,
             retry_max_ms,
+            own_session: false,
+            awaits: None,
         };
         let refused = |blockers: Vec<MoveFinding>| Plan {
             findings: planned(None, blockers, Vec::new()),
             ready: None,
         };
-        if self.sessions.has_outgoing_move(id).await {
+        if self.sessions.has_outgoing_move(id).await && requester == MoveRequester::Owner {
             return Ok(refused(vec![finding(
                 "move_running",
                 "a move of the session is running; watch it with `pohunek session inspect`",
@@ -257,7 +495,7 @@ impl Driver {
             Ok(departure) => departure,
             Err(blockers) => return Ok(refused(blockers)),
         };
-        let mut blockers = departure.busy.clone();
+        let mut blockers = waited_for(&departure.busy, requester);
         let repository = departure.repository.clone();
         let Some(entry) = entry else {
             blockers.push(finding(
@@ -290,7 +528,7 @@ impl Driver {
             )]));
         }
         let Some(check) = self
-            .check_unless_unwelcome(&departure, move_id, &peer, unattended)
+            .check_unless_unwelcome(&departure, move_id, &peer, unattended, requester)
             .await?
         else {
             blockers.push(MoveFinding {
@@ -360,8 +598,12 @@ impl Driver {
         move_id: &str,
         peer: &HostRef,
         unattended: bool,
+        requester: MoveRequester,
     ) -> Result<Option<HandoverCheckResult>, ProtocolError> {
-        match self.check(departure, move_id, peer, unattended).await {
+        match self
+            .check(departure, move_id, peer, unattended, requester)
+            .await
+        {
             Ok(check) => Ok(Some(check)),
             Err(error)
                 if error.code == NOT_ALLOWED && error.to_string().contains("reason=not_listed") =>
@@ -378,6 +620,7 @@ impl Driver {
         move_id: &str,
         peer: &HostRef,
         unattended: bool,
+        requester: MoveRequester,
     ) -> Result<HandoverCheckResult, ProtocolError> {
         let limits = self.sessions.move_limits();
         let mut target = self.peers.connect(peer, limits.git_timeout).await?;
@@ -392,7 +635,7 @@ impl Driver {
                 move_id: move_id.to_owned(),
                 session_id: departure.session_id.clone(),
                 source_host_id: self.host_id.clone(),
-                requested_by: MoveRequestedBy::Owner,
+                requested_by: requested_by(requester),
                 epoch_to: epoch.saturating_add(1),
                 repository: departure.repository.clone(),
                 branch: departure.state.branch.clone(),
@@ -587,7 +830,7 @@ impl Driver {
             move_id: move_id.to_owned(),
             session_id: SessionId(record.session_id.clone()),
             source_host_id: self.host_id.clone(),
-            requested_by: MoveRequestedBy::Owner,
+            requested_by: requested_by(record.requested_by),
             epoch_to: record.epoch_to,
             part: part.name.clone(),
             size: part.size,

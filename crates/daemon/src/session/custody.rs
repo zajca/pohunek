@@ -99,6 +99,30 @@ pub(super) fn view(custody: &Custody, moved: Option<&MoveRecord>) -> SessionCust
     }
 }
 
+/// Whether `record` is a move that was asked for and has not started: nothing
+/// is fenced and custody does not name it yet.
+pub(super) fn is_pending(record: &MoveRecord) -> bool {
+    record.role == MoveRole::Source
+        && matches!(record.step, MoveStep::Requested | MoveStep::Waiting)
+}
+
+/// Shows clients the pending move `record` without changing who owns the
+/// session.
+fn show_request(entry: &mut SessionEntry, record: &MoveRecord) {
+    if !is_pending(record) {
+        return;
+    }
+    let owned = entry.custody.as_deref();
+    entry.info.custody = Some(Box::new(SessionCustody {
+        state: CustodyState::Owner,
+        epoch: owned.map_or(record.epoch_from, |custody| custody.epoch),
+        peer: Some(record.peer.clone()),
+        move_step: Some(record.step),
+        since: Some(record.created_at.clone()),
+        reason: None,
+    }));
+}
+
 /// Whether `session` still needs its worktree: it is live, or it is stopped
 /// because a move of it is running.
 pub(super) fn holds_worktree(session: &SessionInfo) -> bool {
@@ -373,6 +397,7 @@ impl SessionRegistry {
                     .is_some_and(|custody| custody.move_id.as_deref() == Some(&record.move_id))
                     .then_some(record);
                 self.set_entry_custody(entry, custody, moved);
+                show_request(entry, record);
                 entry.published_info()
             })
         };
@@ -890,6 +915,7 @@ impl SessionRegistry {
         {
             entry.info.custody = Some(Box::new(view(custody, Some(record))));
         }
+        show_request(entry, record);
     }
 
     async fn settle_move(&self, record: MoveRecord) -> Result<(), ProtocolError> {
@@ -899,6 +925,12 @@ impl SessionRegistry {
             return self.discard_incoming(&record.move_id).await;
         }
         match (record.role, record.step) {
+            // What a session asked for waits on: the next daemon waits too.
+            (MoveRole::Source, MoveStep::Requested | MoveStep::Waiting)
+                if record.requested_by == MoveRequester::Session =>
+            {
+                Ok(())
+            }
             // A waiting move had a driver only in the daemon that is gone.
             (
                 MoveRole::Source,

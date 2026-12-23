@@ -641,6 +641,8 @@ const ROWS: &[Row] = &[
     row!(SessionStopResult, Lenient, LENIENT_RESULT),
     row!(SessionMoveParams, Strict, PARAMS_STRICT),
     row!(SessionTakeBackParams, Strict, PARAMS_STRICT),
+    row!(SessionMoveCancelParams, Strict, PARAMS_STRICT),
+    row!(SessionMoveCancelResult, Lenient, LENIENT_RESULT),
     row!(MoveAllowSourceParams, Strict, PARAMS_STRICT),
     row!(MoveAllowTargetParams, Strict, PARAMS_STRICT),
     row!(MovePeer, Lenient, LENIENT_RESULT),

@@ -12,7 +12,8 @@ use protocol::{
     ErrorClass, HandoverCheckParams, HandoverOpenParams, HandoverOutcome, HandoverResolveParams,
     HandoverResolveResult, HandoverStageParams, HandoverStageResult, HandoverSupersedeParams,
     HandoverSupersedeResult, HostRef, MoveAllowSourceParams, MoveAllowTargetParams, MoveSendEntry,
-    ProtocolError, Request, Response, SessionMoveParams,
+    ProtocolError, Request, Response, SessionId, SessionMoveCancelParams, SessionMoveCancelResult,
+    SessionMoveParams,
 };
 
 use super::util::{error_value, ok_value, parse_params};
@@ -20,9 +21,9 @@ use super::{ControlTransport, DaemonState};
 use crate::session::OwnerClaim;
 use crate::session_move::admission;
 use crate::session_move::allow_list::{self, AllowListError};
-use crate::session_move::drive::Driver;
+use crate::session_move::drive::{Asked, Driver};
 use crate::session_move::peer::PeerLinks;
-use crate::store::MoveRole;
+use crate::store::{MoveRequester, MoveRole};
 
 /// `move.peers`: the allow-list of this host.
 pub(super) async fn handle_move_peers(request: &Request, state: &DaemonState) -> Response {
@@ -80,17 +81,41 @@ pub(super) async fn handle_session_move(request: &Request, state: &DaemonState) 
             #[cfg(test)]
             halt: None,
         };
-        driver
-            .move_session(
-                params.session_id,
-                &params.to,
-                params.plan_only,
-                params.end_background,
-                params.unattended,
-            )
-            .await
+        let asked_by = requester(state, &params.session_id).await;
+        Box::pin(driver.move_session(
+            params.session_id,
+            &params.to,
+            params.plan_only,
+            Asked {
+                end_background: params.end_background,
+                // Nobody answers a question for a session that asks.
+                unattended: params.unattended || asked_by == MoveRequester::Session,
+                requester: asked_by,
+            },
+        ))
+        .await
     };
     respond(request, moved.await)
+}
+
+/// Who asks for a move: the session itself when the caller is placed in it.
+async fn requester(state: &DaemonState, id: &SessionId) -> MoveRequester {
+    let class = super::caller_class(state).await;
+    if class.session() == Some(id) {
+        MoveRequester::Session
+    } else {
+        MoveRequester::Owner
+    }
+}
+
+/// `session.move_cancel`: withdraws a move that has not started.
+pub(super) async fn handle_session_move_cancel(request: &Request, state: &DaemonState) -> Response {
+    let cancelled = async {
+        let params = parse_params::<SessionMoveCancelParams>(request)?;
+        let move_id = state.sessions.cancel_move(&params.session_id).await?;
+        Ok(SessionMoveCancelResult { move_id })
+    };
+    respond(request, cancelled.await)
 }
 
 /// `handover.check`: what stands in the way of a move. It needs the live

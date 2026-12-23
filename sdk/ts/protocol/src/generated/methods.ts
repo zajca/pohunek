@@ -99,6 +99,8 @@ import type {
   SessionListParams,
   SessionLossGroupsParams,
   SessionLossGroupsResult,
+  SessionMoveCancelParams,
+  SessionMoveCancelResult,
   SessionMoveParams,
   SessionMoveResult,
   SessionNewParams,
@@ -203,6 +205,7 @@ export interface Methods {
   "session.list": { params: SessionListParams; output: SessionInfo[] };
   "session.loss_groups": { params: SessionLossGroupsParams; output: SessionLossGroupsResult };
   "session.move": { params: SessionMoveParams; output: SessionMoveResult };
+  "session.move_cancel": { params: SessionMoveCancelParams; output: SessionMoveCancelResult };
   "session.new": { params: SessionNewParams; output: SessionNewResult };
   "session.output": { params: SessionOutputParams; output: SessionOutputResult };
   "session.read": { params: SessionReadParams; output: SessionReadResult };
@@ -288,6 +291,7 @@ export const METHOD_NAMES = [
   "session.list",
   "session.loss_groups",
   "session.move",
+  "session.move_cancel",
   "session.new",
   "session.output",
   "session.read",
