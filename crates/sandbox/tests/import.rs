@@ -7,6 +7,7 @@
 
 // Rust guideline compliant 2026-12-23
 
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -511,6 +512,47 @@ fn a_tree_that_expands_beyond_the_paths_of_the_base_is_refused() {
     let answer = beyond.expect("run the import");
     assert!(
         matches!(answer.commits, Verdict::Refused { .. }),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn a_long_history_of_a_large_folder_fits_the_importers_memory() {
+    let names: Vec<String> = (0..5000)
+        .map(|number| format!("large/f{number:04}"))
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let Some(session) = Session::holding(&names) else {
+        return;
+    };
+    // Every commit writes a new tree of the folder: together their entries are
+    // several times what the importer may use, their objects are not.
+    let mut stream = String::new();
+    for number in 0..400 {
+        let content = format!("{number}\n");
+        stream.push_str("commit refs/heads/main\n");
+        stream.push_str("committer Guest <guest@example.invalid> 0 +0000\ndata 1\nc\n");
+        if number == 0 {
+            writeln!(stream, "from {}", session.base).expect("write to a string");
+        }
+        stream.push_str("M 100644 inline large/f0000\n");
+        writeln!(stream, "data {}\n{content}", content.len()).expect("write to a string");
+    }
+    let guest = session.guest();
+    piped(&guest, &["fast-import", "--quiet"], stream.as_bytes());
+    let head = git(&guest, &["rev-parse", "main"]);
+    session.spool_commits(&head, &session.pack(&head, &session.base));
+
+    let answer = session
+        .import_within(Limits {
+            memory_bytes: 256 * 1024 * 1024,
+            wall_seconds: 300,
+            ..LIMITS
+        })
+        .expect("run the import");
+
+    assert!(
+        matches!(answer.commits, Verdict::Accepted { .. }),
         "{answer:?}"
     );
 }

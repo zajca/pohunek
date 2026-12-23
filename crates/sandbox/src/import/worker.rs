@@ -12,7 +12,6 @@ use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
-use std::rc::Rc;
 use std::thread;
 
 use rustix::process::{setrlimit, Resource, Rlimit};
@@ -342,14 +341,13 @@ impl Job<'_> {
             wanted,
             found: BufReader::new(found),
             id_bytes,
-            trees: HashMap::new(),
         };
         let mut new_trees = HashSet::new();
         let mut roots = Vec::new();
         for object in new {
             match objects.read(object)? {
                 (kind, content) if kind == "tree" => {
-                    objects.keep(object, &content)?;
+                    parse_tree(&content, id_bytes)?;
                     new_trees.insert(object.clone());
                 }
                 (kind, content) if kind == "commit" => roots.push(root_of(&content)?),
@@ -450,13 +448,13 @@ fn check_names(
         let entries = objects.entries(&tree)?;
         let before = match before {
             Some(before) => objects.entries(&before)?,
-            None => Rc::from(Vec::new()),
+            None => Vec::new(),
         };
         let before: HashMap<&[u8], &Entry> = before
             .iter()
             .map(|entry| (entry.name.as_slice(), entry))
             .collect();
-        for entry in entries.iter() {
+        for entry in &entries {
             let held = before.get(entry.name.as_slice());
             if held.is_none_or(|held| held.mode != entry.mode) {
                 check_entry(entry)?;
@@ -484,7 +482,6 @@ struct Objects {
     wanted: ChildStdin,
     found: BufReader<ChildStdout>,
     id_bytes: usize,
-    trees: HashMap<String, Rc<[Entry]>>,
 }
 
 impl Objects {
@@ -512,19 +509,12 @@ impl Objects {
         Ok((kind.to_owned(), content))
     }
 
-    /// Parses the content of the tree `id` and keeps it.
-    fn keep(&mut self, id: &str, content: &[u8]) -> Result<Rc<[Entry]>, Refusal> {
-        let entries: Rc<[Entry]> = parse_tree(content, self.id_bytes)?.into();
-        self.trees.insert(id.to_owned(), Rc::clone(&entries));
-        Ok(entries)
-    }
-
-    fn entries(&mut self, id: &str) -> Result<Rc<[Entry]>, Refusal> {
-        if let Some(entries) = self.trees.get(id) {
-            return Ok(Rc::clone(entries));
-        }
+    /// The entries of the tree `id`, read anew each time: parsed trees are
+    /// many times the size of the objects, and a long history has more of
+    /// them than the memory of the importer holds.
+    fn entries(&mut self, id: &str) -> Result<Vec<Entry>, Refusal> {
         match self.read(id)? {
-            (kind, content) if kind == "tree" => self.keep(id, &content),
+            (kind, content) if kind == "tree" => parse_tree(&content, self.id_bytes),
             _ => Err(Refusal("a folder is no tree".to_owned())),
         }
     }
