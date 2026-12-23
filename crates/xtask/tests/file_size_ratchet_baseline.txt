@@ -2,12 +2,12 @@
 # more than 3,000 lines, per file. Format: `<workspace-relative path> <count>`.
 # Counts may only go down and an entry disappears when its file does.
 # A file that cannot be split declares its raise instead:
-# `# raised: crates/cli/src/commands/session.rs 5072 #1563 inspect and the list show what was sent ahead of a move
-# raised: <workspace-relative path> <count> #<issue> <reason>`.
+# `# raised: <workspace-relative path> <count> #<issue> <reason>`.
 # Regenerate with the ignored `regenerate_file_size_baseline` test.
 # raised: crates/cli-daemon-tests/tests/claude_package.rs 6311 #2762 moved unchanged from crates/cli/tests/claude_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 3.x as a different major than min and refuses it; #1563 the parity check sets the package-only [transfer] table aside
 # raised: crates/cli-daemon-tests/tests/codex_package.rs 5540 #2762 moved unchanged from crates/cli/tests/codex_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 1.x and 2.x as different majors than min and refuses them; #1563 the parity check sets the package-only [transfer] table aside
 # raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
+# raised: crates/cli/src/commands/session.rs 5072 #1563 inspect and the list show what was sent ahead of a move
 # raised: crates/cli/src/service/engine_tests.rs 13442 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439; #1563 a session literal of a fixture carries custody; #1563 the session view fixture names the preparation
 # raised: crates/client/src/transport.rs 4425 #2937 the session start carries the hook question beside the typed parameters
 # raised: crates/daemon/src/runtime/client.rs 4179 #2929 the client negotiates the sandbox capability and refuses a sandbox launch an older worker would ignore
