@@ -16,7 +16,8 @@ use std::time::Duration;
 use clap::Subcommand;
 use protocol::{
     method, ErrorClass, ProtocolError, SandboxDownload, SandboxFile, SandboxPacking,
-    SandboxSetupParams, SandboxSetupState, SandboxStatus, SessionSandbox, SANDBOX_UNAVAILABLE_CODE,
+    SandboxSetupParams, SandboxSetupState, SandboxStatus, SessionDiffResult, SessionSandbox,
+    SANDBOX_UNAVAILABLE_CODE,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -37,6 +38,18 @@ const SETUP_RESPONSE_TIMEOUT: Duration = Duration::from_mins(15);
 const MIB: u64 = 1024 * 1024;
 /// Set for a program that runs inside a session.
 const SESSION_ID_VARIABLE: &str = "POHUNEK_SESSION_ID";
+
+/// Writes the diff of `session_id` to stdout, and to stderr what it leaves
+/// out, so that a piped diff holds only the diff.
+pub(super) fn print_diff(result: &SessionDiffResult, session_id: &str) {
+    if result.truncated {
+        eprintln!("warning: diff for session {session_id} was truncated to fit the size cap");
+    }
+    if let Some(note) = &result.note {
+        eprintln!("{note}");
+    }
+    print!("{}", result.diff);
+}
 
 /// `pohunek sandbox` subcommands.
 #[derive(Debug, Subcommand)]

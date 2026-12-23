@@ -28,7 +28,7 @@ use crate::worktree::{
 /// config would otherwise replace them (`c/`, `w/`, `1/`, `2/`, or none).
 /// `--no-ext-diff` keeps a configured `diff.external` tool from replacing the
 /// unified-diff text altogether.
-const DIFF_OUTPUT_FLAGS: [&str; 4] = [
+pub(super) const DIFF_OUTPUT_FLAGS: [&str; 4] = [
     "--no-color",
     "--src-prefix=a/",
     "--dst-prefix=b/",
@@ -61,6 +61,9 @@ impl SessionRegistry {
             validate_git_ref_arg(base, "base ref")?;
         }
         let info = self.inspect(id).await?;
+        if info.sandbox.is_some() {
+            return self.sandbox_diff(id, info.repo, base).await;
+        }
         // A session that skips its checkout's hooks reads that checkout with
         // git's own hooks off too.
         let git = GitScope::new(
@@ -157,6 +160,7 @@ pub(super) fn compute_session_diff(
         diff,
         base: base.to_owned(),
         truncated,
+        note: None,
     })
 }
 
@@ -284,7 +288,11 @@ fn untracked_diff(
 /// command's own exit status (success or not) is left to the caller — every
 /// git operation `session::diff` runs has command-specific exit-code semantics
 /// (see e.g. [`untracked_diff`]'s use of exit code 1 as success).
-fn git_output(worktree: &Path, git: &GitScope, args: &[&str]) -> Result<Output, ProtocolError> {
+pub(super) fn git_output(
+    worktree: &Path,
+    git: &GitScope,
+    args: &[&str],
+) -> Result<Output, ProtocolError> {
     let failed =
         |message: String| session_diff_failed(&format!("git {}: {message}", args.join(" ")));
     let mut cmd = git_command(worktree, git).map_err(failed)?;
@@ -378,7 +386,7 @@ fn session_no_worktree(id: &SessionId) -> ProtocolError {
 /// The canonical `runtime/session_diff_base_unresolved` error: `base` could not
 /// be resolved to a merge-base against `HEAD` in the session's worktree (an
 /// unknown ref, or one with no common ancestor).
-fn session_diff_base_unresolved(base: &str, detail: &str) -> ProtocolError {
+pub(super) fn session_diff_base_unresolved(base: &str, detail: &str) -> ProtocolError {
     ProtocolError::new(
         ErrorClass::Runtime,
         "session_diff_base_unresolved",

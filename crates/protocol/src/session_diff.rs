@@ -35,6 +35,12 @@ pub struct SessionDiffResult {
     /// [`crate::MAX_SESSION_DIFF_BYTES`]. When `true`, later files in the
     /// change set are omitted from `diff` entirely.
     pub truncated: bool,
+    /// What the diff does not show and why, for a sandboxed session: nothing
+    /// came out yet, the snapshot failed, or folders were left out. Control
+    /// characters are quoted. Absent when there is nothing to say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub note: Option<String>,
 }
 
 #[cfg(test)]
@@ -77,6 +83,7 @@ mod tests {
             diff: "diff --git a/f b/f\n".to_owned(),
             base: "main".to_owned(),
             truncated: true,
+            note: None,
         };
         let value = serde_json::to_value(&result).expect("serialize");
         assert_eq!(

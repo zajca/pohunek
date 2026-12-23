@@ -18,6 +18,7 @@ use protocol::{
 use super::{SessionRegistry, SessionRegistryConfig};
 use crate::sandbox_host::SandboxHost;
 
+mod diff;
 mod remove;
 mod results;
 mod resume;

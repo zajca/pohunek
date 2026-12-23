@@ -2294,13 +2294,7 @@ pub(crate) async fn run_diff(
     if json {
         print!("{}", crate::commands::render_json(&result)?);
     } else {
-        if result.truncated {
-            eprintln!(
-                "warning: diff for session {} was truncated to fit the size cap",
-                target.session_id
-            );
-        }
-        print!("{}", result.diff);
+        super::sandbox::print_diff(&result, &target.session_id);
     }
     Ok(())
 }

@@ -494,6 +494,29 @@ async fn the_result_holds_what_was_left(
         .output()
         .expect("run git");
     assert_eq!(String::from_utf8_lossy(&kept.stdout), "last-words");
+    let diff: protocol::SessionDiffResult = call(
+        local,
+        method::SESSION_DIFF,
+        json!({"session_id": session.id}),
+    )
+    .await;
+    assert_eq!(diff.base, sandbox.base_commit);
+    assert!(diff.diff.contains("+last-words"), "{}", diff.diff);
+    let forked: protocol::SessionDiffResult = call(
+        local,
+        method::SESSION_DIFF,
+        json!({"session_id": session.id, "base": "main"}),
+    )
+    .await;
+    assert_eq!(forked.base, "main");
+    assert!(forked.diff.contains("+last-words"), "{}", forked.diff);
+    let unknown = refused(
+        local,
+        method::SESSION_DIFF,
+        json!({"session_id": session.id, "base": "no-such-branch"}),
+    )
+    .await;
+    assert_eq!(unknown.code, "session_diff_base_unresolved", "{unknown:?}");
 }
 
 /// A resumed session is the same guest directory on the same disk, with the
@@ -683,7 +706,7 @@ async fn stop_keeps_the_last_writes(
     let _: serde_json::Value = call(
         local,
         method::SESSION_INPUT,
-        json!({"session_id": session.id, "text": "printf %s-%s last words > kept; echo wr-ote"}),
+        json!({"session_id": session.id, "text": "printf %s-%s last words > kept; echo '* -diff' > .gitattributes; echo wr-ote"}),
     )
     .await;
     pohunek_test_support::wait::wait_until("the file to be written", || {

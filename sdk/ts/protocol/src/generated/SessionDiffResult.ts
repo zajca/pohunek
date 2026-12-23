@@ -20,4 +20,10 @@ export type SessionDiffResult = {
    * change set are omitted from `diff` entirely.
    */
   truncated: boolean;
+  /**
+   * What the diff does not show and why, for a sandboxed session: nothing
+   * came out yet, the snapshot failed, or folders were left out. Control
+   * characters are quoted. Absent when there is nothing to say.
+   */
+  note?: string;
 };
