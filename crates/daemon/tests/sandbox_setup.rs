@@ -21,6 +21,32 @@ use crate::package_methods::{call, connect_unix, refused, spawn_servers_over};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::package_methods::{connect_tcp, spawn_servers_configured};
 
+/// The kernel, root image, monitor, CPU helper, guest helper and supervisor the
+/// machine scenarios run with, or `None` with a message when they are not named.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn machine_files() -> Option<[PathBuf; 6]> {
+    let files = [
+        "POHUNEK_SANDBOX_KERNEL",
+        "POHUNEK_SANDBOX_ROOTFS",
+        "POHUNEK_SANDBOX_FIRECRACKER",
+        "POHUNEK_SANDBOX_CPU_HELPER",
+        "POHUNEK_SANDBOX_GUEST",
+        "POHUNEK_SANDBOX_SUPERVISOR",
+    ]
+    .map(|name| std::env::var_os(name).map(PathBuf::from));
+    let [Some(kernel), Some(rootfs), Some(monitor), Some(helper), Some(guest), Some(supervisor)] =
+        files
+    else {
+        assert!(
+            std::env::var_os("POHUNEK_SANDBOX_E2E").is_none(),
+            "this host must run the machine scenarios, but its files are not named"
+        );
+        eprintln!("SKIPPED, needs KVM and the POHUNEK_SANDBOX_* files");
+        return None;
+    };
+    Some([kernel, rootfs, monitor, helper, guest, supervisor])
+}
+
 /// The outcome of the `sandbox` check of `daemon.doctor`, when it has one.
 pub(crate) async fn doctor_sandbox(
     local: &mut Framed<UnixStream, LinesCodec>,
@@ -39,6 +65,9 @@ pub(crate) fn config(directory: &Path, supervisor: PathBuf, guest: PathBuf) -> S
         // Never the home of whoever runs the scenarios.
         home: directory.join("home"),
         read: vec![directory.join("shared")],
+        // Far above what any build of a scenario takes.
+        build_deadline: std::time::Duration::from_mins(5),
+        host_root: PathBuf::from("/"),
         // Long enough that a scenario sees one idle export of a session.
         idle_export_interval: std::time::Duration::from_mins(10),
         directory: directory.join("sandbox"),
@@ -74,6 +103,46 @@ async fn a_daemon_without_the_sandbox_or_its_programs_installs_nothing() {
     assert!(what.contains(&absent.display().to_string()), "{what}");
     assert!(status.remedy.is_some() && status.downloads.is_empty());
     assert!(!directory.path().join("sandbox").exists());
+}
+
+/// A status says what a session is given, which image it boots and that the
+/// kernel of this host predates fixes a sandbox relies on.
+#[tokio::test]
+async fn a_status_names_the_limits_the_image_and_an_old_host_kernel() {
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let absent = directory.path().join("pohunek-sandbox");
+    let release = directory.path().join("proc/sys/kernel/osrelease");
+    std::fs::create_dir_all(release.parent().expect("a folder")).expect("create");
+    for (version, warned) in [
+        ("6.12.40-1-lts\n", true),
+        ("6.12.101\n", false),
+        ("6.17.9-generic\n", true),
+        ("7.2.0\n", false),
+    ] {
+        let servers = spawn_servers_over("sandbox-kernel", None).await;
+        let mut local = connect_unix(&servers.socket).await;
+        std::fs::write(&release, version).expect("write the release");
+        let mut settings = config(directory.path(), absent.clone(), absent.clone());
+        settings.host_root = directory.path().to_path_buf();
+        servers.registry.enable_sandbox(settings);
+        let status: SandboxStatus = call(&mut local, method::SANDBOX_STATUS, json!(null)).await;
+        let limits = status.limits.expect("the limits");
+        assert_eq!(
+            (limits.cpus, limits.memory_mib, limits.disk_mib),
+            (1, 512, 256)
+        );
+        let image = status.image.expect("the image");
+        assert_eq!(image.len(), 64, "{image}");
+        assert_eq!(
+            status
+                .kernel_warning
+                .as_deref()
+                .is_some_and(|warning| warning.contains("CVE-2026-53359")),
+            warned,
+            "{version}: {:?}",
+            status.kernel_warning
+        );
+    }
 }
 
 /// An instance for a repository: its seed holds the base commit's history and
@@ -148,23 +217,7 @@ async fn instance_for_a_repository(directory: &Path, config: SandboxHostConfig) 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 async fn a_setup_installs_only_the_pinned_files_and_makes_the_host_ready() {
-    let files = [
-        std::env::var_os("POHUNEK_SANDBOX_KERNEL"),
-        std::env::var_os("POHUNEK_SANDBOX_ROOTFS"),
-        std::env::var_os("POHUNEK_SANDBOX_FIRECRACKER"),
-        std::env::var_os("POHUNEK_SANDBOX_CPU_HELPER"),
-        std::env::var_os("POHUNEK_SANDBOX_GUEST"),
-        std::env::var_os("POHUNEK_SANDBOX_SUPERVISOR"),
-    ]
-    .map(|value| value.map(PathBuf::from));
-    let [Some(kernel), Some(rootfs), Some(monitor), Some(helper), Some(guest), Some(supervisor)] =
-        files
-    else {
-        assert!(
-            std::env::var_os("POHUNEK_SANDBOX_E2E").is_none(),
-            "this host must run the machine scenarios, but its files are not named"
-        );
-        eprintln!("SKIPPED, needs KVM and the POHUNEK_SANDBOX_* files");
+    let Some([kernel, rootfs, monitor, helper, guest, supervisor]) = machine_files() else {
         return;
     };
     let servers = spawn_servers_over("sandbox-setup", None).await;
@@ -250,35 +303,44 @@ async fn a_setup_installs_only_the_pinned_files_and_makes_the_host_ready() {
     assert_eq!(repaired.state, SandboxSetupState::Ready, "{repaired:?}");
 }
 
+/// The environment of a daemon that holds what no guest may get, with invented
+/// values.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn with_host_variables(
+    environment: &pohunek_test_support::env::TestEnv,
+) -> std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> {
+    let mut variables = environment.environment().clone();
+    for name in [
+        "SSH_AUTH_SOCK",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "INVENTED_HOST_VARIABLE",
+    ] {
+        variables.insert(name.into(), "/nowhere/invented".into());
+    }
+    variables
+}
+
 /// A sandboxed `shell` session through the daemon: the program runs in the
 /// guest, in a clone of the repository, with nothing of the host's environment
 /// beyond the allowed names.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
-    let files = [
-        std::env::var_os("POHUNEK_SANDBOX_KERNEL"),
-        std::env::var_os("POHUNEK_SANDBOX_ROOTFS"),
-        std::env::var_os("POHUNEK_SANDBOX_FIRECRACKER"),
-        std::env::var_os("POHUNEK_SANDBOX_CPU_HELPER"),
-        std::env::var_os("POHUNEK_SANDBOX_GUEST"),
-        std::env::var_os("POHUNEK_SANDBOX_SUPERVISOR"),
-    ]
-    .map(|value| value.map(PathBuf::from));
-    let [Some(kernel), Some(rootfs), Some(monitor), Some(helper), Some(guest), Some(supervisor)] =
-        files
-    else {
-        assert!(
-            std::env::var_os("POHUNEK_SANDBOX_E2E").is_none(),
-            "this host must run the machine scenarios, but its files are not named"
-        );
-        eprintln!("SKIPPED, needs KVM and the POHUNEK_SANDBOX_* files");
+    let Some([kernel, rootfs, monitor, helper, guest, supervisor]) = machine_files() else {
         return;
     };
     let directory = pohunek_test_support::tempdir().expect("fixture directory");
     let worktrees = directory.path().join("worktrees");
+    let host_environment = pohunek_test_support::env::TestEnv::new().expect("an environment");
+    let variables = with_host_variables(&host_environment);
     let servers = spawn_servers_configured("sandbox-run", Some(""), |config| {
         config.worktree_root = Some(worktrees);
+        config.supervision = config.supervision.take().map(|supervision| {
+            supervision.with_environment_source(pohunek_daemon::runtime::EnvironmentSource::fixed(
+                variables,
+            ))
+        });
         // Far too short for a machine to stop in: a sandboxed session does
         // not take the stop bound of a host one.
         config.stop_grace = std::time::Duration::from_millis(1);
@@ -314,13 +376,18 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     assert_eq!(sandbox.branch, "sandbox/scenario");
     assert!(session.worktree_path.is_none(), "{session:?}");
     assert!(!session.cwd.exists(), "the directory is in the guest");
-    assert!(
-        session
-            .warnings
-            .iter()
-            .any(|warning| warning.kind == protocol::SessionWarningKind::UncommittedOutside),
-        "{:?}",
-        session.warnings
+    let outside: Vec<&str> = session
+        .warnings
+        .iter()
+        .filter(|warning| warning.kind == protocol::SessionWarningKind::UncommittedOutside)
+        .map(|warning| warning.message.as_str())
+        .collect();
+    assert_eq!(
+        outside,
+        [
+            "uncommitted and ignored files of the checkout are not inside the sandbox; \
+          ignored: built, local.settings"
+        ]
     );
 
     let home = directory.path().join("home");
@@ -438,7 +505,7 @@ async fn the_guest_answers(
                   cat $HOME/../shared/note; test -e $HOME/../shared/key || echo key:absent; \
                   uv; test -L ~/.local/bin/uvx -o -e ~/.local/bin/uvx || echo uvx:absent; \
                   test -e ~/.local/bin/beside-uv || echo beside:absent; \
-                  echo leaked:$(env | grep -c -e '^XDG' -e '^POHUNEK_SOCKET')";
+                  echo names:$(tr '\\0' '\\n' < /proc/$$/environ | cut -d= -f1 | sort | tr '\\n' ,):e\"\"nd";
     let _: serde_json::Value = call(
         local,
         method::SESSION_INPUT,
@@ -453,7 +520,7 @@ async fn the_guest_answers(
     let wanted = [
         "seen:from the host:Owner",
         "absent:yes",
-        "leaked:0",
+        ":end",
         &who,
         "\nsudo:ok",
         "\nhost:sandbox",
@@ -476,6 +543,41 @@ async fn the_guest_answers(
         shown.contains(&format!("where:{}", session.cwd.display())),
         "{shown}"
     );
+    let names = shown
+        .split("\nnames:")
+        .nth(1)
+        .and_then(|rest| rest.split(",:end").next())
+        .expect("the names of the environment");
+    // The host's allowed names, the guest's own, and the identity the worker
+    // gives every session.
+    let allowed = [
+        "COLORTERM",
+        "HOME",
+        "LANG",
+        "LOGNAME",
+        "PATH",
+        "SHELL",
+        "TERM",
+        "TZ",
+        "USER",
+        "POHUNEK_BACKGROUND_LABEL_MAX_BYTES",
+        "POHUNEK_BACKGROUND_PROGRAM_MAX_BYTES",
+        "POHUNEK_DAEMON_ID",
+        "POHUNEK_ENV",
+        "POHUNEK_HOOK_TRACE_MAX_BYTES",
+        "POHUNEK_HOOK_TRACE_PATH",
+        "POHUNEK_PROTOCOL_VERSION",
+        "POHUNEK_SESSION_ID",
+        "POHUNEK_WORKER_HOOK_PROTOCOL_VERSION",
+        "POHUNEK_WORKER_ID",
+        "POHUNEK_WORKER_INSTANCE_ID",
+        "POHUNEK_WORKER_SOCKET_PATH",
+    ];
+    let others: Vec<&str> = names
+        .split(',')
+        .filter(|name| !name.starts_with("LC_") && !allowed.contains(name))
+        .collect();
+    assert!(others.is_empty(), "{others:?} of {names}");
 }
 
 /// What the guest may not reach is listed by inspect, and by nothing else.
@@ -629,7 +731,7 @@ fn tool_folders(directory: &Path) {
 
 /// A repository of the host with one commit and one file that is not committed.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn host_repository(directory: &Path) -> PathBuf {
+pub(crate) fn host_repository(directory: &Path) -> PathBuf {
     let repository = directory.join("repository");
     std::fs::create_dir(&repository).expect("create the repository");
     git(&repository, &["init", "-q", "-b", "main"]);
@@ -643,6 +745,14 @@ fn host_repository(directory: &Path) -> PathBuf {
         &["commit", "-q", "--allow-empty", "-m", "from the host"],
     );
     std::fs::write(repository.join("uncommitted"), "stays outside").expect("write a file");
+    std::fs::write(
+        repository.join(".git/info/exclude"),
+        "local.settings\nbuilt/\n",
+    )
+    .expect("ignore files");
+    std::fs::write(repository.join("local.settings"), "stays outside").expect("write a file");
+    std::fs::create_dir(repository.join("built")).expect("create a folder");
+    std::fs::write(repository.join("built/output"), "stays outside").expect("write a file");
     repository
 }
 

@@ -26,6 +26,9 @@ pub(super) async fn handle_status(request: &Request, sessions: &SessionRegistry)
                 remedy: None,
                 version: None,
                 downloads: Vec::new(),
+                limits: None,
+                image: None,
+                kernel_warning: None,
                 tools_left_out: Vec::new(),
             },
         );

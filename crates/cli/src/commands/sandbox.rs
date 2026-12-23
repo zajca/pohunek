@@ -321,6 +321,15 @@ fn report(status: &SandboxStatus, json: bool) -> Result<ExitCode, CliError> {
             "The sandbox is ready (Firecracker {}).",
             status.version.as_deref().unwrap_or("of an unknown version")
         );
+        if let Some(limits) = status.limits {
+            println!(
+                "Each session gets {} processors, {} MiB of memory and a disk of up to {} MiB.",
+                limits.cpus, limits.memory_mib, limits.disk_mib
+            );
+        }
+        if let Some(image) = &status.image {
+            println!("Root image: sha256:{}", sanitize(image));
+        }
         for note in &status.tools_left_out {
             println!("{}", sanitize(note));
         }
@@ -335,6 +344,9 @@ fn report(status: &SandboxStatus, json: bool) -> Result<ExitCode, CliError> {
         if let Some(remedy) = &status.remedy {
             println!("To fix it: {remedy}");
         }
+    }
+    if let (false, Some(warning)) = (json, &status.kernel_warning) {
+        println!("Warning: {}", sanitize(warning));
     }
     Ok(if status.state == SandboxSetupState::Ready {
         ExitCode::SUCCESS

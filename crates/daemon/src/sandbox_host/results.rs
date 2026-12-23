@@ -14,7 +14,7 @@ use pohunek_sandbox::import::{Answer, Verdict};
 use pohunek_sandbox::InstanceId;
 use protocol::{ProtocolError, SandboxRefusedConnection};
 
-use super::{refused, seed, unavailable, SandboxHost, SEEDS};
+use super::{refused, seed, unavailable, SandboxHost};
 
 /// Directory of the result repositories, one per session.
 const RESULTS: &str = "results";
@@ -69,10 +69,7 @@ impl SandboxHost {
         let unrecorded =
             |error: io::Error| failed(format!("the export cannot be taken in: {error}"));
         let work = self.work_of(&instance).map_err(unrecorded)?;
-        let seed = self.config.directory.join(SEEDS).join(format!(
-            "{}.git",
-            seed::name_of(&work.commit, work.extra.as_deref())
-        ));
+        let seed = work.seed;
         let results = self.result_repository(id);
         create_result_repository(git, &results, &seed, work.commit.len())
             .await
@@ -144,16 +141,19 @@ impl SandboxHost {
         let commit = checkout["commit"]
             .as_str()
             .ok_or_else(|| io::Error::other("the instance has no checkout"))?;
+        let seed =
+            seed::of_record(&record).ok_or_else(|| io::Error::other("the instance has no seed"))?;
         Ok(SeededWork {
             commit: commit.to_owned(),
-            extra: checkout["extra_ref"]["commit"].as_str().map(str::to_owned),
+            seed,
         })
     }
 }
 
 struct SeededWork {
     commit: String,
-    extra: Option<String>,
+    /// The bare repository of the seed the instance was prepared with.
+    seed: PathBuf,
 }
 
 /// A bare repository at `at` that sees the seed's objects, unless it is there.
@@ -177,6 +177,12 @@ async fn create_result_repository(
     .await?;
     fs::create_dir_all(at.join("objects/pack"))?;
     fs::create_dir_all(at.join("objects/info"))?;
+    // The history of a shallow clone ends in the results where it does in
+    // the seed; git takes that from no alternate.
+    match fs::copy(seed.join("shallow"), at.join("shallow")) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
     let mut line = seed.join("objects").into_os_string();
     line.push("\n");
     fs::write(alternates, line.as_encoded_bytes())

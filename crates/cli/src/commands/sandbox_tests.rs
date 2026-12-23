@@ -26,6 +26,9 @@ fn status(state: SandboxSetupState, downloads: Vec<SandboxDownload>) -> Value {
         version: None,
         downloads,
         tools_left_out: Vec::new(),
+        limits: None,
+        image: None,
+        kernel_warning: None,
     })
     .expect("encode a status")
 }

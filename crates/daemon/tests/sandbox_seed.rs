@@ -1,0 +1,340 @@
+//! What a session is built from: the seed of the repositories owners have, the
+//! builds that may stall, and the checks a changed host runs again.
+//!
+//! The scenarios need KVM and the `POHUNEK_SANDBOX_*` files of the machine
+//! scenarios, and say when they were skipped.
+
+// Rust guideline compliant 2026-12-23
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use pohunek_daemon::sandbox_host::{SandboxHost, Work};
+use pohunek_sandbox::Checkout;
+use protocol::{method, SandboxSetupState, SandboxTakeOutcome, SandboxTakeResult};
+use serde_json::json;
+use tokio::net::UnixStream;
+use tokio_util::codec::{Framed, LinesCodec};
+
+use crate::package_methods::{call, connect_unix, spawn_servers_configured, spawn_servers_over};
+use crate::sandbox_setup::{config, git, machine_files, read_screen, set_up};
+
+/// Longer than any build of these repositories and far shorter than the stall.
+const SHORT_DEADLINE: Duration = Duration::from_secs(5);
+
+fn output_of(repository: &Path, arguments: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(arguments)
+        .output()
+        .expect("run git");
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A repository with three commits, each adding a file.
+fn repository_with_history(at: &Path) {
+    std::fs::create_dir(at).expect("create the repository");
+    git(at, &["init", "-q", "-b", "main"]);
+    for name in ["one", "two", "three"] {
+        std::fs::write(at.join(name), name).expect("write a file");
+        git(at, &["add", name]);
+        git(at, &["commit", "-q", "-m", name]);
+    }
+}
+
+/// A clone of `source` that `arguments` cut or filter.
+fn clone_of(source: &Path, at: &Path, arguments: &[&str]) {
+    let url = format!("file://{}", source.display());
+    let at = at.to_str().expect("a UTF-8 fixture path");
+    let mut clone = vec!["clone", "-q"];
+    clone.extend_from_slice(arguments);
+    clone.extend_from_slice(&[url.as_str(), at]);
+    git(source, &clone);
+}
+
+fn work(git: &Path, repository: &Path) -> Work {
+    Work {
+        git: git.to_path_buf(),
+        repository: repository.to_path_buf(),
+        checkout: Checkout {
+            path: "/home/owner/work".to_owned(),
+            commit: output_of(repository, &["rev-parse", "HEAD"]),
+            branch: "sandbox/scenario".to_owned(),
+            author_name: "Owner".to_owned(),
+            author_email: "owner@example.invalid".to_owned(),
+            extra_ref: None,
+        },
+    }
+}
+
+/// A `git` that runs `body` before it becomes the host's.
+fn git_that(directory: &Path, name: &str, body: &str) -> PathBuf {
+    let path = directory.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write the wrapper");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make it runnable");
+    path
+}
+
+/// The builds of a create end by a deadline and hold up no status. The seed is
+/// built whatever the owner set for git, and a partial clone is refused with a
+/// command that completes it.
+#[tokio::test]
+async fn a_seed_is_built_within_a_deadline_under_any_setting_of_the_owner() {
+    let Some([kernel, rootfs, monitor, helper, guest, supervisor]) = machine_files() else {
+        return;
+    };
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let servers = spawn_servers_over("sandbox-seed", None).await;
+    let mut local = connect_unix(&servers.socket).await;
+    servers
+        .registry
+        .enable_sandbox(config(directory.path(), supervisor.clone(), guest.clone()));
+    set_up(
+        &mut local,
+        directory.path(),
+        [&monitor, &helper, &rootfs, &kernel],
+    )
+    .await;
+    let repository = directory.path().join("repository");
+    repository_with_history(&repository);
+    let mut settings = config(directory.path(), supervisor, guest);
+    settings.build_deadline = SHORT_DEADLINE;
+    let host = std::sync::Arc::new(SandboxHost::new(settings));
+
+    // A git that never ends, as one on a mount or remote that does not answer.
+    let started = directory.path().join("started");
+    let stalls = git_that(
+        directory.path(),
+        "git-stalls",
+        &format!(
+            "for argument; do [ \"$argument\" = pack-objects ] && touch {} && exec sleep 600; \
+             done\nexec /usr/bin/git \"$@\"",
+            started.display()
+        ),
+    );
+    let stalled = work(&stalls, &repository);
+    let preparing = tokio::spawn({
+        let host = std::sync::Arc::clone(&host);
+        async move { host.prepare("s-01STALLED", &stalled).await }
+    });
+    pohunek_test_support::wait::wait_until("the stalled git", || async {
+        started.exists().then_some(())
+    })
+    .await;
+    let status = host.status().await.expect("a status during a build");
+    assert_eq!(status.state, SandboxSetupState::Ready, "{status:?}");
+    assert!(!preparing.is_finished(), "the build still runs");
+    let refused = preparing
+        .await
+        .expect("the prepare ends")
+        .expect_err("a build that does not end");
+    assert!(refused.msg.contains("not built within"), "{refused:?}");
+
+    // Settings an owner can have, given here as git takes them from anywhere.
+    let settings = git_that(
+        directory.path(),
+        "git-settings",
+        "exec /usr/bin/git -c safe.bareRepository=explicit \
+         -c init.defaultObjectFormat=sha256 \"$@\"",
+    );
+    host.prepare("s-01SETTINGS", &work(&settings, &repository))
+        .await
+        .expect("a seed under the owner's settings");
+
+    let sha256 = directory.path().join("sha256");
+    std::fs::create_dir(&sha256).expect("create the repository");
+    git(&sha256, &["init", "-q", "--object-format=sha256"]);
+    git(&sha256, &["commit", "-q", "--allow-empty", "-m", "base"]);
+    host.prepare("s-01SHA256", &work(Path::new("/usr/bin/git"), &sha256))
+        .await
+        .expect("a seed of a SHA-256 repository");
+
+    // Another history, so that no seed of it is there yet.
+    let origin = directory.path().join("origin");
+    repository_with_history(&origin);
+    git(
+        &origin,
+        &["commit", "-q", "--allow-empty", "-m", "filtered"],
+    );
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    let partial = directory.path().join("partial");
+    clone_of(&origin, &partial, &["--filter=blob:none", "--no-checkout"]);
+    let wanted = work(Path::new("/usr/bin/git"), &partial);
+    let refused = host
+        .prepare("s-01PARTIAL", &wanted)
+        .await
+        .expect_err("objects only the remote has");
+    let remedy = refused.recover.clone().expect("a remedy");
+    let command = remedy
+        .split('`')
+        .nth(1)
+        .expect("a command to run")
+        .split(' ')
+        .collect::<Vec<_>>();
+    let completed = std::process::Command::new(command[0])
+        .args(&command[1..])
+        .status()
+        .expect("run the remedy");
+    assert!(completed.success(), "{remedy}");
+    host.prepare("s-01PARTIAL", &wanted)
+        .await
+        .expect("a seed after the remedy");
+}
+
+/// What the guest's program says of the history it was given.
+async fn history_inside(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    repository: &Path,
+    name: &str,
+    wanted: &str,
+) -> protocol::SessionInfo {
+    let created: protocol::SessionNewResult = call(
+        local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true, "repo": repository,
+               "name": name}),
+    )
+    .await;
+    let session = created.session;
+    let wanted = [wanted];
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id,
+               "text": "echo history:$(git log --format=%s 2>&1 | tr '\\n ' ',_')"}),
+    )
+    .await;
+    pohunek_test_support::wait::wait_until("the history inside", || {
+        read_screen(socket, &session.id, &wanted)
+    })
+    .await;
+    session
+}
+
+/// The record of the setup as one of an earlier kernel.
+fn update_the_kernel(directory: &Path) {
+    let record = directory.join("sandbox/state/setup.json");
+    let mut content: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).expect("the setup record"))
+            .expect("a record");
+    content["kernel_release"] = json!("0.0.0-before-the-update");
+    std::fs::write(&record, content.to_string()).expect("write the record");
+}
+
+/// A shallow clone arrives with its history ending where the host's does, and a
+/// full clone of the same commit with all of it. The work of a repository that
+/// names no author still comes out, and after an update of the host's kernel
+/// sessions start and resume without a setup by hand.
+#[tokio::test]
+async fn a_shallow_clone_without_an_author_is_worked_on_and_taken() {
+    let Some([kernel, rootfs, monitor, helper, guest, supervisor]) = machine_files() else {
+        return;
+    };
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let worktrees = directory.path().join("worktrees");
+    let servers = spawn_servers_configured("sandbox-shallow", Some(""), |config| {
+        config.worktree_root = Some(worktrees);
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    servers
+        .registry
+        .enable_sandbox(config(directory.path(), supervisor, guest));
+    set_up(
+        &mut local,
+        directory.path(),
+        [&monitor, &helper, &rootfs, &kernel],
+    )
+    .await;
+    let origin = directory.path().join("origin");
+    repository_with_history(&origin);
+    let shallow = directory.path().join("shallow");
+    clone_of(&origin, &shallow, &["--depth", "2"]);
+    // Empty values here win over whatever the account that runs this has.
+    git(&shallow, &["config", "user.name", ""]);
+    git(&shallow, &["config", "user.email", ""]);
+
+    update_the_kernel(directory.path());
+    let session = history_inside(
+        &mut local,
+        &servers.socket,
+        &shallow,
+        "cut",
+        "\nhistory:three,two,\n",
+    )
+    .await;
+    // The full history of the same commit is another seed.
+    let full = history_inside(
+        &mut local,
+        &servers.socket,
+        &origin,
+        "whole",
+        "\nhistory:three,two,one,\n",
+    )
+    .await;
+    let _: protocol::SessionRemoveResult = call(
+        &mut local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": full.id}),
+    )
+    .await;
+
+    let _: serde_json::Value = call(
+        &mut local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id,
+               "text": "echo inside > made && git add made && \
+                        git -c user.name=G -c user.email=g@example.invalid commit -qm made && \
+                        echo loose > loose && echo wr\"\"ote"}),
+    )
+    .await;
+    pohunek_test_support::wait::wait_until("the work inside", || {
+        read_screen(&servers.socket, &session.id, &["\nwrote"])
+    })
+    .await;
+    let _: serde_json::Value = call(&mut local, method::SESSION_STOP, json!(session.id)).await;
+
+    let shared = tokio::sync::Mutex::new(&mut local);
+    let shared = &shared;
+    let id = &session.id;
+    let diff = pohunek_test_support::wait::wait_until("the result of the run", || async move {
+        let mut local = shared.lock().await;
+        let diff: protocol::SessionDiffResult = call(
+            &mut **local,
+            method::SESSION_DIFF,
+            json!({"session_id": id}),
+        )
+        .await;
+        diff.diff.contains("+inside").then_some(diff.diff)
+    })
+    .await;
+    assert!(diff.contains("+loose"), "the snapshot came out: {diff}");
+    let taken: SandboxTakeResult = call(
+        &mut local,
+        method::SANDBOX_TAKE,
+        json!({"session_id": session.id}),
+    )
+    .await;
+    assert_eq!(taken.outcome, SandboxTakeOutcome::Created, "{taken:?}");
+    assert_eq!(
+        output_of(&shallow, &["log", "-1", "--format=%s", "sandbox/cut"]),
+        "made"
+    );
+
+    update_the_kernel(directory.path());
+    let resumed: protocol::SessionResumeResult =
+        call(&mut local, method::SESSION_RESUME, json!(session.id)).await;
+    assert_eq!(resumed.session.id, session.id);
+    let _: protocol::SessionRemoveResult = call(
+        &mut local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session.id}),
+    )
+    .await;
+}
