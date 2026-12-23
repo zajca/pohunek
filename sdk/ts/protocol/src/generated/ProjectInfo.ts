@@ -53,4 +53,9 @@ export type ProjectInfo = {
    * sandbox. Omitted from the wire form when false.
    */
   sandbox_required?: boolean;
+  /**
+   * Whether the owner turned the requirement off, so that the repository's
+   * own policy file does not apply either. Omitted when false.
+   */
+  sandbox_waived?: boolean;
 };

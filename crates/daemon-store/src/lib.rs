@@ -453,6 +453,17 @@ pub struct WorktreeBinding {
     pub updated_at: String,
 }
 
+/// The owner's setting on the sandbox of a project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSandbox {
+    /// Every session of the project runs in a sandbox.
+    Required,
+    /// No sandbox is required, and the repository's own policy file does not
+    /// apply either.
+    Off,
+}
+
 /// One known project: a git repository the daemon has seen on this host.
 ///
 /// Persisted shape, keyed (and upserted) by the canonical [`Self::git_common_dir`]
@@ -498,10 +509,9 @@ pub struct ProjectRecord {
     /// in use in this project.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hooks_takeover: bool,
-    /// Whether the owner requires every session of the project to run in a
-    /// sandbox.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sandbox_required: bool,
+    /// What the owner set on the project's sandbox, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<ProjectSandbox>,
 }
 
 impl ProjectRecord {

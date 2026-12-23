@@ -5,7 +5,7 @@
 
 // Rust guideline compliant 2026-12-22
 
-use pohunek_daemon::store::{SchemaMigration, Store, STORE_SCHEMA_VERSION};
+use pohunek_daemon::store::{ProjectSandbox, SchemaMigration, Store, STORE_SCHEMA_VERSION};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
@@ -36,15 +36,19 @@ fn a_project_of_the_previous_schema_requires_no_sandbox() {
         panic!("schema-25 store must migrate");
     };
     assert_eq!((from, to), (25, STORE_SCHEMA_VERSION));
-    assert!(!store.load_projects().expect("load projects")[0].sandbox_required);
+    assert_eq!(
+        store.load_projects().expect("load projects")[0].sandbox,
+        None
+    );
 
     store
         .mutate_project(Path::new("/repo/.git"), |current| {
             current.map(|mut record| {
-                record.sandbox_required = true;
+                record.sandbox = Some(ProjectSandbox::Required);
                 record
             })
         })
         .expect("record the requirement");
-    assert!(Store::new(path).load_projects().expect("reload")[0].sandbox_required);
+    let reloaded = Store::new(path).load_projects().expect("reload");
+    assert_eq!(reloaded[0].sandbox, Some(ProjectSandbox::Required));
 }

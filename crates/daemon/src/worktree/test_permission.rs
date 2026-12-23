@@ -30,7 +30,7 @@ pub(super) fn allowing(mgr: &WorktreeManager, mut req: WorktreeRequest) -> Workt
         allowed_hooks,
         declined_hooks: Vec::new(),
         hooks_takeover: false,
-        sandbox_required: false,
+        sandbox: None,
     };
     req.project_id = Some(record.id());
     req.ask_repo_hooks = false;

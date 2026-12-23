@@ -64,9 +64,13 @@ async fn refuses(local: &mut Client, fields: Value, code: &str) {
 
 #[tokio::test]
 async fn a_repository_that_requires_a_sandbox_starts_nothing_on_the_host() {
-    let servers = spawn_servers_over("policy-off", Some("")).await;
-    let mut local = connect_unix(&servers.socket).await;
     let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let worktrees = directory.path().join("worktrees");
+    let servers = spawn_servers_configured("policy-off", Some(""), |config| {
+        config.worktree_root = Some(worktrees);
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
 
     let strict = repository(directory.path(), "strict");
     commit_policy(&strict, REQUIRED);
@@ -81,6 +85,33 @@ async fn a_repository_that_requires_a_sandbox_starts_nothing_on_the_host() {
     ] {
         refuses(&mut local, target, "sandbox_required").await;
     }
+    // The refusal names the owner's way out, and it wins over the file.
+    let asked = plain(&json!({"cwd": strict}));
+    let refusal = refused(&mut local, method::SESSION_NEW, asked.clone()).await;
+    let way_out = format!("run `pohunek project set {} --sandbox off`", project.id);
+    assert_eq!(refusal.recover.as_deref(), Some(way_out.as_str()));
+    let set = json!({"reference": project.id, "required": false});
+    let waived: ProjectInfo = call(&mut local, method::PROJECT_SET_SANDBOX, set).await;
+    assert!(waived.sandbox_waived && !waived.sandbox_required);
+    for target in [asked, plain(&json!({"repo": strict, "branch": "feature2"}))] {
+        let started: Value = call(&mut local, method::SESSION_NEW, target).await;
+        assert!(started["sandbox"].is_null(), "{started}");
+        let id = started["id"].clone();
+        let _: Value = call(&mut local, method::SESSION_STOP, id.clone()).await;
+        let _: Value = call(&mut local, method::SESSION_REMOVE, id).await;
+    }
+
+    // Where git names no repository, the nearest `.git` marks the root.
+    let broken = directory.path().join("broken");
+    std::fs::create_dir_all(broken.join("sub")).expect("create a directory");
+    std::fs::write(broken.join(".git"), "gitdir: /nonexistent\n").expect("write .git");
+    write_policy(&broken, REQUIRED);
+    refuses(
+        &mut local,
+        json!({"cwd": broken.join("sub")}),
+        "sandbox_required",
+    )
+    .await;
 
     // The main checkout's file counts in a linked worktree, committed or not.
     let uncommitted = repository(directory.path(), "uncommitted");
@@ -277,7 +308,7 @@ async fn a_project_the_owner_set_to_require_a_sandbox_keeps_requiring_it() {
     );
 
     for target in [json!({"cwd": checkout}), json!({"project": added.id})] {
-        refuses(&mut local, target, "sandbox_unavailable").await;
+        refuses(&mut local, target, "sandbox_required").await;
     }
 
     let set = json!({"reference": added.id, "required": false});

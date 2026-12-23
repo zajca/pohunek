@@ -31,7 +31,9 @@ use protocol::{
     RepoHookKind, RepoHookScript, RepoHookState, MAX_PROJECT_NAME_BYTES,
 };
 
-use crate::store::{ProjectRecord, ProjectResolution, Store, StoreMutation, WorktreeStatus};
+use crate::store::{
+    ProjectRecord, ProjectResolution, ProjectSandbox, Store, StoreMutation, WorktreeStatus,
+};
 use crate::time::now_rfc3339;
 use crate::worktree::{canonical_or_original, commit_id, file_candidates, read_commit, Gate};
 
@@ -161,7 +163,7 @@ impl ProjectManager {
                         allowed_hooks: Vec::new(),
                         declined_hooks: Vec::new(),
                         hooks_takeover: false,
-                        sandbox_required: false,
+                        sandbox: None,
                     },
                 };
                 // Explicit overrides win over the preserved/default values.
@@ -414,7 +416,8 @@ impl ProjectManager {
     }
 
     /// Records whether the sessions of the project `reference` names must run
-    /// in a sandbox.
+    /// in a sandbox. `false` is the owner's waiver: the repository's own
+    /// policy file does not apply to the project either.
     ///
     /// # Errors
     ///
@@ -424,7 +427,12 @@ impl ProjectManager {
         reference: &str,
         required: bool,
     ) -> Result<ProjectInfo, ProtocolError> {
-        self.update_record(reference, |record| record.sandbox_required = required)
+        let setting = if required {
+            ProjectSandbox::Required
+        } else {
+            ProjectSandbox::Off
+        };
+        self.update_record(reference, |record| record.sandbox = Some(setting))
     }
 
     /// Forget a project record (`project rm`). Only removes the record; it never
@@ -535,7 +543,8 @@ fn to_info(record: &ProjectRecord) -> ProjectInfo {
         is_bare: record.is_bare,
         added_at: record.added_at.clone(),
         last_used_at: record.last_used_at.clone(),
-        sandbox_required: record.sandbox_required,
+        sandbox_required: record.sandbox == Some(ProjectSandbox::Required),
+        sandbox_waived: record.sandbox == Some(ProjectSandbox::Off),
     }
 }
 

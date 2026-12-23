@@ -1,7 +1,8 @@
 //! Whether a repository requires its sessions to run in a sandbox: the owner's
 //! setting on the project record, or `.pohunek/sandbox.toml` in a checkout or a
-//! commit of the repository. Either one requires it and neither lifts the
-//! other. A policy file that cannot be read as one refuses the launch.
+//! commit of the repository. Either one requires it and no file lifts it; only
+//! the owner's `off` sets both aside. A policy file that cannot be read as one
+//! refuses the launch.
 
 // Rust guideline compliant 2026-12-23
 
@@ -14,9 +15,10 @@ use protocol::{ErrorClass, ProtocolError, SANDBOX_REQUIRED_CODE};
 use rustix::fs::{Mode, OFlags};
 use serde::Deserialize;
 
-use crate::project::detect::project_id;
+use crate::project::detect::{project_id, DetectedProject};
 use crate::project::{detect_at, ProjectManager};
 use crate::runtime::SearchPath;
+use crate::store::{ProjectSandbox, Store};
 
 /// The directory of the policy file, from the root of a checkout.
 const DIRECTORY: &str = ".pohunek";
@@ -45,28 +47,12 @@ pub(crate) struct Subject<'a> {
     pub(crate) revisions: &'a [String],
 }
 
-/// What requires the sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Source {
-    /// The owner's setting on the project record.
-    Owner,
-    /// The repository's policy file.
-    File,
-}
-
-impl Source {
-    /// The one step that lifts the requirement.
-    pub(crate) fn remedy(self) -> &'static str {
-        match self {
-            Self::Owner => "run `pohunek project set <project> --sandbox off`",
-            Self::File => "remove the requirement from the repository's .pohunek/sandbox.toml",
-        }
-    }
-}
-
-/// What requires a sandbox for `subject`, or `None`.
+/// The project that requires a sandbox for `subject`, as the reference
+/// `project set` takes, or `None`.
 ///
-/// Runs git and reads files; call it off the async runtime.
+/// Runs git and reads files; call it off the async runtime. A repository whose
+/// file refuses a launch is recorded as a project, as a start would record it,
+/// so the owner can name it.
 ///
 /// # Errors
 ///
@@ -76,26 +62,50 @@ pub(crate) fn requires(
     projects: Option<&ProjectManager>,
     subject: &Subject<'_>,
     search_path: &SearchPath,
-) -> Result<Option<Source>, ProtocolError> {
+) -> Result<Option<String>, ProtocolError> {
     let record_of = |id: &str| match projects {
         Some(projects) => projects.find_by_id(id),
         None => Ok(None),
     };
-    if let Some(id) = subject.project_id {
-        if record_of(id)?.is_some_and(|record| record.sandbox_required) {
-            return Ok(Some(Source::Owner));
+    if let Some(record) = subject.project_id.map(record_of).transpose()?.flatten() {
+        match record.sandbox {
+            Some(ProjectSandbox::Off) => return Ok(None),
+            Some(ProjectSandbox::Required) => return Ok(Some(record.id())),
+            None => {}
         }
     }
     let Some(detected) = detect_at(subject.directory, search_path)? else {
         return requires_without_git(projects, subject.directory);
     };
-    let record = record_of(&project_id(&detected.git_common_dir))?;
-    if record
-        .as_ref()
-        .is_some_and(|record| record.sandbox_required)
-    {
-        return Ok(Some(Source::Owner));
+    let id = project_id(&detected.git_common_dir);
+    let record = record_of(&id)?;
+    if let Some(record) = &record {
+        match record.sandbox {
+            Some(ProjectSandbox::Off) => return Ok(None),
+            Some(ProjectSandbox::Required) => return Ok(Some(id)),
+            None => {}
+        }
     }
+    let default = record
+        .as_ref()
+        .and_then(|record| record.default_base_branch.as_ref());
+    let revisions: Vec<&String> = subject.revisions.iter().chain(default).collect();
+    if !files_require(&detected, &revisions, search_path)? {
+        return Ok(None);
+    }
+    if let (Some(projects), None) = (projects, record) {
+        projects.register(&detected, false)?;
+    }
+    Ok(Some(id))
+}
+
+/// Whether a policy file of the checkouts or commits of `detected` requires a
+/// sandbox.
+fn files_require(
+    detected: &DetectedProject,
+    revisions: &[&String],
+    search_path: &SearchPath,
+) -> Result<bool, ProtocolError> {
     let mut checkouts: Vec<&PathBuf> = vec![&detected.checkout_path];
     if detected.repo_root != detected.checkout_path {
         checkouts.push(&detected.repo_root);
@@ -103,22 +113,24 @@ pub(crate) fn requires(
     let git = crate::git::executable(search_path).map_err(git_failed)?;
     for checkout in checkouts {
         if !detected.is_bare && checkout_requires(checkout)? {
-            return Ok(Some(Source::File));
+            return Ok(true);
         }
         if commit_requires(&git, checkout, "HEAD")? {
-            return Ok(Some(Source::File));
+            return Ok(true);
         }
     }
-    let default = record.and_then(|record| record.default_base_branch);
-    for revision in subject.revisions.iter().chain(&default) {
+    for revision in revisions {
         // A branch may be known only as the one `origin` has.
-        for name in [revision.clone(), format!("refs/remotes/origin/{revision}")] {
+        for name in [
+            (*revision).clone(),
+            format!("refs/remotes/origin/{revision}"),
+        ] {
             if commit_requires(&git, &detected.checkout_path, &name)? {
-                return Ok(Some(Source::File));
+                return Ok(true);
             }
         }
     }
-    Ok(None)
+    Ok(false)
 }
 
 /// [`requires`] where git names no repository, which it also does when it
@@ -126,22 +138,28 @@ pub(crate) fn requires(
 fn requires_without_git(
     projects: Option<&ProjectManager>,
     directory: &Path,
-) -> Result<Option<Source>, ProtocolError> {
+) -> Result<Option<String>, ProtocolError> {
     let directory = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
     let root = directory
         .ancestors()
         .find(|ancestor| ancestor.join(".git").symlink_metadata().is_ok());
-    if let (Some(projects), Some(root)) = (projects, root) {
-        let listed = projects.list(&[])?;
-        if listed
-            .iter()
-            .any(|project| project.sandbox_required && project.repo_root == root)
-        {
-            return Ok(Some(Source::Owner));
+    let record = match (projects, root) {
+        (Some(projects), Some(root)) => projects
+            .list(&[])?
+            .into_iter()
+            .find(|project| project.repo_root == root),
+        _ => None,
+    };
+    if let Some(record) = &record {
+        if record.sandbox_waived {
+            return Ok(None);
+        }
+        if record.sandbox_required {
+            return Ok(Some(record.id.clone()));
         }
     }
     let required = checkout_requires(root.unwrap_or(&directory))?;
-    Ok(required.then_some(Source::File))
+    Ok(required.then(|| record.map_or_else(|| "<project>".to_owned(), |record| record.id)))
 }
 
 /// Whether the policy file in the working tree at `checkout` requires a
@@ -215,18 +233,42 @@ fn read_in_checkout(checkout: &Path) -> io::Result<Option<Vec<u8>>> {
 ///
 /// Returns `sandbox_required`, and the errors of [`commit_requires`].
 pub(crate) fn refuse_required_commit(
+    store: &Store,
+    project: Option<&str>,
     repository: &Path,
     revision: &str,
     search_path: &SearchPath,
 ) -> Result<(), ProtocolError> {
+    if let Some(project) = project {
+        let records = store.load_projects().map_err(|error| {
+            ProtocolError::new(
+                ErrorClass::Runtime,
+                "store_error",
+                format!("cannot read the project records: {error}"),
+                None,
+            )
+        })?;
+        let waived = records
+            .iter()
+            .any(|record| record.id() == project && record.sandbox == Some(ProjectSandbox::Off));
+        if waived {
+            return Ok(());
+        }
+    }
+    let project = project.unwrap_or("<project>");
     let git = crate::git::executable(search_path).map_err(git_failed)?;
     if commit_requires(&git, repository, revision)? {
         return Err(required(
             "the commit this session would check out requires a sandbox",
-            "start it with --sandbox",
+            &format!("start it with --sandbox, or {}", way_out(project)),
         ));
     }
     Ok(())
+}
+
+/// The step that lets the sessions of `project` run without a sandbox.
+pub(crate) fn way_out(project: &str) -> String {
+    format!("run `pohunek project set {project} --sandbox off`")
 }
 
 /// The refusal of a launch on the host that needs a sandbox.

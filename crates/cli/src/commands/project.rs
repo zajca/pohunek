@@ -418,10 +418,7 @@ pub(crate) async fn run_set(
     } else if required {
         println!("project {} requires a sandbox", project.id);
     } else {
-        println!(
-            "project {} no longer requires a sandbox by this setting",
-            project.id
-        );
+        println!("project {} requires no sandbox", project.id);
     }
     Ok(())
 }
@@ -562,6 +559,8 @@ fn render_show_human(result: &ProjectShowResult) -> String {
     ];
     if p.sandbox_required {
         rows.push(("sandbox", "required".to_owned()));
+    } else if p.sandbox_waived {
+        rows.push(("sandbox", "off".to_owned()));
     }
     let width = rows
         .iter()
@@ -629,6 +628,7 @@ mod tests {
             added_at: "2026-06-23T10:00:00Z".to_owned(),
             last_used_at: "2026-06-23T11:00:00Z".to_owned(),
             sandbox_required: false,
+            sandbox_waived: false,
         }
     }
 

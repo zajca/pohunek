@@ -28,7 +28,9 @@ project.is_bare
 project.last_used_at
 project.origin_url
 project.repo_root
-project.sandbox_required
+project.sandbox
+project.sandbox=off
+project.sandbox=required
 project.schema_version
 project.source
 project.source=auto

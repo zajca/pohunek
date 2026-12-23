@@ -289,6 +289,11 @@ pub struct ProjectInfo {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
     pub sandbox_required: bool,
+    /// Whether the owner turned the requirement off, so that the repository's
+    /// own policy file does not apply either. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+    pub sandbox_waived: bool,
 }
 
 /// Parameters for `project.list`.

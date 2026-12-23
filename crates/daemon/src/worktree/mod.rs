@@ -594,7 +594,13 @@ impl WorktreeManager {
             None if matches!(existed, Ok(true)) => format!("refs/heads/{}", req.branch),
             None => start_point.clone(),
         };
-        crate::sandbox_policy::refuse_required_commit(&repository, &revision, &git.search_path)?;
+        crate::sandbox_policy::refuse_required_commit(
+            &self.store,
+            req.project_id.as_deref(),
+            &repository,
+            &revision,
+            &git.search_path,
+        )?;
         if let Some(gate) = &gate {
             let held = matches!(existed, Ok(true)).then_some(req.branch.as_str());
             gate.before_checkout(&repository, &revision, git)
@@ -693,8 +699,7 @@ impl WorktreeManager {
                 )
             })
             .transpose()?;
-        // The host script the preflight found may be gone by now; the
-        // checkout and its binding stay for the session's compensation.
+        // The preflight's host script may be gone; compensation takes the rest.
         check_required_layer(
             HookEvent::PostCreate,
             &self.required_hooks,

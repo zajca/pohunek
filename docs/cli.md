@@ -601,16 +601,20 @@ required = true
 ```
 
 The file counts in the main checkout, in the checkout a session starts from and
-in the commit or branch it starts on. Either source requires a sandbox and
-neither lifts the other. The file is at most 4096 bytes, has no other key and is
+in the commit or branch it starts on. Either source requires a sandbox, and no
+file lifts the requirement. The owner does: `pohunek project set <id|label>
+--sandbox off` sets aside both the setting and the repository's file for that
+clone, and `project show` then lists `sandbox off`. The file is at most 4096 bytes, has no other key and is
 not a link; anything else refuses the session instead of being ignored.
 
 `session new` for such a project is sandboxed with or without `--sandbox`,
 whichever client sends it; one started in a subdirectory starts at the root of
 the checkout and says so. A program that would start on the computer itself, a
-resume of an earlier session included, is refused with `sandbox_required`. On a
-daemon that runs no sandbox, which every released daemon is, such a repository
-starts no session at all.
+resume of an earlier session included, is refused with `sandbox_required`. A
+requirement that cannot be met refuses the start too and never falls back to the
+computer itself: on a daemon that runs no sandbox, which every released daemon
+is, or on a host that cannot run one, such a repository starts no session until
+the owner turns the requirement off. The refusal names that command.
 
 The policy belongs to one clone: a second clone is another project. Only the
 owner removes the record of a project set to require a sandbox. A session that

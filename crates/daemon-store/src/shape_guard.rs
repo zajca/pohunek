@@ -37,6 +37,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::ProjectSandbox;
 use persisted_shape::{
     check_snapshot, classify_leaves, collect_paths, collect_string_leaves, data_values,
     string_values, unit_values, EnumEntry, Leaves, SnapshotGuard,
@@ -197,7 +198,7 @@ fn project_json() -> Value {
         "allowed_hooks": [{"event": "post-create", "sha256": "ab12"}],
         "declined_hooks": [{"event": "pre-remove", "sha256": "cd34"}],
         "hooks_takeover": true,
-        "sandbox_required": true
+        "sandbox": "required"
     })
 }
 
@@ -442,7 +443,7 @@ fn assert_every_field_is_reviewed(
         allowed_hooks,
         declined_hooks,
         hooks_takeover: _,
-        sandbox_required: _,
+        sandbox: _,
     } = project;
     let _: &ProjectSource = source;
     for RepoHookScript { event, sha256: _ } in allowed_hooks.iter().chain(declined_hooks) {
@@ -795,6 +796,10 @@ fn persisted_enums() -> Vec<EnumEntry> {
     add(
         own("session.transaction.kind"),
         unit_values!(TransactionKind: Create, Stop, Recover, Remove),
+    );
+    add(
+        vec!["project.sandbox".to_owned()],
+        unit_values!(ProjectSandbox: Required, Off),
     );
     let runtime_state = || {
         unit_values!(

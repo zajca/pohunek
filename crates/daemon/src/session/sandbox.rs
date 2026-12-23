@@ -193,20 +193,36 @@ impl SessionRegistry {
             .chain(&params.base_branch)
             .cloned()
             .collect();
-        let Some(source) = self
+        let Some(project) = self
             .policy_requires(directory, project, revisions, search_path)
             .await?
         else {
             return Ok(None);
         };
-        if self.sandbox_host().is_none() {
-            return Err(crate::sandbox_policy::required(
-                "this repository requires a sandbox, and this daemon runs none",
-                source.remedy(),
-            ));
-        }
+        self.refuse_unmeetable(&project).await?;
         params.sandbox = true;
         self.start_at_the_root(params, search_path).await
+    }
+
+    /// Refuses a required sandbox that no setup would give this host, naming
+    /// the owner's way out. A host that is only not set up is not refused here.
+    async fn refuse_unmeetable(&self, project: &str) -> Result<(), ProtocolError> {
+        let why = match self.sandbox_host() {
+            None => "this daemon runs none".to_owned(),
+            Some(host) => {
+                let status = host.status().await?;
+                if status.state != protocol::SandboxSetupState::Unavailable {
+                    return Ok(());
+                }
+                status
+                    .what
+                    .unwrap_or_else(|| "this host cannot run one".to_owned())
+            }
+        };
+        Err(crate::sandbox_policy::required(
+            &format!("this repository requires a sandbox: {why}"),
+            &crate::sandbox_policy::way_out(project),
+        ))
     }
 
     /// A sandboxed session starts at the root of a checkout. A client that did
@@ -269,7 +285,7 @@ impl SessionRegistry {
         project: Option<&str>,
         search_path: &crate::runtime::SearchPath,
     ) -> Result<(), ProtocolError> {
-        let source = self
+        let requiring = self
             .policy_requires(
                 directory.to_path_buf(),
                 project.map(str::to_owned),
@@ -277,17 +293,16 @@ impl SessionRegistry {
                 search_path,
             )
             .await?;
-        let Some(source) = source else {
+        let Some(project) = requiring else {
             return Ok(());
         };
-        let remedy = if self.sandbox_host().is_some() {
-            "start a new session with --sandbox"
-        } else {
-            source.remedy()
-        };
+        self.refuse_unmeetable(&project).await?;
         Err(crate::sandbox_policy::required(
             "this repository requires a sandbox, and this session would run on the host",
-            remedy,
+            &format!(
+                "start a new session with --sandbox, or {}",
+                crate::sandbox_policy::way_out(&project)
+            ),
         ))
     }
 
@@ -297,7 +312,7 @@ impl SessionRegistry {
         project: Option<String>,
         revisions: Vec<String>,
         search_path: &crate::runtime::SearchPath,
-    ) -> Result<Option<crate::sandbox_policy::Source>, ProtocolError> {
+    ) -> Result<Option<String>, ProtocolError> {
         let projects = self.projects();
         let search_path = search_path.clone();
         self.inner

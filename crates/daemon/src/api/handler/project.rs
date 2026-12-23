@@ -23,6 +23,7 @@ use super::{caller_class, ControlTransport, DaemonState};
 use crate::project::candidates::{self, Inputs, OwnedSession};
 use crate::project::{LiveSession, ProjectConfigResolver, ProjectManager};
 use crate::session::{rights::CallerClass, SessionRegistry};
+use crate::store::ProjectSandbox;
 
 /// Resolve the project manager, or a typed error response when the daemon has no
 /// metadata store configured (so projects are unavailable).
@@ -436,7 +437,7 @@ pub(super) async fn handle_project_remove(request: &Request, state: &DaemonState
     let requires_sandbox = sessions
         .projects()
         .and_then(|projects| projects.resolve(&params.reference).ok())
-        .is_some_and(|record| record.sandbox_required);
+        .is_some_and(|record| record.sandbox == Some(ProjectSandbox::Required));
     if requires_sandbox && !matches!(class, CallerClass::Owner | CallerClass::OwnerShell(_)) {
         return error_value(request, refuse(request, state, &class, "-", "owner_only"));
     }
