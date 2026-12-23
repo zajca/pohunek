@@ -238,7 +238,8 @@ Hard constraints, decided on purpose — respect them in every change:
   processes, worktrees, session origin, and locally approved `HostShare`
   ceilings. The first release trusts collaborators at the host Unix-account
   boundary: relay ACLs constrain relay actions but are not workload isolation;
-  [#88](https://github.com/zajca/pohunek/issues/88) owns that later boundary.
+  the sandbox of [#2920](https://github.com/zajca/pohunek/issues/2920) owns
+  that boundary (`docs/architecture.md`, "Sandboxed sessions").
   See the [accepted RFC](https://github.com/pohunekd/pohunek-relay/blob/main/docs/design/team-relay-control-plane-rfc.md), especially
   its identity, recovery, scheduling, catalog, audit, and dependency sections.
   Neither the relay binary nor team mode is shipped with core.
