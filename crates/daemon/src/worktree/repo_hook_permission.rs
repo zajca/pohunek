@@ -11,7 +11,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use pohunek_service_config::repo_hooks::{self, Script, Unusable};
-use protocol::{ErrorClass, ProtocolError, RepoHookKind, HOOK_REQUIRED_NOT_ALLOWED_CODE};
+use protocol::{
+    ErrorClass, ProtocolError, RepoHookKind, SessionWarning, SessionWarningKind,
+    HOOK_REQUIRED_NOT_ALLOWED_CODE,
+};
 use tracing::{debug, info, warn};
 
 use super::{error, HookContext, HookEvent, RepoHookLayer};
@@ -151,20 +154,57 @@ fn log_off(event: HookEvent, path: &Path, reason: &Off, ctx: &HookContext) {
     }
 }
 
-/// What a removal says about a repository script it skipped. A removal has no
-/// later start that would tell the owner; a script the owner declined is not
-/// mentioned.
-pub(super) fn removal_off_detail(event: HookEvent, hook: &RepoHook) -> Option<String> {
-    let removal = matches!(event, HookEvent::PreRemove | HookEvent::PostRemove);
-    match hook {
-        RepoHook::Off { path, reason } if removal && !matches!(reason, Off::Declined) => {
-            Some(format!(
-                "the repository script {} did not run: it {reason}",
-                path.display()
-            ))
-        }
-        _ => None,
+/// What a removal says about a repository script it skipped, with what the
+/// owner can do about it. A removal has no later start that would tell them; a
+/// script the owner declined is not mentioned.
+pub(super) fn removal_off_warning(
+    event: HookEvent,
+    hook: &RepoHook,
+    directory: &Path,
+    project_id: Option<&str>,
+) -> Option<SessionWarning> {
+    if !matches!(event, HookEvent::PreRemove | HookEvent::PostRemove) {
+        return None;
     }
+    let RepoHook::Off { path, reason } = hook else {
+        return None;
+    };
+    let next = match (reason, project_id) {
+        (Off::Declined, _) => return None,
+        (Off::Unusable(_), _) => {
+            Some("Fix the script so that later removals can run it.".to_owned())
+        }
+        // The checkout of a `pre-remove` script is removed with the session, so
+        // no command can name it.
+        (Off::NotAllowed, Some(_)) if event == HookEvent::PreRemove => Some(
+            "To answer for it, start a session on a branch that holds it in a terminal on this \
+             host, outside pohunek sessions."
+                .to_owned(),
+        ),
+        (Off::NotAllowed, Some(project_id)) => Some(format!(
+            "To answer for it, run in a terminal on this host, outside pohunek sessions: \
+             pohunek project hooks {project_id} --checkout {}",
+            shell_word(&directory.display().to_string())
+        )),
+        (Off::NoProject, _) => {
+            Some("Register the repository with pohunek project add, then answer for it.".to_owned())
+        }
+        (Off::StoreUnavailable, _) => Some("The daemon log says why it cannot be read.".to_owned()),
+        // Without a project the reason is `NoProject`.
+        (Off::NotAllowed, None) => None,
+    };
+    let mut detail = format!(
+        "the repository script {} did not run: it {reason}",
+        path.display()
+    );
+    if let Some(next) = next {
+        detail = format!("{detail}. {next}");
+    }
+    Some(SessionWarning {
+        kind: SessionWarningKind::Hook,
+        message: format!("The repository {} script did not run.", event.as_env()),
+        detail: Some(detail),
+    })
 }
 
 /// The `hook_required_not_allowed` error of a create whose required `event`

@@ -162,8 +162,18 @@ async fn a_resume_records_the_line_about_scripts_that_are_off() {
     std::fs::create_dir_all(&hooks).expect("create the hook directory");
     std::fs::write(hooks.join("session-start"), "true\n").expect("write the hook");
 
+    let asking = json!({ "session_id": session, "ask_repo_hooks": true });
+    // A resume of a live session is refused whatever the scripts' answer is.
+    assert_eq!(
+        refusal(&mut local, method::SESSION_RESUME, asking.clone()).await,
+        "session_runtime_not_recoverable"
+    );
     let _: protocol::SessionStopResult =
         call(&mut local, method::SESSION_STOP, json!(session)).await;
+    assert_eq!(
+        refusal(&mut local, method::SESSION_RESUME, asking).await,
+        protocol::HOOK_ANSWER_NEEDED_CODE
+    );
     let _: protocol::SessionResumeResult =
         call(&mut local, method::SESSION_RESUME, json!(session)).await;
     let inspected: protocol::SessionInfo =

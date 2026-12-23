@@ -252,6 +252,19 @@ impl SessionRegistry {
         })
     }
 
+    /// The refusal `session.resume` of `id` would answer with, decided without
+    /// a launch.
+    pub(crate) async fn resume_refusal(
+        &self,
+        id: &SessionId,
+        change: ProfileChange,
+    ) -> Option<ProtocolError> {
+        let search_path = self.refreshed_search_path().await;
+        self.would_resume(id, change, &search_path, &ProbeMemo::default())
+            .await
+            .err()
+    }
+
     /// What `session.resume` would do for `id`, decided without a launch.
     ///
     /// Runs [`Self::recovery_preflight`] and the native reference check the
@@ -263,12 +276,13 @@ impl SessionRegistry {
     async fn would_resume(
         &self,
         id: &SessionId,
+        change: ProfileChange,
         search_path: &crate::runtime::SearchPath,
         probes: &ProbeMemo,
     ) -> Result<RecoveryVerdict, ProtocolError> {
         self.ensure_not_external(id).await?;
         let prepared = self
-            .recovery_preflight(id, ProfileChange::Refuse, search_path, Some(probes))
+            .recovery_preflight(id, change, search_path, Some(probes))
             .await?;
         verify_recovery_reference(&prepared.binding, &prepared.relaunch).await?;
         Ok(RecoveryVerdict {
@@ -340,7 +354,9 @@ impl SessionRegistry {
         let probes = ProbeMemo::default();
         let mut candidates = Vec::with_capacity(lost.len());
         for session in lost.iter() {
-            let verdict = self.would_resume(&session.id, &search_path, &probes).await;
+            let verdict = self
+                .would_resume(&session.id, ProfileChange::Refuse, &search_path, &probes)
+                .await;
             candidates.push(candidate(session, verdict));
         }
         candidates

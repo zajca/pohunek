@@ -593,7 +593,9 @@ impl WorktreeManager {
                 None if matches!(existed, Ok(true)) => format!("refs/heads/{}", req.branch),
                 None => start_point.clone(),
             };
-            gate.before_checkout(&repository, &revision, git)?;
+            let held = matches!(existed, Ok(true)).then_some(req.branch.as_str());
+            gate.before_checkout(&repository, &revision, git)
+                .map_err(|refusal| remote::unless_held(refusal, &repository, git, held))?;
         }
         // Pre-create hook: fires only on the fresh-create path (the reuse / recreate
         // / foreign-conflict branches above all returned before here). The worktree
@@ -2174,10 +2176,12 @@ fn run_hook_layers(
             });
         }
     }
-    warnings.extend(
-        repo_hook_permission::removal_off_detail(event, &repo_hook)
-            .map(|detail| hook_warning(event, detail)),
-    );
+    warnings.extend(repo_hook_permission::removal_off_warning(
+        event,
+        &repo_hook,
+        in_repo_dir,
+        ctx.project_id.as_deref(),
+    ));
     // Host-global layer first (composed, not overridden).
     if let Some(host_script) = host_hook_script(config_dir, event) {
         let outcome = match host_git_hooks_off(ctx.repo_layer, &ctx.search_path, cwd, &env) {

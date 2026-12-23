@@ -247,8 +247,25 @@ async fn an_answer_is_kept_per_script_until_the_script_changes() {
 
     scene.commit(&[post_create(&scene, "changed")], "change the script");
     let (_, shown) = start_on(&scene, "changed/one", &[], Some(b"y"));
-    assert!(shown.contains("changed since you allowed it"), "{shown}");
+    assert!(
+        shown.contains("differs from what is already allowed"),
+        "{shown}"
+    );
     assert_eq!(scene.ran("post-create"), ["allowed", "allowed", "changed"]);
+    scene.stop_all().await;
+}
+
+/// A start on a branch another worktree holds is refused without a question.
+#[tokio::test]
+async fn a_start_on_a_held_branch_asks_nothing() {
+    let scene = Scene::start(Vec::new(), &["post-create"]).await;
+    scene.init_repo(&[post_create(&scene, "v1")]);
+
+    // The main checkout holds `main`.
+    let (status, shown) = start_on(&scene, "main", &[], None);
+    assert_ne!(status, 0, "{shown}");
+    assert!(shown.contains("worktree_branch_in_use"), "{shown}");
+    assert_eq!(scene.ran("post-create"), Vec::<String>::new());
     scene.stop_all().await;
 }
 
@@ -282,6 +299,7 @@ async fn only_a_key_pressed_at_the_question_answers_it() {
         shown.contains("Cancelled. No session was started."),
         "{shown}"
     );
+    assert!(!shown.contains("daemon error"), "{shown}");
     assert_eq!(scene.ran("post-create"), Vec::<String>::new());
     assert_eq!(scene.git(&["worktree", "list"]).lines().count(), 1);
     assert_eq!(scene.git(&["branch", "--list", "feature/keys"]), "");
@@ -547,7 +565,10 @@ async fn scripts_in_use_are_not_asked_about_after_the_upgrade() {
     let extra = ["--base-branch", "unmerged"];
     let (status, shown) = start_on(&scene, "feature/unmerged", &extra, Some(b"y"));
     assert_eq!(status, 0, "{shown}");
-    assert!(shown.contains("changed since you allowed it"), "{shown}");
+    assert!(
+        shown.contains("differs from what is already allowed"),
+        "{shown}"
+    );
     assert_eq!(scene.ran("post-create"), ["current", "older", "unmerged"]);
     scene.stop_all().await;
 }
@@ -583,16 +604,20 @@ async fn project_hooks_shows_and_changes_the_answer() {
     scene.stop_all().await;
 }
 
-/// A script changed under a live session is off, its removal says so,
-/// and a resume in a terminal asks.
+/// A script changed under a live session is off and its removal says so;
+/// a resume that is refused anyway asks nothing.
 #[tokio::test]
-async fn a_changed_script_is_reported_by_the_removal_and_asked_by_the_resume() {
+async fn a_changed_script_is_reported_by_the_removal_and_a_refused_resume_asks_nothing() {
     let scene = Scene::start(Vec::new(), &["session-start"]).await;
     let remove = (
         ".pohunek/hooks/pre-remove".to_owned(),
         scene.script("pre-remove", "v1"),
     );
-    scene.init_repo(&[remove]);
+    let after = (
+        ".pohunek/hooks/post-remove".to_owned(),
+        scene.script("post-remove", "v1"),
+    );
+    scene.init_repo(&[remove, after]);
     let (_, shown) = start_on(&scene, "feature/removed", &[], Some(b"y"));
     assert!(shown.contains("pre-remove"), "{shown}");
     let (_, shown) = start_on(&scene, "feature/resumed", &[], None);
@@ -612,19 +637,32 @@ async fn a_changed_script_is_reported_by_the_removal_and_asked_by_the_resume() {
         )
         .expect("change the script");
     }
+    fs::write(
+        scene.repo.join(".pohunek/hooks/post-remove"),
+        scene.script("post-remove", "changed"),
+    )
+    .expect("change the script");
 
     scene.ok(&["session", "stop", &ids[0]]).await;
     let removed = scene.ok(&["session", "rm", &ids[0]]).await;
-    assert!(
-        removed["warnings"].to_string().contains("did not run"),
-        "{removed}"
-    );
+    let warnings = removed["warnings"].to_string();
+    for text in [
+        "The repository pre-remove script did not run.",
+        "start a session on a branch that holds it",
+        "The repository post-remove script did not run.",
+        "pohunek project hooks ",
+    ] {
+        assert!(warnings.contains(text), "{text}: {removed}");
+    }
+    assert!(!warnings.contains("hook failed"), "{removed}");
     assert_eq!(scene.ran("pre-remove"), Vec::<String>::new());
+    assert_eq!(scene.ran("post-remove"), Vec::<String>::new());
 
-    scene.ok(&["session", "stop", &ids[1]]).await;
-    let (status, shown) = answer(&scene, &["session", "resume", &ids[1]], Some(b"y"));
-    assert!(shown.contains("changed since you allowed it"), "{shown}");
-    assert_eq!(shown.matches(QUESTION).count(), 1, "{status}: {shown}");
+    // This agent cannot be resumed, so the refused resume asks nothing.
+    let (status, shown) = answer(&scene, &["session", "resume", &ids[1]], None);
+    assert_ne!(status, 0, "{shown}");
+    assert!(shown.contains("agent_not_resumable"), "{shown}");
+
     scene.stop_all().await;
 }
 
@@ -694,6 +732,24 @@ async fn lf_line_endings_ask_before_anything_is_made() {
     assert_eq!(shown.matches(QUESTION).count(), 1, "{shown}");
     assert_eq!(scene.ran("pre-create"), ["v1"]);
     assert_eq!(scene.ran("post-create"), ["v1"]);
+    scene.stop_all().await;
+}
+
+/// The legacy `crlf` attribute rewrites a script on checkout, so it is asked
+/// about once.
+#[tokio::test]
+async fn the_legacy_crlf_attribute_asks_once() {
+    let scene = Scene::start(Vec::new(), &["post-create"]).await;
+    scene.init_repo(&[]);
+    let attributes = (".gitattributes".to_owned(), "* crlf\n".to_owned());
+    scene.commit(&[attributes, post_create(&scene, "v1")], "legacy endings");
+    // A `core.autocrlf` of the host's git configuration would outrank `eol`.
+    scene.git(&["config", "core.autocrlf", "false"]);
+    scene.git(&["config", "core.eol", "crlf"]);
+
+    let (status, shown) = start_on(&scene, "feature/crlf", &[], Some(b"y"));
+    assert_eq!(status, 0, "{shown}");
+    assert_eq!(shown.matches(QUESTION).count(), 1, "{shown}");
     scene.stop_all().await;
 }
 

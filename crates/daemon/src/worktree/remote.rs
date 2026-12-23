@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use protocol::{
     ErrorClass, OnDiverged, ProtocolError, SessionWarning, SessionWarningKind, WorktreeSource,
+    HOOK_ANSWER_NEEDED_CODE,
 };
 
 use super::fetch::{fetch_into_ref, fetch_ref_name, FetchedBase};
@@ -512,6 +513,25 @@ fn update_refs(repository: &Path, git: &GitScope, script: &str) -> Result<(), St
         Ok(())
     } else {
         Err(output_failure_message(&captured.output))
+    }
+}
+
+/// `refusal` of a create that would check out `existing`, or the refusal of a
+/// branch another worktree holds in place of a question about its scripts: such
+/// a branch cannot be added. A repository that cannot be inspected is left to
+/// the add.
+pub(super) fn unless_held(
+    refusal: ProtocolError,
+    repository: &Path,
+    git: &GitScope,
+    existing: Option<&str>,
+) -> ProtocolError {
+    let Some(branch) = existing.filter(|_| refusal.code == HOOK_ANSWER_NEEDED_CODE) else {
+        return refusal;
+    };
+    match refuse_held_branch(repository, git, branch) {
+        Err(held) if held.code == "worktree_branch_in_use" => held,
+        _ => refusal,
     }
 }
 
