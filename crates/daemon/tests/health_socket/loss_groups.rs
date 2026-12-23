@@ -459,10 +459,23 @@ async fn the_preflight_refuses_what_a_sandbox_requirement_refuses() {
     let policy = rig.cwd.to_path_buf().join(".pohunek");
     std::fs::create_dir(&policy).expect("create .pohunek");
     std::fs::write(policy.join("sandbox.toml"), "required = true\n").expect("write the policy");
+    // A repository no project record names yet.
+    let made = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(rig.cwd.to_path_buf())
+        .status()
+        .expect("run git");
+    assert!(made.success());
 
+    let store_before = store_bytes(&rig);
     let report = rig
         .loss_groups(serde_json::json!({"preflight": true}))
         .await;
+    assert_eq!(
+        store_bytes(&rig),
+        store_before,
+        "the preflight writes nothing"
+    );
 
     let candidates = report.members.expect("the preflight lists its members");
     let member = candidates

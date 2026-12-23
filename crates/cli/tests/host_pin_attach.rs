@@ -158,6 +158,18 @@ impl Scene {
         command
     }
 
+    /// The CLI with `args`, over the same overlay as [`Self::command`].
+    fn command_of(&self, args: &[&str]) -> std::process::Command {
+        let mut command = self.env.command(pohunek_test_support::bin_exe("pohunek"));
+        command
+            .env("PATH", &self.path)
+            .env("LD_PRELOAD", &self.library)
+            .env("POHUNEK_TEST_CONNECT_CAPTURE", &self.capture)
+            .env("POHUNEK_REMOTE_PORT", self.port.to_string())
+            .args(args);
+        command
+    }
+
     fn served(&self) -> Vec<String> {
         self.served.lock().expect("served requests").clone()
     }
@@ -263,6 +275,19 @@ fn serve_connection(
                 serde_json::to_string(&response).expect("serialize the response")
             )
             .expect("write the fixture response");
+            continue;
+        }
+        if request.method() == protocol::method::SESSION_RESUME {
+            let refusal = protocol::ProtocolError::new(
+                protocol::ErrorClass::Daemon,
+                protocol::SANDBOX_REQUIRED_CODE,
+                "this repository requires a sandbox",
+                Some("run `pohunek project set p --sandbox off`".to_owned()),
+            );
+            let response = Response::err(PROTOCOL_VERSION, request.id(), refusal)
+                .expect("valid fixture response");
+            let line = serde_json::to_string(&response).expect("serialize the response");
+            writeln!(reader.get_mut(), "{line}").expect("write the fixture response");
             continue;
         }
         let response = Response::ok(PROTOCOL_VERSION, request.id(), result_for(&request))
@@ -514,4 +539,27 @@ fn wait_for_count(scene: &Scene, method: &str, count: usize) {
             >= count)
             .then_some(())
     });
+}
+
+/// The command a remote refusal says to run would change this machine's
+/// projects without the host in it, however the host was named.
+#[test]
+fn a_sandbox_refusal_of_a_remote_host_names_the_host_in_its_step() {
+    let scene = Scene::new(false);
+    let target = format!("peer-a:{SESSION_ID}");
+    for args in [
+        vec!["--host", "peer-a", "session", "resume", SESSION_ID],
+        vec!["session", "resume", target.as_str()],
+    ] {
+        let output = scene
+            .command_of(&args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run pohunek session resume");
+        let shown = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            shown.contains("`pohunek --host peer-a project set p --sandbox off`"),
+            "{args:?}: {shown}"
+        );
+    }
 }

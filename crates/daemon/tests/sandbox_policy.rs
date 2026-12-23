@@ -136,6 +136,23 @@ async fn a_repository_that_requires_a_sandbox_starts_nothing_on_the_host() {
         refuses(&mut local, target, "sandbox_required").await;
     }
 
+    // Refused before anything is made: a file only the main checkout holds
+    // leaves no branch behind, as the check of the checkout would.
+    let early = repository(directory.path(), "early");
+    write_policy(&early, REQUIRED);
+    let target = json!({"repo": early, "branch": "never"});
+    refuses(&mut local, target, "sandbox_required").await;
+    let listed = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&early)
+        .args(["branch", "--list", "never"])
+        .output()
+        .expect("run git");
+    assert!(
+        listed.status.success() && listed.stdout.is_empty(),
+        "{listed:?}"
+    );
+
     // A daemon without a sandbox lets no project require one.
     let free = repository(directory.path(), "free");
     let project: ProjectInfo = call(&mut local, method::PROJECT_ADD, json!({"path": free})).await;

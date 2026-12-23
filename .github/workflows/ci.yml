@@ -1835,6 +1835,7 @@ jobs:
               - 'crates/daemon/src/sandbox_host.rs'
               - 'crates/daemon/src/sandbox_host/**'
               - 'crates/daemon/src/sandbox_policy.rs'
+              - 'crates/daemon/src/session/target.rs'
               - 'crates/daemon/src/session/sandbox*.rs'
               - 'crates/daemon/src/session/sandbox/**'
               - 'crates/daemon/src/api/handler/sandbox.rs'

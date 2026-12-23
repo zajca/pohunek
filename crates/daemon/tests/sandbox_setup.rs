@@ -357,6 +357,62 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
     starts_from_what_origin_holds(&mut local, &servers.socket, directory.path(), &repository).await;
     a_required_repository_is_sandboxed_unasked(&mut local, &repository).await;
+    a_submodule_with_its_own_work_is_kept(&mut local, &servers.socket, directory.path()).await;
+}
+
+/// A submodule whose folder holds work of its own, under a commit pointer the
+/// session never moved: nothing of it comes out, so the session is not removed.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn a_submodule_with_its_own_work_is_kept(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    directory: &Path,
+) {
+    let repository = directory.join("with-submodule");
+    std::fs::create_dir(&repository).expect("create the repository");
+    git(&repository, &["init", "-q", "-b", "main"]);
+    git(
+        &repository,
+        &["commit", "-q", "--allow-empty", "-m", "first"],
+    );
+    let pointer = format!("160000,{},vendor", head_of(&repository));
+    git(
+        &repository,
+        &["update-index", "--add", "--cacheinfo", &pointer],
+    );
+    git(&repository, &["commit", "-q", "-m", "a submodule"]);
+    let created: protocol::SessionNewResult = call(
+        local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true, "repo": repository,
+               "name": "submodule"}),
+    )
+    .await;
+    let session = created.session;
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id,
+               "text": "mkdir -p vendor && git init -q vendor && echo x > vendor/work && echo wr-ote"}),
+    )
+    .await;
+    pohunek_test_support::wait::wait_until("the file to be written", || {
+        read_screen(socket, &session.id, &["\nwr-ote"])
+    })
+    .await;
+    let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session.id)).await;
+    let (_, result) = result_of(local, &session.id).await;
+    assert_eq!(result.left_out, ["vendor"], "{result:?}");
+
+    let refusal = refused(local, method::SESSION_REMOVE, json!(session.id)).await;
+    assert_eq!(refusal.code, "sandbox_work_not_taken", "{refusal:?}");
+    assert!(refusal.msg.contains("vendor"), "{refusal:?}");
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session.id}),
+    )
+    .await;
 }
 
 /// A repository that requires a sandbox gets one for a client that does not
@@ -380,6 +436,36 @@ async fn a_required_repository_is_sandboxed_unasked(
     )
     .await;
     assert!(created.session.sandbox.is_some(), "{:?}", created.session);
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": created.session.id}),
+    )
+    .await;
+
+    // A waiver of the project that is named lifts nothing of the repository
+    // the session would start in: that one gets the sandbox.
+    let waived = repository.parent().expect("a parent").join("waived");
+    std::fs::create_dir(&waived).expect("create the waived repository");
+    git(&waived, &["init", "-q", "-b", "main"]);
+    git(&waived, &["commit", "-q", "--allow-empty", "-m", "waived"]);
+    let project: protocol::ProjectInfo =
+        call(local, method::PROJECT_ADD, json!({"path": waived})).await;
+    let off = json!({"reference": project.id, "required": false});
+    let _: protocol::ProjectInfo = call(local, method::PROJECT_SET_SANDBOX, off).await;
+    let created: protocol::SessionNewResult = call(
+        local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "project": project.id,
+               "cwd": repository, "name": "beside"}),
+    )
+    .await;
+    let sandbox = created
+        .session
+        .sandbox
+        .as_deref()
+        .expect("a sandboxed session");
+    assert_eq!(sandbox.base_commit, head_of(repository));
     let _: protocol::SessionRemoveResult = call(
         local,
         method::SESSION_REMOVE_DISCARDING_WORK,
