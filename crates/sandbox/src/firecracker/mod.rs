@@ -459,6 +459,83 @@ impl Firecracker {
         Ok(())
     }
 
+    /// Readies a stopped instance to run again on its session disk, with the
+    /// monitor, kernel and guest helper of this core.
+    ///
+    /// Nothing is created: a session disk or a disk of the plan that is gone
+    /// refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::Unavailable`] for what is gone, and the errors
+    /// of [`Self::prepare`].
+    pub fn resume(&self, instance: &InstanceId) -> Result<(), SandboxError> {
+        let record = self.instance_directory(instance).join(INSTANCE_RECORD);
+        let gone = |what: &str, remedy: &str| SandboxError::Unavailable {
+            what: what.to_owned(),
+            remedy: remedy.to_owned(),
+        };
+        if !record.is_file() {
+            return Err(gone(
+                "nothing of the session's sandbox is left",
+                "remove the session with `pohunek session rm`",
+            ));
+        }
+        let existing: Instance = read_json(&record)?;
+        if !existing.plan.session_disk.is_file() {
+            return Err(gone(
+                "the session disk is missing",
+                "remove the session with `pohunek session rm`",
+            ));
+        }
+        if !existing
+            .plan
+            .read_only_disks
+            .iter()
+            .all(|disk| disk.path.is_file())
+        {
+            return Err(gone(
+                "the image the session was created with is gone",
+                "start a new session",
+            ));
+        }
+        self.prepare(&Plan {
+            kernel: self.images.kernel.clone(),
+            initrd: self.images.initrd.clone(),
+            ..existing.plan
+        })
+    }
+
+    /// Ends an instance and removes its directory with the session disk. Disks
+    /// that instances share stay.
+    ///
+    /// Nothing is removed while some process of the instance may be left.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::Io`] when the instance cannot be addressed or
+    /// one of its files cannot be removed.
+    pub fn remove(&self, instance: &InstanceId) -> Result<ReapOutcome, SandboxError> {
+        let directory = self.instance_directory(instance);
+        let ended =
+            instance::end(&directory, None).map_err(|source| io_error(&directory, source))?;
+        if let instance::End::Uncertain(reason) = ended {
+            return Ok(ReapOutcome::Uncertain { reason });
+        }
+        if !directory.exists() {
+            return Ok(ReapOutcome::Gone);
+        }
+        let Some(_held) =
+            instance::hold(&directory).map_err(|source| io_error(&directory, source))?
+        else {
+            return Ok(ReapOutcome::Uncertain {
+                reason: "the instance was started again".to_owned(),
+            });
+        };
+        fs::remove_dir_all(&directory).map_err(|source| io_error(&directory, source))?;
+        Ok(ReapOutcome::Gone)
+    }
+
     /// Writes the ext4 image at `disk` that holds the files of `repository`,
     /// unless it is already there.
     ///
@@ -582,16 +659,27 @@ impl Provider for Firecracker {
 }
 
 /// Removes what runs of an instance left in its directory, by name, so a
-/// session disk kept there stays. An emptied directory goes with them.
+/// session disk kept there stays, with the record it is run again from. An
+/// emptied directory goes with them.
 fn remove_run_files(directory: &Path) -> io::Result<()> {
     let gone = |result: io::Result<()>| match result {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     };
+    let record = directory.join(INSTANCE_RECORD);
+    // A record that cannot be read stays: its disk cannot be judged.
+    let runs_again = record.exists()
+        && read_json::<Instance>(&record).map_or(true, |instance| {
+            let disk = instance.plan.session_disk;
+            disk.starts_with(directory) && disk.is_file()
+        });
     for name in RUN_DIRECTORIES {
         gone(fs::remove_dir_all(directory.join(name)))?;
     }
     for name in RUN_FILES {
+        if runs_again && name == INSTANCE_RECORD {
+            continue;
+        }
         gone(fs::remove_file(directory.join(name)))?;
     }
     match fs::remove_dir(directory) {

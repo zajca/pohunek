@@ -52,6 +52,16 @@ pub enum Action {
         /// The machine of the instance.
         plan: Box<Plan>,
     },
+    /// Readies a stopped instance to run again on its session disk.
+    Resume {
+        /// The instance.
+        instance: InstanceId,
+    },
+    /// Ends an instance and removes it with its session disk.
+    Remove {
+        /// The instance.
+        instance: InstanceId,
+    },
     /// Ends what a lost worker left of an instance.
     Reap {
         /// The instance.
@@ -152,21 +162,35 @@ fn answer(provider: &Firecracker, action: Action) -> Result<Reply, SandboxError>
         }
         Action::Prepare { plan } => {
             provider.prepare(&plan)?;
-            let launch = provider.launch(&plan.instance)?;
-            let arguments = launch
-                .args
-                .into_iter()
-                .map(std::ffi::OsString::into_string)
-                .collect::<Result<_, _>>()
-                .map_err(|_bytes| SandboxError::Unavailable {
-                    what: "the sandbox directory is not named in UTF-8".to_owned(),
-                    remedy: "Move the data directory".to_owned(),
-                })?;
-            Reply::Prepared { arguments }
+            prepared(provider, &plan.instance)?
         }
-        Action::Reap { instance } => match provider.reap(&instance)? {
-            ReapOutcome::Gone => Reply::Gone,
-            ReapOutcome::Uncertain { reason } => Reply::Uncertain { reason },
-        },
+        Action::Resume { instance } => {
+            provider.resume(&instance)?;
+            prepared(provider, &instance)?
+        }
+        Action::Remove { instance } => ended(provider.remove(&instance)?),
+        Action::Reap { instance } => ended(provider.reap(&instance)?),
     })
+}
+
+/// The reply that names a readied instance.
+fn prepared(provider: &Firecracker, instance: &InstanceId) -> Result<Reply, SandboxError> {
+    let arguments = provider
+        .launch(instance)?
+        .args
+        .into_iter()
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<_, _>>()
+        .map_err(|_bytes| SandboxError::Unavailable {
+            what: "the sandbox directory is not named in UTF-8".to_owned(),
+            remedy: "Move the data directory".to_owned(),
+        })?;
+    Ok(Reply::Prepared { arguments })
+}
+
+fn ended(outcome: ReapOutcome) -> Reply {
+    match outcome {
+        ReapOutcome::Gone => Reply::Gone,
+        ReapOutcome::Uncertain { reason } => Reply::Uncertain { reason },
+    }
 }

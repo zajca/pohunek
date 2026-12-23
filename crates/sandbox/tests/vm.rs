@@ -1086,8 +1086,12 @@ fn what_cannot_be_ended_is_uncertain(host: &Host) {
     left.sort();
     assert_eq!(
         left,
-        [directory.join("lock"), plan.session_disk],
-        "the disk and its lock stay"
+        [
+            directory.join("instance.json"),
+            directory.join("lock"),
+            plan.session_disk
+        ],
+        "the disk, its lock and the record it runs again from stay"
     );
 }
 
@@ -1175,9 +1179,44 @@ fn the_host_command_checks_sets_up_prepares_and_reaps() {
         "{refused:?}"
     );
 
-    let instance = plan.instance.clone();
-    assert_eq!(ask(&newer, Action::Reap { instance }), Reply::Gone);
+    stopped_instance_runs_again_and_goes(|action| ask(&newer, action), &plan);
+}
+
+/// A stopped instance is reaped, runs again on its disk without ever taking a
+/// blank one, and goes with it when removed.
+fn stopped_instance_runs_again_and_goes(ask: impl Fn(Action) -> Reply, plan: &Plan) {
+    let instance = || plan.instance.clone();
+    let resume = || {
+        ask(Action::Resume {
+            instance: instance(),
+        })
+    };
+    let missing = |reply: Reply, expected: &str| {
+        let Reply::Unavailable { what, .. } = &reply else {
+            panic!("{reply:?}");
+        };
+        assert!(what.contains(expected), "{what}");
+    };
+    let reaped = ask(Action::Reap {
+        instance: instance(),
+    });
+    assert_eq!(reaped, Reply::Gone);
     assert!(plan.session_disk.is_file(), "the session disk stays");
+
+    let resumed = resume();
+    assert!(matches!(resumed, Reply::Prepared { .. }), "{resumed:?}");
+    let disk = std::fs::read(&plan.session_disk).expect("read the session disk");
+    std::fs::remove_file(&plan.session_disk).expect("lose the session disk");
+    missing(resume(), "session disk is missing");
+    assert!(!plan.session_disk.exists(), "no blank disk takes its place");
+    std::fs::write(&plan.session_disk, disk).expect("restore the session disk");
+
+    let removed = ask(Action::Remove {
+        instance: instance(),
+    });
+    assert_eq!(removed, Reply::Gone);
+    assert!(!plan.session_disk.exists(), "the session disk goes");
+    missing(resume(), "nothing of the session's sandbox is left");
 }
 
 /// Run on its own by the CI job of an `AppArmor` host, before the profile the

@@ -248,6 +248,78 @@ impl SandboxHost {
         }
     }
 
+    /// The launch that runs session `id` again on its session disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error for a host that is not ready and
+    /// for an instance of which something is gone.
+    pub async fn resume(&self, id: &str) -> Result<SandboxLaunch, ProtocolError> {
+        let _turn = self.turn.lock().await;
+        let (files, instance) = self.addressed(id).await?;
+        let request = Action::Resume {
+            instance: instance.clone(),
+        };
+        match self.ask(&files.images, request).await? {
+            Reply::Prepared { arguments } => Ok(SandboxLaunch {
+                instance: instance.as_str().to_owned(),
+                supervisor: self.config.supervisor.clone(),
+                arguments,
+            }),
+            reply => Err(refused(reply)),
+        }
+    }
+
+    /// Ends what a lost worker left of the instance of session `id`. Its disks
+    /// stay.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error unless every process of the
+    /// instance is gone.
+    pub async fn reap(&self, id: &str) -> Result<(), ProtocolError> {
+        let (files, instance) = self.addressed(id).await?;
+        self.end(&files.images, Action::Reap { instance }).await
+    }
+
+    /// Ends the instance of session `id` and removes it with its session disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error unless every process of the
+    /// instance is gone and its files are removed.
+    pub async fn remove(&self, id: &str) -> Result<(), ProtocolError> {
+        let _turn = self.turn.lock().await;
+        let (files, instance) = self.addressed(id).await?;
+        self.end(&files.images, Action::Remove { instance }).await
+    }
+
+    async fn addressed(&self, id: &str) -> Result<(Files, InstanceId), ProtocolError> {
+        let files = self.files().await.map_err(|status| {
+            unavailable(
+                status.what.as_deref().unwrap_or("the sandbox is not ready"),
+                status
+                    .remedy
+                    .as_deref()
+                    .unwrap_or("run `pohunek sandbox status`"),
+            )
+        })?;
+        let instance = InstanceId::new(id)
+            .map_err(|error| unavailable(&error.to_string(), "report this session"))?;
+        Ok((files, instance))
+    }
+
+    async fn end(&self, images: &Images, action: Action) -> Result<(), ProtocolError> {
+        match self.ask(images, action).await? {
+            Reply::Gone => Ok(()),
+            Reply::Uncertain { reason } => Err(unavailable(
+                &format!("the sandbox may still run: {reason}"),
+                "end its processes, then try again",
+            )),
+            reply => Err(refused(reply)),
+        }
+    }
+
     /// The artifact of a file this host wrote, with the digest it has now.
     async fn hashed(&self, path: PathBuf) -> Result<Artifact, ProtocolError> {
         let failed = |what: String| unavailable(&what, "remove the seed and try again");
