@@ -42,10 +42,12 @@ const SCRIPT_MODE: u32 = 0o755;
 
 /// An agent over the shell that keeps reporting progress (OSC 9;4) on and
 /// off, so its activity keeps changing and the agent-state hook keeps firing,
-/// also for the daemon that adopts it after a restart.
+/// also for the daemon that adopts it after a restart. Each phase outlasts the
+/// 700 ms after which the detector publishes a changed state at the latest; a
+/// shorter one may never be shown.
 const TOGGLING_PROFILE: &str = r#"base = "shell"
 program = "/bin/sh"
-args = ["-c", 'while :; do printf "\033]9;4;3\007"; sleep 0.3; printf "\033]9;4;0\007"; sleep 0.3; done']
+args = ["-c", 'while :; do printf "\033]9;4;3\007"; sleep 1.0; printf "\033]9;4;0\007"; sleep 1.0; done']
 "#;
 
 /// A scenario's daemon, its fixture repository and the two hook logs.

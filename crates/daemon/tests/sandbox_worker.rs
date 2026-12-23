@@ -389,7 +389,7 @@ async fn a_killed_worker_leaves_no_process_and_a_refused_launch_no_session() {
     let id = InstanceId::new(session).expect("instance id");
     assert_eq!(host.provider.reap(&id).expect("reap"), ReapOutcome::Gone);
 
-    println!("own template: {}", guest_report(&host, session).1);
+    println!("own template: {}", guest_report(&host, session).2);
 
     // A launch that fails before anything runs leaves a worker that a stop of
     // its job ends at once.
@@ -412,10 +412,12 @@ async fn a_killed_worker_leaves_no_process_and_a_refused_launch_no_session() {
         .expect("the worker ends on the signal")
         .expect("wait for the worker");
 
-    // The template of the other vendor refuses the launch on both. Intel's
-    // leaves SVM visible on AMD, so the guest reports and is not let on. AMD's
-    // names CPUID leaf 0x8000000a, which Intel processors lack, so the monitor
-    // does not start and no guest reports.
+    // The template of the other vendor. Intel's leaves SVM visible on AMD, so
+    // the guest reports and is not let on. AMD's names CPUID leaf 0x8000000a,
+    // and the monitor does not start on a processor without it. Which Intel
+    // processors have the leaf is not known: the launch was refused on a Xeon
+    // 8370C and a 6975P-C, and accepted on a Xeon 8573C. AMD's also clears VMX,
+    // so an accepted guest sees neither extension, as the gate requires.
     let record = host.provider.state_directory.join("setup.json");
     let applied = std::fs::read_to_string(&record).expect("setup record");
     let amd = applied.contains("\"vendor\":\"amd\"");
@@ -429,29 +431,56 @@ async fn a_killed_worker_leaves_no_process_and_a_refused_launch_no_session() {
     let launch = host.prepare(session);
     std::fs::write(&record, other).expect("replace the template");
     let (mut process, worker, _root) = host.worker(session).await;
-    let request = initialize(&worker, session, "echo ran", launch).await;
-    let refused = worker.initialize(request).await.expect_err("refused");
-    println!("the other vendor's template on {}: {refused}", processor());
-    assert!(
-        matches!(
-            &refused,
-            WorkerError::Rejected {
-                code: ControlCode::SandboxNotApplied,
-                ..
+    let request = initialize(&worker, session, "echo ran; sleep 600", launch).await;
+    match worker.initialize(request).await {
+        Err(refused) => {
+            println!(
+                "the other vendor's template, refused on {}: {refused}",
+                processor()
+            );
+            assert!(
+                matches!(
+                    &refused,
+                    WorkerError::Rejected {
+                        code: ControlCode::SandboxNotApplied,
+                        ..
+                    }
+                ),
+                "{refused}"
+            );
+            assert_ne!(exit_code(&worker).await, Some(0));
+            let page = worker
+                .read_output(None, 64 * 1024, Duration::from_millis(100))
+                .await
+                .expect("read output");
+            let output = String::from_utf8_lossy(page.data.expose()).into_owned();
+            assert!(!output.contains("ran"), "{output}");
+            if amd {
+                let (_, svm, seen) = guest_report(&host, session);
+                println!("the other vendor's template: {seen}");
+                assert!(svm, "{seen}");
+            } else {
+                let reported = gate_record(&host, session)
+                    .try_exists()
+                    .expect("look for the gate record");
+                assert!(!reported, "a machine that did not start reported");
             }
-        ),
-        "{refused}"
-    );
-    assert_ne!(exit_code(&worker).await, Some(0));
-    if amd {
-        let (svm, seen) = guest_report(&host, session);
-        println!("the other vendor's template: {seen}");
-        assert!(svm, "{seen}");
-    } else {
-        let reported = gate_record(&host, session)
-            .try_exists()
-            .expect("look for the gate record");
-        assert!(!reported, "a machine that did not start reported");
+        }
+        Ok(instance) => {
+            assert!(!amd, "Intel's template was accepted on AMD: {instance:?}");
+            shows(&worker, "ran").await;
+            let (vmx, svm, seen) = guest_report(&host, session);
+            println!(
+                "the other vendor's template, accepted on {}: {seen}",
+                processor()
+            );
+            assert!(!vmx && !svm, "{seen}");
+            worker
+                .stop(TransactionId::new("stop-other-template").expect("transaction id"))
+                .await
+                .expect("stop");
+            exit_code(&worker).await;
+        }
     }
     process.kill().await.expect("end the worker");
 }
@@ -465,9 +494,9 @@ fn gate_record(host: &Host, session: &str) -> PathBuf {
         .join("gate.json")
 }
 
-/// Whether the guest of `session` reported SVM, and the line that says what it
-/// reported with the registers, from what the supervisor recorded.
-fn guest_report(host: &Host, session: &str) -> (bool, String) {
+/// Whether the guest of `session` reported VMX and SVM, and the line that says
+/// what it reported with the registers, from what the supervisor recorded.
+fn guest_report(host: &Host, session: &str) -> (bool, bool, String) {
     let file = gate_record(host, session);
     let record: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(file).expect("the gate record"))
@@ -482,7 +511,7 @@ fn guest_report(host: &Host, session: &str) -> (bool, String) {
         u8::from(vmx),
         u8::from(svm)
     );
-    (svm, line)
+    (vmx, svm, line)
 }
 
 /// The vendor and model of this computer's processor, as the kernel names them.

@@ -927,7 +927,7 @@ states the contract and then the current state.
   currently 8 through 11), so workers started by the previous shipped release keep
   serving through a daemon update. The window spans four versions: version 9
   was current only on an unreleased main, the releases from v0.46 to v0.48
-  speak version 10, version 11 is current, and version 8 stays in the window
+  speak version 10, v0.49.0 speaks version 11, which is current, and version 8 stays in the window
   so a daemon update still adopts workers started by a v0.45-era release on
   hosts that skipped v0.46. A worker
   below the window is not adopted, and the upgrade preflight reports its
