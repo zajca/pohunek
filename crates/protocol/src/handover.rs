@@ -260,6 +260,81 @@ pub struct HandoverOpenResult {
     pub complete: bool,
 }
 
+/// Parameters of `handover.prepare`: one part of a capture sent ahead of any
+/// move. The part named `manifest` comes first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverPrepareParams.ts"))]
+#[serde(deny_unknown_fields)]
+pub struct HandoverPrepareParams {
+    /// The checkpoint the part belongs to.
+    pub checkpoint_id: String,
+    /// The session it captures.
+    pub session_id: SessionId,
+    /// Stable id of the calling host.
+    pub source_host_id: String,
+    /// Ownership epoch of the calling host.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub epoch: u64,
+    /// `manifest`, `bundle` or `conversation-<index>`.
+    pub part: String,
+    /// Size of the whole part in bytes.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub size: u64,
+    /// SHA-256 of the whole part, lower-case hex.
+    pub sha256: String,
+    /// Send the part from its start, whatever is already there.
+    #[serde(default)]
+    pub restart: bool,
+}
+
+/// Parameters of `handover.prepare_complete`: the checkpoint whose parts all
+/// arrived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverPrepareCompleteParams.ts"))]
+#[serde(deny_unknown_fields)]
+pub struct HandoverPrepareCompleteParams {
+    /// The checkpoint.
+    pub checkpoint_id: String,
+    /// The session it captures.
+    pub session_id: SessionId,
+    /// Stable id of the calling host.
+    pub source_host_id: String,
+    /// SHA-256 of its manifest.
+    pub manifest_digest: String,
+}
+
+/// Result of `handover.prepare_complete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverPrepareCompleteResult.ts"))]
+pub struct HandoverPrepareCompleteResult {
+    /// The commit this host keeps, which a later capture may link to.
+    pub prepared_commit: String,
+}
+
+/// Parameters of `handover.prepare_drop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverPrepareDropParams.ts"))]
+#[serde(deny_unknown_fields)]
+pub struct HandoverPrepareDropParams {
+    /// The session.
+    pub session_id: SessionId,
+    /// Stable id of the calling host.
+    pub source_host_id: String,
+}
+
+/// Result of `handover.prepare_drop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverPrepareDropResult.ts"))]
+pub struct HandoverPrepareDropResult {
+    /// Whether this host held anything of the session.
+    pub dropped: bool,
+}
+
 /// Parameters of `handover.stage` and `handover.commit`: the move whose parts
 /// all arrived.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

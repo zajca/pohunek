@@ -73,6 +73,7 @@ mod move_first_screen;
 mod move_import;
 mod move_post_create;
 mod move_preflight;
+mod move_prepared;
 mod move_settle;
 mod muse_hook;
 mod native_recovery;

@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use protocol::{
-    ErrorClass, HandoverOpenParams, HandoverOpenResult, HostRef, MoveRequestedBy, MoveStep,
-    ProtocolError, SessionId,
+    ErrorClass, HandoverOpenParams, HandoverOpenResult, HandoverPrepareParams, HostRef,
+    MoveRequestedBy, MoveStep, ProtocolError, SessionId,
 };
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
@@ -71,12 +71,40 @@ pub(crate) struct PendingStream {
     offset: u64,
     prefix_sha256: Option<String>,
     expires_at: Instant,
+    /// Whether the part belongs to a preparation; `move_id` is then its
+    /// checkpoint id.
+    prepared: bool,
 }
 
 impl PendingStream {
+    /// A part of the preparation `params` names, from its start.
+    pub(super) fn preparation(
+        params: &HandoverPrepareParams,
+        source: HostRef,
+        expires_at: Instant,
+    ) -> Self {
+        Self {
+            move_id: params.checkpoint_id.clone(),
+            session_id: params.session_id.clone(),
+            source,
+            part: params.part.clone(),
+            size: params.size,
+            sha256: params.sha256.clone(),
+            offset: 0,
+            prefix_sha256: None,
+            expires_at,
+            prepared: true,
+        }
+    }
+
     /// Size of the whole part.
     pub(crate) fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Digest of the whole part.
+    pub(super) fn sha256(&self) -> &str {
+        &self.sha256
     }
 }
 
@@ -95,7 +123,7 @@ pub(crate) struct OpenStream {
     pub(crate) slot: OwnedMutexGuard<()>,
 }
 
-fn stream_error(code: &'static str, message: impl Into<String>) -> ProtocolError {
+pub(super) fn stream_error(code: &'static str, message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ErrorClass::Daemon, code, message, None)
 }
 
@@ -112,17 +140,15 @@ fn move_revoked() -> ProtocolError {
     stream_error("move_revoked", "the move is settled on this host")
 }
 
-fn check_part(params: &HandoverOpenParams) -> Result<(), ProtocolError> {
-    let name = params.part.as_str();
+pub(super) fn check_part(name: &str, sha256: &str) -> Result<(), ProtocolError> {
     let index = name.strip_prefix("conversation-");
     let known = name == MANIFEST_PART
         || name == crate::checkpoint::BUNDLE_PART
         || index.is_some_and(|index| {
             !index.is_empty() && index.len() <= 6 && index.bytes().all(|byte| byte.is_ascii_digit())
         });
-    let digest = params.sha256.len() == SHA256_DIGITS
-        && params
-            .sha256
+    let digest = sha256.len() == SHA256_DIGITS
+        && sha256
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
     if !known || !digest {
@@ -151,7 +177,7 @@ fn random_stream_id() -> Result<String, ProtocolError> {
 }
 
 /// Runs blocking content work and gives it back in wire form.
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, ContentError> + Send + 'static,
 ) -> Result<T, ProtocolError> {
     tokio::task::spawn_blocking(work)
@@ -226,7 +252,7 @@ impl SessionRegistry {
         source: HostRef,
         root: PathBuf,
     ) -> Result<HandoverOpenResult, ProtocolError> {
-        check_part(params)?;
+        check_part(&params.part, &params.sha256)?;
         crate::checkpoint::validate_id(&params.move_id, "move id")
             .map_err(|error| content_error(&error))?;
         let epoch_from = checked_move_ids(&params.session_id, &params.move_id, params.epoch_to)?;
@@ -266,6 +292,7 @@ impl SessionRegistry {
             offset: 0,
             prefix_sha256: None,
             expires_at: Instant::now() + self.inner.config.attach_token_ttl,
+            prepared: false,
         };
         let received = self
             .received_part(&pending, record.manifest_digest.clone(), root.clone())
@@ -288,8 +315,19 @@ impl SessionRegistry {
                 complete: true,
             });
         }
+        self.mint_stream(pending, received, params.restart)
+    }
+
+    /// Gives `pending` a stream id that resumes after what `received` names,
+    /// unless `restart` asks for the whole part again.
+    pub(super) fn mint_stream(
+        &self,
+        pending: PendingStream,
+        received: Option<Received>,
+        restart: bool,
+    ) -> Result<HandoverOpenResult, ProtocolError> {
         let resumable = received
-            .filter(|received| !params.restart && received.len > 0 && received.len <= params.size);
+            .filter(|received| !restart && received.len > 0 && received.len <= pending.size);
         let pending = PendingStream {
             offset: resumable.as_ref().map_or(0, |received| received.len),
             prefix_sha256: resumable.map(|received| received.sha256),
@@ -315,6 +353,11 @@ impl SessionRegistry {
         }
         drop(minted);
         Ok(result)
+    }
+
+    /// Held while a manifest is checked against the staging limits and kept.
+    pub(super) fn move_admission(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.inner.move_streams.admission)
     }
 
     fn move_streams_pending(&self) -> std::sync::MutexGuard<'_, HashMap<String, PendingStream>> {
@@ -409,7 +452,7 @@ impl SessionRegistry {
 
     /// What of the part is here. Any part but the manifest is refused unless
     /// the manifest of digest `admitted`, which this host accepted, names it.
-    async fn received_part(
+    pub(super) async fn received_part(
         &self,
         pending: &PendingStream,
         admitted: Option<String>,
@@ -492,7 +535,13 @@ impl SessionRegistry {
         root: PathBuf,
     ) -> Result<OpenStream, ProtocolError> {
         let (cancel, slot) = self.claim_writer(&pending.move_id).await;
-        self.ensure_open_incoming(&pending).await?;
+        let root = if pending.prepared {
+            self.ensure_open_preparation(&pending).await?;
+            self.prepared_root()?
+        } else {
+            self.ensure_open_incoming(&pending).await?;
+            root
+        };
         let staging = self.staging(&root).map_err(|error| content_error(&error))?;
         let opening = pending.clone();
         let writer = blocking(move || {
@@ -537,6 +586,14 @@ impl SessionRegistry {
         root: PathBuf,
     ) -> Result<(), ProtocolError> {
         let _guard = self.lock_lifecycle(&pending.session_id).await;
+        if pending.prepared {
+            // Its other parts are checked when the preparation completes.
+            return if pending.part == MANIFEST_PART {
+                self.accept_prepared_manifest(pending).await
+            } else {
+                self.ensure_open_preparation(pending).await
+            };
+        }
         let record = self.find_move(&pending.move_id).await?;
         let record = match record {
             Some(record) if record.outcome.is_none() => record,

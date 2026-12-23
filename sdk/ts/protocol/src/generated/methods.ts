@@ -11,6 +11,11 @@ import type {
   HandoverCheckResult,
   HandoverOpenParams,
   HandoverOpenResult,
+  HandoverPrepareCompleteParams,
+  HandoverPrepareCompleteResult,
+  HandoverPrepareDropParams,
+  HandoverPrepareDropResult,
+  HandoverPrepareParams,
   HandoverResolveParams,
   HandoverResolveResult,
   HandoverStageParams,
@@ -160,6 +165,9 @@ export interface Methods {
   "handover.check": { params: HandoverCheckParams; output: HandoverCheckResult };
   "handover.commit": { params: HandoverStageParams; output: HandoverResolveResult };
   "handover.open": { params: HandoverOpenParams; output: HandoverOpenResult };
+  "handover.prepare": { params: HandoverPrepareParams; output: HandoverOpenResult };
+  "handover.prepare_complete": { params: HandoverPrepareCompleteParams; output: HandoverPrepareCompleteResult };
+  "handover.prepare_drop": { params: HandoverPrepareDropParams; output: HandoverPrepareDropResult };
   "handover.resolve": { params: HandoverResolveParams; output: HandoverResolveResult };
   "handover.stage": { params: HandoverStageParams; output: HandoverStageResult };
   "handover.supersede": { params: HandoverSupersedeParams; output: HandoverSupersedeResult };
@@ -251,6 +259,9 @@ export const METHOD_NAMES = [
   "handover.check",
   "handover.commit",
   "handover.open",
+  "handover.prepare",
+  "handover.prepare_complete",
+  "handover.prepare_drop",
   "handover.resolve",
   "handover.stage",
   "handover.supersede",

@@ -79,6 +79,8 @@ fn changes_session(method: &str) -> bool {
             | method::MOVE_ALLOW_TARGET
             | method::MOVE_ALLOW_SOURCE
             | method::HANDOVER_CHECK
+            | method::HANDOVER_PREPARE_COMPLETE
+            | method::HANDOVER_PREPARE_DROP
             | method::HANDOVER_RESOLVE
             | method::HANDOVER_SUPERSEDE
             | method::SESSION_STOP

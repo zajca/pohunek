@@ -11,7 +11,9 @@ use serde::Serialize;
 use crate::{
     AssistantMaterializeParams, AssistantMaterializeResult, CommandRunParams, CommandRunResult,
     DaemonDoctorResult, DaemonHealthResult, HandoverCheckParams, HandoverCheckResult,
-    HandoverOpenParams, HandoverOpenResult, HandoverResolveParams, HandoverResolveResult,
+    HandoverOpenParams, HandoverOpenResult, HandoverPrepareCompleteParams,
+    HandoverPrepareCompleteResult, HandoverPrepareDropParams, HandoverPrepareDropResult,
+    HandoverPrepareParams, HandoverResolveParams, HandoverResolveResult,
     HandoverStageParams, HandoverStageResult, HandoverSupersedeParams, HandoverSupersedeResult,
     HookReview, HostCapabilities, HostDiscoverParams, HostGovernanceStatus, HostRecord,
     HostResolution, HostResolveParams, IntegrationDoctorParams, IntegrationDoctorResult,
@@ -342,6 +344,33 @@ method_table!(
     HandoverOpenResult,
     "HandoverOpenParams",
     "HandoverOpenResult";
+
+    /// Open one part of a capture sent ahead of a move, peer daemons only.
+    HandoverPrepare,
+    HANDOVER_PREPARE,
+    "handover.prepare",
+    HandoverPrepareParams,
+    HandoverOpenResult,
+    "HandoverPrepareParams",
+    "HandoverOpenResult";
+
+    /// Keep a capture whose parts all arrived, peer daemons only.
+    HandoverPrepareComplete,
+    HANDOVER_PREPARE_COMPLETE,
+    "handover.prepare_complete",
+    HandoverPrepareCompleteParams,
+    HandoverPrepareCompleteResult,
+    "HandoverPrepareCompleteParams",
+    "HandoverPrepareCompleteResult";
+
+    /// Drop what the target holds ahead of a move, peer daemons only.
+    HandoverPrepareDrop,
+    HANDOVER_PREPARE_DROP,
+    "handover.prepare_drop",
+    HandoverPrepareDropParams,
+    HandoverPrepareDropResult,
+    "HandoverPrepareDropParams",
+    "HandoverPrepareDropResult";
 
     /// Import what a move sent, peer daemons only.
     HandoverStage,

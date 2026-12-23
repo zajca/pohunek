@@ -677,6 +677,13 @@ async fn handle_negotiated(
         method::MOVE_ALLOW_SOURCE => handover::handle_move_allow_source(request, state).await,
         method::HANDOVER_CHECK => handover::handle_handover_check(request, state).await,
         method::HANDOVER_OPEN => handover::handle_handover_open(request, state).await,
+        method::HANDOVER_PREPARE => handover::handle_handover_prepare(request, state).await,
+        method::HANDOVER_PREPARE_COMPLETE => {
+            handover::handle_handover_prepare_complete(request, state).await
+        }
+        method::HANDOVER_PREPARE_DROP => {
+            handover::handle_handover_prepare_drop(request, state).await
+        }
         method::HANDOVER_STAGE => handover::handle_handover_stage(request, state).await,
         method::HANDOVER_COMMIT => handover::handle_handover_commit(request, state).await,
         method::HANDOVER_RESOLVE => handover::handle_handover_resolve(request, state).await,

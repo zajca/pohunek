@@ -132,6 +132,9 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         | method::ASSISTANT_MATERIALIZE => CallerRule::HostMutating,
         method::HANDOVER_CHECK
         | method::HANDOVER_OPEN
+        | method::HANDOVER_PREPARE
+        | method::HANDOVER_PREPARE_COMPLETE
+        | method::HANDOVER_PREPARE_DROP
         | method::HANDOVER_STAGE
         | method::HANDOVER_COMMIT
         | method::HANDOVER_RESOLVE

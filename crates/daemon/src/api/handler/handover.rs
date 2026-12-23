@@ -9,11 +9,12 @@
 use std::path::Path;
 
 use protocol::{
-    ErrorClass, HandoverCheckParams, HandoverOpenParams, HandoverOutcome, HandoverResolveParams,
-    HandoverResolveResult, HandoverStageParams, HandoverStageResult, HandoverSupersedeParams,
-    HandoverSupersedeResult, HostRef, MoveAllowSourceParams, MoveAllowTargetParams, MoveSendEntry,
-    ProtocolError, Request, Response, SessionId, SessionMoveCancelParams, SessionMoveCancelResult,
-    SessionMoveParams,
+    ErrorClass, HandoverCheckParams, HandoverOpenParams, HandoverOutcome,
+    HandoverPrepareCompleteParams, HandoverPrepareDropParams, HandoverPrepareDropResult,
+    HandoverPrepareParams, HandoverResolveParams, HandoverResolveResult, HandoverStageParams,
+    HandoverStageResult, HandoverSupersedeParams, HandoverSupersedeResult, HostRef,
+    MoveAllowSourceParams, MoveAllowTargetParams, MoveSendEntry, ProtocolError, Request, Response,
+    SessionId, SessionMoveCancelParams, SessionMoveCancelResult, SessionMoveParams,
 };
 
 use super::util::{error_value, ok_value, parse_params};
@@ -145,6 +146,79 @@ pub(super) async fn handle_handover_open(request: &Request, state: &DaemonState)
             .await
     };
     respond(request, opened.await)
+}
+
+/// `handover.prepare`: one part of a capture sent ahead of any move. It needs
+/// the live allow-list.
+pub(super) async fn handle_handover_prepare(request: &Request, state: &DaemonState) -> Response {
+    let opened = async {
+        let params = parse_params::<HandoverPrepareParams>(request)?;
+        let source = admitted_move_source(state, &params.source_host_id).await?;
+        state.sessions.open_prepared_part(&params, source).await
+    };
+    respond(request, opened.await)
+}
+
+/// `handover.prepare_complete`: keeps a capture whose parts all arrived. It
+/// needs the live allow-list.
+pub(super) async fn handle_handover_prepare_complete(
+    request: &Request,
+    state: &DaemonState,
+) -> Response {
+    let completed = async {
+        let params = parse_params::<HandoverPrepareCompleteParams>(request)?;
+        let source = admitted_move_source(state, &params.source_host_id).await?;
+        state.sessions.complete_preparation(params, source).await
+    };
+    respond(request, completed.await)
+}
+
+/// `handover.prepare_drop`: removes what this host holds of a session. The
+/// host that sent it needs no listing, so removing a host does not strand its
+/// data here.
+pub(super) async fn handle_handover_prepare_drop(
+    request: &Request,
+    state: &DaemonState,
+) -> Response {
+    let dropped = async {
+        let params = parse_params::<HandoverPrepareDropParams>(request)?;
+        let source = prepare_peer(state, &params.session_id, &params.source_host_id).await?;
+        let dropped = state
+            .sessions
+            .drop_preparation(&params.session_id, &source)
+            .await?;
+        Ok(HandoverPrepareDropResult { dropped })
+    };
+    respond(request, dropped.await)
+}
+
+/// Who is calling about the preparation of `session_id`: the peer its record
+/// names, or a host the allow-list admits.
+async fn prepare_peer(
+    state: &DaemonState,
+    session_id: &SessionId,
+    source_host_id: &str,
+) -> Result<HostRef, ProtocolError> {
+    let (ControlTransport::Remote, Some(address)) = (state.transport, state.remote_peer) else {
+        return Err(ProtocolError::move_peer_not_allowed(
+            "not_an_overlay_caller",
+        ));
+    };
+    let identity = admission::identify(state.discovery.registry(), address.ip()).await?;
+    let recorded = state
+        .sessions
+        .prepared_peer(
+            session_id,
+            source_host_id,
+            &identity.overlay,
+            &identity.peer_id,
+        )
+        .await?;
+    if let Some(peer) = recorded {
+        return Ok(peer);
+    }
+    let list = blocking(config_dir(state)?, allow_list::load).await?;
+    admission::admit_source(&list, source_host_id, &identity)
 }
 
 /// Who is calling, when the live allow-list admits it.

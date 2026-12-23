@@ -28,6 +28,13 @@ pub struct CheckpointSlot {
     /// The worktree commit of the capture, which a later one links to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepared_commit: Option<String>,
+    /// Identity of the repository that holds its code, once it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    /// The checkpoint ids whose kept packs this one needs: its own, those it
+    /// links to, and those it replaced that are not released yet.
+    #[serde(default)]
+    pub kept: Vec<String>,
     /// Bytes its parts hold.
     pub bytes: u64,
     /// Bytes the chain of linked checkpoints holds, this one included.

@@ -148,7 +148,9 @@ pub use governance::{
 #[doc(inline)]
 pub use handover::{
     HandoverCheckParams, HandoverCheckResult, HandoverHookScript, HandoverOpenParams,
-    HandoverOpenResult, HandoverOutcome, HandoverResolveParams, HandoverResolveResult,
+    HandoverOpenResult, HandoverOutcome, HandoverPrepareCompleteParams,
+    HandoverPrepareCompleteResult, HandoverPrepareDropParams, HandoverPrepareDropResult,
+    HandoverPrepareParams, HandoverResolveParams, HandoverResolveResult,
     HandoverStageParams, HandoverStageResult, HandoverStreamReply, HandoverSupersedeParams,
     HandoverSupersedeResult, MoveAllowSourceParams, MoveAllowTargetParams, MoveFinding, MovePeer,
     MovePeersResult, MoveRequestedBy, MoveSendEntry, MoveTargetLimits, SessionMovePolicy,

@@ -22,7 +22,7 @@ pub(super) const REFERENCE: &str = "moved-conversation";
 /// A profile of the target whose config home is private to the test.
 const AGENT: &str = "relocated";
 
-fn source_host() -> HostRef {
+pub(super) fn source_host() -> HostRef {
     HostRef {
         host_id: "h-source".to_owned(),
         overlay: "netbird".to_owned(),
@@ -31,15 +31,15 @@ fn source_host() -> HostRef {
     }
 }
 
-fn session() -> SessionId {
+pub(super) fn session() -> SessionId {
     SessionId(SESSION.to_owned())
 }
 
 /// What a source sends for [`SESSION`].
 pub(super) struct Checkpoint {
-    manifest: Vec<u8>,
+    pub(super) manifest: Vec<u8>,
     pub(super) digest: String,
-    parts: Vec<(String, Vec<u8>)>,
+    pub(super) parts: Vec<(String, Vec<u8>)>,
 }
 
 fn output(dir: &Path, args: &[&str]) -> String {
@@ -60,10 +60,6 @@ pub(super) fn capture(target: &Target, move_id: &str, epoch: u64) -> Checkpoint 
 }
 
 /// [`capture`] with the source worktree and the travelled record adjusted.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one checkpoint: the source worktree, its conversation and the manifest naming both"
-)]
 pub(super) fn capture_with(
     target: &Target,
     move_id: &str,
@@ -71,8 +67,26 @@ pub(super) fn capture_with(
     prepare: impl FnOnce(&Path),
     adjust: impl FnOnce(&mut MovedRecord),
 ) -> Checkpoint {
-    let source = target.root.join(format!("source-{move_id}"));
-    let clone = source.join("clone");
+    let worktree = source_worktree(target, move_id);
+    prepare(&worktree);
+    capture_of(target, move_id, move_id, epoch, None, adjust)
+}
+
+/// A later capture of the source worktree of `first`, linked to `prepared`.
+pub(super) fn capture_again(
+    target: &Target,
+    first: &str,
+    move_id: &str,
+    prepared: &str,
+) -> Checkpoint {
+    let worktree = target.root.join(format!("source-{first}/worktree"));
+    fs::write(worktree.join("later.txt"), "a later turn\n").expect("write");
+    capture_of(target, first, move_id, 1, Some(prepared), |_| {})
+}
+
+/// A clone of the target's repository with a worktree that is ahead of it.
+fn source_worktree(target: &Target, source_name: &str) -> PathBuf {
+    let source = target.root.join(format!("source-{source_name}"));
     fs::create_dir_all(&source).expect("source dir");
     output(
         &source,
@@ -85,7 +99,7 @@ pub(super) fn capture_with(
     );
     let worktree = source.join("worktree");
     output(
-        &clone,
+        &source.join("clone"),
         &[
             "worktree",
             "add",
@@ -103,8 +117,24 @@ pub(super) fn capture_with(
     git_in(&worktree, &["add", "committed.txt"]);
     git_in(&worktree, &["commit", "--quiet", "-m", "ahead"]);
     fs::write(worktree.join("untracked.txt"), "untracked\n").expect("write");
-    prepare(&worktree);
+    worktree
+}
 
+/// The source worktree `source_name` captured as `move_id`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one checkpoint: the conversation and the manifest naming it and the code"
+)]
+fn capture_of(
+    target: &Target,
+    source_name: &str,
+    move_id: &str,
+    epoch: u64,
+    link: Option<&str>,
+    adjust: impl FnOnce(&mut MovedRecord),
+) -> Checkpoint {
+    let source = target.root.join(format!("source-{source_name}"));
+    let worktree = source.join("worktree");
     let config_home = source.join("config-home");
     let folder = config_home.join("sessions/anywhere");
     fs::create_dir_all(&folder).expect("conversation dir");
@@ -115,7 +145,7 @@ pub(super) fn capture_with(
     .expect("conversation");
 
     let limits = pohunek_service_config::DEFAULT_MOVE_LIMITS;
-    let area = Staging::open(&source.join("staging"), limits)
+    let area = Staging::open(&source.join(format!("staging-{move_id}")), limits)
         .expect("staging")
         .area(move_id)
         .expect("area");
@@ -127,7 +157,7 @@ pub(super) fn capture_with(
             worktree: &worktree,
             move_id,
             target_has: &haves,
-            link: None,
+            link,
             area: &area,
         },
     )
@@ -181,7 +211,7 @@ pub(super) fn capture_with(
     };
     let host = source_host();
     let (manifest, digest) = Manifest::new(ManifestParts {
-        checkpoint_id: "checkpoint-0001".to_owned(),
+        checkpoint_id: move_id.to_owned(),
         session_id: SESSION.to_owned(),
         epoch,
         source: SourceHost {

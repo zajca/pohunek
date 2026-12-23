@@ -162,6 +162,7 @@ mod move_first_screen;
 mod move_import;
 mod move_post_create;
 mod move_preflight;
+mod move_prepared;
 pub(crate) use move_preflight::launch_args_digest;
 mod move_record;
 mod move_source;
