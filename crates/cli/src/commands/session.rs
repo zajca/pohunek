@@ -2294,12 +2294,7 @@ pub(crate) async fn run_diff(
     if json {
         print!("{}", crate::commands::render_json(&result)?);
     } else {
-        let named = if crate::target::is_local_host(host.label()) {
-            target.session_id.clone()
-        } else {
-            format!("{}/{}", host.label(), target.session_id)
-        };
-        super::sandbox::print_diff(&result, &target.session_id, &named);
+        super::sandbox::print_diff(&result, &target.session_id, host.label());
     }
     Ok(())
 }

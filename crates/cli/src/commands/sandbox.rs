@@ -46,9 +46,9 @@ const MIB: u64 = 1024 * 1024;
 const SESSION_ID_VARIABLE: &str = "POHUNEK_SESSION_ID";
 
 /// Writes the diff of `session_id` to stdout, and to stderr what it leaves
-/// out, so that a piped diff holds only the diff. `named` is the session as the
-/// owner reaches it from here.
-pub(super) fn print_diff(result: &SessionDiffResult, session_id: &str, named: &str) {
+/// out, so that a piped diff holds only the diff.
+pub(super) fn print_diff(result: &SessionDiffResult, session_id: &str, host: &str) {
+    let named = named_from(host, session_id);
     if result.truncated {
         eprintln!("warning: diff for session {session_id} was truncated to fit the size cap");
     }
@@ -68,6 +68,15 @@ pub(super) fn print_diff(result: &SessionDiffResult, session_id: &str, named: &s
         print!("{}", inert(&result.diff));
     } else {
         print!("{}", result.diff);
+    }
+}
+
+/// Session `id` of `host` as the owner names it in a command from here.
+pub(super) fn named_from(host: &str, id: &str) -> String {
+    if crate::target::is_local_host(host) {
+        id.to_owned()
+    } else {
+        format!("{host}/{id}")
     }
 }
 

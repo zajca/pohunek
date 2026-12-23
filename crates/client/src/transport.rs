@@ -24,12 +24,12 @@ use protocol::{
     SessionWaitTurnResult, ATTENTION_CHILDREN_METADATA_KEY, ENV_DAEMON_ID, ENV_SESSION_ID,
     MAX_CONTROL_LINE_BYTES, PROTOCOL_VERSION,
 };
-use protocol::{SandboxTakeParams, SessionDiffParams};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 use tokio_util::codec::{Decoder, Encoder, Framed, LinesCodec, LinesCodecError};
 
+use crate::export_calls::lifecycle_request_timeout;
 use crate::{session_new_gate, ClientError};
 
 /// Reserved host name that routes to this machine's Unix socket.
@@ -94,9 +94,6 @@ const SESSION_STOP_STEPS: u32 = 1 + (2 * RESUME_SWEEP_PASSES + 1) + 1;
 /// A stop waits for the worker's bounded stop and, for a conflicted runtime,
 /// the job's retirement and the cleanup sweep.
 pub const SESSION_STOP_REQUEST_BUDGET_MS: u32 = SESSION_STOP_STEPS * LIFECYCLE_STEP_BOUND_MS;
-/// Response budget of `sandbox.take`, and of `session.diff` of a sandboxed
-/// session: both take in an export of up to hundreds of megabytes.
-pub const SANDBOX_TAKE_REQUEST_BUDGET_MS: u32 = 15 * 60 * 1_000;
 /// Longest one worktree hook layer runs, in milliseconds. A daemon test ties
 /// this value to the hook timeout the daemon enforces.
 pub const WORKTREE_HOOK_TIMEOUT_MS: u32 = 5 * 60 * 1_000;
@@ -194,7 +191,7 @@ pub fn remote_host_with_port(host: &str, port: u16) -> Result<String, ClientErro
 pub struct Client {
     inner: ClientInner,
     endpoint: Endpoint,
-    options: ClientOptions,
+    pub(crate) options: ClientOptions,
     selected_version: Option<ProtocolVersion>,
     origin: Option<RequestOrigin>,
 }
@@ -340,7 +337,7 @@ pub struct ClientOptions {
     pub connect_timeout: Duration,
     /// Where the request origin is taken from.
     pub origin_source: OriginSource,
-    request_timeout_explicit: bool,
+    pub(crate) request_timeout_explicit: bool,
 }
 
 impl Default for ClientOptions {
@@ -524,7 +521,7 @@ impl crate::paging::PageSource<protocol::ProjectInfo> for ProjectPages<'_> {
 
 /// The outcome of routing one generic `call` through the gated typed helpers:
 /// either the helper already answered, or the params come back unclaimed.
-enum CallGate<Params> {
+pub(crate) enum CallGate<Params> {
     Routed(serde_json::Value),
     Unclaimed(Params),
 }
@@ -998,15 +995,7 @@ impl Client {
     where
         M: Method,
     {
-        let gate = if matches!(
-            M::NAME,
-            protocol::method::SANDBOX_TAKE | protocol::method::SESSION_DIFF
-        ) {
-            self.gate_export::<M>(M::NAME, params).await?
-        } else {
-            self.call_gated::<M>(M::NAME, params).await?
-        };
-        match gate {
+        match self.route::<M>(params).await? {
             CallGate::Routed(value) => Ok(protocol::tolerant::from_value(value)?),
             CallGate::Unclaimed(params) => self.call_direct::<M>(params).await,
         }
@@ -1014,7 +1003,7 @@ impl Client {
 
     /// Routes one generic `call` through the gated typed helper when the
     /// method name matches, handing the params back for an unclaimed method.
-    async fn call_gated<M>(
+    pub(crate) async fn call_gated<M>(
         &mut self,
         name: &'static str,
         params: M::Params,
@@ -1172,70 +1161,10 @@ impl Client {
         Ok(protocol::tolerant::from_value(value)?)
     }
 
-    /// [`Self::call_gated`] for `sandbox.take` and `session.diff`: a take, and
-    /// the diff of a sandboxed session, wait for an export.
-    async fn gate_export<M>(
+    pub(crate) async fn call_direct<M>(
         &mut self,
-        name: &'static str,
         params: M::Params,
-    ) -> Result<CallGate<M::Params>, ClientError>
-    where
-        M: Method,
-    {
-        if name == protocol::method::SANDBOX_TAKE {
-            let params =
-                serde_json::from_value::<SandboxTakeParams>(serde_json::to_value(params)?)?;
-            let result = self
-                .call_with_export::<protocol::method::SandboxTake>(params)
-                .await?;
-            return Ok(CallGate::Routed(serde_json::to_value(result)?));
-        }
-        if !self.deadline_is_chosen() {
-            let diff = serde_json::from_value::<SessionDiffParams>(serde_json::to_value(&params)?)?;
-            if self.is_sandboxed(diff.session_id.clone()).await? {
-                let result = self
-                    .call_with_export::<protocol::method::SessionDiff>(diff)
-                    .await?;
-                return Ok(CallGate::Routed(serde_json::to_value(result)?));
-            }
-        }
-        Ok(CallGate::Unclaimed(params))
-    }
-
-    /// Whether the caller set the response deadline itself; it then holds for
-    /// every method.
-    fn deadline_is_chosen(&self) -> bool {
-        self.options.request_timeout_explicit
-            || self.options.request_timeout != DEFAULT_REQUEST_TIMEOUT
-    }
-
-    /// Whether the daemon says session `id` runs in a sandbox. A refusal to say
-    /// so is left to the request that follows.
-    async fn is_sandboxed(&mut self, id: SessionId) -> Result<bool, ClientError> {
-        match self
-            .call_direct::<protocol::method::SessionInspect>(id)
-            .await
-        {
-            Ok(session) => Ok(session.sandbox.is_some()),
-            Err(ClientError::Protocol(_)) => Ok(false),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Runs a request that waits for an export on a dedicated connection with
-    /// [`SANDBOX_TAKE_REQUEST_BUDGET_MS`]; a chosen deadline wins.
-    async fn call_with_export<M>(&mut self, params: M::Params) -> Result<M::Output, ClientError>
-    where
-        M: Method,
-    {
-        let timeout = lifecycle_request_timeout(self.options, SANDBOX_TAKE_REQUEST_BUDGET_MS);
-        let mut client = self
-            .connect_dedicated(self.options.with_request_timeout(timeout))
-            .await?;
-        client.call_direct::<M>(params).await
-    }
-
-    async fn call_direct<M>(&mut self, params: M::Params) -> Result<M::Output, ClientError>
+    ) -> Result<M::Output, ClientError>
     where
         M: Method,
     {
@@ -1822,7 +1751,10 @@ impl Client {
         }
     }
 
-    async fn connect_dedicated(&self, options: ClientOptions) -> Result<Self, ClientError> {
+    pub(crate) async fn connect_dedicated(
+        &self,
+        options: ClientOptions,
+    ) -> Result<Self, ClientError> {
         match &self.endpoint {
             Endpoint::Local(socket_path) => {
                 let stream = connect_unix(socket_path, options.connect_timeout).await?;
@@ -2428,7 +2360,7 @@ fn map_version_validation_error(remote_host: Option<&str>, error: &ClientError) 
     map_daemon_error(remote_host, error.to_protocol_error())
 }
 
-fn dedicated_request_timeout(configured: Duration, wire_timeout_ms: u32) -> Duration {
+pub(crate) fn dedicated_request_timeout(configured: Duration, wire_timeout_ms: u32) -> Duration {
     Duration::from_millis(u64::from(wire_timeout_ms))
         .checked_add(DEDICATED_WAIT_TRANSPORT_HEADROOM)
         .unwrap_or(Duration::MAX)
@@ -2492,16 +2424,6 @@ pub fn session_new_request_deadline(
     explicit.unwrap_or_else(|| {
         dedicated_request_timeout(DEFAULT_REQUEST_TIMEOUT, session_new_budget_ms(params))
     })
-}
-
-/// Response timeout of a lifecycle request whose daemon work is bounded by
-/// `budget_ms`; an explicit or nondefault `request_timeout` wins.
-fn lifecycle_request_timeout(options: ClientOptions, budget_ms: u32) -> Duration {
-    if options.request_timeout_explicit || options.request_timeout != DEFAULT_REQUEST_TIMEOUT {
-        options.request_timeout
-    } else {
-        dedicated_request_timeout(options.request_timeout, budget_ms)
-    }
 }
 
 /// Open a raw, unframed control connection, selecting local or remote transport

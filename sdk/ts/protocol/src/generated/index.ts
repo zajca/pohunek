@@ -225,6 +225,7 @@ export type { RuntimeInventoryStatus } from "./RuntimeInventoryStatus";
 export type { RuntimeRef } from "./RuntimeRef";
 export type { RuntimeState } from "./RuntimeState";
 export type { SandboxAttestation } from "./SandboxAttestation";
+export type { SandboxDiffState } from "./SandboxDiffState";
 export type { SandboxDownload } from "./SandboxDownload";
 export type { SandboxFile } from "./SandboxFile";
 export type { SandboxKind } from "./SandboxKind";

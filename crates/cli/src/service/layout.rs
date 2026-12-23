@@ -80,8 +80,7 @@ const RUNTIME_ATTESTATIONS_DIR: &str = "attestations";
 /// Every binary a version directory holds.
 pub const BINARIES: [&str; 3] = [CLI_NAME, DAEMON_EXECUTABLE_NAME, WORKER_EXECUTABLE_NAME];
 
-/// The programs of sandboxed sessions. Only `x86_64` Linux releases ship them,
-/// and a version directory may lack them.
+/// Of sandboxed sessions, in `x86_64` Linux releases; a version may lack them.
 pub(super) const SANDBOX_HELPERS: [&str; 2] = ["pohunek-sandbox", "pohunek-sandbox-guest"];
 
 /// Whether this platform's installation holds [`SANDBOX_HELPERS`].
@@ -429,8 +428,7 @@ async fn fill(staging: &TrustedDir, from: &Path, version: &str) -> Result<(), Er
         .map_err(|source| fs_error("synchronize staging directory", source))
 }
 
-/// A failed probe of a helper, naming the file it was copied from: the staged
-/// copy is gone by the time the refusal is read.
+/// Names the source file of a failed probe: the staged copy is gone by then.
 fn about_source(error: Error, source: PathBuf) -> Error {
     match error {
         Error::VersionProbe { detail, .. } => Error::VersionProbe {
@@ -849,7 +847,6 @@ pub fn verify_installed(layout: &InstallLayout, dir: &Path) -> Result<VerifiedVe
             });
         }
     }
-    // A helper that is there is held to the same trust rules.
     for helper in SANDBOX_HELPERS {
         open_binary(&directory, helper)?;
     }

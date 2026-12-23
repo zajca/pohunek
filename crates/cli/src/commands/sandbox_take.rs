@@ -10,7 +10,7 @@ use protocol::{
     SandboxTakeState, SessionId, SANDBOX_IMPORT_REFUSED_CODE, SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
 };
 
-use super::{confirm_loss, may_ask};
+use super::{confirm_loss, may_ask, named_from};
 use crate::client::{Client, PinnedHost};
 use crate::commands::plugin::sanitize;
 use crate::commands::render_json;
@@ -62,12 +62,7 @@ pub(super) async fn run(host: &str, paths: &Paths, args: Args) -> Result<ExitCod
             .map_err(|error| on_host(error, host, &params.session_id.0))?;
         params.preview = false;
         if seen.outcome == SandboxTakeOutcome::Preview {
-            let id = &params.session_id.0;
-            let named = if crate::target::is_local_host(host) {
-                id.clone()
-            } else {
-                format!("{host}/{id}")
-            };
+            let named = named_from(host, &params.session_id.0);
             if !ask(&seen, &mut params, &named) {
                 eprintln!("Nothing was taken.");
                 return Ok(ExitCode::FAILURE);

@@ -23,14 +23,14 @@ crates/cli/src/commands/session.rs 4905
 crates/cli/src/service/engine.rs 4799
 crates/cli/src/service/engine_tests.rs 13440
 crates/cli/tests/session_process_api.rs 3759
-crates/client/src/transport.rs 4339
+crates/client/src/transport.rs 4336
 crates/daemon/src/detect/mod.rs 3660
 crates/daemon/src/integration/mod.rs 7257
 crates/daemon/src/integration/removal_tests.rs 3471
 crates/daemon/src/integration/worker_hook_tests.rs 8571
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4165
-crates/daemon/src/session/mod.rs 11427
+crates/daemon/src/session/mod.rs 11425
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252
 crates/daemon/src/session/reconcile.rs 3456
 crates/daemon/src/session/reconcile/tests.rs 19252

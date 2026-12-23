@@ -12,6 +12,12 @@ export type SandboxResult = {
    */
   commit: string;
   /**
+   * Why the commits of the last export did not come out, with control
+   * characters quoted. [`Self::commit`] and [`Self::snapshot`] are then
+   * those of an earlier export, or the base commit.
+   */
+  commits_failure?: string;
+  /**
    * What became of the working tree's snapshot.
    */
   snapshot_state: SandboxSnapshotState;
@@ -26,7 +32,7 @@ export type SandboxResult = {
    */
   snapshot_failure?: string;
   /**
-   * When it was imported (RFC 3339).
+   * When what is kept was exported (RFC 3339).
    */
   exported_at: string;
   /**

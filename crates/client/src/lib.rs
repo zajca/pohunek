@@ -4,6 +4,7 @@
 
 mod discovery;
 mod error;
+mod export_calls;
 mod integration;
 mod local_socket;
 mod notifications;
@@ -22,6 +23,7 @@ pub use discovery::{
     DEFAULT_PROBE_TIMEOUT, DISCOVERY_CACHE_TTL, DISCOVERY_LOCK_WAIT_MARGIN, MAX_DISCOVERY_DEADLINE,
 };
 pub use error::ClientError;
+pub use export_calls::SANDBOX_TAKE_REQUEST_BUDGET_MS;
 pub use local_socket::{local_socket_path, local_socket_path_for};
 /// One provider snapshot a caller shares across resolutions of one invocation.
 pub use netbird::{MonotonicClock, SharedStatus};
@@ -59,8 +61,7 @@ pub use transport::{
     session_new_request_deadline, Client, ClientOptions, OriginSource, RawStream, ResolvedHost,
     ResolvedPeer, SubscribeOptions, Subscription, DEFAULT_READ_CONNECT_TIMEOUT,
     DEFAULT_READ_DEADLINE, DEFAULT_REQUEST_TIMEOUT, LIFECYCLE_STEP_BOUND_MS, LOCAL_HOST,
-    RESUME_SWEEP_PASSES, SANDBOX_TAKE_REQUEST_BUDGET_MS, SESSION_NEW_REQUEST_BUDGET_MS,
-    SESSION_REMOVE_REQUEST_BUDGET_MS, SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
-    SESSION_RESUME_REQUEST_BUDGET_MS, SESSION_SEARCH_RESPONSE_HEADROOM_MS,
-    SESSION_STOP_REQUEST_BUDGET_MS, WORKTREE_HOOK_TIMEOUT_MS,
+    RESUME_SWEEP_PASSES, SESSION_NEW_REQUEST_BUDGET_MS, SESSION_REMOVE_REQUEST_BUDGET_MS,
+    SESSION_REMOVE_TREE_REQUEST_BUDGET_MS, SESSION_RESUME_REQUEST_BUDGET_MS,
+    SESSION_SEARCH_RESPONSE_HEADROOM_MS, SESSION_STOP_REQUEST_BUDGET_MS, WORKTREE_HOOK_TIMEOUT_MS,
 };
