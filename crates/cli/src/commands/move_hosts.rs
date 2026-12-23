@@ -11,8 +11,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use protocol::{
-    method, HostRecord, MoveAllowSourceParams, MoveAllowTargetParams, MovePeer, ProjectListParams,
-    SessionListParams, SessionMovePolicy,
+    method, repository_identity, HostRecord, MoveAllowSourceParams, MoveAllowTargetParams,
+    MovePeer, ProjectListParams, SessionListParams, SessionMovePolicy,
 };
 
 use super::plugin::sanitize;
@@ -200,6 +200,8 @@ pub(crate) struct Allowed {
     pub(crate) projects: Vec<String>,
     /// This machine's name on the overlay the target is reached over.
     pub(crate) own: String,
+    /// The repositories that are no longer sent ahead because it was asked.
+    stopped: Vec<String>,
     /// The repositories named or added whose sessions are now sent ahead.
     prepared: Vec<String>,
     /// The hosts that are no longer sent some of those, with which.
@@ -243,17 +245,41 @@ pub(crate) async fn allow_to(
         .await
         .map_err(map_client_error)?;
     let held = listed.send.iter().find(|entry| entry.peer == peer);
+    // The list names repositories by identity, which an origin URL is not.
+    let named: Vec<String> = added
+        .iter()
+        .filter_map(|repository| repository_identity(repository))
+        .collect();
+    // Stopping never widens what may move.
+    let stops = prepare == Some(false);
+    let stopped: Vec<String> = held.map_or_else(Vec::new, |entry| {
+        let ahead = entry.prepare.iter();
+        ahead
+            .filter(|project| stops && named.contains(project))
+            .cloned()
+            .collect()
+    });
+    if stops && stopped.is_empty() {
+        return Ok(Err(format!(
+            "Nothing changed: {} not sent ahead to {host}.",
+            if named.len() == 1 {
+                format!("{} is", sanitize(&named[0]))
+            } else {
+                "those repositories are".to_owned()
+            }
+        )));
+    }
     let mut all = held
         .as_ref()
         .map_or_else(Vec::new, |entry| entry.projects.clone());
-    all.extend(added.iter().cloned());
-    let mut ahead = held.map_or_else(Vec::new, |entry| entry.prepare.clone());
-    // The daemon names repositories by identity, which an origin URL is not.
-    match prepare {
-        Some(true) => ahead.extend(added.iter().cloned()),
-        Some(false) => ahead.retain(|project| !added.contains(project)),
-        None => {}
+    if !stops {
+        all.extend(added.iter().cloned());
     }
+    let mut ahead = held.map_or_else(Vec::new, |entry| entry.prepare.clone());
+    if prepare == Some(true) {
+        ahead.extend(named.iter().cloned());
+    }
+    ahead.retain(|project| !stopped.contains(project));
     let written = client
         .call::<method::MoveAllowTarget>(MoveAllowTargetParams {
             peer: peer.clone(),
@@ -285,6 +311,7 @@ pub(crate) async fn allow_to(
         .await
         .unwrap_or_else(|| "<this host>".to_owned());
     Ok(Ok(Allowed {
+        stopped: readable(&stopped),
         projects,
         own,
         prepared,
@@ -323,6 +350,13 @@ async fn run_allow_to(
     prepare: Option<bool>,
 ) -> Result<ExitCode, CliError> {
     match allow_to(host, paths, projects, policy, prepare).await? {
+        Ok(allowed) if !allowed.stopped.is_empty() => {
+            println!(
+                "No longer sent ahead to {host}: {}\n  their sessions can still move there",
+                allowed.stopped.join(", ")
+            );
+            Ok(ExitCode::SUCCESS)
+        }
         Ok(allowed) => {
             println!(
                 "Sessions may move to {host} from: {}\n  once, on {host}: pohunek move allow-from {}",

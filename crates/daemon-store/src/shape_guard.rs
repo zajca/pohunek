@@ -54,11 +54,11 @@ use serde_json::{json, Value};
 
 use super::schema::{MIGRATIONS, STORE_SCHEMA_VERSION};
 use super::{
-    ActiveAgentOrigin, BackgroundPolicy, CheckpointRecord, CheckpointSlot, CreateRequest, Custody, DesiredState, LaunchRights,
-    MoveOutcome, MoveRecord, MoveRequest, MoveRequester, MoveRole, MoveWhen,
-    NativeIdentityOrdering, PostCreate, ProjectRecord, Record, ResumeBinding, RuntimeRecord,
-    SentContent, SessionRecord, SessionTransaction, StoredInputRules, TransactionKind,
-    WorkerProcess, WorktreeBinding, WorktreeStatus,
+    ActiveAgentOrigin, BackgroundPolicy, CheckpointRecord, CheckpointSlot, CreateRequest, Custody,
+    DesiredState, LaunchRights, MoveOutcome, MoveRecord, MoveRequest, MoveRequester, MoveRole,
+    MoveWhen, NativeIdentityOrdering, PostCreate, ProjectRecord, Record, ResumeBinding,
+    RuntimeRecord, SentContent, SessionRecord, SessionTransaction, StoredInputRules,
+    TransactionKind, WorkerProcess, WorktreeBinding, WorktreeStatus,
 };
 use pohunek_native_session::{
     ExistenceCheckKind, NameMatch, NativeArg, NativeReferenceProvenance, SessionRefKind,

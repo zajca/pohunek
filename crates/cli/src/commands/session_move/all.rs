@@ -482,7 +482,9 @@ async fn consent_here(
     if !confirmed(&question)? {
         return Ok(checked);
     }
-    if let Err(text) = move_hosts::allow_to(&run.args.to, run.paths, repositories, None, None).await? {
+    if let Err(text) =
+        move_hosts::allow_to(&run.args.to, run.paths, repositories, None, None).await?
+    {
         report.add(run, run.ending(Outcome::Refused, None, text));
         return Ok(checked.into_iter().filter(|one| !needs(one)).collect());
     }

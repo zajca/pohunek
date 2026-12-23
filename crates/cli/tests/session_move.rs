@@ -53,6 +53,8 @@ struct Script {
     inspected: AtomicUsize,
     /// The `send` entry the list holds, and every write of the list.
     held_entry: Value,
+    /// The registered project the daemon lists.
+    project: Value,
     written: Arc<Mutex<Vec<(String, Value)>>>,
     /// The answer to every plan from the given call on, counted from zero.
     later_plan: Option<(usize, Value)>,
@@ -321,6 +323,13 @@ fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
                 return Ok(json!({"stream_id": "stream-1"}));
             }
             return Err(script.attach.clone().expect("a scripted attach"));
+        }
+        "project.list" => {
+            let listed: Vec<&Value> = Some(&script.project)
+                .filter(|project| !project.is_null())
+                .into_iter()
+                .collect();
+            json!(listed)
         }
         "move.peers" => {
             let send: Vec<&Value> = Some(&script.held_entry)
@@ -878,6 +887,61 @@ fn work_left_running_is_ended_only_after_a_yes() {
         )
     );
     assert!(asked.wait().expect("the CLI ends").success());
+}
+
+#[test]
+fn stopping_from_inside_the_repository_stops_it_and_allows_nothing_new() {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let peer = json!({"host_id": target_host_id(), "overlay": "netbird", "peer_id": "key-mac"});
+    let checkout = pohunek_test_support::tempdir().expect("a checkout");
+    let root = checkout.path().canonicalize().expect("canonical checkout");
+    let machines = Machines::new(
+        Script {
+            held_entry: json!({
+                "peer": peer,
+                "projects": ["github.com/acme/app"],
+                "prepare": ["github.com/acme/app"],
+            }),
+            project: json!({
+                "id": "p-1",
+                "label": "app",
+                "repo_root": root,
+                "git_common_dir": root.join(".git"),
+                "origin_url": "git@github.com:acme/app.git",
+                "source": "manual",
+                "is_bare": false,
+                "added_at": "2026-12-23T00:00:00Z",
+                "last_used_at": "2026-12-23T00:00:00Z",
+            }),
+            written: Arc::clone(&written),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    let bin = machines.here.root().join("bin");
+    FakeNetbird::new(machines.here.root(), &bin).install(&NbStatus::new(
+        "127.0.0.1",
+        vec![NbPeer::new(TARGET, "key-mac", "127.0.0.2")],
+    ));
+    let output = machines
+        .here
+        .command(pohunek_test_support::bin_exe("pohunek"))
+        .args(["move", "allow-to", TARGET, "--no-prepare"])
+        .current_dir(&root)
+        .env("PATH", &bin)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the CLI");
+    let (text, code) = screen(&output);
+    assert_eq!(
+        text,
+        "No longer sent ahead to mac-mini: github.com/acme/app\n\
+         \x20 their sessions can still move there\n"
+    );
+    assert_eq!(code, Some(0));
+    let written = written.lock().expect("written");
+    assert_eq!(written[0].1["prepare"], json!([]));
+    assert_eq!(written[0].1["projects"], json!(["github.com/acme/app"]));
 }
 
 #[test]

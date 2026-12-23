@@ -45,6 +45,7 @@ mod package;
 mod project;
 mod recovery;
 mod recovery_note;
+mod repository;
 mod runtime_id;
 mod sandbox;
 mod sandbox_setup;
@@ -235,6 +236,7 @@ pub use recovery_note::{
     RECOVERY_NOTE_VARIABLES, UNKNOWN_RECOVERY_NOTE_VALUE,
 };
 #[doc(inline)]
+pub use repository::repository_identity;
 pub use runtime_id::{
     BindingFieldError, BindingProvenance, CommandName, CommandNameError, DescriptorDigest,
     HistoricalRuntime, LaunchBinding, PackageDigest, PackageId, PackageIdentity, PackageVersion,

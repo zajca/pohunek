@@ -73,13 +73,13 @@ use tracing::warn;
 
 use pohunek_native_session::{NativeReferenceProvenance, NativeSessionLaunch, SessionRefKind};
 
+mod checkpoints;
 mod custody;
 mod dry_run;
 mod launch_pin;
 mod legacy_binding;
 #[cfg(test)]
 mod lib_tests;
-mod checkpoints;
 mod moves;
 #[cfg(test)]
 mod moves_tests;
@@ -93,11 +93,11 @@ mod shape_guard;
 #[cfg(test)]
 mod legacy_binding_tests;
 
+pub use checkpoints::{CheckpointRecord, CheckpointSlot};
 pub use custody::Custody;
 pub use dry_run::{DryRun, DryRunState};
 pub use launch_pin::LaunchPin;
 pub use legacy_binding::RecoveryOutcome;
-pub use checkpoints::{CheckpointRecord, CheckpointSlot};
 pub use moves::{
     BackgroundPolicy, CommitRefusal, CommitResult, MoveOutcome, MoveRecord, MoveRequest,
     MoveRequester, MoveRole, MoveWhen, PostCreate, ResolveResult, SentContent,
@@ -2651,7 +2651,7 @@ fn warn_rejected(line: &RejectedLine) {
 }
 
 /// Record kinds that never hold a session.
-const NON_SESSION_KINDS: [&str; 3] = ["resume", "worktree", "project"];
+const NON_SESSION_KINDS: [&str; 5] = ["resume", "worktree", "project", "move", "checkpoint"];
 
 /// Whether a rejected line with this `kind` may hold a session record: one
 /// whose discriminator is missing or unreadable still may.
@@ -2665,7 +2665,7 @@ pub fn may_hold_session(kind: Option<&str>) -> bool {
 /// missing or unreadable discriminator may.
 #[must_use]
 pub fn kind_may_pin(kind: Option<&str>) -> bool {
-    !matches!(kind, Some("worktree" | "project"))
+    !matches!(kind, Some("worktree" | "project" | "move" | "checkpoint"))
 }
 
 /// The package digests `record` pins: the launch binding and the context
