@@ -421,11 +421,9 @@ impl WorktreeManager {
         )?;
         let repository = canonical_or_original(&req.repo);
         if !is_git_repo(&repository, git) {
-            return Err(error(
-                ErrorClass::Runtime,
-                "not_a_git_repo",
-                format!("{} is not a git repository", repository.display()),
-                Some("pass --repo pointing at a git working tree".to_owned()),
+            return Err(crate::project::not_a_git_repo(
+                &repository,
+                &git.search_path,
             ));
         }
 

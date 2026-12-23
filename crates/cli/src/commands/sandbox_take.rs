@@ -5,6 +5,7 @@
 
 use std::process::ExitCode;
 
+use pohunek_client::ClientError;
 use protocol::{
     method, ProtocolError, SandboxNames, SandboxTakeOutcome, SandboxTakeParams, SandboxTakeResult,
     SandboxTakeState, SessionId, SANDBOX_IMPORT_REFUSED_CODE, SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
@@ -45,7 +46,7 @@ pub(crate) struct Args {
 pub(super) async fn run(host: &str, paths: &Paths, args: Args) -> Result<ExitCode, CliError> {
     let pinned = PinnedHost::resolve(host).await?;
     let target = resolve_target_pinned(&pinned, paths, &args.target).await?;
-    let mut client = Client::connect(host, paths).await?;
+    let mut client = Client::connect_pinned(&pinned, paths).await?;
     let mut params = SandboxTakeParams {
         session_id: SessionId(target.session_id),
         branch: args.branch,
@@ -110,7 +111,12 @@ fn seen_state(text: &str) -> Result<SandboxTakeState, String> {
 /// A refusal of the daemon with the commands of its remedy naming the session
 /// as the owner reaches it from here.
 fn on_host(mut error: CliError, host: &str, id: &str) -> CliError {
-    if let CliError::Protocol(refusal) = &mut error {
+    // A remote daemon's refusal is another variant than the local one.
+    if let CliError::Protocol(refusal)
+    | CliError::Client(ClientError::RemoteProtocol {
+        source: refusal, ..
+    }) = &mut error
+    {
         remote_commands(refusal, host, id);
     }
     error

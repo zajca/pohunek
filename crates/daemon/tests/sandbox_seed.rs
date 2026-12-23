@@ -346,6 +346,32 @@ async fn a_shallow_clone_without_an_author_is_worked_on_and_taken() {
     .await;
 }
 
+/// Adding the bare repository `other`, and starting a session in the project
+/// that was added before the setting, are refused with git's reason.
+async fn refusals_say_why_git_does_not_open(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    other: &Path,
+) {
+    let refusal = refused(local, method::PROJECT_ADD, json!({"path": other})).await;
+    assert!(refusal.msg.contains("safe.bareRepository"), "{refusal:?}");
+    let projects: Vec<protocol::ProjectInfo> = call(local, method::PROJECT_LIST, json!(null)).await;
+    let project = projects
+        .first()
+        .expect("the project of the session")
+        .id
+        .clone();
+    for sandbox in [false, true] {
+        let refusal = refused(
+            local,
+            method::SESSION_NEW,
+            json!({"agent": "shell", "cols": 80, "rows": 24, "sandbox": sandbox,
+                   "project": project, "branch": "another"}),
+        )
+        .await;
+        assert!(refusal.msg.contains("safe.bareRepository"), "{refusal:?}");
+    }
+}
+
 /// `git log -1 --format=%s <branch>` of the bare repository `at`.
 fn subject_of(at: &Path, branch: &str) -> String {
     let output = std::process::Command::new("git")
@@ -448,8 +474,7 @@ async fn a_bare_project_is_diffed_and_taken_where_git_opens_named_bare_repositor
         .expect("run git");
     assert!(!discovered.status.success(), "the setting is not in effect");
 
-    let refusal = refused(&mut local, method::PROJECT_ADD, json!({"path": other})).await;
-    assert!(refusal.msg.contains("safe.bareRepository"), "{refusal:?}");
+    refusals_say_why_git_does_not_open(&mut local, &other).await;
 
     let diff: protocol::SessionDiffResult = call(
         &mut local,

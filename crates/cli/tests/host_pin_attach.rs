@@ -277,6 +277,22 @@ fn serve_connection(
             .expect("write the fixture response");
             continue;
         }
+        if request.method() == protocol::method::SANDBOX_TAKE {
+            let refusal = protocol::ProtocolError::new(
+                protocol::ErrorClass::Runtime,
+                protocol::SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
+                "the commits hold files that tools run by themselves",
+                Some(format!(
+                    "read them under `pohunek session diff {SESSION_ID}`; \
+                     `pohunek sandbox take {SESSION_ID} --expect a::` takes them"
+                )),
+            );
+            let response = Response::err(PROTOCOL_VERSION, request.id(), refusal)
+                .expect("valid fixture response");
+            let line = serde_json::to_string(&response).expect("serialize the response");
+            writeln!(reader.get_mut(), "{line}").expect("write the fixture response");
+            continue;
+        }
         if request.method() == protocol::method::SESSION_RESUME {
             let refusal = protocol::ProtocolError::new(
                 protocol::ErrorClass::Daemon,
@@ -586,4 +602,22 @@ fn a_sandbox_diff_of_a_remote_host_names_the_host_in_the_take_it_offers() {
         shown.contains(&format!("`pohunek sandbox take {target} --expect a::`")),
         "{shown}"
     );
+}
+
+#[test]
+fn a_take_refusal_of_a_remote_host_names_the_host_in_both_commands() {
+    let scene = Scene::new(false);
+    let target = format!("peer-a/{SESSION_ID}");
+    let output = scene
+        .command_of(&["sandbox", "take", target.as_str()])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pohunek sandbox take");
+    let shown = String::from_utf8_lossy(&output.stderr);
+    for command in ["session diff", "sandbox take"] {
+        assert!(
+            shown.contains(&format!("`pohunek {command} {target}")),
+            "{command}: {shown}"
+        );
+    }
 }

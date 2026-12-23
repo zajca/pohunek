@@ -61,12 +61,7 @@ pub(crate) fn start_point(
     }
     let repository = &req.repo;
     if !is_git_repo(repository, git) {
-        return Err(error(
-            ErrorClass::Runtime,
-            "not_a_git_repo",
-            format!("{} is not a git repository", repository.display()),
-            Some("pass --repo pointing at a git working tree".to_owned()),
-        ));
+        return Err(crate::project::not_a_git_repo(repository, search_path));
     }
     let mut warnings = Vec::new();
     let mut guards = Vec::new();
