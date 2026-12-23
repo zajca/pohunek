@@ -177,14 +177,14 @@ async fn end_worker(id: &SessionId, signal: &str) {
 /// The files the environment names, or `None` after saying why nothing ran.
 fn released_files() -> Option<[PathBuf; 6]> {
     let files = [
-        "POHUNEK_SANDBOX_FIRECRACKER",
-        "POHUNEK_SANDBOX_CPU_HELPER",
-        "POHUNEK_SANDBOX_ROOTFS",
-        "POHUNEK_SANDBOX_KERNEL",
-        "POHUNEK_SANDBOX_SUPERVISOR",
-        "POHUNEK_SANDBOX_GUEST",
+        std::env::var_os("POHUNEK_SANDBOX_FIRECRACKER"),
+        std::env::var_os("POHUNEK_SANDBOX_CPU_HELPER"),
+        std::env::var_os("POHUNEK_SANDBOX_ROOTFS"),
+        std::env::var_os("POHUNEK_SANDBOX_KERNEL"),
+        std::env::var_os("POHUNEK_SANDBOX_SUPERVISOR"),
+        std::env::var_os("POHUNEK_SANDBOX_GUEST"),
     ]
-    .map(|name| std::env::var_os(name).map(PathBuf::from));
+    .map(|value| value.map(PathBuf::from));
     let [Some(monitor), Some(helper), Some(rootfs), Some(kernel), Some(supervisor), Some(guest)] =
         files
     else {

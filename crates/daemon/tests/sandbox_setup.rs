@@ -100,6 +100,7 @@ async fn instance_for_a_repository(directory: &Path, config: SandboxHostConfig) 
     git(&["commit", "-q", "--allow-empty", "-m", "elsewhere"]);
     let elsewhere = git(&["rev-parse", "HEAD"]);
     let work = Work {
+        git: PathBuf::from("/usr/bin/git"),
         repository: repository.clone(),
         checkout: Checkout {
             path: "/home/owner/work".to_owned(),

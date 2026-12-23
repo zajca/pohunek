@@ -79,6 +79,8 @@ pub struct MachineSize {
 /// What a session works on inside its machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Work {
+    /// The host's `git`, which reads the repository.
+    pub git: PathBuf,
     /// The owner's repository.
     pub repository: PathBuf,
     /// The clone inside, its base commit and branch and who commits there.
@@ -195,7 +197,7 @@ impl SandboxHost {
         let seeds = self.config.directory.join(SEEDS);
         create_private_directory(&seeds).map_err(|error| failed(error.to_string()))?;
         let commit = &work.checkout.commit;
-        let repository = seed::repository(&seeds, &work.repository, commit)
+        let repository = seed::repository(&work.git, &seeds, &work.repository, commit)
             .await
             .map_err(|error| failed(format!("the seed cannot be built: {error}")))?;
         let disk = seeds.join(format!("{commit}.ext4"));

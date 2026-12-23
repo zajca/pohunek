@@ -20,6 +20,7 @@ const SEED_REF: &str = "refs/heads/base";
 /// Nothing of the source but the objects `commit` reaches goes in: no other
 /// ref, no stash, no configuration, hook or remote.
 pub(super) async fn repository(
+    git: &Path,
     seeds: &Path,
     repository: &Path,
     commit: &str,
@@ -34,11 +35,11 @@ pub(super) async fn repository(
         _ => {}
     }
     // Without a template, so no hook or description of the host comes with it.
-    run(git()
+    run(host_git(git)
         .args(["init", "--quiet", "--bare", "--template="])
         .arg(&staged))
     .await?;
-    let mut pack = git();
+    let mut pack = host_git(git);
     pack.arg("-C")
         .arg(repository)
         .args(["pack-objects", "--revs", "--stdout", "--quiet"])
@@ -46,7 +47,7 @@ pub(super) async fn repository(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut pack = pack.spawn()?;
-    let mut index = git();
+    let mut index = host_git(git);
     index
         .arg("-C")
         .arg(&staged)
@@ -70,7 +71,7 @@ pub(super) async fn repository(
             return Err(io::Error::other(format!("git {what} ended with {status}")));
         }
     }
-    run(git()
+    run(host_git(git)
         .arg("-C")
         .arg(&staged)
         .args(["update-ref", SEED_REF, commit]))
@@ -129,15 +130,10 @@ fn entries(directory: &Path) -> io::Result<Vec<PathBuf>> {
     }
 }
 
-/// The host's git, without the variables that would point it elsewhere.
-fn git() -> Command {
-    let mut command = Command::new("git");
-    command
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_COMMON_DIR")
-        .kill_on_drop(true);
+/// The daemon's `git`, run without blocking and ended with its caller.
+fn host_git(git: &Path) -> Command {
+    let mut command = Command::from(crate::git::command_of(git));
+    command.kill_on_drop(true);
     command
 }
 

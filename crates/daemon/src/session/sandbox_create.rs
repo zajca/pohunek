@@ -200,6 +200,8 @@ impl SessionRegistry {
             )
         })?;
         check_target_options(params)?;
+        let git = crate::git::executable(search_path)
+            .map_err(|message| runtime_error("git_failed", message))?;
         let (project, _detected) = self.resolve_project(params, search_path).await?;
         let repo = params
             .repo
@@ -215,9 +217,9 @@ impl SessionRegistry {
             .clone()
             .unwrap_or_else(|| format!("sandbox/{}", params.name.as_deref().unwrap_or(&id.0)));
         crate::worktree::validate_git_ref_arg(&branch, "branch")?;
-        let checked_out = checked_out_at(&repo, params).await?;
-        let commit = base_commit(&checked_out, params, project.as_ref()).await?;
-        let uncommitted = git_line(&checked_out, &["status", "--porcelain"])
+        let checked_out = checked_out_at(&git, &repo, params).await?;
+        let commit = base_commit(&git, &checked_out, params, project.as_ref()).await?;
+        let uncommitted = git_line(&git, &checked_out, &["status", "--porcelain"])
             .await?
             .is_some();
         let manager = self.inner.worktree.clone().ok_or_else(|| {
@@ -231,10 +233,10 @@ impl SessionRegistry {
             path: path.to_string_lossy().into_owned(),
             commit: commit.clone(),
             branch: branch.clone(),
-            author_name: git_line(&repo, &["config", "user.name"])
+            author_name: git_line(&git, &repo, &["config", "user.name"])
                 .await?
                 .unwrap_or_default(),
-            author_email: git_line(&repo, &["config", "user.email"])
+            author_email: git_line(&git, &repo, &["config", "user.email"])
                 .await?
                 .unwrap_or_default(),
         };
@@ -242,6 +244,7 @@ impl SessionRegistry {
             .prepare(
                 &id.0,
                 &Work {
+                    git: git.clone(),
                     repository: repo.clone(),
                     checkout,
                 },
@@ -309,11 +312,15 @@ fn check_target_options(params: &SessionNewParams) -> Result<(), ProtocolError> 
 /// # Errors
 ///
 /// Returns `bad_request` for a directory below the root of its checkout.
-async fn checked_out_at(repo: &Path, params: &SessionNewParams) -> Result<PathBuf, ProtocolError> {
+async fn checked_out_at(
+    git: &Path,
+    repo: &Path,
+    params: &SessionNewParams,
+) -> Result<PathBuf, ProtocolError> {
     let Some(cwd) = params.cwd.as_deref() else {
         return Ok(repo.to_path_buf());
     };
-    if git_line(cwd, &["rev-parse", "--show-prefix"])
+    if git_line(git, cwd, &["rev-parse", "--show-prefix"])
         .await?
         .is_some()
     {
@@ -331,6 +338,7 @@ async fn checked_out_at(repo: &Path, params: &SessionNewParams) -> Result<PathBu
 ///
 /// Returns `invalid_base_branch` for a name that is no commit.
 async fn base_commit(
+    git: &Path,
     repo: &Path,
     params: &SessionNewParams,
     project: Option<&ProjectRecord>,
@@ -342,7 +350,7 @@ async fn base_commit(
         .unwrap_or_else(|| "HEAD".to_owned());
     crate::worktree::validate_git_ref_arg(&base, "base branch")?;
     let commit = format!("{base}^{{commit}}");
-    git_line(repo, &["rev-parse", "--verify", &commit])
+    git_line(git, repo, &["rev-parse", "--verify", &commit])
         .await?
         .ok_or_else(|| {
             ProtocolError::new(
@@ -360,14 +368,15 @@ async fn base_commit(
 /// # Errors
 ///
 /// Returns an error when git cannot run.
-async fn git_line(repository: &Path, arguments: &[&str]) -> Result<Option<String>, ProtocolError> {
-    let output = tokio::process::Command::new("git")
+async fn git_line(
+    git: &Path,
+    repository: &Path,
+    arguments: &[&str],
+) -> Result<Option<String>, ProtocolError> {
+    let output = tokio::process::Command::from(crate::git::command_of(git))
         .arg("-C")
         .arg(repository)
         .args(arguments)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
