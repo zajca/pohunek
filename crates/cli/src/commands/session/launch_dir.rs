@@ -12,7 +12,7 @@ use crate::paths::Paths;
 use crate::target::is_local_host;
 
 /// A connection with the request deadline `--request-timeout-ms` asks for.
-pub(super) async fn connect_for_new(
+pub(in crate::commands) async fn connect_for_new(
     host: &str,
     paths: &Paths,
     args: &NewArgs,
@@ -41,7 +41,10 @@ pub(super) async fn connect_for_new(
 /// auto-detects the project we are standing in. A remote start sends
 /// no default path and requires a `--project` reference (or `--repo` for
 /// first-introduction), failing fast before any connection is dialed.
-pub(super) fn prepare_new_args(host: &str, args: NewArgs) -> Result<NewArgs, CliError> {
+pub(in crate::commands) fn prepare_new_args(
+    host: &str,
+    args: NewArgs,
+) -> Result<NewArgs, CliError> {
     let remote = !is_local_host(host);
     if remote && args.project.is_none() && args.repo.is_none() {
         return Err(CliError::RemoteTargetRequired);

@@ -19,7 +19,9 @@ use crate::package_methods::{
 };
 
 /// The outcome of the `sandbox` check of `daemon.doctor`, when it has one.
-async fn doctor_sandbox(local: &mut Framed<UnixStream, LinesCodec>) -> Option<DoctorStatus> {
+pub(crate) async fn doctor_sandbox(
+    local: &mut Framed<UnixStream, LinesCodec>,
+) -> Option<DoctorStatus> {
     let result: DaemonDoctorResult = call(local, method::DAEMON_DOCTOR, json!(null)).await;
     result
         .report
@@ -358,6 +360,35 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     takes_the_pinned_toolchain(&mut local, &servers.socket, directory.path(), &repository).await;
     starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
     starts_from_what_origin_holds(&mut local, &servers.socket, directory.path(), &repository).await;
+    a_required_repository_is_sandboxed_unasked(&mut local, &repository).await;
+}
+
+/// A repository that requires a sandbox gets one for a client that does not
+/// know of sandboxes.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn a_required_repository_is_sandboxed_unasked(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    repository: &Path,
+) {
+    std::fs::create_dir_all(repository.join(".pohunek")).expect("create .pohunek");
+    std::fs::write(
+        repository.join(".pohunek/sandbox.toml"),
+        "required = true\n",
+    )
+    .expect("write the policy");
+    let created: protocol::SessionNewResult = call(
+        local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "repo": repository, "name": "unasked"}),
+    )
+    .await;
+    assert!(created.session.sandbox.is_some(), "{:?}", created.session);
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": created.session.id}),
+    )
+    .await;
 }
 
 /// What the program of a new session finds: the commit of the host, nothing

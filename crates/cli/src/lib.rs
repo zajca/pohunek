@@ -2728,6 +2728,14 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 } => {
                     commands::project::run_rename(&host, &paths, &reference, &name, json).await?;
                 }
+                ProjectAction::Set {
+                    reference,
+                    sandbox,
+                    json,
+                } => {
+                    let required = sandbox == "required";
+                    commands::project::run_set(&host, &paths, &reference, required, json).await?;
+                }
                 ProjectAction::Rm {
                     reference,
                     prune_worktrees,

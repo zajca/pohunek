@@ -37,7 +37,7 @@ use serde::Serialize;
 mod launch_dir;
 mod remove;
 
-use launch_dir::{connect_for_new, prepare_new_args};
+pub(super) use launch_dir::{connect_for_new, prepare_new_args};
 pub(crate) use remove::run_remove;
 
 use super::hooks_question;
@@ -876,7 +876,7 @@ fn requested_fetched_ref(
 
 /// Sends `session.new`, asking about repository scripts where the terminal
 /// allows it and repeating the same request once the question is answered.
-async fn start_answering(
+pub(super) async fn start_answering(
     client: &mut Client,
     host: &str,
     args: &NewArgs,
@@ -953,7 +953,7 @@ pub(crate) async fn run_new(
     {
         client = connect_for_new(host, paths, &args).await?;
     }
-    let result = start_answering(&mut client, host, &args, json).await?;
+    let result = sandbox::start_setting_up(&mut client, host, paths, &args, json).await?;
     let info = &result.session;
 
     // We asked the daemon to inject an initial prompt but it did not confirm

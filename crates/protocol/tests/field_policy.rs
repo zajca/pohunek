@@ -595,6 +595,7 @@ const ROWS: &[Row] = &[
     row!(ProjectRemoveParams, Lenient, LENIENT_PARAMS),
     row!(ProjectRemoveResult, Lenient, LENIENT_RESULT),
     row!(ProjectRenameParams, Lenient, LENIENT_PARAMS),
+    row!(ProjectSetSandboxParams, Strict, PARAMS_STRICT),
     row!(ProjectShowParams, Lenient, LENIENT_PARAMS),
     row!(ProjectShowResult, Lenient, LENIENT_RESULT),
     row!(RuntimeInventoryEvent, Lenient, LENIENT_EVENT),

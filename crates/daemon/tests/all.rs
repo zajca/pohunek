@@ -103,6 +103,8 @@ mod remote_tcp;
 mod resize_after_restart;
 #[path = "runtime_drop_wedged_blocking.rs"]
 mod runtime_drop_wedged_blocking;
+#[path = "sandbox_policy.rs"]
+mod sandbox_policy;
 #[path = "sandbox_refusal.rs"]
 mod sandbox_refusal;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

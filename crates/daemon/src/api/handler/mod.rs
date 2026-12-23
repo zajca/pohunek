@@ -757,6 +757,9 @@ async fn handle_negotiated(
         method::PROJECT_ADD => project::handle_project_add(request, &state.sessions).await,
         method::PROJECT_SHOW => project::handle_project_show(request, &state.sessions).await,
         method::PROJECT_RENAME => project::handle_project_rename(request, &state.sessions).await,
+        method::PROJECT_SET_SANDBOX => {
+            project::handle_project_set_sandbox(request, &state.sessions).await
+        }
         method::PROJECT_HOOK_SCRIPTS => {
             let answerable = may_answer_hooks(state).await;
             project_hooks::handle_project_hook_scripts(request, &state.sessions, answerable).await

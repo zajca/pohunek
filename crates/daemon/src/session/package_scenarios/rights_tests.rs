@@ -568,6 +568,7 @@ async fn assert_bare_session_unlimited(fixture: &Fixture, id: &SessionId, packag
         protocol::method::SANDBOX_TAKE,
         protocol::method::SANDBOX_SETUP,
         protocol::method::SESSION_REMOVE_DISCARDING_WORK,
+        protocol::method::PROJECT_SET_SANDBOX,
     ] {
         let answer = call_from(fixture, id, method, serde_json::json!(5)).await;
         let error = answer.expect_err("refused");
@@ -785,4 +786,58 @@ async fn a_deleted_profile_named_like_its_runtime_closes_once_the_runtime_is_not
         .stop(&created.id)
         .await
         .expect("stop the session");
+}
+
+/// Forgetting the record of a project forgets that it requires a sandbox, so
+/// only the owner removes such a one.
+#[tokio::test]
+async fn a_session_cannot_forget_a_project_that_requires_a_sandbox() {
+    let (fixture, _package, dir, _gate, _store) =
+        super::tests::session_fixture("rights-required").await;
+    let created = fixture
+        .registry
+        .create(super::tests::new_params(&dir))
+        .await
+        .expect("create");
+    let repository = temp_dir("rights-required-repository");
+    let initialized = pohunek_test_support::git::command()
+        .args(["init", "-q"])
+        .arg(&repository)
+        .status()
+        .expect("run git");
+    assert!(initialized.success());
+    let projects = fixture
+        .registry
+        .projects()
+        .expect("the fixture has a store");
+    let project = projects
+        .add(
+            &repository,
+            None,
+            None,
+            &crate::runtime::SearchPath::process(),
+        )
+        .expect("add the project");
+    projects
+        .set_sandbox_required(&project.id, true)
+        .expect("require a sandbox");
+
+    for prune_worktrees in [false, true] {
+        let params = serde_json::json!({
+            "reference": project.id,
+            "prune_worktrees": prune_worktrees,
+        });
+        let error = call_from(
+            &fixture,
+            &created.id,
+            protocol::method::PROJECT_REMOVE,
+            params,
+        )
+        .await
+        .expect_err("refused");
+        assert_eq!(error.code, "session_right_denied", "{error:?}");
+        assert!(error.msg.contains("reason=owner_only"), "{error:?}");
+    }
+    projects.resolve(&project.id).expect("the record stays");
+    fixture.registry.stop(&created.id).await.expect("stop");
 }

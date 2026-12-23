@@ -380,6 +380,19 @@ pub struct ProjectRenameParams {
     pub name: String,
 }
 
+/// Parameters for `project.set_sandbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ProjectSetSandboxParams.ts"))]
+pub struct ProjectSetSandboxParams {
+    /// The `<id|label>` reference to resolve.
+    pub reference: String,
+    /// Whether the project's sessions must run in a sandbox. A repository's
+    /// own `.pohunek/sandbox.toml` can require one whatever this says.
+    pub required: bool,
+}
+
 /// Parameters for `project.remove`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

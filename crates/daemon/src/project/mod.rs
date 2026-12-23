@@ -413,6 +413,20 @@ impl ProjectManager {
             .ok_or_else(|| project_not_found(reference))
     }
 
+    /// Records whether the sessions of the project `reference` names must run
+    /// in a sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::resolve`] and of the store.
+    pub fn set_sandbox_required(
+        &self,
+        reference: &str,
+        required: bool,
+    ) -> Result<ProjectInfo, ProtocolError> {
+        self.update_record(reference, |record| record.sandbox_required = required)
+    }
+
     /// Forget a project record (`project rm`). Only removes the record; it never
     /// touches the on-disk repository or its worktrees (pruning owned worktrees is
     /// the worktree-linkage milestone). Returns whether a record was removed.

@@ -129,6 +129,10 @@ static METHODS: &[MethodDescriptor] = &[
         description: "Set a project's custom display name.",
     },
     MethodDescriptor {
+        wire_name: "project.set_sandbox",
+        description: "Set whether a project's sessions must run in a sandbox.",
+    },
+    MethodDescriptor {
         wire_name: "project.show",
         description: "Show a project plus its live worktrees.",
     },

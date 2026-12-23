@@ -13,15 +13,16 @@ use std::sync::Arc;
 use protocol::{
     CandidateSource, ProjectActionParams, ProjectActionsParams, ProjectActionsResult,
     ProjectAddParams, ProjectCandidatesParams, ProjectListParams, ProjectPromptParams,
-    ProjectRemoveParams, ProjectRenameParams, ProjectShowParams, ProtocolError, Request, Response,
+    ProjectRemoveParams, ProjectRenameParams, ProjectSetSandboxParams, ProjectShowParams,
+    ProtocolError, Request, Response,
 };
 
-use super::caller_rule::{removal_error, tree_of};
+use super::caller_rule::{refuse, removal_error, tree_of};
 use super::util::{error_value, ok_value, parse_optional_params, parse_params};
 use super::{caller_class, ControlTransport, DaemonState};
 use crate::project::candidates::{self, Inputs, OwnedSession};
 use crate::project::{LiveSession, ProjectConfigResolver, ProjectManager};
-use crate::session::SessionRegistry;
+use crate::session::{rights::CallerClass, SessionRegistry};
 
 /// Resolve the project manager, or a typed error response when the daemon has no
 /// metadata store configured (so projects are unavailable).
@@ -371,6 +372,40 @@ pub(super) async fn handle_project_rename(
     run_project_blocking(request, move || pm.rename(&reference, name)).await
 }
 
+/// `project.set_sandbox`: require a sandbox for a project's sessions, or stop
+/// requiring one.
+pub(super) async fn handle_project_set_sandbox(
+    request: &Request,
+    sessions: &SessionRegistry,
+) -> Response {
+    let params = match parse_params::<ProjectSetSandboxParams>(request) {
+        Ok(params) => params,
+        Err(err) => return error_value(request, err),
+    };
+    let pm = match require_projects(request, sessions) {
+        Ok(pm) => pm,
+        Err(resp) => return resp,
+    };
+    // A requirement this daemon cannot meet would stop every session of the
+    // project; lifting one is always possible.
+    if params.required && sessions.sandbox_host().is_none() {
+        return error_value(
+            request,
+            ProtocolError::new(
+                protocol::ErrorClass::Daemon,
+                protocol::SANDBOX_UNAVAILABLE_CODE,
+                "this daemon runs no sandboxed sessions, so no project can require one",
+                None,
+            ),
+        );
+    }
+    let (reference, required) = (params.reference, params.required);
+    run_project_blocking(request, move || {
+        pm.set_sandbox_required(&reference, required)
+    })
+    .await
+}
+
 /// `project.remove`: forget a project record, optionally pruning pohunek-owned
 /// worktrees for it (`--prune-worktrees`); never touches the main checkout or
 /// unowned worktrees.
@@ -396,6 +431,15 @@ pub(super) async fn handle_project_remove(request: &Request, state: &DaemonState
     // Only a prune deletes worktrees, so only a prune is bound to the
     // caller's tree.
     let class = caller_class(state).await;
+    // Forgetting a record forgets its sandbox requirement, which is the
+    // owner's to lift. A reference that does not resolve fails below.
+    let requires_sandbox = sessions
+        .projects()
+        .and_then(|projects| projects.resolve(&params.reference).ok())
+        .is_some_and(|record| record.sandbox_required);
+    if requires_sandbox && !matches!(class, CallerClass::Owner | CallerClass::OwnerShell(_)) {
+        return error_value(request, refuse(request, state, &class, "-", "owner_only"));
+    }
     let tree = if params.prune_worktrees {
         match tree_of(request, state, &class).await {
             Ok(tree) => tree,

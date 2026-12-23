@@ -941,6 +941,11 @@ impl SessionRegistry {
             search_path,
             sandbox,
         } = spec;
+        if sandbox.is_none() {
+            self.refuse_where_required(&cwd, project_id.as_deref(), &search_path)
+                .await
+                .map_err(LaunchFailure::Cleaned)?;
+        }
         let command = match &sandbox {
             Some(start) => sandboxed_command(command, start),
             None => command,

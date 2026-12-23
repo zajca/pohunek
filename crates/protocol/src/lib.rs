@@ -202,9 +202,10 @@ pub use project::{
     ProjectActionsResult, ProjectAddParams, ProjectAnswerHooksParams, ProjectCandidate,
     ProjectCandidatesParams, ProjectCandidatesResult, ProjectHookScriptsParams, ProjectInfo,
     ProjectListFilter, ProjectListParams, ProjectPromptParams, ProjectPromptResult,
-    ProjectRemoveParams, ProjectRemoveResult, ProjectRenameParams, ProjectShowParams,
-    ProjectShowResult, ProjectSource, ProjectWorktree, PromptLayer, ProviderKind, RepoHookKind,
-    RepoHookScript, RepoHookState, WorktreeRemoveParams, WorktreeRemoveResult,
+    ProjectRemoveParams, ProjectRemoveResult, ProjectRenameParams, ProjectSetSandboxParams,
+    ProjectShowParams, ProjectShowResult, ProjectSource, ProjectWorktree, PromptLayer,
+    ProviderKind, RepoHookKind, RepoHookScript, RepoHookState, WorktreeRemoveParams,
+    WorktreeRemoveResult,
 };
 #[doc(inline)]
 pub use recovery::{

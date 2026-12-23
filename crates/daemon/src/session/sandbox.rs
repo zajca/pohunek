@@ -5,6 +5,7 @@
 
 // Rust guideline compliant 2026-12-22
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -145,6 +146,117 @@ pub(super) fn unavailable(message: String) -> ProtocolError {
         message,
         Some("start a new session without a sandbox".to_owned()),
     )
+}
+
+impl SessionRegistry {
+    /// Turns `params` into a sandboxed create when its repository requires
+    /// one, whatever the client asked for, before anything is made for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `sandbox_required` when this daemon runs no sandbox or a policy
+    /// file cannot be read, and the errors of project resolution.
+    pub(super) async fn require_policy(
+        &self,
+        params: &mut SessionNewParams,
+        search_path: &crate::runtime::SearchPath,
+    ) -> Result<(), ProtocolError> {
+        if params.sandbox {
+            return Ok(());
+        }
+        let mut project = None;
+        let directory = match (self.projects(), &params.project) {
+            (Some(projects), Some(reference)) => {
+                let record = projects.resolve(reference)?;
+                project = Some(record.id());
+                Some(record.repo_root)
+            }
+            _ => params.repo.clone().or_else(|| params.cwd.clone()),
+        };
+        // Without any, the session starts where the daemon runs.
+        let Some(directory) = directory.or_else(|| std::env::current_dir().ok()) else {
+            return Ok(());
+        };
+        let revisions = params
+            .branch
+            .iter()
+            .chain(&params.base_branch)
+            .cloned()
+            .collect();
+        if !self
+            .policy_requires(directory, project, revisions, search_path)
+            .await?
+        {
+            return Ok(());
+        }
+        if self.sandbox_host().is_none() {
+            return Err(crate::sandbox_policy::required(
+                "this repository requires a sandbox, and this daemon runs none",
+                "remove its .pohunek/sandbox.toml requirement or run \\
+                 `pohunek project set <project> --sandbox off`",
+            ));
+        }
+        params.sandbox = true;
+        Ok(())
+    }
+
+    /// Refuses to start a program on the host in `directory` when its
+    /// repository requires a sandbox. Every host launch passes it, including
+    /// one from a session stored before the requirement.
+    ///
+    /// # Errors
+    ///
+    /// Returns `sandbox_required`, and the errors of [`Self::require_policy`].
+    pub(super) async fn refuse_where_required(
+        &self,
+        directory: &Path,
+        project: Option<&str>,
+        search_path: &crate::runtime::SearchPath,
+    ) -> Result<(), ProtocolError> {
+        let requires = self
+            .policy_requires(
+                directory.to_path_buf(),
+                project.map(str::to_owned),
+                Vec::new(),
+                search_path,
+            )
+            .await?;
+        if requires {
+            return Err(crate::sandbox_policy::required(
+                "this repository requires a sandbox, and this session would run on the host",
+                "start a new session with --sandbox",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn policy_requires(
+        &self,
+        directory: PathBuf,
+        project: Option<String>,
+        revisions: Vec<String>,
+        search_path: &crate::runtime::SearchPath,
+    ) -> Result<bool, ProtocolError> {
+        let projects = self.projects();
+        let search_path = search_path.clone();
+        self.inner
+            .background
+            .spawn_blocking("sandbox_policy", move || {
+                crate::sandbox_policy::requires(
+                    projects.as_deref(),
+                    &crate::sandbox_policy::Subject {
+                        directory: &directory,
+                        project_id: project.as_deref(),
+                        revisions: &revisions,
+                    },
+                    &search_path,
+                )
+            })
+            .await
+            .map_err(|_join_error| {
+                super::runtime_error("sandbox_policy_failed", "reading the policy panicked")
+            })?
+    }
 }
 
 #[cfg(test)]

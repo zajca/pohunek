@@ -7,7 +7,7 @@
 //! after the capability check.
 
 use pohunek_test_support::env::TestEnv;
-use protocol::{Request, Response, PROTOCOL_VERSION};
+use protocol::{ProtocolError, Request, Response, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -133,6 +133,13 @@ pub(crate) struct ScriptedDaemon {
 
 impl ScriptedDaemon {
     pub(crate) fn start(answer: impl Fn(&Request) -> Value + Send + Sync + 'static) -> Self {
+        Self::start_refusing(move |request| Ok(answer(request)))
+    }
+
+    /// [`Self::start`] for a fixture that also refuses requests.
+    pub(crate) fn start_refusing(
+        answer: impl Fn(&Request) -> Result<Value, ProtocolError> + Send + Sync + 'static,
+    ) -> Self {
         let (env, paths, socket) = private_paths();
         let listener = UnixListener::bind(&socket).expect("bind fixture daemon");
         let answer = std::sync::Arc::new(answer);
@@ -147,7 +154,7 @@ impl ScriptedDaemon {
                         let request: Request = serde_json::from_str(&line).expect("decode request");
                         line.clear();
                         let value = if request.method() == protocol::method::DAEMON_HEALTH {
-                            health()
+                            Ok(health())
                         } else {
                             answer(&request)
                         };
@@ -179,12 +186,17 @@ fn health() -> Value {
 }
 
 /// Answers `request` with `value`; the client may have closed the connection.
-async fn reply(stream: &mut BufReader<UnixStream>, request: &Request, value: Value) {
-    let response = Response::ok(
-        request.version_range().maximum(),
-        request.id().to_owned(),
-        value,
-    )
+async fn reply(
+    stream: &mut BufReader<UnixStream>,
+    request: &Request,
+    value: Result<Value, ProtocolError>,
+) {
+    let version = request.version_range().maximum();
+    let id = request.id().to_owned();
+    let response = match value {
+        Ok(value) => Response::ok(version, id, value),
+        Err(error) => Response::err(version, id, error),
+    }
     .expect("valid response");
     let mut encoded = serde_json::to_vec(&response).expect("encode response");
     encoded.push(b'\n');

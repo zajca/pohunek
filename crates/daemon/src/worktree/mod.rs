@@ -589,12 +589,13 @@ impl WorktreeManager {
         let gate = self.create_gate(req);
         let existed = branch_exists(&repository, git, &req.branch);
         let new_branch = matches!(existed, Ok(false)).then_some(req.branch.as_str());
+        let revision = match &remote {
+            Some(plan) => plan.source(&req.branch).commit,
+            None if matches!(existed, Ok(true)) => format!("refs/heads/{}", req.branch),
+            None => start_point.clone(),
+        };
+        crate::sandbox_policy::refuse_required_commit(&repository, &revision, &git.search_path)?;
         if let Some(gate) = &gate {
-            let revision = match &remote {
-                Some(plan) => plan.source(&req.branch).commit,
-                None if matches!(existed, Ok(true)) => format!("refs/heads/{}", req.branch),
-                None => start_point.clone(),
-            };
             let held = matches!(existed, Ok(true)).then_some(req.branch.as_str());
             gate.before_checkout(&repository, &revision, git)
                 .map_err(|refusal| remote::unless_held(refusal, &repository, git, held))?;

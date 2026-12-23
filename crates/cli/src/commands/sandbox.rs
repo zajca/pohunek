@@ -25,6 +25,7 @@ use crate::client::{Client, PinnedHost};
 use crate::commands::plugin::sanitize;
 use crate::commands::plugin_index::{checked_url, redirect_policy};
 use crate::commands::render_json;
+use crate::commands::session::{connect_for_new, start_answering, NewArgs};
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::target::Target;
@@ -258,6 +259,34 @@ pub(crate) async fn ready_for_create(
         Ok(true)
     } else {
         Err(not_ready(&status))
+    }
+}
+
+/// `session.new`, with the setup of `--sandbox` for a project that requires a
+/// sandbox the client did not ask for.
+///
+/// # Errors
+///
+/// Those of the create and of [`ready_for_create`].
+pub(super) async fn start_setting_up(
+    client: &mut Client,
+    host: &str,
+    paths: &Paths,
+    args: &NewArgs,
+    json: bool,
+) -> Result<protocol::SessionNewResult, CliError> {
+    match start_answering(client, host, args, json).await {
+        Err(CliError::Protocol(error))
+            if !args.sandbox && error.code == SANDBOX_UNAVAILABLE_CODE =>
+        {
+            let confirm = may_ask(json).then_some(confirm_on_terminal as _);
+            if !ready_for_create(host, paths, confirm).await? {
+                return Err(CliError::Protocol(error));
+            }
+            *client = connect_for_new(host, paths, args).await?;
+            start_answering(client, host, args, json).await
+        }
+        result => result,
     }
 }
 

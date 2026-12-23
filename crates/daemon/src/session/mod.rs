@@ -3913,6 +3913,7 @@ impl SessionRegistry {
                 return Ok(CreateOutcome::replay(*session));
             }
         };
+        self.require_policy(&mut params, &search_path).await?;
         // Resolve and validate the runtime before resolving a target: target
         // resolution may bind a git worktree.
         let resolved = host::LaunchSource::OwnerLocal {
@@ -3920,9 +3921,8 @@ impl SessionRegistry {
             options: params.agent_options.clone(),
         }
         .resolve(&self.inner.profiles)?;
-        // Frozen into the session so a later resume can tell whether the
-        // profile still is the one the session launched under. A host that
-        // cannot key revisions launches no profile-backed session.
+        // Frozen into the session, so a resume can tell a changed profile. A
+        // host that cannot key revisions launches no profile-backed session.
         let profile_revision = self.inner.profiles.revision_of(&resolved)?;
         let secret_env = LaunchEnv::new(resolved.bind_secret_env(secret_env)?);
         if params.sandbox {

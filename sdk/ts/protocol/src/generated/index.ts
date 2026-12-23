@@ -194,6 +194,7 @@ export type { ProjectPromptResult } from "./ProjectPromptResult";
 export type { ProjectRemoveParams } from "./ProjectRemoveParams";
 export type { ProjectRemoveResult } from "./ProjectRemoveResult";
 export type { ProjectRenameParams } from "./ProjectRenameParams";
+export type { ProjectSetSandboxParams } from "./ProjectSetSandboxParams";
 export type { ProjectShowParams } from "./ProjectShowParams";
 export type { ProjectShowResult } from "./ProjectShowResult";
 export type { ProjectSource } from "./ProjectSource";

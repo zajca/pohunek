@@ -26,23 +26,23 @@ use crate::{
     ProjectAddParams, ProjectAnswerHooksParams, ProjectCandidatesParams, ProjectCandidatesResult,
     ProjectHookScriptsParams, ProjectInfo, ProjectListParams, ProjectPromptParams,
     ProjectPromptResult, ProjectRemoveParams, ProjectRemoveResult, ProjectRenameParams,
-    ProjectShowParams, ProjectShowResult, SandboxSetupParams, SandboxStatus, SandboxTakeParams,
-    SandboxTakeResult, SessionAdoptParams, SessionAdoptResult, SessionAttachParams,
-    SessionAttachResult, SessionClaimOwnershipParams, SessionClaimOwnershipResult,
-    SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult,
-    SessionDiffParams, SessionDiffResult, SessionId, SessionInfo, SessionInputParams,
-    SessionInputResult, SessionListParams, SessionLossGroupsParams, SessionLossGroupsResult,
-    SessionNewParams, SessionNewResult, SessionOutputParams, SessionOutputResult,
-    SessionReadParams, SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult,
-    SessionRemoveDiscardingWorkParams, SessionRemoveResult, SessionRemoveTreeParams,
-    SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult, SessionReportAgentParams,
-    SessionReportAgentResult, SessionReportNativeIdParams, SessionReportNativeIdResult,
-    SessionResizeParams, SessionResizeResult, SessionResumeParams, SessionResumeResult,
-    SessionRetentionParams, SessionRetentionResult, SessionScreenParams, SessionScreenResult,
-    SessionSearchParams, SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult,
-    SessionStopResult, SessionWaitParams, SessionWaitResult, SessionWaitTurnParams,
-    SessionWaitTurnResult, SetupResolveParams, SetupResolveResult, WorktreeRemoveParams,
-    WorktreeRemoveResult,
+    ProjectSetSandboxParams, ProjectShowParams, ProjectShowResult, SandboxSetupParams,
+    SandboxStatus, SandboxTakeParams, SandboxTakeResult, SessionAdoptParams, SessionAdoptResult,
+    SessionAttachParams, SessionAttachResult, SessionClaimOwnershipParams,
+    SessionClaimOwnershipResult, SessionDetachParams, SessionDetachResult, SessionDetectionParams,
+    SessionDetectionResult, SessionDiffParams, SessionDiffResult, SessionId, SessionInfo,
+    SessionInputParams, SessionInputResult, SessionListParams, SessionLossGroupsParams,
+    SessionLossGroupsResult, SessionNewParams, SessionNewResult, SessionOutputParams,
+    SessionOutputResult, SessionReadParams, SessionReadResult, SessionReleaseAgentParams,
+    SessionReleaseAgentResult, SessionRemoveDiscardingWorkParams, SessionRemoveResult,
+    SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult,
+    SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
+    SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
+    SessionResumeResult, SessionRetentionParams, SessionRetentionResult, SessionScreenParams,
+    SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams,
+    SessionSetMetadataResult, SessionStopResult, SessionWaitParams, SessionWaitResult,
+    SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams, SetupResolveResult,
+    WorktreeRemoveParams, WorktreeRemoveResult,
 };
 
 /// A typed control-protocol method contract.
@@ -598,6 +598,15 @@ method_table!(
     ProjectRenameParams,
     ProjectInfo,
     "ProjectRenameParams",
+    "ProjectInfo";
+
+    /// Set whether a project's sessions must run in a sandbox.
+    ProjectSetSandbox,
+    PROJECT_SET_SANDBOX,
+    "project.set_sandbox",
+    ProjectSetSandboxParams,
+    ProjectInfo,
+    "ProjectSetSandboxParams",
     "ProjectInfo";
 
     /// Forget a project record, optionally pruning owned worktrees.

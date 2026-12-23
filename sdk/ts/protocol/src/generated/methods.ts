@@ -66,6 +66,7 @@ import type {
   ProjectRemoveParams,
   ProjectRemoveResult,
   ProjectRenameParams,
+  ProjectSetSandboxParams,
   ProjectShowParams,
   ProjectShowResult,
   SandboxSetupParams,
@@ -171,6 +172,7 @@ export interface Methods {
   "project.prompt": { params: ProjectPromptParams; output: ProjectPromptResult };
   "project.remove": { params: ProjectRemoveParams; output: ProjectRemoveResult };
   "project.rename": { params: ProjectRenameParams; output: ProjectInfo };
+  "project.set_sandbox": { params: ProjectSetSandboxParams; output: ProjectInfo };
   "project.show": { params: ProjectShowParams; output: ProjectShowResult };
   "sandbox.setup": { params: SandboxSetupParams; output: SandboxStatus };
   "sandbox.status": { params: null; output: SandboxStatus };
@@ -249,6 +251,7 @@ export const METHOD_NAMES = [
   "project.prompt",
   "project.remove",
   "project.rename",
+  "project.set_sandbox",
   "project.show",
   "sandbox.setup",
   "sandbox.status",

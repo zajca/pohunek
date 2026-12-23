@@ -151,7 +151,9 @@ impl SessionRegistry {
     /// The `doctor` check of the sandbox, which also names every machine left
     /// without a worker.
     pub(crate) async fn sandbox_doctor_check(&self) -> Option<DoctorCheck> {
-        let check = self.sandbox_host()?.doctor_check().await?;
+        let Some(check) = self.sandbox_host()?.doctor_check().await else {
+            return self.required_without_a_setup().await;
+        };
         let unowned = self.unowned_sandboxes().await.unwrap_or_default();
         if unowned.is_empty() {
             return Some(check);
@@ -165,6 +167,32 @@ impl SessionRegistry {
                 names.join(", ")
             ),
         ))
+    }
+}
+
+impl SessionRegistry {
+    /// The `doctor` warning of a host on which no sandbox was set up and a
+    /// project requires one.
+    async fn required_without_a_setup(&self) -> Option<DoctorCheck> {
+        let projects = self.projects()?;
+        let listed = self
+            .inner
+            .background
+            .spawn_blocking("sandbox_required_projects", move || projects.list(&[]))
+            .await
+            .ok()?
+            .ok()?;
+        listed
+            .iter()
+            .any(|project| project.sandbox_required)
+            .then(|| {
+                DoctorCheck::new(
+                "sandbox",
+                DoctorStatus::Warn,
+                "a project requires a sandbox and none is set up here; run `pohunek sandbox setup`"
+                    .to_owned(),
+            )
+            })
     }
 }
 

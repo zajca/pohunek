@@ -6,7 +6,8 @@
 use std::sync::{Arc, Mutex};
 
 use protocol::{
-    method, SandboxDownload, SandboxPacking, SandboxSetupState, SandboxStatus, PROTOCOL_VERSION,
+    method, ErrorClass, ProtocolError, SandboxDownload, SandboxPacking, SandboxSetupState,
+    SandboxStatus, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 
@@ -199,6 +200,53 @@ async fn a_setup_runs_unasked_without_a_download_and_asked_with_one() {
     assert_eq!(
         methods(&seen),
         [method::SANDBOX_STATUS, method::SANDBOX_STATUS]
+    );
+}
+
+/// A project that requires a sandbox gets the setup of `--sandbox` without the
+/// flag: the create is refused once, the host is set up, and it is asked again.
+#[tokio::test]
+async fn a_required_project_is_set_up_for_without_the_flag() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    let daemon = ScriptedDaemon::start_refusing(move |request| {
+        record
+            .lock()
+            .expect("record")
+            .push((request.method().to_owned(), request.params().clone()));
+        match request.method() {
+            method::SANDBOX_STATUS => Ok(status(SandboxSetupState::NotSetUp, Vec::new())),
+            method::SANDBOX_SETUP => Ok(status(SandboxSetupState::Ready, Vec::new())),
+            method::SESSION_NEW => Err(ProtocolError::new(
+                ErrorClass::Daemon,
+                "sandbox_unavailable",
+                "the sandbox is not set up",
+                None,
+            )),
+            _ => Ok(json!({})),
+        }
+    });
+    let mut arguments = arguments();
+    arguments.sandbox = false;
+
+    let error = run_new("local", &daemon.paths, arguments, true, false)
+        .await
+        .expect_err("the fixture refuses both creates")
+        .to_protocol_error();
+
+    assert_eq!(error.code, "sandbox_unavailable", "{error:?}");
+    let asked: Vec<String> = methods(&seen)
+        .into_iter()
+        .filter(|asked| asked != method::HOST_INSPECT)
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            method::SESSION_NEW,
+            method::SANDBOX_STATUS,
+            method::SANDBOX_SETUP,
+            method::SESSION_NEW
+        ]
     );
 }
 
