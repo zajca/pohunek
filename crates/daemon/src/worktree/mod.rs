@@ -65,10 +65,9 @@ mod removal;
 mod repo_hook_permission;
 mod repo_hooks;
 mod repo_lock;
-use repo_lock::lock_within;
 #[cfg(test)]
 use repo_lock::run_admin_command_within;
-pub(crate) use repo_lock::{admin_lock, run_admin_command, share_within};
+pub(crate) use repo_lock::{admin_lock, lock_within, run_admin_command, share_within};
 mod sandbox_start;
 mod stderr_drain;
 mod stderr_tail;

@@ -740,7 +740,6 @@ impl Driver {
     /// Carries out the move `move_id` and ends it, however it goes.
     async fn run(&self, move_id: &str, ready: Ready) {
         let id = ready.departure.session_id.clone();
-        let worktree = ready.departure.worktree.path.clone();
         match Box::pin(self.carry(move_id, ready)).await {
             Ok(()) => info!(session_id = %id.0, move_id, "a move reached its commit"),
             Err(error) if error.code == HALTED => return,
@@ -762,7 +761,7 @@ impl Driver {
                 }
             }
         }
-        self.sessions.discard_departure(move_id, &worktree).await;
+        self.sessions.discard_departure(move_id).await;
     }
 
     /// The commits the capture may leave out, and the one it may link to: what

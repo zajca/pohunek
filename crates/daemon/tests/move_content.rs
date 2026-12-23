@@ -15,7 +15,7 @@ use package::{read_archive, Limits};
 use pohunek_daemon::agent::host::{definition_from_archive, Transfer};
 use pohunek_daemon::checkpoint::{
     export_conversation, import_code, inspect, install_conversation, keep_bundle, keep_captured,
-    release_kept, release_refs, snapshot, target_haves, Area, CodeSection, ContentError, Context,
+    release_kept, snapshot, target_haves, Area, CodeSection, ContentError, Context,
     ConversationSection, Destination, HostRef, ImportRequest, Imported, KeptWorktree, Manifest,
     ManifestParts, PartRole, Preparation, RuntimeSection, Snapshot, SnapshotRequest, Staging,
     BUNDLE_PART,
@@ -387,15 +387,170 @@ fn every_kind_of_change_arrives_identical_and_no_repository_program_runs() {
         "",
         "the capture left a ref"
     );
-    release_refs(&context, &hosts.source, out.path(), MOVE).expect("release");
     assert_eq!(files(&hosts.worktree), before_files);
     assert_eq!(std::fs::read(&index_path).expect("index"), index);
     assert_eq!(state_of(&hosts.source), (refs, worktrees, stash));
     assert_eq!(
         git(&hosts.target, &["for-each-ref", "refs/pohunek"]),
         "",
-        "the move refs are gone"
+        "the import wrote a ref"
     );
+    assert_eq!(
+        keep_files(&hosts.target),
+        0,
+        "a pack of the import stays kept"
+    );
+}
+
+/// The `.keep` files of `repo`'s packs.
+fn keep_files(repo: &Path) -> usize {
+    let packs = PathBuf::from(git(
+        repo,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects/pack",
+        ],
+    ));
+    std::fs::read_dir(packs).map_or(0, |entries| {
+        entries
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "keep"))
+            })
+            .count()
+    })
+}
+
+/// A `git` that notes the move refs of `watched` whenever a bundle is written,
+/// then runs the real one. It stands for a daemon that ends at that moment.
+fn recording_git(root: &Path, watched: &Path, seen: &Path) -> Context {
+    let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git on PATH");
+    let bin = root.join("recording-bin");
+    std::fs::create_dir(&bin).expect("bin");
+    std::fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *'bundle create'*)\n  env -u GIT_DIR -u GIT_INDEX_FILE \
+             '{real}' -C '{watched}' for-each-ref refs/pohunek >>'{seen}' ;;\nesac\n\
+             exec '{real}' \"$@\"\n",
+            real = real.display(),
+            watched = watched.display(),
+            seen = seen.display(),
+        ),
+    )
+    .expect("script");
+    set_executable(&bin.join("git"));
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").expect("PATH"));
+    Context::new(Some(path), DEFAULT_MOVE_LIMITS)
+}
+
+#[test]
+fn a_capture_never_writes_a_ref_in_the_persons_repository() {
+    let hosts = Hosts::new();
+    hosts.work();
+    let seen = hosts.root.join("seen");
+    std::fs::write(&seen, "").expect("log");
+    let context = recording_git(&hosts.root, &hosts.source, &seen);
+    let area = hosts.staging("source");
+
+    capture(&context, &hosts.worktree, &hosts.target, &area, MOVE);
+
+    assert_eq!(std::fs::read_to_string(seen).expect("log"), "");
+}
+
+/// A bundle whose history, but neither of the two move commits, holds a tree
+/// with an entry that would enter git.
+fn crafted_history(hosts: &Hosts, into: &Area) -> CodeSection {
+    let source = &hosts.source;
+    let base = git(source, &["rev-parse", "main"]);
+    let bad = crafted(hosts, ".GIT", &hosts.staging("crafted"));
+    let good_tree = git(source, &["rev-parse", "main^{tree}"]);
+    let past = git(
+        source,
+        &[
+            "commit-tree",
+            &git(
+                source,
+                &["rev-parse", &format!("{}^{{tree}}", bad.index_commit)],
+            ),
+            "-p",
+            &base,
+            "-m",
+            "past",
+        ],
+    );
+    let head = git(
+        source,
+        &["commit-tree", &good_tree, "-p", &past, "-m", "head"],
+    );
+    let index = git(
+        source,
+        &["commit-tree", &good_tree, "-p", &head, "-m", "index"],
+    );
+    let worktree = git(
+        source,
+        &["commit-tree", &good_tree, "-p", &index, "-m", "tree"],
+    );
+    let reference = format!("refs/pohunek/move/{MOVE}/worktree");
+    git(source, &["update-ref", &reference, &worktree]);
+    let bundle = hosts.root.join("history.bundle");
+    git(
+        source,
+        &[
+            "bundle",
+            "create",
+            bundle.to_str().expect("utf-8"),
+            &reference,
+            &format!("^{base}"),
+        ],
+    );
+    let bytes = std::fs::read(bundle).expect("bundle");
+    let code = CodeSection {
+        branch: "feature".to_owned(),
+        head,
+        index_commit: index,
+        worktree_commit: worktree,
+        linked: None,
+        intent_to_add: Vec::new(),
+        bundle: pohunek_daemon::checkpoint::BundlePart {
+            size: bytes.len() as u64,
+            sha256: sha(&bytes),
+            prerequisites: vec![base],
+        },
+    };
+    let mut writer = into
+        .writer(BUNDLE_PART, code.bundle.size, &code.bundle.sha256, 0, None)
+        .expect("writer");
+    writer.write(&bytes).expect("write");
+    writer.finish().expect("verified");
+    code
+}
+
+#[test]
+fn an_unsafe_tree_anywhere_in_the_received_history_is_refused() {
+    let hosts = Hosts::new();
+    let context = context();
+    let into = hosts.staging("target");
+    let code = crafted_history(&hosts, &into);
+    let before = state_of(&hosts.target);
+    let arrived = hosts.root.join("arrived");
+
+    let Err(error) = import(&context, &hosts.target, &code, &into, &arrived, None, MOVE) else {
+        panic!("the history was accepted");
+    };
+
+    assert_eq!(error.refusal_code(), Some("broken_bundle"), "{error}");
+    assert_eq!(state_of(&hosts.target), before);
+    assert!(!arrived.exists());
+    assert_eq!(keep_files(&hosts.target), 0);
 }
 
 /// A capture of `hosts`, linked to `link`.

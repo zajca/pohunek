@@ -2,15 +2,15 @@
 //! and a bundle.
 //!
 //! The work tree is read as raw bytes, so no filter or line-ending conversion
-//! changes what arrives. The user's index is only copied, and the only refs
-//! written are below `refs/pohunek/move/<move_id>/`. An LFS file whose content
+//! changes what arrives. The user's index is only copied, and no ref is written
+//! in the person's repository. An LFS file whose content
 //! matches its pointer is left behind; a changed one moves as raw content.
 
 // Rust guideline compliant 2026-12-22
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use super::beneath::{Kind, Root};
@@ -19,7 +19,7 @@ use super::manifest::{BundlePart, CodeSection, LeftBehind, MAX_LISTED_NAMES};
 use super::staging::{Area, BUNDLE_PART};
 use super::{hash_reader, sha256_hex, validate_id, Blocker, ContentError, Context, Scratch};
 
-/// Where the refs of one move live.
+/// Where the ref a bundle carries for one move lives.
 const REF_PREFIX: &str = "refs/pohunek/move/";
 /// The ref the bundle carries.
 const WORKTREE_REF: &str = "worktree";
@@ -163,10 +163,8 @@ pub fn inspect(
 
 /// Captures `request.worktree` as two commits and a bundle part.
 ///
-/// The bundle omits what is reachable from the commits the target has. A ref
-/// of the move names the captured commit only while the bundle is written: the
-/// commit holds uncommitted files, which a ref would show to `log --all` and
-/// send with `push --mirror`. Nothing reads it from the repository later.
+/// The bundle omits what is reachable from the commits the target has. It names
+/// the captured commit `refs/pohunek/move/<move_id>/worktree`.
 ///
 /// # Errors
 ///
@@ -220,14 +218,14 @@ pub fn snapshot(
     let bundle_name = bundle
         .to_str()
         .ok_or_else(|| ContentError::refused("unsafe_path", "the staging path is not UTF-8"))?;
-    let revisions = git.input(revisions.as_bytes())?;
-    git.run(&["update-ref", &reference, &worktree_commit])?;
-    let written = git.run_with(
+    let carrier = bundle_repository(&git, scratch.path())?;
+    let carrier = Git::new(context, &carrier, scratch.path());
+    carrier.run(&["update-ref", &reference, &worktree_commit])?;
+    let revisions = carrier.input(revisions.as_bytes())?;
+    carrier.run_with(
         &["bundle", "create", bundle_name, "--stdin"],
         Some(&revisions),
-    );
-    delete_move_ref(&git, request.move_id)?;
-    written?;
+    )?;
     let header = read_bundle_header(&bundle)?;
     let (size, sha256) = std::fs::File::open(&bundle)
         .and_then(hash_reader)
@@ -253,24 +251,36 @@ pub fn snapshot(
     })
 }
 
-/// Deletes the refs of `move_id` in `repo`.
-///
-/// # Errors
-///
-/// A git failure.
-pub fn release_refs(
-    context: &Context,
-    repo: &Path,
-    scratch_parent: &Path,
-    move_id: &str,
-) -> Result<(), ContentError> {
-    validate_id(move_id, "move id")?;
-    let scratch = Scratch::create(scratch_parent)?;
-    delete_move_ref(&Git::new(context, repo, scratch.path()), move_id)
-}
-
-pub(super) fn delete_move_ref(git: &Git<'_>, move_id: &str) -> Result<(), ContentError> {
-    git.run(&["update-ref", "-d", &move_ref(move_id)]).map(drop)
+/// A bare repository in `scratch` that borrows the objects of `git`'s, where
+/// the bundle gets its ref. The captured commit holds uncommitted files, and a
+/// ref in the person's repository would outlive a daemon that dies here and be
+/// sent by `push --mirror`.
+fn bundle_repository(git: &Git<'_>, scratch: &Path) -> Result<PathBuf, ContentError> {
+    let common =
+        PathBuf::from(git.line(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
+    let format = git.line(&["rev-parse", "--show-object-format"])?;
+    let carrier = scratch.join("carrier.git");
+    let name = carrier
+        .to_str()
+        .ok_or_else(|| ContentError::refused("unsafe_path", "the staging path is not UTF-8"))?;
+    git.run(&[
+        "init",
+        "--bare",
+        "--quiet",
+        "--template=",
+        &format!("--object-format={format}"),
+        name,
+    ])?;
+    let mut objects = common.join("objects").into_os_string().into_vec();
+    objects.push(b'\n');
+    std::fs::create_dir_all(carrier.join("objects/info"))
+        .and_then(|()| std::fs::write(carrier.join("objects/info/alternates"), objects))
+        .map_err(ContentError::io("write the alternates"))?;
+    match std::fs::copy(common.join("shallow"), carrier.join("shallow")) {
+        Ok(_) => Ok(carrier),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(carrier),
+        Err(error) => Err(ContentError::io("copy the shallow list")(error)),
+    }
 }
 
 /// The commits `repo` holds, newest ref tips first, for the source to leave

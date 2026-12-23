@@ -7,9 +7,9 @@
 use super::move_preflight::Target;
 use super::*;
 use crate::checkpoint::{
-    export_conversation, sha256_hex, snapshot, target_haves, BundlePart, ConversationSection,
-    HostRef as SourceHost, Manifest, ManifestParts, RuntimeSection, SnapshotRequest, Staging,
-    BUNDLE_PART,
+    export_conversation, import_code_journaled, sha256_hex, snapshot, target_haves, BundlePart,
+    ConversationSection, Destination, HostRef as SourceHost, ImportRequest, Manifest,
+    ManifestParts, RuntimeSection, SnapshotRequest, Staging, BUNDLE_PART,
 };
 use crate::session::move_record::MovedRecord;
 use crate::store::{Custody, MoveOutcome, MoveRecord, MoveRole, SentContent, Store};
@@ -460,6 +460,66 @@ async fn an_abandoned_staged_move_is_revoked_and_reverted() {
         stage(&target, "move-0003", &third.digest).await,
         Ok("topic".to_owned())
     );
+}
+
+/// A large pack takes minutes to index; a `session new` in the repository
+/// waits for its lock only as long as one git command.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_receives_the_pack_without_the_repository_lock() {
+    let target = Target::new("import-unlocked");
+    let checkpoint = capture(&target, "move-0001", 0);
+    let manifest =
+        Manifest::decode(&checkpoint.manifest, &checkpoint.digest).expect("the manifest");
+    let context = target.registry.move_context().await;
+    let area = Staging::open(&target.root.join("import-area"), context.limits)
+        .and_then(|staging| staging.area("move-0001"))
+        .expect("area");
+    let bundle = &manifest.code.bundle;
+    let mut writer = area
+        .writer(BUNDLE_PART, bundle.size, &bundle.sha256, 0, None)
+        .expect("writer");
+    let (_, bytes) = checkpoint
+        .parts
+        .iter()
+        .find(|(name, _)| name == BUNDLE_PART)
+        .expect("the bundle part");
+    writer.write(bytes).expect("write");
+    writer.finish().expect("verified");
+
+    let (repo, path) = (target.repo.clone(), target.root.join("arrived"));
+    tokio::task::spawn_blocking(move || {
+        let scope = crate::worktree::GitScope::new(
+            crate::worktree::RepoHookLayer::Skip,
+            &context.search_path,
+        );
+        let lock = crate::worktree::admin_lock(&repo, &scope).expect("the lock");
+        let mut held =
+            Some(crate::worktree::lock_within(&lock, Duration::from_secs(1)).expect("held"));
+        let path_for = move |_branch: &str| Ok(path.clone());
+        import_code_journaled(
+            &context,
+            &ImportRequest {
+                repo: &repo,
+                move_id: "move-0001",
+                code: &manifest.code,
+                area: &area,
+                prepared: None,
+                kept: false,
+                destination: Destination {
+                    new_worktree: &path_for,
+                    kept: None,
+                },
+            },
+            // The changes of the worktree need the lock; receiving did not.
+            &mut |_plan| {
+                held.take();
+                Ok(())
+            },
+        )
+        .expect("import");
+    })
+    .await
+    .expect("joined");
 }
 
 /// The launch rights of the session's durable record.

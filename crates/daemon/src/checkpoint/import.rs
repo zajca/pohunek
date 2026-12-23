@@ -30,20 +30,20 @@ use serde::{Deserialize, Serialize};
 
 use super::beneath::{components, Kind, Root};
 use super::git::Git;
+use super::keep::{bundled_pack, keep_pack, remove_keeps};
 use super::manifest::CodeSection;
 use super::snapshot::{
-    delete_move_ref, inspect, move_ref, present_commits, read_bundle_header, records, TreeState,
-    EXECUTABLE_MODE, FILE_MODE, GITLINK_MODE, LINK_MODE,
+    inspect, move_ref, present_commits, read_bundle_header, records, TreeState, EXECUTABLE_MODE,
+    FILE_MODE, GITLINK_MODE, LINK_MODE,
 };
 use super::staging::{Area, BUNDLE_PART};
 use super::{validate_id, ContentError, Context, Scratch};
-use crate::worktree::{
-    admin_lock, canonical_or_original, git_command, run_admin_command, share_within,
-    GIT_COMMAND_TIMEOUT,
-};
+use crate::worktree::{canonical_or_original, git_command, run_admin_command};
 
 /// Length of the id suffix of a renamed branch.
 const SHORT_ID_LENGTH: usize = 8;
+/// Starts the message of the `.keep` file of an import.
+const KEEP_PREFIX: &str = "pohunek import ";
 /// The all-zero id that makes `update-ref` require a new ref.
 const SHA1_LENGTH: usize = 40;
 /// Longest link target written.
@@ -183,11 +183,9 @@ impl CodePlan {
     pub fn undo(&self, context: &Context, scratch_parent: &Path) -> Result<(), ContentError> {
         let scratch = Scratch::create(scratch_parent)?;
         let git = Git::new(context, &self.repo, scratch.path());
-        let results = [
-            self.undo_worktree(&git),
-            self.undo_branch(&git),
-            delete_move_ref(&git, &self.move_id),
-        ];
+        // A daemon that ended under the import left the pack kept.
+        release_keep(&git, &format!("{KEEP_PREFIX}{}", self.move_id));
+        let results = [self.undo_worktree(&git), self.undo_branch(&git)];
         let mut first = Ok(());
         for reverted in results {
             if let Err(error) = &reverted {
@@ -455,6 +453,7 @@ pub fn import_code_journaled(
     let git = Git::new(context, request.repo, scratch.path());
     let code = request.code;
     check_branch_name(&git, &code.branch)?;
+    let keep = format!("{KEEP_PREFIX}{}", request.move_id);
     if request.kept {
         // The objects are already here, held by a kept pack.
         let needed = [
@@ -470,7 +469,10 @@ pub fn import_code_journaled(
         }
     } else {
         let bundle = check_bundle(&git, code, request.area, request.move_id)?;
-        fetch_bundle(&git, &bundle, request.move_id)?;
+        if let Err(error) = receive_bundle(&git, &bundle, code, &keep) {
+            release_keep(&git, &keep);
+            return Err(error);
+        }
     }
 
     let planned = plan(&git, request).and_then(|(plan, imported)| {
@@ -480,9 +482,7 @@ pub fn import_code_journaled(
     let (plan, imported) = match planned {
         Ok(planned) => planned,
         Err(error) => {
-            if let Err(cleared) = delete_move_ref(&git, request.move_id) {
-                tracing::warn!(error = %cleared, "removing the ref of a refused import failed");
-            }
+            release_keep(&git, &keep);
             return Err(error);
         }
     };
@@ -491,8 +491,9 @@ pub fn import_code_journaled(
         scratch_parent: request.area.path().to_path_buf(),
         plan,
     };
-    let applied =
-        apply(&git, request, &import.plan).and_then(|()| delete_move_ref(&git, request.move_id));
+    let applied = apply(&git, request, &import.plan);
+    // The branch and the index hold the objects from here on.
+    release_keep(&git, &keep);
     match applied {
         Ok(()) => Ok((imported, import)),
         Err(error) => {
@@ -540,37 +541,39 @@ pub(super) fn check_bundle(
     Ok(bundle)
 }
 
-fn fetch_bundle(git: &Git<'_>, bundle: &Path, move_id: &str) -> Result<(), ContentError> {
-    let reference = move_ref(move_id);
-    let bundle = bundle
-        .to_str()
-        .ok_or_else(|| ContentError::refused("unsafe_path", "the staging path is not UTF-8"))?;
+/// Takes the pack of a checked bundle into the repository, held by a `.keep`
+/// file. No ref is written: the captured commit holds uncommitted files.
+///
+/// `index-pack --strict` checks every object and every link, which a fetch from
+/// a bundle leaves out on older git. No repository lock is taken, because it
+/// reads no worktree and a large pack takes minutes.
+fn receive_bundle(
+    git: &Git<'_>,
+    bundle: &Path,
+    code: &CodeSection,
+    message: &str,
+) -> Result<(), ContentError> {
     let broken = |error: ContentError| ContentError::refused("broken_bundle", error.to_string());
-    git.run(&["bundle", "verify", "--quiet", bundle])
-        .map_err(broken)?;
-    // A ref left by an interrupted attempt of this move.
-    delete_move_ref(git, move_id)?;
-    let lock = admin_lock(git.repo(), &git.scope()).map_err(|message| ContentError::Git {
-        command: "rev-parse".to_owned(),
-        message,
-    })?;
-    let _shared =
-        share_within(&lock, GIT_COMMAND_TIMEOUT).map_err(|message| ContentError::Git {
-            command: "fetch".to_owned(),
-            message,
-        })?;
-    git.run(&[
-        "fetch",
+    let pack = bundled_pack(git, bundle)?;
+    keep_pack(git, &pack, message, &["--fix-thin", "--strict"]).map_err(broken)?;
+    let mut revisions = vec![
+        "rev-list",
+        "--objects",
         "--quiet",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--no-auto-maintenance",
-        "--no-recurse-submodules",
-        bundle,
-        &format!("{reference}:{reference}"),
-    ])
-    .map(drop)
-    .map_err(broken)
+        &code.worktree_commit,
+        "--not",
+    ];
+    revisions.extend(code.bundle.prerequisites.iter().map(String::as_str));
+    revisions.extend(code.linked.as_deref());
+    git.run(&revisions).map(drop).map_err(broken)
+}
+
+/// Releases the `.keep` file of an import; one that stays only keeps a pack
+/// from being repacked.
+fn release_keep(git: &Git<'_>, message: &str) {
+    if let Err(error) = remove_keeps(git, |held| held == message) {
+        tracing::warn!(%error, "releasing the pack of a move import failed");
+    }
 }
 
 /// The entries of the tree of `commit`, each with a safe path.

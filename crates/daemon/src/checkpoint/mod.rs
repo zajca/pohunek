@@ -18,8 +18,8 @@
 //! 3. [`export_conversation`] copies the conversation into parts.
 //! 4. [`Manifest::new`] assembles the manifest; [`Manifest::encode`] gives the
 //!    canonical bytes and their digest, which the commit names.
-//! 5. [`release_refs`] drops `refs/pohunek/move/<move_id>/` once the move is
-//!    settled.
+//!
+//! Neither side writes a ref in the person's repository.
 //!
 //! A preparation, sent ahead of any move, is the same capture held on both
 //! hosts without a ref: [`keep_captured`] on the source, [`keep_bundle`] on
@@ -77,7 +77,7 @@ pub use manifest::{
 };
 #[doc(inline)]
 pub use snapshot::{
-    inspect, release_refs, snapshot, target_haves, Inspection, Snapshot, SnapshotRequest, TreeState,
+    inspect, snapshot, target_haves, Inspection, Snapshot, SnapshotRequest, TreeState,
 };
 #[doc(inline)]
 pub(crate) use staging::claimed_elsewhere;

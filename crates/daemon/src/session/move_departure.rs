@@ -18,9 +18,9 @@ use super::{is_terminal, timestamp_now, SessionRegistry};
 use crate::agent::profile::OptionRequest;
 use crate::checkpoint::LeftBehind;
 use crate::checkpoint::{
-    export_conversation, inspect, locate_conversation, release_refs, sha256_hex, snapshot,
-    CodeSection, ContentError, Context, HostRef as ManifestHost, Manifest, ManifestParts,
-    RuntimeSection, SnapshotRequest, Staging, TreeState, BUNDLE_PART,
+    export_conversation, inspect, locate_conversation, sha256_hex, snapshot, CodeSection,
+    ContentError, Context, HostRef as ManifestHost, Manifest, ManifestParts, RuntimeSection,
+    SnapshotRequest, Staging, TreeState, BUNDLE_PART,
 };
 use crate::runtime::environment::effective_variable;
 use crate::session_move::repository;
@@ -522,15 +522,7 @@ impl SessionRegistry {
         if record.role != MoveRole::Source || self.is_move_driven(move_id) {
             return;
         }
-        let owned = record.session_id;
-        let worktree = self
-            .with_store(move |store| store.find_worktree_for_session(&owned))
-            .await
-            .ok()
-            .flatten()
-            .map(|binding| binding.path);
-        self.discard_departure(move_id, worktree.as_deref().unwrap_or(Path::new("")))
-            .await;
+        self.discard_departure(move_id).await;
     }
 
     /// Removes the areas planning left when a daemon ended under it.
@@ -562,20 +554,18 @@ impl SessionRegistry {
         }
     }
 
-    /// Removes what the capture of `move_id` left: the refs in the repository
-    /// and the staged parts.
-    pub(crate) async fn discard_departure(&self, move_id: &str, worktree: &Path) {
+    /// Removes the staged parts the capture of `move_id` left.
+    pub(crate) async fn discard_departure(&self, move_id: &str) {
         let context = self.content_context().await;
         let Ok(root) = self.move_root() else {
             return;
         };
-        let (move_id, worktree) = (move_id.to_owned(), worktree.to_path_buf());
+        let move_id = move_id.to_owned();
         let removed = tokio::task::spawn_blocking(move || {
             if !root.join(&move_id).exists() {
                 return Ok(());
             }
             let area = Staging::open(&root, context.limits)?.area(&move_id)?;
-            release_refs(&context, &worktree, area.path(), &move_id)?;
             clear_move_directory(area.path()).map_err(ContentError::io("remove a sent move"))
         })
         .await;
