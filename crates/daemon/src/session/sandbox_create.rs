@@ -247,7 +247,7 @@ impl SessionRegistry {
         let branch = params
             .branch
             .clone()
-            .unwrap_or_else(|| format!("sandbox/{}", params.name.as_deref().unwrap_or(&id.0)));
+            .unwrap_or_else(|| derived_branch(params.name.as_deref(), &id.0));
         crate::worktree::validate_git_ref_arg(&branch, "branch")?;
         let checked_out = checked_out_at(&git, &repo, params).await?;
         let request = start_request(id, params, &repo, &branch, project.as_ref());
@@ -422,6 +422,46 @@ async fn checked_out_at(
 /// # Errors
 ///
 /// Returns an error when git cannot run.
+/// Longest part between slashes of a derived branch name, in characters: well
+/// below what a file system takes for the file of a ref.
+const BRANCH_PART_CHARS: usize = 60;
+
+/// The branch of a session that names none: `sandbox/` and the session's name
+/// as far as git takes it in a ref, else its id. A session name is never
+/// refused for the branch.
+fn derived_branch(name: Option<&str>, id: &str) -> String {
+    let part = |text: &str| {
+        let mut kept = String::new();
+        for character in text.chars().take(BRANCH_PART_CHARS) {
+            let character = match character {
+                '.' | '_' | '-' => character,
+                other if other.is_alphanumeric() => other,
+                _ => '-',
+            };
+            // git takes no two dots in a row.
+            if !(character == '.' && kept.ends_with('.')) {
+                kept.push(character);
+            }
+        }
+        let trimmed = kept.trim_matches(['.', '-']);
+        match trimmed.strip_suffix(".lock") {
+            Some(stem) => format!("{stem}-lock"),
+            None => trimmed.to_owned(),
+        }
+    };
+    let parts: Vec<String> = name
+        .unwrap_or_default()
+        .split('/')
+        .map(part)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        format!("sandbox/{id}")
+    } else {
+        format!("sandbox/{}", parts.join("/"))
+    }
+}
+
 async fn git_line(
     git: &Path,
     repository: &Path,
