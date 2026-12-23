@@ -2460,6 +2460,8 @@ Important fields:
   and `runtime_version_untested` for a launch on a forward-compatible release
   newer than the declared range (#2917; `message` names the probed release and
   the declared `[min, below)` range).
+  `sandbox_starts_at_root` marks a session that had to be sandboxed and started at
+  the root of its checkout instead of the directory the request named.
   `sandbox_tool_left_out` names a tool folder of the host, or a part of one, that is not inside a sandboxed session; `uncommitted_outside` marks a sandboxed session of a repository with
   uncommitted or untracked files: its checkout starts from the base commit, so
   those files stay outside the sandbox.

@@ -3913,7 +3913,7 @@ impl SessionRegistry {
                 return Ok(CreateOutcome::replay(*session));
             }
         };
-        self.require_policy(&mut params, &search_path).await?;
+        let moved = self.require_policy(&mut params, &search_path).await?;
         // Resolve and validate the runtime before resolving a target: target
         // resolution may bind a git worktree.
         let resolved = host::LaunchSource::OwnerLocal {
@@ -3975,8 +3975,7 @@ impl SessionRegistry {
         // daemon shutdown drains it.
         let registry = self.clone();
         self.spawn_create(async move {
-            // Released when the create has committed its session or compensated
-            // what it made.
+            // Released once the create has committed or compensated.
             let _claim = claim;
             let extended_input_ready_wait = params.extended_input_ready_wait.unwrap_or(false);
             let branch = params.branch.clone();
@@ -3996,7 +3995,7 @@ impl SessionRegistry {
                     ask_repo_hooks,
                 ))
                 .await?;
-            let (session, prompt_delivered) = registry
+            let (mut session, prompt_delivered) = registry
                 .complete_create(
                     info,
                     pending_initial_input,
@@ -4006,6 +4005,7 @@ impl SessionRegistry {
                 )
                 .await
                 .map_err(|err| note_kept_backup(err, branch.as_deref(), source.as_ref()))?;
+            session.warnings.extend(moved);
             Ok(CreateOutcome {
                 session,
                 worktree_source: source,

@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
-use crate::package_methods::{call, connect_unix, refused, spawn_servers_over};
+use crate::package_methods::{
+    call, connect_unix, refused, spawn_servers_configured, spawn_servers_over,
+};
 use crate::sandbox_setup::{config, doctor_sandbox, git};
 
 type Client = Framed<UnixStream, LinesCodec>;
@@ -117,6 +119,48 @@ async fn a_repository_that_requires_a_sandbox_starts_nothing_on_the_host() {
 }
 
 #[tokio::test]
+async fn a_requirement_only_the_fetch_brings_stops_the_checkout() {
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let worktrees = directory.path().join("worktrees");
+    let servers = spawn_servers_configured("policy-fetch", Some(""), |config| {
+        config.worktree_root = Some(worktrees);
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    let origin = repository(directory.path(), "origin");
+    let clone = directory.path().join("clone");
+    let cloned = clone.to_str().expect("a UTF-8 path");
+    git(directory.path(), &["clone", "-q", "origin", cloned]);
+    // Made after the clone, so that nothing local says it requires one.
+    git(&origin, &["checkout", "-q", "-b", "topic"]);
+    commit_policy(&origin, REQUIRED);
+    let marker = directory.path().join("checked-out");
+    let hook = clone.join(".git/hooks/post-checkout");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display()))
+        .expect("write a hook");
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("make the hook run");
+
+    let target = json!({"repo": clone, "branch": "topic", "branch_source": "remote"});
+    refuses(&mut local, target, "sandbox_required").await;
+
+    assert!(!marker.exists(), "the branch was checked out");
+    let listed = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&clone)
+        .args(["branch", "--list", "topic"])
+        .output()
+        .expect("run git");
+    assert!(
+        listed.status.success() && listed.stdout.is_empty(),
+        "{listed:?}"
+    );
+
+    drop(local);
+    servers.stop().await;
+}
+
+#[tokio::test]
 async fn a_policy_file_that_is_not_one_refuses_instead_of_being_ignored() {
     let servers = spawn_servers_over("policy-file", Some("")).await;
     let mut local = connect_unix(&servers.socket).await;
@@ -165,6 +209,26 @@ async fn a_policy_file_that_is_not_one_refuses_instead_of_being_ignored() {
         .expect("run mkfifo");
     assert!(made.success());
     refuses(&mut local, json!({"cwd": pipe}), "sandbox_required").await;
+
+    // A linked or plain `.pohunek` with no policy behind it is no policy.
+    let elsewhere = directory.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("create a directory");
+    let shared = repository(directory.path(), "shared-settings");
+    std::os::unix::fs::symlink(&elsewhere, shared.join(".pohunek")).expect("link");
+    let plain_file = repository(directory.path(), "plain-file");
+    std::fs::write(plain_file.join(".pohunek"), "x").expect("write a file");
+    for checkout in [&shared, &plain_file] {
+        git(checkout, &["add", "--all"]);
+        git(checkout, &["commit", "-q", "-m", "no policy"]);
+        let target = plain(&json!({"cwd": checkout}));
+        let started: Value = call(&mut local, method::SESSION_NEW, target).await;
+        let id = started["id"].clone();
+        let _: Value = call(&mut local, method::SESSION_STOP, id.clone()).await;
+        let _: Value = call(&mut local, method::SESSION_REMOVE, id).await;
+    }
+    // With a policy behind the link it cannot be read safely.
+    std::fs::write(elsewhere.join("sandbox.toml"), REQUIRED).expect("write a policy");
+    refuses(&mut local, json!({"cwd": shared}), "sandbox_required").await;
 
     // A file that requires nothing changes nothing.
     let free = repository(directory.path(), "free");

@@ -53,6 +53,9 @@ pub enum SessionWarningKind {
     UncommittedOutside,
     /// A tool folder of the host, or a part of one, is not inside the sandbox.
     SandboxToolLeftOut,
+    /// A session that had to be sandboxed started at the root of its checkout,
+    /// not in the directory below it that the request named.
+    SandboxStartsAtRoot,
     /// A kind this build does not know, sent by a newer daemon. Decoding a
     /// [`SessionInfo`] drops warnings of this kind, and serializing it fails,
     /// so it never reaches a display or a re-emitted document.

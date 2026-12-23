@@ -851,7 +851,7 @@ fn persisted_enums() -> Vec<EnumEntry> {
         unit_values!(
             SessionWarningKind: Fetch, BaseBranchFallback, SetupScript, Hook, NativeRecovery,
             BranchAheadOfRemote, RuntimeVersionUntested, UncommittedOutside,
-            SandboxToolLeftOut; skip Unknown
+            SandboxToolLeftOut, SandboxStartsAtRoot; skip Unknown
         ),
     );
     add(

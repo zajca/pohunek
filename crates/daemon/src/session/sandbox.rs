@@ -12,8 +12,8 @@ use std::time::Duration;
 use pohunek_worker_protocol::SANDBOX_STOP_GRACE;
 
 use protocol::{
-    ErrorClass, ProtocolError, SessionId, SessionNewParams, SANDBOX_UNAVAILABLE_CODE,
-    SESSION_NEW_SANDBOX_UNSUPPORTED_CODE,
+    ErrorClass, ProtocolError, SessionId, SessionNewParams, SessionWarning, SessionWarningKind,
+    SANDBOX_UNAVAILABLE_CODE, SESSION_NEW_SANDBOX_UNSUPPORTED_CODE,
 };
 
 use super::{SessionRegistry, SessionRegistryConfig};
@@ -151,6 +151,7 @@ pub(super) fn unavailable(message: String) -> ProtocolError {
 impl SessionRegistry {
     /// Turns `params` into a sandboxed create when its repository requires
     /// one, whatever the client asked for, before anything is made for it.
+    /// Returns the warning of a start that moved to the root of its checkout.
     ///
     /// # Errors
     ///
@@ -160,9 +161,18 @@ impl SessionRegistry {
         &self,
         params: &mut SessionNewParams,
         search_path: &crate::runtime::SearchPath,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Option<SessionWarning>, ProtocolError> {
         if params.sandbox {
-            return Ok(());
+            return Ok(None);
+        }
+        // Both reach git below as revisions.
+        for (name, what) in [
+            (&params.branch, "branch"),
+            (&params.base_branch, "base branch"),
+        ] {
+            if let Some(name) = name {
+                crate::worktree::validate_git_ref_arg(name, what)?;
+            }
         }
         let mut project = None;
         let directory = match (self.projects(), &params.project) {
@@ -175,7 +185,7 @@ impl SessionRegistry {
         };
         // Without any, the session starts where the daemon runs.
         let Some(directory) = directory.or_else(|| std::env::current_dir().ok()) else {
-            return Ok(());
+            return Ok(None);
         };
         let revisions = params
             .branch
@@ -183,21 +193,67 @@ impl SessionRegistry {
             .chain(&params.base_branch)
             .cloned()
             .collect();
-        if !self
+        let Some(source) = self
             .policy_requires(directory, project, revisions, search_path)
             .await?
-        {
-            return Ok(());
-        }
+        else {
+            return Ok(None);
+        };
         if self.sandbox_host().is_none() {
             return Err(crate::sandbox_policy::required(
                 "this repository requires a sandbox, and this daemon runs none",
-                "remove its .pohunek/sandbox.toml requirement or run \\
-                 `pohunek project set <project> --sandbox off`",
+                source.remedy(),
             ));
         }
         params.sandbox = true;
-        Ok(())
+        self.start_at_the_root(params, search_path).await
+    }
+
+    /// A sandboxed session starts at the root of a checkout. A client that did
+    /// not ask for one may name a directory below it, or a directory beside the
+    /// repository that decides anyway.
+    async fn start_at_the_root(
+        &self,
+        params: &mut SessionNewParams,
+        search_path: &crate::runtime::SearchPath,
+    ) -> Result<Option<SessionWarning>, ProtocolError> {
+        if params.repo.is_some() || params.project.is_some() {
+            params.cwd = None;
+            return Ok(None);
+        }
+        let Some(cwd) = params.cwd.clone() else {
+            return Ok(None);
+        };
+        let search_path = search_path.clone();
+        let detected = self
+            .inner
+            .background
+            .spawn_blocking("sandbox_checkout_root", {
+                let cwd = cwd.clone();
+                move || crate::project::detect_at(&cwd, &search_path)
+            })
+            .await
+            .map_err(|_join_error| {
+                super::runtime_error("sandbox_policy_failed", "finding the checkout panicked")
+            })??;
+        let Some(detected) = detected.filter(|detected| !detected.is_bare) else {
+            return Ok(None);
+        };
+        let here = std::fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+        if here == detected.checkout_path {
+            return Ok(None);
+        }
+        params.cwd = Some(detected.checkout_path.clone());
+        Ok(Some(SessionWarning {
+            kind: SessionWarningKind::SandboxStartsAtRoot,
+            message: format!(
+                "the sandbox starts at the root of the checkout, {}",
+                detected.checkout_path.display()
+            )
+            .escape_debug()
+            .to_string(),
+            detail: None,
+        }))
     }
 
     /// Refuses to start a program on the host in `directory` when its
@@ -213,7 +269,7 @@ impl SessionRegistry {
         project: Option<&str>,
         search_path: &crate::runtime::SearchPath,
     ) -> Result<(), ProtocolError> {
-        let requires = self
+        let source = self
             .policy_requires(
                 directory.to_path_buf(),
                 project.map(str::to_owned),
@@ -221,13 +277,18 @@ impl SessionRegistry {
                 search_path,
             )
             .await?;
-        if requires {
-            return Err(crate::sandbox_policy::required(
-                "this repository requires a sandbox, and this session would run on the host",
-                "start a new session with --sandbox",
-            ));
-        }
-        Ok(())
+        let Some(source) = source else {
+            return Ok(());
+        };
+        let remedy = if self.sandbox_host().is_some() {
+            "start a new session with --sandbox"
+        } else {
+            source.remedy()
+        };
+        Err(crate::sandbox_policy::required(
+            "this repository requires a sandbox, and this session would run on the host",
+            remedy,
+        ))
     }
 
     async fn policy_requires(
@@ -236,7 +297,7 @@ impl SessionRegistry {
         project: Option<String>,
         revisions: Vec<String>,
         search_path: &crate::runtime::SearchPath,
-    ) -> Result<bool, ProtocolError> {
+    ) -> Result<Option<crate::sandbox_policy::Source>, ProtocolError> {
         let projects = self.projects();
         let search_path = search_path.clone();
         self.inner

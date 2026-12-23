@@ -358,4 +358,13 @@ async fn a_resume_in_a_directory_that_now_requires_a_sandbox_is_refused() {
         .await
         .expect_err("no program starts on the host");
     assert_eq!(refused.code, "sandbox_required");
+
+    // The refusal leaves the session as it was, to resume once it may.
+    let kept = registry.inspect(&created.id).await.expect("still listed");
+    std::fs::remove_dir_all(dir.join(".pohunek")).expect("lift the requirement");
+    registry
+        .resume(&created.id)
+        .await
+        .unwrap_or_else(|error| panic!("resume after {kept:?}: {error}"));
+    registry.stop(&created.id).await.expect("stop the session");
 }

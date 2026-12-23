@@ -379,10 +379,36 @@ async fn a_required_repository_is_sandboxed_unasked(
     let created: protocol::SessionNewResult = call(
         local,
         method::SESSION_NEW,
-        json!({"agent": "shell", "cols": 100, "rows": 30, "repo": repository, "name": "unasked"}),
+        json!({"agent": "shell", "cols": 100, "rows": 30, "repo": repository, "name": "unasked",
+               "cwd": repository}),
     )
     .await;
     assert!(created.session.sandbox.is_some(), "{:?}", created.session);
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": created.session.id}),
+    )
+    .await;
+
+    // Started below the root, it starts at the root and says so.
+    let below = repository.join(".pohunek");
+    let created: protocol::SessionNewResult = call(
+        local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "cwd": below, "name": "below"}),
+    )
+    .await;
+    assert!(created.session.sandbox.is_some(), "{:?}", created.session);
+    assert!(
+        created
+            .session
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == protocol::SessionWarningKind::SandboxStartsAtRoot),
+        "{:?}",
+        created.session.warnings
+    );
     let _: protocol::SessionRemoveResult = call(
         local,
         method::SESSION_REMOVE_DISCARDING_WORK,

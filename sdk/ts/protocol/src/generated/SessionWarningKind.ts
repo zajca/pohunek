@@ -17,4 +17,5 @@ export type SessionWarningKind =
   | "branch_ahead_of_remote"
   | "runtime_version_untested"
   | "uncommitted_outside"
-  | "sandbox_tool_left_out";
+  | "sandbox_tool_left_out"
+  | "sandbox_starts_at_root";
