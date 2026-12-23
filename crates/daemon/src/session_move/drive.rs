@@ -54,6 +54,10 @@ pub(crate) struct Driver {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Halt {
     Fenced,
+    /// Not an end of the daemon: a prompt reaches the agent just before
+    /// its input is fenced.
+    #[cfg(test)]
+    PromptAtFence,
     Stopping,
     Stopped,
     Captured,
@@ -692,6 +696,10 @@ impl Driver {
         self.step(move_id, MoveStep::Fenced, SourceProgress::default())
             .await?;
         self.reach(Halt::Fenced)?;
+        #[cfg(test)]
+        if self.halt == Some(Halt::PromptAtFence) {
+            self.sessions.prompt_arrives(&id).await;
+        }
         // A prompt accepted just before the fence cancels the move. The reason
         // the session keeps is what stood in the way.
         let end_background = self.sessions.ends_background(move_id).await?;

@@ -670,6 +670,7 @@ async fn a_source_that_dies_at(halt: Halt, tag: &str) {
         Halt::Captured | Halt::Sent => MoveStep::Captured,
         Halt::Staged => MoveStep::Staged,
         Halt::Releasing | Halt::Committed => MoveStep::Releasing,
+        Halt::PromptAtFence => unreachable!("a prompt does not end the daemon"),
     };
     wait_until("the driver to reach its halt", || async {
         (record_of(&source, &moved).step == reached).then_some(())
@@ -1165,6 +1166,89 @@ async fn a_request_is_refused_or_withdrawn_without_touching_the_session() {
         .await
         .expect_err("nothing waits");
     assert_eq!(gone.code, "move_not_cancellable");
+    assert!(running(&source).await, "the session was touched");
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+impl SessionRegistry {
+    /// The agent of `id` is in a turn again, as its detector would say.
+    pub(crate) async fn prompt_arrives(&self, id: &SessionId) {
+        if let Some(entry) = self.inner.sessions.write().await.get_mut(id) {
+            entry.info.activity = Some(protocol::AgentActivity::Working);
+        }
+    }
+}
+
+/// The move of `host`'s session that waits for the end of a turn.
+async fn waiting_move(host: &Target) -> String {
+    host.registry
+        .load_moves()
+        .await
+        .expect("the move records")
+        .into_iter()
+        .find(|record| record.step == MoveStep::Waiting)
+        .expect("a waiting move")
+        .move_id
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_before_the_fence_keeps_the_request_waiting() {
+    let stop = CancellationToken::new();
+    let (source, target, driving) = asking("prompted", "allow", &stop).await;
+    let first = driving
+        .move_session(session(), "Laptop", false, own())
+        .await
+        .expect("asked")
+        .move_id
+        .expect("a move");
+
+    idle(&source).await;
+    let mut prompted = driving.clone();
+    prompted.halt = Some(Halt::PromptAtFence);
+    Box::pin(prompted.carry_waiting(&first)).await;
+    let rolled = record_of(&source, &first);
+    assert_eq!(rolled.step, MoveStep::RolledBack);
+    assert_eq!(rolled.reason.as_deref(), Some("session_not_idle"));
+    assert!(running(&source).await, "the agent was stopped");
+    assert_eq!(launches(&source), 1);
+    assert_eq!(shown_step(&source).await, Some(MoveStep::Waiting));
+
+    let second = waiting_move(&source).await;
+    assert_ne!(second, first);
+    idle(&source).await;
+    Box::pin(driving.carry_waiting(&second)).await;
+    assert_eq!(ended(&source, &second).await, MoveStep::Away);
+    assert_eq!(started(&target, &second).await, MoveStep::Running);
+    target.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_nobody_answers_expires_and_leaves_the_session() {
+    let stop = CancellationToken::new();
+    let (source, _target, driving) = asking("expired", "ask", &stop).await;
+    let moved = driving
+        .move_session(session(), "Laptop", false, own())
+        .await
+        .expect("asked")
+        .move_id
+        .expect("a move");
+    let mut record = record_of(&source, &moved);
+    record.request.as_mut().expect("a request").deadline_at =
+        Some("2000-01-01T00:00:00Z".to_owned());
+    source
+        .registry
+        .commit_move_step(None, &record)
+        .await
+        .expect("an old request");
+
+    settler_of(&source, &driving).pass().await;
+    let expired = record_of(&source, &moved);
+    assert_eq!(expired.step, MoveStep::RolledBack);
+    assert_eq!(expired.reason.as_deref(), Some("request_expired"));
+    assert_eq!(shown_step(&source).await, None);
+    assert_eq!(custody(&source), Some((CustodyState::Owner, 1)));
     assert!(running(&source).await, "the session was touched");
     source.registry.stop(&session()).await.expect("stop");
     stop.cancel();
