@@ -12,7 +12,7 @@ use std::process::ExitCode;
 
 use protocol::{
     method, HostRecord, MoveAllowSourceParams, MoveAllowTargetParams, MovePeer, ProjectListParams,
-    SessionListParams,
+    SessionListParams, SessionMovePolicy,
 };
 
 use super::plugin::sanitize;
@@ -20,6 +20,15 @@ use crate::client::{map_client_error, Client};
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::target::is_local_host;
+
+/// The command line's spelling of [`SessionMovePolicy`].
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub(crate) enum SessionMoveChoice {
+    /// The owner approves each request.
+    Ask,
+    /// A request is carried out without approval.
+    Allow,
+}
 
 /// The `move` subcommands.
 #[derive(Debug, clap::Subcommand)]
@@ -33,6 +42,10 @@ pub(crate) enum MoveAction {
         /// directory when absent. Repeatable.
         #[arg(long = "project", value_name = "REPOSITORY")]
         projects: Vec<String>,
+        /// Whether a session's own request to move there takes your approval;
+        /// kept as it is when absent, `ask` for a new host.
+        #[arg(long, value_enum, value_name = "POLICY")]
+        session_may_move: Option<SessionMoveChoice>,
     },
     /// Accept sessions a host moves here.
     AllowFrom {
@@ -59,7 +72,17 @@ impl MoveAction {
             return Ok(ExitCode::FAILURE);
         }
         match self {
-            Self::AllowTo { to, projects } => run_allow_to(&to, paths, projects).await,
+            Self::AllowTo {
+                to,
+                projects,
+                session_may_move,
+            } => {
+                let policy = session_may_move.map(|choice| match choice {
+                    SessionMoveChoice::Ask => SessionMovePolicy::Ask,
+                    SessionMoveChoice::Allow => SessionMovePolicy::Allow,
+                });
+                run_allow_to(&to, paths, projects, policy).await
+            }
             Self::AllowFrom { from } => run_allow_from(&from, paths).await,
         }
     }
@@ -180,6 +203,7 @@ pub(crate) async fn allow_to(
     host: &str,
     paths: &Paths,
     added: Vec<String>,
+    policy: Option<SessionMovePolicy>,
 ) -> Result<Result<Allowed, String>, CliError> {
     let peer = match pin(host, paths).await? {
         Ok(peer) => peer,
@@ -212,9 +236,8 @@ pub(crate) async fn allow_to(
         .call::<method::MoveAllowTarget>(MoveAllowTargetParams {
             peer: peer.clone(),
             projects: all,
-            session_may_move: held
-                .as_ref()
-                .map(|entry| entry.session_may_move)
+            session_may_move: policy
+                .or_else(|| held.as_ref().map(|entry| entry.session_may_move))
                 .unwrap_or_default(),
             on_lid_close: held.as_ref().is_some_and(|entry| entry.on_lid_close),
         })
@@ -240,8 +263,9 @@ async fn run_allow_to(
     host: &str,
     paths: &Paths,
     projects: Vec<String>,
+    policy: Option<SessionMovePolicy>,
 ) -> Result<ExitCode, CliError> {
-    match allow_to(host, paths, projects).await? {
+    match allow_to(host, paths, projects, policy).await? {
         Ok(allowed) => {
             println!(
                 "Sessions may move to {host} from: {}\n  once, on {host}: pohunek move allow-from {}",

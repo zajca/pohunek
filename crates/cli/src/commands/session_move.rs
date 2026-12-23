@@ -18,10 +18,10 @@ use std::time::Duration;
 
 use pohunek_client::Subscription;
 use protocol::{
-    event, method, AgentActivity, CustodyState, Event, MoveFinding, MoveStep, ProtocolError,
-    Request, SessionEvent, SessionId, SessionInfo, SessionListParams, SessionMoveParams,
-    SessionMoveResult, SessionState, SessionTakeBackParams, MOVE_COMMIT_UNANSWERED,
-    MOVE_CONVERSATION_EXPIRED,
+    event, method, AgentActivity, CustodyState, Event, MoveAwaits, MoveFinding, MoveStep,
+    ProtocolError, Request, SessionEvent, SessionId, SessionInfo, SessionListParams,
+    SessionMoveCancelParams, SessionMoveParams, SessionMoveResult, SessionState,
+    SessionTakeBackParams, MOVE_COMMIT_UNANSWERED, MOVE_CONVERSATION_EXPIRED,
 };
 use serde::Serialize;
 use tokio::signal::unix::{signal, Signal, SignalKind};
@@ -57,7 +57,8 @@ const MAX_REDIRECTS: usize = 4;
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum MoveCommand {
     /// Move a session to another host. Inside a session or its worktree the
-    /// session need not be named. A working agent is waited for.
+    /// session need not be named. A working agent is waited for. Run by a
+    /// session for itself, it asks and returns: the move follows its turn.
     #[command(hide = true)]
     Move {
         /// Host the session moves to, as `pohunek host list` names it.
@@ -83,6 +84,9 @@ pub(crate) enum MoveCommand {
         /// standard error.
         #[arg(long)]
         json: bool,
+        /// Withdraw a move that has not started yet.
+        #[arg(long, conflicts_with_all = ["dry_run", "end_background", "no_wait", "wait_limit"])]
+        cancel: bool,
     },
 
     /// Own a moved session again when its other host is gone.
@@ -134,6 +138,7 @@ impl MoveCommand {
                 no_wait,
                 wait_limit,
                 json,
+                cancel,
             } => {
                 let host = effective_host(global, session.as_ref());
                 let args = MoveArgs {
@@ -144,6 +149,7 @@ impl MoveCommand {
                     no_wait,
                     wait_limit: wait_limit.map(|limit| Duration::from_millis(limit.into())),
                     json,
+                    cancel,
                 };
                 run_move(&host, paths, args).await
             }
@@ -171,6 +177,7 @@ struct MoveArgs {
     no_wait: bool,
     wait_limit: Option<Duration>,
     json: bool,
+    cancel: bool,
 }
 
 /// How a `session move` ended, as `--json` names it.
@@ -193,6 +200,10 @@ enum Outcome {
     StartFailed,
     /// The daemon that carries the move stopped reporting.
     Lost,
+    /// A session asked for its own move, which the daemon carries out later.
+    Requested,
+    /// A move that had not started was withdrawn.
+    Cancelled,
 }
 
 /// The one result of a `session move`.
@@ -323,7 +334,10 @@ async fn run_move(host: &str, paths: &Paths, args: MoveArgs) -> Result<ExitCode,
         args: &args,
     };
     let ending = Box::pin(drive(&run)).await?;
-    let succeeded = matches!(ending.outcome, Outcome::Moved | Outcome::Planned);
+    let succeeded = matches!(
+        ending.outcome,
+        Outcome::Moved | Outcome::Planned | Outcome::Requested | Outcome::Cancelled
+    );
     if args.json {
         eprintln!("{}", ending.message);
         print!("{}", crate::commands::render_json(&ending)?);
@@ -349,6 +363,9 @@ async fn drive(run: &Run<'_>) -> Result<Ending, CliError> {
     let name = display_name(&session);
     let to = &run.args.to;
 
+    if run.args.cancel {
+        return cancel(run, &mut client, &id, &name).await;
+    }
     if moving_to(&session, to) {
         run.say(&format!(
             "A move of {name} to {to} is running; following it."
@@ -371,11 +388,158 @@ async fn drive(run: &Run<'_>) -> Result<Ending, CliError> {
         return finished(run, &mut client, &mut watch, &id, live, end, retry).await;
     }
 
-    let accepted = match questions(run, &mut client, &id, &session).await? {
+    let first = match ask(&mut client, run, &id, true, run.args.end_background).await? {
+        Ok(plan) => plan,
+        Err(refusal) => return Ok(run.ending(Outcome::Refused, Some(&id), refusal)),
+    };
+    if run.args.dry_run {
+        return Ok(dry_run(run, &session, &first, &id));
+    }
+    if first.own_session {
+        return request(run, &mut client, &id, &name, &first).await;
+    }
+    if first.awaits.is_some() {
+        return approve(run, &mut client, &id, &name, &session, &first).await;
+    }
+    let accepted = match questions(run, &mut client, &id, &session, first).await? {
         Ok(accepted) => accepted,
         Err(ending) => return Ok(ending),
     };
     carry_out(run, &mut client, &id, &session, accepted).await
+}
+
+/// A session asks for its own move. Nothing is asked of it and nothing is
+/// waited for: its turn is what the move waits on.
+async fn request(
+    run: &Run<'_>,
+    client: &mut pohunek_client::Client,
+    id: &SessionId,
+    name: &str,
+    plan: &SessionMoveResult,
+) -> Result<Ending, CliError> {
+    let to = &run.args.to;
+    if plan.awaits.is_none() && !plan.blockers.is_empty() {
+        let mut ending = run.ending(
+            Outcome::Refused,
+            Some(id),
+            refused(run, name, &plan.blockers),
+        );
+        ending.blockers.clone_from(&plan.blockers);
+        return Ok(ending);
+    }
+    let started = match ask(client, run, id, false, run.args.end_background).await? {
+        Ok(started) => started,
+        Err(refusal) => return Ok(run.ending(Outcome::Refused, Some(id), refusal)),
+    };
+    let message = if started.awaits == Some(MoveAwaits::Approval) {
+        format!(
+            "Asked: {name} moves to {to} once the owner approves.\n  the owner runs: pohunek \
+             session move {to} {}\n  Nothing is stopped; go on working.",
+            id.0
+        )
+    } else {
+        format!(
+            "{name} moves to {to} when this turn ends.\n  Nothing more to do: finish the answer. \
+             To stay: pohunek session move {to} --cancel"
+        )
+    };
+    Ok(run.ending(Outcome::Requested, Some(id), message))
+}
+
+/// The owner runs the move a session asked for: that approves it, and the
+/// command then follows it.
+async fn approve(
+    run: &Run<'_>,
+    client: &mut pohunek_client::Client,
+    id: &SessionId,
+    name: &str,
+    session: &SessionInfo,
+    plan: &SessionMoveResult,
+) -> Result<Ending, CliError> {
+    let to = &run.args.to;
+    let mut watch = Watch::start(run).await?;
+    if plan.awaits == Some(MoveAwaits::Approval) {
+        if let Err(refusal) = ask(client, run, id, false, run.args.end_background).await? {
+            return Ok(run.ending(Outcome::Refused, Some(id), refusal));
+        }
+        run.say(&format!(
+            "Approved: {name} moves to {to} when its turn ends (Ctrl-C leaves it to the daemon)."
+        ));
+    } else {
+        run.say(&format!(
+            "{name} asked to move to {to}; it goes when its turn ends (Ctrl-C leaves it to the \
+             daemon)."
+        ));
+    }
+    // Until the daemon fences the session the request only stands.
+    loop {
+        let custody = inspect(client, id).await?.custody;
+        match custody.as_ref().and_then(|custody| custody.move_step) {
+            Some(MoveStep::Requested | MoveStep::Waiting) => {}
+            Some(_) => break,
+            None => {
+                return Ok(run.ending(
+                    Outcome::Stayed,
+                    Some(id),
+                    format!(
+                        "Not moved: the request ended. {name} stays here.\n  see why: {} \
+                         notifications list",
+                        run.pohunek()
+                    ),
+                ))
+            }
+        }
+        let next = tokio::select! {
+            _interrupted = watch.interrupt.recv() => return Ok(left(run, id)),
+            next = watch.events.next_event() => next?,
+        };
+        if next.is_none() {
+            break;
+        }
+    }
+    let live = !session.state.is_terminal();
+    let end = match end_of(&inspect(client, id).await?) {
+        Some(end) => Some(end),
+        None => match follow(run, client, &mut watch, id).await? {
+            Watched::Ended(end) => end,
+            Watched::Left => return Ok(left(run, id)),
+        },
+    };
+    finished(run, client, &mut watch, id, live, end, plan.retry_max_ms).await
+}
+
+/// Withdraws a move that has not started.
+async fn cancel(
+    run: &Run<'_>,
+    client: &mut pohunek_client::Client,
+    id: &SessionId,
+    name: &str,
+) -> Result<Ending, CliError> {
+    let withdrawn = client
+        .call::<method::SessionMoveCancel>(SessionMoveCancelParams {
+            session_id: id.clone(),
+        })
+        .await;
+    match withdrawn.map_err(map_client_error) {
+        Ok(_) => Ok(run.ending(
+            Outcome::Cancelled,
+            Some(id),
+            format!("Withdrawn: {name} stays here."),
+        )),
+        Err(error) => match daemon_refusal(&error).map(|refused| refused.code.as_str()) {
+            Some("move_not_cancellable") => Ok(run.ending(
+                Outcome::Refused,
+                Some(id),
+                format!(
+                    "Nothing to withdraw: no move of {name} is waiting to start.\n  see: {} session \
+                     inspect {}",
+                    run.pohunek(),
+                    id.0
+                ),
+            )),
+            _ => Err(error),
+        },
+    }
 }
 
 /// Everything a person is asked, before anything is waited for. Returns the
@@ -385,6 +549,7 @@ async fn questions(
     client: &mut pohunek_client::Client,
     id: &SessionId,
     session: &SessionInfo,
+    mut plan: SessionMoveResult,
 ) -> Result<Result<BTreeSet<String>, Ending>, CliError> {
     let name = display_name(session);
     let to = &run.args.to;
@@ -394,13 +559,6 @@ async fn questions(
         ending.blockers = blockers.to_vec();
         ending
     };
-    let mut plan = match ask(client, run, id, true, all).await? {
-        Ok(plan) => plan,
-        Err(refusal) => return Ok(Err(run.ending(Outcome::Refused, Some(id), refusal))),
-    };
-    if run.args.dry_run {
-        return Ok(Err(dry_run(run, session, &plan, id)));
-    }
     if has_hard_blocker(&plan) {
         return Ok(Err(refuse(&plan.blockers)));
     }
@@ -424,7 +582,7 @@ async fn questions(
                 format!("Nothing changed: {name} stays here."),
             )));
         }
-        if let Err(refusal) = move_hosts::allow_to(to, run.paths, vec![repository]).await? {
+        if let Err(refusal) = move_hosts::allow_to(to, run.paths, vec![repository], None).await? {
             return Ok(Err(run.ending(Outcome::Refused, Some(id), refusal)));
         }
         plan = match ask(client, run, id, true, all).await? {
@@ -945,6 +1103,10 @@ async fn refusal(run: &Run<'_>, error: &ProtocolError) -> Option<String> {
             "Not moved, nothing changed: this daemon does not move sessions; update pohunek."
                 .to_owned()
         }
+        "move_request_open" => format!(
+            "Not moved: another move of the session waits already.\n  withdraw it first: {pohunek} \
+             session move {to} --cancel"
+        ),
         "move_blocked" => format!(
             "Not moved: the session changed while the move was being started.\n  run: {}",
             run.again()

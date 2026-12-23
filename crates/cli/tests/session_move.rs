@@ -66,6 +66,8 @@ struct Script {
     attach: Option<ProtocolError>,
     /// `session.attach` hands out a stream that ends at once.
     streams: bool,
+    /// What a started move waits on.
+    awaits: Option<&'static str>,
 }
 
 /// The stable id the daemon of the target reports.
@@ -131,6 +133,7 @@ fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
     Ok(match request.method() {
         "session.list" => json!([session(&script.before)]),
         "host.governance.inspect" => governance(),
+        "session.move_cancel" => json!({"move_id": "01K0MOVE"}),
         "session.attach" => {
             script
                 .written
@@ -185,7 +188,11 @@ fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
                     .lock()
                     .expect("written")
                     .push((request.method().to_owned(), request.params().clone()));
-                return Ok(json!({"move_id": "01K0MOVE", "blockers": [], "warnings": []}));
+                let mut started = json!({"move_id": "01K0MOVE", "blockers": [], "warnings": []});
+                if let Some(awaits) = script.awaits {
+                    started["awaits"] = json!(awaits);
+                }
+                return Ok(started);
             }
             let call = script.planned.fetch_add(1, Ordering::SeqCst);
             match (&script.plan_ending_background, &script.later_plan) {
@@ -1271,4 +1278,126 @@ fn an_attach_follows_a_session_that_moved_twice() {
         "{text}"
     );
     assert!(text.contains("third_reached"), "{text}");
+}
+
+/// A plan with the fields of `extra` over it.
+fn planned_with(blockers: &[Value], extra: &Value) -> Value {
+    let mut plan = planned(blockers, &[]);
+    for (key, value) in extra.as_object().expect("fields") {
+        plan[key] = value.clone();
+    }
+    plan
+}
+
+/// `pohunek session move mac-mini` as the agent of the session runs it.
+fn inside(machines: &Machines) -> (String, Option<i32>) {
+    let output = machines
+        .command()
+        .env("POHUNEK_SESSION_ID", SESSION)
+        .env("POHUNEK_DAEMON_ID", "daemon-here")
+        .output()
+        .expect("run the CLI");
+    screen(&output)
+}
+
+fn asking(plan: Value, awaits: &'static str) -> Machines {
+    Machines::new(
+        Script {
+            plan: Some(Ok(plan)),
+            awaits: Some(awaits),
+            ..Script::default()
+        },
+        Script::default(),
+    )
+}
+
+#[test]
+fn an_agent_that_needs_approval_is_told_and_returns_at_once() {
+    let machines = asking(planned_with(&[], &json!({"own_session": true})), "approval");
+    let (text, code) = inside(&machines);
+    assert_eq!(
+        text,
+        format!(
+            "Asked: fix-login moves to mac-mini once the owner approves.\n\
+             \x20 the owner runs: pohunek session move mac-mini {SESSION}\n\
+             \x20 Nothing is stopped; go on working.\n"
+        )
+    );
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn an_allowed_agent_is_told_that_the_move_follows_its_turn() {
+    let machines = asking(planned_with(&[], &json!({"own_session": true})), "turn_end");
+    let (text, code) = inside(&machines);
+    assert_eq!(
+        text,
+        "fix-login moves to mac-mini when this turn ends.\n\
+         \x20 Nothing more to do: finish the answer. To stay: pohunek session move mac-mini \
+         --cancel\n"
+    );
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn an_agent_gets_its_refusal_at_once_and_is_asked_nothing() {
+    let left = "shell command `npm run dev` is still running; wait for it, or end it with the \
+                move (it is not started again)";
+    let machines = asking(
+        planned_with(
+            &[finding("background_work", left)],
+            &json!({"own_session": true}),
+        ),
+        "turn_end",
+    );
+    let (text, code) = inside(&machines);
+    assert_eq!(
+        text,
+        format!(
+            "Not moved, nothing changed: fix-login stays here.\n\
+             \x20 - {left}\n\
+             \x20 to end that work with the move: pohunek session move mac-mini --end-background\n"
+        )
+    );
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn the_owners_command_approves_a_request_and_follows_it() {
+    let machines = Machines::new(
+        Script {
+            plan: Some(Ok(planned_with(&[], &json!({"awaits": "approval"})))),
+            awaits: Some("turn_end"),
+            before: custody("owner", "requested", None),
+            after: custody("away", "away", None),
+            ..Script::default()
+        },
+        Script {
+            before: custody("owner", "running", None),
+            ..Script::default()
+        },
+    );
+    let (text, code) = screen(&machines.run());
+    assert_eq!(
+        text,
+        format!(
+            "Approved: fix-login moves to mac-mini when its turn ends (Ctrl-C leaves it to the \
+             daemon).\n\
+             Moved. The agent runs on mac-mini: pohunek attach mac-mini/{SESSION}\n"
+        )
+    );
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn a_waiting_move_is_withdrawn() {
+    let machines = Machines::new(Script::default(), Script::default());
+    let output = machines
+        .command()
+        .arg("--cancel")
+        .output()
+        .expect("run the CLI");
+    let (text, code) = screen(&output);
+    assert_eq!(text, "Withdrawn: fix-login stays here.\n");
+    assert_eq!(code, Some(0));
 }
