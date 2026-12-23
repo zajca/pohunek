@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use pohunek_client::{MemberOutcome, MemberRecovery};
 use protocol::{
     LossGroup, ProtocolError, RecoveryCandidate, RecoveryOutcome, RecoveryRelaunch, SessionId,
-    SessionInfo, SessionLossGroupsParams, SessionLossGroupsResult,
+    SessionInfo, SessionLossGroupsParams, SessionLossGroupsResult, SessionWarningKind,
 };
 use serde::Serialize;
 use time::format_description::well_known::Rfc3339;
@@ -583,6 +583,16 @@ fn render_recover_human(report: &RecoverReport, dry_run: bool) -> String {
             member.outcome
         };
         let _ = writeln!(output, "  {verb} {}{label}{detail}", member.session_id.0);
+        // What the recovered session starts without, such as repository
+        // scripts that wait for an answer.
+        for warning in member
+            .session
+            .iter()
+            .flat_map(|session| &session.warnings)
+            .filter(|warning| warning.kind == SessionWarningKind::Hook)
+        {
+            let _ = writeln!(output, "    {}", warning.message);
+        }
         if let Some(relaunch) = &member.relaunch {
             let _ = writeln!(
                 output,

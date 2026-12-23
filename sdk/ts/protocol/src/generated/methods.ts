@@ -7,6 +7,7 @@ import type {
   CommandRunResult,
   DaemonDoctorResult,
   DaemonHealthResult,
+  HookReview,
   HostCapabilities,
   HostDiscoverParams,
   HostGovernanceStatus,
@@ -54,9 +55,10 @@ import type {
   ProjectActionsParams,
   ProjectActionsResult,
   ProjectAddParams,
-  ProjectAllowHooksParams,
+  ProjectAnswerHooksParams,
   ProjectCandidatesParams,
   ProjectCandidatesResult,
+  ProjectHookScriptsParams,
   ProjectInfo,
   ProjectListParams,
   ProjectPromptParams,
@@ -64,7 +66,6 @@ import type {
   ProjectRemoveParams,
   ProjectRemoveResult,
   ProjectRenameParams,
-  ProjectRevokeHooksParams,
   ProjectShowParams,
   ProjectShowResult,
   SandboxSetupParams,
@@ -161,13 +162,13 @@ export interface Methods {
   "project.action": { params: ProjectActionParams; output: ProjectActionResult };
   "project.actions": { params: ProjectActionsParams; output: ProjectActionsResult };
   "project.add": { params: ProjectAddParams; output: ProjectInfo };
-  "project.allow_hooks": { params: ProjectAllowHooksParams; output: ProjectInfo };
+  "project.answer_hooks": { params: ProjectAnswerHooksParams; output: ProjectInfo };
   "project.candidates": { params: ProjectCandidatesParams; output: ProjectCandidatesResult };
+  "project.hook_scripts": { params: ProjectHookScriptsParams; output: HookReview };
   "project.list": { params: ProjectListParams; output: ProjectInfo[] };
   "project.prompt": { params: ProjectPromptParams; output: ProjectPromptResult };
   "project.remove": { params: ProjectRemoveParams; output: ProjectRemoveResult };
   "project.rename": { params: ProjectRenameParams; output: ProjectInfo };
-  "project.revoke_hooks": { params: ProjectRevokeHooksParams; output: ProjectInfo };
   "project.show": { params: ProjectShowParams; output: ProjectShowResult };
   "sandbox.setup": { params: SandboxSetupParams; output: SandboxStatus };
   "sandbox.status": { params: null; output: SandboxStatus };
@@ -238,13 +239,13 @@ export const METHOD_NAMES = [
   "project.action",
   "project.actions",
   "project.add",
-  "project.allow_hooks",
+  "project.answer_hooks",
   "project.candidates",
+  "project.hook_scripts",
   "project.list",
   "project.prompt",
   "project.remove",
   "project.rename",
-  "project.revoke_hooks",
   "project.show",
   "sandbox.setup",
   "sandbox.status",

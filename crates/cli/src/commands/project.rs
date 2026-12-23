@@ -596,7 +596,6 @@ mod tests {
             is_bare: false,
             added_at: "2026-06-23T10:00:00Z".to_owned(),
             last_used_at: "2026-06-23T11:00:00Z".to_owned(),
-            allowed_hooks: Vec::new(),
             sandbox_required: false,
         }
     }

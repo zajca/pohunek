@@ -144,11 +144,12 @@ impl SessionRegistry {
         params: &SessionNewParams,
         fallback_cwd: PathBuf,
         search_path: &crate::runtime::SearchPath,
+        ask_repo_hooks: bool,
     ) -> Result<TargetResolution, ProtocolError> {
         if params.sandbox {
             self.sandbox_target(id, params, search_path).await
         } else {
-            self.resolve_target(id, params, fallback_cwd, search_path)
+            self.resolve_target(id, params, fallback_cwd, search_path, ask_repo_hooks)
                 .await
         }
     }

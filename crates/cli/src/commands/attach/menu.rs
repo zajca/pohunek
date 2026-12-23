@@ -18,7 +18,7 @@ use pohunek_terminal::{step, Compositor, MenuEffect, MenuEvent, MenuKey, MenuOut
 use protocol::{
     method, HostInspectParams, Request, SessionClaimOwnershipParams, SessionClaimOwnershipResult,
     SessionId, SessionInfo, SessionNewParams, SessionNewResult, SessionRemoveResult,
-    SessionRenameParams, SessionRenameResult,
+    SessionRenameParams, SessionRenameResult, SessionWarningKind,
 };
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -875,7 +875,7 @@ fn log_abandoned_menu_task_result(target: &Target, result: &MenuTaskResult) {
                 "abandoned attach menu task failed"
             );
         }
-        Ok(MenuOutcome::NewSession { id }) => {
+        Ok(MenuOutcome::NewSession { id, .. }) => {
             tracing::info!(
                 session_id = %target.session_id,
                 action = result.action.as_str(),
@@ -1003,8 +1003,16 @@ pub(super) fn spawn_menu_task(
                 let created = send_menu_new_session(&mut client, &control.target, cols, rows)
                     .await
                     .map_err(|err| err.to_string())?;
+                // The dialog cannot take an answer; it says what is off.
+                let notice = created
+                    .session
+                    .warnings
+                    .iter()
+                    .find(|warning| warning.kind == SessionWarningKind::Hook)
+                    .map(|warning| warning.message.clone());
                 Ok(MenuOutcome::NewSession {
                     id: created.session.id.0,
+                    notice,
                 })
             }
             MenuTaskArgs::Rename { name } => {

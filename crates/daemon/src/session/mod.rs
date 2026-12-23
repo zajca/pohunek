@@ -3883,10 +3883,11 @@ impl SessionRegistry {
         clippy::too_many_lines,
         reason = "one ordered create: validate, claim, resolve, probe, then the detached transaction on one search path snapshot"
     )]
-    pub async fn create_outcome_spawned_by(
+    pub(crate) async fn create_outcome_asking(
         &self,
         mut params: SessionNewParams,
         spawned_by: Option<protocol::SpawnedBy>,
+        ask_repo_hooks: bool,
     ) -> Result<CreateOutcome, ProtocolError> {
         // The create resolves and launches on the `PATH` the manager holds now,
         // and every step of it runs on this one snapshot.
@@ -3992,6 +3993,7 @@ impl SessionRegistry {
                     spawned_by,
                     create_request,
                     &search_path,
+                    ask_repo_hooks,
                 ))
                 .await?;
             let (session, prompt_delivered) = registry
@@ -4848,6 +4850,7 @@ impl SessionRegistry {
         spawned_by: Option<protocol::SpawnedBy>,
         create_request: Option<Box<CreateRequest>>,
         search_path: &crate::runtime::SearchPath,
+        ask_repo_hooks: bool,
     ) -> Result<
         (
             SessionInfo,
@@ -4881,7 +4884,7 @@ impl SessionRegistry {
         let mut worktree_source = None;
         let mut fetched_ref = None;
         let prepared = match self
-            .target_of(&id, &params, fallback_cwd, search_path)
+            .target_of(&id, &params, fallback_cwd, search_path, ask_repo_hooks)
             .await
         {
             Ok(mut target) => {

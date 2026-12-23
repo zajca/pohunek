@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use clap::Subcommand;
 
 use crate::commands;
-use crate::commands::project_hooks::HooksAction;
+use crate::commands::project_hooks::HooksArgs;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ProjectAction {
@@ -123,11 +123,8 @@ pub(crate) enum ProjectAction {
         json: bool,
     },
 
-    /// Review, allow and revoke the hook scripts of a project's repository.
-    Hooks {
-        #[command(subcommand)]
-        action: HooksAction,
-    },
+    /// Show the hook scripts of a project's repository and change the answer.
+    Hooks(HooksArgs),
 }
 
 impl ProjectAction {
@@ -147,7 +144,7 @@ impl ProjectAction {
             | ProjectAction::Prompt { json, .. }
             | ProjectAction::Action { json, .. }
             | ProjectAction::Actions { json, .. } => *json,
-            ProjectAction::Hooks { action } => action.wants_json(),
+            ProjectAction::Hooks(args) => args.json,
         }
     }
 }

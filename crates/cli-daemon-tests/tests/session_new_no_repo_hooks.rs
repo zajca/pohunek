@@ -147,7 +147,7 @@ impl Scene {
         let project = added["ok"]["id"].as_str().expect("project id").to_owned();
         let (code, allowed) = self
             .harness
-            .json(&["project", "hooks", "allow", &project, "--yes"])
+            .json(&["project", "hooks", &project, "--yes"])
             .await;
         assert_eq!(code, 0, "{allowed}");
     }

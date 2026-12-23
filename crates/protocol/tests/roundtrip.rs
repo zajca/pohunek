@@ -6215,6 +6215,7 @@ fn error_details_appear_only_on_command_failed_and_stay_forward_compatible() {
             fetched_commit: None,
             source_ref: None,
             holder: None,
+            hook_review: None,
         }))
     );
 

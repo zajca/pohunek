@@ -48,6 +48,10 @@ pub(crate) enum CliError {
         source: io::Error,
     },
 
+    /// The owner declined a script the start cannot go without.
+    #[error("{0}")]
+    StartDeclined(String),
+
     /// The daemon returned a typed protocol error.
     #[error("daemon error: {0}")]
     Protocol(#[from] ProtocolError),
@@ -554,6 +558,12 @@ impl CliError {
                 "the daemon ended the wait for a reason this client does not know".to_owned(),
                 Some("upgrade this client to the daemon's version, then retry".to_owned()),
             ),
+            CliError::StartDeclined(_) => ProtocolError::new(
+                ErrorClass::Configuration,
+                "start_declined",
+                self.to_string(),
+                None,
+            ),
             CliError::Cancelled => ProtocolError::new(
                 ErrorClass::Runtime,
                 "cancelled",
@@ -985,6 +995,10 @@ pub(crate) fn hermes_error_code(error: &crate::hermes_integration::error::Error)
 /// Returned as a string (rather than printed inline) so it is unit-testable;
 /// [`render`] writes it to stderr.
 pub(crate) fn human_error_text(err: &CliError) -> String {
+    // An answer the owner just gave needs one plain line, not an error.
+    if matches!(err, CliError::StartDeclined(_)) {
+        return format!("{err}\n");
+    }
     let mut text = format!("pohunek: {err}\n");
     let protocol = err.to_protocol_error();
     if let Some(holder) = protocol

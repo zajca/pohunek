@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::{
     AssistantMaterializeParams, AssistantMaterializeResult, CommandRunParams, CommandRunResult,
-    DaemonDoctorResult, DaemonHealthResult, HostCapabilities, HostDiscoverParams,
+    DaemonDoctorResult, DaemonHealthResult, HookReview, HostCapabilities, HostDiscoverParams,
     HostGovernanceStatus, HostRecord, HostResolution, HostResolveParams, IntegrationDoctorParams,
     IntegrationDoctorResult, IntegrationInstallParams, IntegrationInstallResult,
     IntegrationStatusParams, IntegrationStatusResult, IntegrationUninstallParams,
@@ -23,11 +23,11 @@ use crate::{
     PackageRemoveProfileResult, PackageSelectParams, PackageSetEnabledParams,
     PackageUninstallParams, PackageUninstallResult, PluginIndexApplyParams, PluginIndexApplyResult,
     ProjectActionParams, ProjectActionResult, ProjectActionsParams, ProjectActionsResult,
-    ProjectAddParams, ProjectAllowHooksParams, ProjectCandidatesParams, ProjectCandidatesResult,
-    ProjectInfo, ProjectListParams, ProjectPromptParams, ProjectPromptResult, ProjectRemoveParams,
-    ProjectRemoveResult, ProjectRenameParams, ProjectRevokeHooksParams, ProjectShowParams,
-    ProjectShowResult, SandboxSetupParams, SandboxStatus, SessionAdoptParams, SessionAdoptResult,
-    SessionAttachParams, SessionAttachResult, SessionClaimOwnershipParams,
+    ProjectAddParams, ProjectAnswerHooksParams, ProjectCandidatesParams, ProjectCandidatesResult,
+    ProjectHookScriptsParams, ProjectInfo, ProjectListParams, ProjectPromptParams,
+    ProjectPromptResult, ProjectRemoveParams, ProjectRemoveResult, ProjectRenameParams,
+    ProjectShowParams, ProjectShowResult, SandboxSetupParams, SandboxStatus, SessionAdoptParams,
+    SessionAdoptResult, SessionAttachParams, SessionAttachResult, SessionClaimOwnershipParams,
     SessionClaimOwnershipResult, SessionDetachParams, SessionDetachResult, SessionDetectionParams,
     SessionDetectionResult, SessionDiffParams, SessionDiffResult, SessionId, SessionInfo,
     SessionInputParams, SessionInputResult, SessionListParams, SessionLossGroupsParams,
@@ -599,22 +599,22 @@ method_table!(
     "ProjectRemoveParams",
     "ProjectRemoveResult";
 
-    /// Add repository hook scripts to a project's permission.
-    ProjectAllowHooks,
-    PROJECT_ALLOW_HOOKS,
-    "project.allow_hooks",
-    ProjectAllowHooksParams,
-    ProjectInfo,
-    "ProjectAllowHooksParams",
-    "ProjectInfo";
+    /// Read the repository hook scripts of a project with the answer on each.
+    ProjectHookScripts,
+    PROJECT_HOOK_SCRIPTS,
+    "project.hook_scripts",
+    ProjectHookScriptsParams,
+    HookReview,
+    "ProjectHookScriptsParams",
+    "HookReview";
 
-    /// Clear a project's repository hook permission.
-    ProjectRevokeHooks,
-    PROJECT_REVOKE_HOOKS,
-    "project.revoke_hooks",
-    ProjectRevokeHooksParams,
+    /// Record the owner's answer on repository hook scripts.
+    ProjectAnswerHooks,
+    PROJECT_ANSWER_HOOKS,
+    "project.answer_hooks",
+    ProjectAnswerHooksParams,
     ProjectInfo,
-    "ProjectRevokeHooksParams",
+    "ProjectAnswerHooksParams",
     "ProjectInfo";
 
     /// Resolve one prompt by name to template content.

@@ -34,6 +34,8 @@ pub(super) enum RepoHook {
 pub(crate) enum Off {
     /// The project's permission does not name this content for this event.
     NotAllowed,
+    /// The owner declined this content for this event.
+    Declined,
     /// The script can never run.
     Unusable(Unusable),
     /// The checkout belongs to no registered project.
@@ -46,6 +48,7 @@ impl fmt::Display for Off {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAllowed => f.write_str("is not allowed"),
+            Self::Declined => f.write_str("was declined"),
             Self::Unusable(reason) => reason.fmt(f),
             Self::NoProject => f.write_str("belongs to no registered project"),
             Self::StoreUnavailable => f.write_str("has no readable permission"),
@@ -113,12 +116,17 @@ fn permitted(event: HookEvent, sha256: &str, ctx: &HookContext) -> Result<(), Of
         .iter()
         .find(|project| project.id() == *project_id)
         .ok_or(Off::NoProject)?;
-    project
-        .allowed_hooks
-        .iter()
-        .any(|allowed| allowed.event == event.repo_event() && allowed.sha256 == sha256)
-        .then_some(())
-        .ok_or(Off::NotAllowed)
+    let holds = |list: &[protocol::RepoHookScript]| {
+        list.iter()
+            .any(|hook| hook.event == event.repo_event() && hook.sha256 == sha256)
+    };
+    if holds(&project.allowed_hooks) {
+        Ok(())
+    } else if holds(&project.declined_hooks) {
+        Err(Off::Declined)
+    } else {
+        Err(Off::NotAllowed)
+    }
 }
 
 fn log_off(event: HookEvent, path: &Path, reason: &Off, ctx: &HookContext) {
@@ -143,26 +151,48 @@ fn log_off(event: HookEvent, path: &Path, reason: &Off, ctx: &HookContext) {
     }
 }
 
+/// What a removal says about a repository script it skipped. A removal has no
+/// later start that would tell the owner; a script the owner declined is not
+/// mentioned.
+pub(super) fn removal_off_detail(event: HookEvent, hook: &RepoHook) -> Option<String> {
+    let removal = matches!(event, HookEvent::PreRemove | HookEvent::PostRemove);
+    match hook {
+        RepoHook::Off { path, reason } if removal && !matches!(reason, Off::Declined) => {
+            Some(format!(
+                "the repository script {} did not run: it {reason}",
+                path.display()
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// The `hook_required_not_allowed` error of a create whose required `event`
 /// hook has a script that may not run.
 ///
-/// The failed create removes its checkout and keeps `branch`, so the hint names
-/// a second checkout of it to read the script from.
+/// The failed create removes its checkout and keeps `branch`. `held` says the
+/// commit of the branch has the refused content, so the hint names the command
+/// that answers it from there; content that only a checkout has is answered by
+/// a start that asks.
 pub(super) fn required_not_allowed(
     event: HookEvent,
     script: &Path,
     reason: &Off,
     project_id: Option<&str>,
     branch: &str,
+    held: bool,
 ) -> ProtocolError {
     let recover = match reason {
         Off::Unusable(_) => format!("fix {} on branch {branch}, then retry", script.display()),
+        _ if held => format!(
+            "in a terminal on this host: pohunek project hooks {} --commit {}, then retry",
+            project_id.unwrap_or("<project>"),
+            shell_word(branch)
+        ),
         _ => format!(
-            "run `git worktree add --detach <dir> {}` in the repository, then \
-             `pohunek project hooks allow {} --checkout <dir>` in a terminal outside pohunek \
-             sessions, then retry",
-            shell_word(branch),
-            project_id.unwrap_or("<project>")
+            "start a session on branch {} in a terminal on this host and answer the \
+             question, then retry",
+            shell_word(branch)
         ),
     };
     error(

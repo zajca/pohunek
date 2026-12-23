@@ -42,8 +42,8 @@ use persisted_shape::{
     string_values, unit_values, EnumEntry, Leaves, SnapshotGuard,
 };
 use protocol::{
-    AgentActivity, AllowedHook, BackgroundKind, BackgroundStatus, BindingProvenance, CwdSource,
-    ProjectSource, RepoHookKind, RuntimeState, SandboxAttestation, SandboxKind, SandboxNetwork,
+    AgentActivity, BackgroundKind, BackgroundStatus, BindingProvenance, CwdSource, ProjectSource,
+    RepoHookKind, RepoHookScript, RuntimeState, SandboxAttestation, SandboxKind, SandboxNetwork,
     SandboxProvider, SandboxResult, SandboxSnapshotState, SessionInfo, SessionSandbox,
     SessionState, SessionWarningKind, StateSource, SubagentLifecycle,
 };
@@ -195,7 +195,8 @@ fn project_json() -> Value {
         "added_at": "2026-01-01T00:00:00Z",
         "last_used_at": "2026-01-01T00:00:01Z",
         "allowed_hooks": [{"event": "post-create", "sha256": "ab12"}],
-        "hooks_notice": "cd34",
+        "declined_hooks": [{"event": "pre-remove", "sha256": "cd34"}],
+        "hooks_takeover": true,
         "sandbox_required": true
     })
 }
@@ -439,11 +440,12 @@ fn assert_every_field_is_reviewed(
         added_at: _,
         last_used_at: _,
         allowed_hooks,
-        hooks_notice: _,
+        declined_hooks,
+        hooks_takeover: _,
         sandbox_required: _,
     } = project;
     let _: &ProjectSource = source;
-    for AllowedHook { event, sha256: _ } in allowed_hooks {
+    for RepoHookScript { event, sha256: _ } in allowed_hooks.iter().chain(declined_hooks) {
         let _: &RepoHookKind = event;
     }
     if let Some(SessionSandbox {
@@ -848,7 +850,7 @@ fn persisted_enums() -> Vec<EnumEntry> {
         own("session.info.warnings[].kind"),
         unit_values!(
             SessionWarningKind: Fetch, BaseBranchFallback, SetupScript, Hook, NativeRecovery,
-            BranchAheadOfRemote, RuntimeVersionUntested; skip Unknown
+            BranchAheadOfRemote, RuntimeVersionUntested, UncommittedOutside; skip Unknown
         ),
     );
     add(
@@ -881,6 +883,13 @@ fn persisted_enums() -> Vec<EnumEntry> {
     );
     add(
         own("project.allowed_hooks[].event"),
+        unit_values!(
+            RepoHookKind: PreCreate, PostCreate, PreRemove, PostRemove, SessionStart,
+            SessionStop, AgentState; skip Unknown
+        ),
+    );
+    add(
+        own("project.declined_hooks[].event"),
         unit_values!(
             RepoHookKind: PreCreate, PostCreate, PreRemove, PostRemove, SessionStart,
             SessionStop, AgentState; skip Unknown
@@ -982,7 +991,7 @@ const ABSOLUTE_FREE: &[&str] = &[
     "project.added_at",
     "project.last_used_at",
     "project.allowed_hooks[].sha256",
-    "project.hooks_notice",
+    "project.declined_hooks[].sha256",
     "session.session_id",
     "session.transaction.id",
     "session.transaction.phase",

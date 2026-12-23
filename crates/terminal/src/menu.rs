@@ -20,6 +20,9 @@ const ROOT_NEW_SESSION_INDEX: usize = 3;
 const ROOT_RENAME_INDEX: usize = 4;
 /// Root row for taking the session's ownership from this attach.
 const ROOT_CLAIM_OWNERSHIP_INDEX: usize = 5;
+/// Width a notice is broken at, so the dialog fits an 80-column terminal.
+const NOTICE_LINE_CHARS: usize = 48;
+
 /// Cursor row of the rename input, relative to the first body line.
 const RENAME_INPUT_CURSOR_ROW: u16 = 0;
 /// Visible prompt before the editable rename buffer.
@@ -138,6 +141,8 @@ pub enum MenuOutcome {
     NewSession {
         /// New session id.
         id: String,
+        /// What the new session starts without, when the daemon says so.
+        notice: Option<String>,
     },
     /// The current session was renamed.
     Renamed {
@@ -331,7 +336,11 @@ fn outcome_message(outcome: MenuOutcome) -> String {
             worktrees_removed,
             worktrees_failed,
         } => removed_message(worktrees_removed, worktrees_failed),
-        MenuOutcome::NewSession { id } => format!("New session created: {id}"),
+        MenuOutcome::NewSession { id, notice: None } => format!("New session created: {id}"),
+        MenuOutcome::NewSession {
+            id,
+            notice: Some(notice),
+        } => format!("New session created: {id}\n{}", wrapped(&notice)),
         MenuOutcome::Renamed { name: Some(name) } => format!("Session renamed: {name}"),
         MenuOutcome::Renamed { name: None } => "Session name cleared".to_owned(),
         MenuOutcome::ClaimedOwnership { is_owner: true } => "Session ownership taken".to_owned(),
@@ -339,6 +348,25 @@ fn outcome_message(outcome: MenuOutcome) -> String {
             "Session ownership not granted".to_owned()
         }
     }
+}
+
+/// `text` broken between words into lines a dialog shows whole.
+fn wrapped(text: &str) -> String {
+    let mut lines = String::new();
+    let mut width = 0;
+    for word in text.split_whitespace() {
+        let length = word.chars().count();
+        if width > 0 && width + 1 + length > NOTICE_LINE_CHARS {
+            lines.push('\n');
+            width = 0;
+        } else if width > 0 {
+            lines.push(' ');
+            width += 1;
+        }
+        lines.push_str(word);
+        width += length;
+    }
+    lines
 }
 
 fn removed_message(worktrees_removed: u32, worktrees_failed: u32) -> String {
@@ -439,7 +467,10 @@ fn result_overlay(message: &str) -> OverlayFrame {
     OverlayFrame {
         title: "Result".to_owned(),
         header: Vec::new(),
-        lines: vec![overlay_line(message, false)],
+        lines: message
+            .lines()
+            .map(|line| overlay_line(line, false))
+            .collect(),
         footer: Some("Esc back".to_owned()),
         cursor: None,
     }

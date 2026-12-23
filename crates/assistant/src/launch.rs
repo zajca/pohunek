@@ -319,7 +319,23 @@ pub async fn start_prepared_with_options(
     prepared: PreparedLaunch,
     options: ConnectionOptions,
 ) -> Result<LaunchResult, AssistantError> {
-    let result = create_session(config, &prepared.session_params, options).await?;
+    start_prepared_asking(config, prepared, options, false).await
+}
+
+/// [`start_prepared_with_options`] for a caller that shows the owner the
+/// repository hook scripts without an answer: with `ask_repo_hooks` such a
+/// launch fails with `hook_answer_needed` before anything is made.
+///
+/// # Errors
+///
+/// As [`start_prepared_with_options`].
+pub async fn start_prepared_asking(
+    config: &HostConfig,
+    prepared: PreparedLaunch,
+    options: ConnectionOptions,
+    ask_repo_hooks: bool,
+) -> Result<LaunchResult, AssistantError> {
+    let result = create_session(config, &prepared.session_params, options, ask_repo_hooks).await?;
 
     Ok(LaunchResult {
         session: result.session,
@@ -354,15 +370,23 @@ async fn create_session(
     config: &HostConfig,
     params: &SessionNewParams,
     options: ConnectionOptions,
+    ask: bool,
 ) -> Result<SessionNewResult, AssistantError> {
     let Some(request_id) = params.client_request_id.as_deref() else {
-        return attempt(config, params, options).await;
+        return attempt(config, params, options, ask).await;
     };
     let resume = ResumeHint { request_id };
     let started = tokio::time::Instant::now();
     let deadline = session_new_request_deadline(params, options.request_timeout);
     let reserve = DEFAULT_REQUEST_TIMEOUT.min(deadline / 2);
-    let first = bounded_attempt(config, params, options, deadline.saturating_sub(reserve)).await;
+    let first = bounded_attempt(
+        config,
+        params,
+        options,
+        ask,
+        deadline.saturating_sub(reserve),
+    )
+    .await;
     let unanswered = match first {
         Ok(result) => return Ok(result),
         Err(error) if outcome_unknown(&error) => error,
@@ -372,7 +396,7 @@ async fn create_session(
     if remaining.is_zero() {
         return Err(resume.name(unanswered));
     }
-    bounded_attempt(config, params, options, remaining)
+    bounded_attempt(config, params, options, ask, remaining)
         .await
         .map_err(|error| resume.name(error))
 }
@@ -382,11 +406,12 @@ async fn bounded_attempt(
     config: &HostConfig,
     params: &SessionNewParams,
     options: ConnectionOptions,
+    ask: bool,
     limit: Duration,
 ) -> Result<SessionNewResult, AssistantError> {
     let attempted = tokio::time::timeout(
         limit,
-        attempt(config, params, options.with_request_timeout(limit)),
+        attempt(config, params, options.with_request_timeout(limit), ask),
     )
     .await;
     attempted.unwrap_or_else(|_elapsed| {
@@ -402,9 +427,10 @@ async fn attempt(
     config: &HostConfig,
     params: &SessionNewParams,
     options: ConnectionOptions,
+    ask: bool,
 ) -> Result<SessionNewResult, AssistantError> {
     let mut client = connect_client(config, options).await?;
-    Ok(client.call::<method::SessionNew>(params.clone()).await?)
+    Ok(client.session_new_asking(params.clone(), ask).await?)
 }
 
 /// Whether `error` leaves it unknown that the daemon handled the request: a

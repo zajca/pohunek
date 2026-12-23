@@ -399,3 +399,21 @@ fn targets_on_different_hosts_are_refused_before_any_request() {
     assert!(stderr.contains("must all be on one host"), "{stderr}");
     assert!(methods(&seen).is_empty(), "{:?}", methods(&seen));
 }
+
+/// Every recovered session says what it starts without, each under its own
+/// line.
+#[test]
+fn a_recovery_prints_the_line_of_each_recovered_session() {
+    const LINE: &str = "Repository scripts are off until you allow them: session-start.";
+    let (groups, members) = mixed_group();
+    let (answer, _) = daemon(true, groups, members, |_, id| {
+        let mut resumed = session(id);
+        resumed["warnings"] = json!([{ "kind": "hook", "message": LINE }]);
+        Ok(json!({ "session": resumed }))
+    });
+
+    let output = run_against_scripted_daemon(&["session", "recover", "--group", GROUP], answer);
+
+    let text = stdout(&output);
+    assert_eq!(text.matches(LINE).count(), 2, "{text}");
+}

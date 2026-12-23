@@ -148,6 +148,16 @@ pub(super) struct PtySessionSpec {
     pub(super) sandbox: Option<Box<SandboxStart>>,
 }
 
+/// `base_branch` only branches a worktree; it is meaningless in-place.
+fn refuse_base_without_branch(params: &SessionNewParams) -> Result<(), ProtocolError> {
+    if params.base_branch.is_some() && params.branch.is_none() {
+        return Err(ProtocolError::bad_request(
+            "session.new base_branch requires branch",
+        ));
+    }
+    Ok(())
+}
+
 /// The canonical form of `path` when it is an absolute path of an existing
 /// directory on this host.
 ///
@@ -377,6 +387,20 @@ impl SessionRegistry {
         }
     }
 
+    /// [`Self::create_outcome`] recording `spawned_by`, the origin of the
+    /// creating request, on the new session.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`].
+    pub async fn create_outcome_spawned_by(
+        &self,
+        params: SessionNewParams,
+        spawned_by: Option<protocol::SpawnedBy>,
+    ) -> Result<super::CreateOutcome, ProtocolError> {
+        self.create_outcome_asking(params, spawned_by, false).await
+    }
+
     /// Resolve the session's target: the project it belongs to and where the
     /// agent runs (in-place checkout vs a freshly bound worktree), per Decisions
     /// 1 & 3. Runs the blocking git/store work on blocking threads.
@@ -386,13 +410,9 @@ impl SessionRegistry {
         params: &SessionNewParams,
         fallback_cwd: PathBuf,
         search_path: &crate::runtime::SearchPath,
+        ask_repo_hooks: bool,
     ) -> Result<TargetResolution, ProtocolError> {
-        // `base_branch` only branches a worktree; it is meaningless in-place.
-        if params.base_branch.is_some() && params.branch.is_none() {
-            return Err(ProtocolError::bad_request(
-                "session.new base_branch requires branch",
-            ));
-        }
+        refuse_base_without_branch(params)?;
 
         // The directory the caller named is where an in-place session starts. A
         // project-bound request must name a usable one; without a project
@@ -439,8 +459,20 @@ impl SessionRegistry {
                 }
                 _ => false,
             };
+            let judged = project.clone();
             let mut target = Self::in_place_target(project, detected, fallback_cwd, launch_dir);
             target.reference_outside_repository = reference_outside_repository;
+            if let Some(project) = judged.filter(|_| !params.skip_repo_hooks) {
+                target.warnings.extend(
+                    self.check_hook_answers(
+                        project,
+                        target.launch_cwd.clone(),
+                        None,
+                        ask_repo_hooks,
+                    )
+                    .await?,
+                );
+            }
             return Ok(target);
         };
 
@@ -478,6 +510,7 @@ impl SessionRegistry {
                     on_diverged: params.on_diverged,
                     fetch_ref: params.fetch_ref.clone(),
                     skip_repo_hooks: params.skip_repo_hooks,
+                    ask_repo_hooks,
                 },
             )
             .await?;
@@ -495,6 +528,52 @@ impl SessionRegistry {
             fetched_ref: bound.fetched,
             sandbox: None,
         })
+    }
+
+    /// Whether the host's `hooks.required` names `post-create`.
+    pub(crate) fn requires_post_create(&self) -> bool {
+        self.inner
+            .config
+            .hook_required
+            .contains(&pohunek_service_config::RequiredHook::PostCreate)
+    }
+
+    /// Judges the repository scripts a launch in `directory` can fire: the line
+    /// it starts with, or `hook_answer_needed` when `ask` is set. A resumed
+    /// worktree session names the `repository` of its worktree, whose
+    /// `post-remove` script and worktree events count too.
+    ///
+    /// # Errors
+    ///
+    /// `hook_answer_needed`.
+    pub(crate) async fn check_hook_answers(
+        &self,
+        project: ProjectRecord,
+        directory: PathBuf,
+        repository: Option<PathBuf>,
+        ask: bool,
+    ) -> Result<Option<SessionWarning>, ProtocolError> {
+        let requires_post_create = self.requires_post_create();
+        tokio::task::spawn_blocking(move || {
+            let events: &[protocol::RepoHookKind] = if repository.is_some() {
+                &crate::worktree::RESUMED_WORKTREE_EVENTS
+            } else {
+                &crate::worktree::IN_PLACE_EVENTS
+            };
+            let gate = crate::worktree::Gate {
+                project: &project,
+                requires_post_create,
+            };
+            let repository = repository.as_deref().unwrap_or(&directory);
+            crate::worktree::check_directory(&gate, &directory, repository, events, ask)
+        })
+        .await
+        .map_err(|_join_error| {
+            runtime_error(
+                "hook_check_failed",
+                "reading the repository scripts panicked",
+            )
+        })?
     }
 
     /// Build the in-place (no-worktree) target: run the agent in the project's

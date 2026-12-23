@@ -1113,7 +1113,23 @@ impl Client {
     /// hooks and, with initial input, the wait for the agent's reader.
     pub async fn session_new(
         &mut self,
+        params: SessionNewParams,
+    ) -> Result<SessionNewResult, ClientError> {
+        self.session_new_asking(params, false).await
+    }
+
+    /// [`Self::session_new`] for a caller that shows the owner the repository
+    /// hook scripts without an answer: with `ask_repo_hooks` such a start
+    /// fails with `hook_answer_needed` before anything is made (see
+    /// [`protocol::SessionNewHookQuestion`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::session_new`].
+    pub async fn session_new_asking(
+        &mut self,
         mut params: SessionNewParams,
+        ask_repo_hooks: bool,
     ) -> Result<SessionNewResult, ClientError> {
         if params.input.is_some() {
             params.extended_input_ready_wait = Some(true);
@@ -1123,9 +1139,25 @@ impl Client {
             .connect_dedicated(self.options.with_request_timeout(timeout))
             .await?;
         session_new_gate::admit(&mut client, &params, self.remote_host()).await?;
-        client
-            .call_direct::<protocol::method::SessionNew>(params)
-            .await
+        if !ask_repo_hooks {
+            return client
+                .call_direct::<protocol::method::SessionNew>(params)
+                .await;
+        }
+        let mut wire = serde_json::to_value(params)?;
+        if let (Some(wire), serde_json::Value::Object(question)) = (
+            wire.as_object_mut(),
+            serde_json::to_value(protocol::SessionNewHookQuestion { ask_repo_hooks })?,
+        ) {
+            wire.extend(question);
+        }
+        let request = Request::new(
+            next_request_id(protocol::method::SESSION_NEW),
+            protocol::method::SESSION_NEW,
+            wire,
+        )?;
+        let value = client.request(&request).await?;
+        Ok(protocol::tolerant::from_value(value)?)
     }
 
     async fn call_direct<M>(&mut self, params: M::Params) -> Result<M::Output, ClientError>

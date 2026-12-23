@@ -219,6 +219,7 @@ fn navigation_and_session_actions_render_their_progress_and_results() {
         busy,
         MenuEvent::RpcDone(MenuOutcome::NewSession {
             id: "s-9".to_owned(),
+            notice: None,
         }),
     );
     let (back, _) = step(back, MenuEvent::Key(MenuKey::Esc));
@@ -231,11 +232,15 @@ fn navigation_and_session_actions_render_their_progress_and_results() {
         busy,
         MenuEvent::RpcDone(MenuOutcome::NewSession {
             id: "s-10".to_owned(),
+            notice: Some(
+                "Repository scripts are off until you allow them: post-create.".to_owned(),
+            ),
         }),
     );
     assert!(effects.is_empty());
     let screen = terminal.show(&result_state);
     assert!(screen.contents().contains("New session created: s-10"));
+    assert!(screen.contents().contains("post-create."));
     assert!(screen.hide_cursor(), "a result must hide the cursor");
     let (returned, effects) = step(result_state, MenuEvent::Key(MenuKey::Esc));
     assert_eq!(returned, root);
@@ -430,6 +435,7 @@ fn closing_a_busy_menu_restores_the_agent_screen_and_ignores_late_results() {
         closed,
         MenuEvent::RpcDone(MenuOutcome::NewSession {
             id: "s-10".to_owned(),
+            notice: None,
         }),
     );
     assert!(effects.is_empty());
