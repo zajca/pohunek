@@ -385,7 +385,8 @@ impl ProjectManager {
         base_branch: Option<String>,
         search_path: &crate::runtime::SearchPath,
     ) -> Result<ProjectInfo, ProtocolError> {
-        let detected = detect_at(path, search_path)?.ok_or_else(|| not_a_git_repo(path))?;
+        let detected =
+            detect_at(path, search_path)?.ok_or_else(|| not_a_git_repo(path, search_path))?;
         let record = self.upsert(&detected, true, name, base_branch)?;
         Ok(to_info(&record))
     }
@@ -681,13 +682,26 @@ fn validate_project_name(name: &str) -> Result<(), ProtocolError> {
 
 /// An explicitly named path is not a git work tree (no silent fallback). Shared
 /// with the session layer so `--repo` and `project add` reject a non-repo the same
-/// way.
-pub(crate) fn not_a_git_repo(path: &Path) -> ProtocolError {
+/// way. A repository git refuses to open is refused with git's own reason.
+pub(crate) fn not_a_git_repo(
+    path: &Path,
+    search_path: &crate::runtime::SearchPath,
+) -> ProtocolError {
+    let (message, recover) = match detect::why_git_does_not_open(path, search_path) {
+        Some(reason) => (
+            format!("git does not open {}: {reason}", path.display()),
+            "point at a checkout git opens, or change the git setting it names",
+        ),
+        None => (
+            format!("{} is not a git repository", path.display()),
+            "point at a git work tree, or omit the path to use the current directory",
+        ),
+    };
     ProtocolError::new(
         ErrorClass::Runtime,
         "not_a_git_repo",
-        format!("{} is not a git repository", path.display()),
-        Some("point at a git work tree, or omit the path to use the current directory".to_owned()),
+        message,
+        Some(recover.to_owned()),
     )
 }
 

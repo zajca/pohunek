@@ -664,7 +664,7 @@ impl SessionRegistry {
             // silently launch somewhere else (no-silent-defaults).
             if let Some(repo) = repo {
                 let detected = detect_at(&repo, &search_path)?
-                    .ok_or_else(|| crate::project::not_a_git_repo(&repo))?;
+                    .ok_or_else(|| crate::project::not_a_git_repo(&repo, &search_path))?;
                 let record = projects.register(&detected, false)?;
                 return Ok((Some(record), Some(detected)));
             }

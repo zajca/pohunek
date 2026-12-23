@@ -253,6 +253,7 @@ impl SessionRegistry {
             .ok_or_else(|| {
                 crate::project::not_a_git_repo(
                     params.cwd.as_deref().unwrap_or_else(|| Path::new(".")),
+                    search_path,
                 )
             })?;
         let branch = params
