@@ -198,6 +198,7 @@ impl SessionRegistry {
                 "start the session without a sandbox",
             )
         })?;
+        check_target_options(params)?;
         let (project, _detected) = self.resolve_project(params, search_path).await?;
         let repo = params
             .repo
@@ -213,8 +214,11 @@ impl SessionRegistry {
             .clone()
             .unwrap_or_else(|| format!("sandbox/{}", params.name.as_deref().unwrap_or(&id.0)));
         crate::worktree::validate_git_ref_arg(&branch, "branch")?;
-        let commit = base_commit(&repo, params, project.as_ref()).await?;
-        let uncommitted = git_line(&repo, &["status", "--porcelain"]).await?.is_some();
+        let checked_out = checked_out_at(&repo, params).await?;
+        let commit = base_commit(&checked_out, params, project.as_ref()).await?;
+        let uncommitted = git_line(&checked_out, &["status", "--porcelain"])
+            .await?
+            .is_some();
         let manager = self.inner.worktree.clone().ok_or_else(|| {
             runtime_error(
                 "worktree_not_configured",
@@ -273,6 +277,50 @@ impl SessionRegistry {
             })),
         })
     }
+}
+
+/// Refuses what only a worktree on the host can do with its target.
+///
+/// # Errors
+///
+/// Returns `bad_request`, naming the fields.
+fn check_target_options(params: &SessionNewParams) -> Result<(), ProtocolError> {
+    let fetches = params.branch_source == Some(protocol::BranchSource::Remote)
+        || params.on_diverged.is_some()
+        || params.fetch_ref.is_some();
+    if fetches {
+        return Err(ProtocolError::bad_request(
+            "a sandboxed session does not support branch_source, on_diverged or fetch_ref",
+        ));
+    }
+    if params.cwd.is_some() && (params.repo.is_some() || params.project.is_some()) {
+        return Err(ProtocolError::bad_request(
+            "a sandboxed session does not take cwd beside a repository or project: \
+             it starts at the root of its checkout",
+        ));
+    }
+    Ok(())
+}
+
+/// The checkout whose state the session starts from: the directory the caller
+/// named, else the repository's main one.
+///
+/// # Errors
+///
+/// Returns `bad_request` for a directory below the root of its checkout.
+async fn checked_out_at(repo: &Path, params: &SessionNewParams) -> Result<PathBuf, ProtocolError> {
+    let Some(cwd) = params.cwd.as_deref() else {
+        return Ok(repo.to_path_buf());
+    };
+    if git_line(cwd, &["rev-parse", "--show-prefix"])
+        .await?
+        .is_some()
+    {
+        return Err(ProtocolError::bad_request(
+            "a sandboxed session starts at the root of a checkout, not in a subdirectory",
+        ));
+    }
+    Ok(cwd.to_path_buf())
 }
 
 /// The commit a session of `repo` starts from: the requested base branch, the

@@ -350,6 +350,61 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     );
 
     let _: serde_json::Value = call(&mut local, method::SESSION_STOP, json!(session.id)).await;
+
+    starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
+}
+
+/// A session started with a directory alone takes what is checked out there,
+/// and what a sandbox cannot do with a target is refused rather than dropped.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn starts_from_the_named_checkout(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    directory: &Path,
+    repository: &Path,
+) {
+    let linked = directory.join("linked");
+    let linked_name = linked.to_str().expect("a UTF-8 fixture path");
+    git(
+        repository,
+        &["worktree", "add", "-q", "-b", "side", linked_name],
+    );
+    git(
+        &linked,
+        &["commit", "-q", "--allow-empty", "-m", "on the side"],
+    );
+    let below = linked.join("below");
+    std::fs::create_dir(&below).expect("create a subdirectory");
+
+    let request = |extra: serde_json::Value| {
+        let mut request = json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true});
+        let fields = request.as_object_mut().expect("an object");
+        fields.extend(extra.as_object().expect("an object").clone());
+        request
+    };
+    for extra in [
+        json!({"cwd": below}),
+        json!({"cwd": linked, "repo": repository}),
+        json!({"repo": repository, "branch": "other", "branch_source": "remote"}),
+    ] {
+        let refusal = refused(local, method::SESSION_NEW, request(extra)).await;
+        assert_eq!(refusal.code, "bad_request", "{refusal:?}");
+    }
+
+    let created: protocol::SessionNewResult =
+        call(local, method::SESSION_NEW, request(json!({"cwd": linked}))).await;
+    let session = created.session;
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&linked)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("run git");
+    assert_eq!(
+        session.sandbox.expect("a sandboxed session").base_commit,
+        String::from_utf8_lossy(&head.stdout).trim()
+    );
+    assert!(session.warnings.is_empty(), "{:?}", session.warnings);
+    let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session.id)).await;
 }
 
 /// Both forms of the host's answer say that a sandbox can be asked for.
