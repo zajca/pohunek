@@ -14,6 +14,7 @@
 //! record_max_age_days = 90                         # a settled move is recorded this long
 //! max_records = 1000                               # move records kept at most
 //! turn_settle_ms = 10000                           # idle this long ends a turn
+//! first_screen_wait_ms = 15000                     # wait for a moved agent's first screen
 //! request_max_age_ms = 86400000                    # an unanswered request lapses
 //! ```
 
@@ -37,6 +38,8 @@ const RECORD_AGE_DAYS: std::ops::RangeInclusive<u64> = 1..=3650;
 const RECORDS: std::ops::RangeInclusive<u64> = 10..=100_000;
 /// Smallest and largest accepted `move.turn_settle_ms`.
 const SETTLE_MS: std::ops::RangeInclusive<u64> = 100..=600_000;
+/// Smallest and largest accepted `move.first_screen_wait_ms`.
+const FIRST_SCREEN_MS: std::ops::RangeInclusive<u64> = 100..=600_000;
 /// Smallest and largest accepted `move.request_max_age_ms`.
 const REQUEST_AGE_MS: std::ops::RangeInclusive<u64> = 1_000..=604_800_000;
 /// Smallest and largest accepted `move.git_timeout_ms`.
@@ -73,6 +76,9 @@ pub struct MoveLimits {
     /// How long an agent that asked to move has to stay idle before its turn
     /// counts as ended.
     pub turn_settle: Duration,
+    /// Longest wait for the first screen of a moved agent; a start that shows
+    /// none within it counts as running.
+    pub first_screen_wait: Duration,
     /// How long a requested move waits for approval or for its turn to end.
     pub request_max_age: Duration,
 }
@@ -91,6 +97,8 @@ pub const DEFAULT_MOVE_LIMITS: MoveLimits = MoveLimits {
     record_max_age: Duration::from_secs(90 * SECONDS_PER_DAY),
     max_records: 1000,
     turn_settle: Duration::from_secs(10),
+    // Past the detector's startup grace and the confirmations of a dialog.
+    first_screen_wait: Duration::from_secs(15),
     request_max_age: Duration::from_hours(24),
 };
 
@@ -138,6 +146,11 @@ pub(crate) struct RawMoveLimits {
     #[serde(default = "default_settle", skip_serializing_if = "is_default_settle")]
     turn_settle_ms: u64,
     #[serde(
+        default = "default_first_screen",
+        skip_serializing_if = "is_default_first_screen"
+    )]
+    first_screen_wait_ms: u64,
+    #[serde(
         default = "default_request_age",
         skip_serializing_if = "is_default_request_age"
     )]
@@ -165,6 +178,7 @@ impl RawMoveLimits {
             record_max_age_days: default_record_age() + 1,
             max_records: default_records() + 1,
             turn_settle_ms: default_settle() + 1,
+            first_screen_wait_ms: default_first_screen() + 1,
             request_max_age_ms: default_request_age() + 1,
         }
     }
@@ -205,6 +219,11 @@ impl RawMoveLimits {
             ("move.max_records", self.max_records, RECORDS),
             ("move.turn_settle_ms", self.turn_settle_ms, SETTLE_MS),
             (
+                "move.first_screen_wait_ms",
+                self.first_screen_wait_ms,
+                FIRST_SCREEN_MS,
+            ),
+            (
                 "move.request_max_age_ms",
                 self.request_max_age_ms,
                 REQUEST_AGE_MS,
@@ -231,6 +250,7 @@ impl RawMoveLimits {
             record_max_age: Duration::from_secs(self.record_max_age_days * SECONDS_PER_DAY),
             max_records: self.max_records,
             turn_settle: Duration::from_millis(self.turn_settle_ms),
+            first_screen_wait: Duration::from_millis(self.first_screen_wait_ms),
             request_max_age: Duration::from_millis(self.request_max_age_ms),
         })
     }
@@ -256,6 +276,7 @@ impl From<MoveLimits> for RawMoveLimits {
             record_max_age_days: limits.record_max_age.as_secs() / SECONDS_PER_DAY,
             max_records: limits.max_records,
             turn_settle_ms: millis(limits.turn_settle),
+            first_screen_wait_ms: millis(limits.first_screen_wait),
             request_max_age_ms: millis(limits.request_max_age),
         }
     }
@@ -294,6 +315,9 @@ fn default_records() -> u64 {
 }
 fn default_settle() -> u64 {
     millis(DEFAULT_MOVE_LIMITS.turn_settle)
+}
+fn default_first_screen() -> u64 {
+    millis(DEFAULT_MOVE_LIMITS.first_screen_wait)
 }
 fn default_request_age() -> u64 {
     millis(DEFAULT_MOVE_LIMITS.request_max_age)
@@ -382,4 +406,11 @@ fn is_default_settle(value: &u64) -> bool {
 )]
 fn is_default_request_age(value: &u64) -> bool {
     *value == default_request_age()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_first_screen(value: &u64) -> bool {
+    *value == default_first_screen()
 }

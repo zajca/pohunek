@@ -138,7 +138,8 @@ pub(super) async fn ended(source: &Target, move_id: &str) -> MoveStep {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ended_session_moves_to_the_other_host_and_starts_there() {
-    let source = Target::new("drive-source");
+    // Its agent shows nothing, so it is running and never idle.
+    let source = Target::holding_its_screen("drive-source", Duration::from_millis(300));
     let target = Target::new("drive-target");
     let stop = CancellationToken::new();
     let (host_id, port) = serve(&target, &stop).await;

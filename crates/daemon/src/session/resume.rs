@@ -605,7 +605,11 @@ impl SessionRegistry {
         let prepared = self.run_moved_post_create(id).await?;
         let move_id = prepared.move_id.clone();
         match Box::pin(self.resume_launch(id, change, recovery_note, hooks_off)).await {
-            Ok(info) => Ok(self.note_moved_post_create(info, prepared).await),
+            Ok(info) => {
+                let info = self.note_moved_post_create(info, prepared).await;
+                self.await_first_screen(&info.id).await;
+                Ok(info)
+            }
             Err(error) => {
                 if let Some(move_id) = &move_id {
                     self.fail_moved_start(id, move_id, &error.code).await;

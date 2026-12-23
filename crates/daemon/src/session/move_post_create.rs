@@ -101,16 +101,12 @@ impl SessionRegistry {
         })
     }
 
-    /// Puts the warnings of the hook on the started session, and ends a failed
-    /// start of its move.
+    /// Puts the warnings of the hook on the started session.
     pub(super) async fn note_moved_post_create(
         &self,
         mut info: SessionInfo,
         prepared: PreparedWorktree,
     ) -> SessionInfo {
-        let Some(move_id) = prepared.move_id else {
-            return info;
-        };
         if !prepared.warnings.is_empty() {
             let mut sessions = self.inner.sessions.write().await;
             if let Some(entry) = sessions.get_mut(&info.id) {
@@ -121,8 +117,6 @@ impl SessionRegistry {
             self.persist_resume_binding(&info.id).await;
             self.emit(protocol::event::SESSION_UPDATED, &info);
         }
-        self.end_moved_start(&info.id, &move_id, MoveStep::Running, None)
-            .await;
         info
     }
 
@@ -133,7 +127,7 @@ impl SessionRegistry {
             .await;
     }
 
-    async fn end_moved_start(
+    pub(super) async fn end_moved_start(
         &self,
         id: &SessionId,
         move_id: &str,
@@ -147,10 +141,15 @@ impl SessionRegistry {
             .ok()
             .flatten()
             .filter(|record| {
-                matches!(
+                let under_way = matches!(
                     record.step,
                     MoveStep::Committed | MoveStep::Starting | MoveStep::StartFailed
-                ) && record.step != step
+                );
+                // An answered question ends the wait for the person, and a
+                // relaunch starts over.
+                let asked = record.step == MoveStep::NeedsAttention
+                    && matches!(step, MoveStep::Running | MoveStep::Starting);
+                (under_way || asked) && record.step != step
             });
         if let Some(mut record) = under_way {
             record.step = step;

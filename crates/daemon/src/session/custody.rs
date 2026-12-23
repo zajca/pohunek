@@ -972,6 +972,14 @@ impl SessionRegistry {
             (MoveRole::Target, MoveStep::Committed) => {
                 self.finish_commit(&id, &record.move_id).await
             }
+            // The runtime outlives the daemon, so its first screen is still
+            // to be read.
+            (MoveRole::Target, MoveStep::Starting | MoveStep::NeedsAttention)
+                if !self.has_no_runtime(&id).await =>
+            {
+                self.resume_first_screen_watch(&id).await;
+                Ok(())
+            }
             (MoveRole::Target, MoveStep::Starting) => {
                 let mut lost = record;
                 lost.step = MoveStep::StartFailed;

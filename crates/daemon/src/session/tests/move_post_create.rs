@@ -24,7 +24,7 @@ fn launched(host: &Target) -> usize {
 }
 
 /// Moves the ended session of `source` to `target` and returns the move.
-async fn move_over(source: &Target, target: &Target, stop: &CancellationToken) -> String {
+pub(super) async fn move_over(source: &Target, target: &Target, stop: &CancellationToken) -> String {
     let (target_id, port) = serve(target, stop).await;
     with_session(source).await;
     source.registry.stop(&session()).await.expect("stop");
@@ -113,9 +113,9 @@ async fn a_required_post_create_that_fails_holds_the_agent_until_a_resume_runs_i
     fs::remove_file(target.root.join("fail")).expect("mend the hook");
     target.registry.resume(&session()).await.expect("resume");
     assert_eq!(prepared(&target), 2);
+    assert_eq!(started(&target, &moved).await, MoveStep::Running);
     let record = record_of(&target, &moved);
     assert_eq!(record.post_create, Some(PostCreate::Done));
-    assert_eq!(record.step, MoveStep::Running);
     wait_for_file_contains(&target.root.join("resumed"), REFERENCE).await;
     // The first start that runs tells the agent, however late it comes.
     wait_for_file_contains(&target.root.join("typed"), "post-create hook ran").await;

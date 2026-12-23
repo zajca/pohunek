@@ -201,6 +201,28 @@ impl Target {
         target
     }
 
+    /// A target whose resumed agent shows nothing until [`Self::screen`] says
+    /// what, waiting for a first screen no longer than `wait`.
+    pub(super) fn holding_its_screen(tag: &str, wait: std::time::Duration) -> Self {
+        let target = Self::configured(tag, JSON_TRUST, |config| {
+            config.move_limits.first_screen_wait = wait;
+        });
+        nix::unistd::mkfifo(&target.root.join("screen"), nix::sys::stat::Mode::S_IRWXU)
+            .expect("screen pipe");
+        target
+    }
+
+    /// Has the held agent ask a question (`ask`), show its prompt (`ready`),
+    /// end (`exit`) or, for any other word, keep waiting. Returns once the
+    /// agent has taken it.
+    pub(super) async fn screen(&self, next: &'static str) {
+        let pipe = self.root.join("screen");
+        tokio::task::spawn_blocking(move || fs::write(pipe, format!("{next}\n")))
+            .await
+            .expect("join")
+            .expect("tell the agent");
+    }
+
     /// Admits the host `host_id`, which the overlay lists as `peer-a`, as a
     /// source of this one.
     pub(super) fn admit(&self, host_id: &str) {
@@ -239,6 +261,9 @@ impl Target {
             &format!(
                 "#!/bin/sh\n\
                  case \" $* \" in *' resume '*) echo \"$*\" >>'{resumed}'; \
+                 if [ -p '{screen}' ]; then while read -r next <'{screen}'; do case $next in \
+                 ask) printf 'action required\\r\\n';; ready) break;; exit) exit 1;; esac; done; \
+                 printf '\\033[2J\\033[3J\\033[H'; fi; \
                  printf 'ready\\r\\n'; exec cat >>'{typed}';; esac\n\
                  [ \"$1 $2\" = \"auth status\" ] || exit 1\n\
                  if [ -p '{hang}' ]; then exec 3>'{hang}'; printf x >&3; sleep 600 & wait; fi\n\
@@ -246,7 +271,8 @@ impl Target {
                 hang = root.join("hang").display(),
                 login = login.display(),
                 resumed = root.join("resumed").display(),
-                typed = root.join("typed").display()
+                typed = root.join("typed").display(),
+                screen = root.join("screen").display()
             ),
         );
         let host = movable_host(&program, trust);

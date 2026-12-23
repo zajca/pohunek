@@ -1065,7 +1065,8 @@ impl SessionRegistry {
                 return Ok(());
             }
             match Box::pin(self.resume(&id)).await {
-                Ok(_) => self.write_step(&id, move_id, MoveStep::Running, None).await,
+                // The resume watches the first screen and ends the start.
+                Ok(_) => Ok(()),
                 Err(error) if error.code == "session_starting" => Ok(()),
                 Err(error) => {
                     tracing::warn!(

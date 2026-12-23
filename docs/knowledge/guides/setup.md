@@ -232,7 +232,8 @@ host of a move for an answer it owes, doubling from the first to the second) and
 stream), `record_max_age_days = 90` (`1..=3650`, how long a settled move stays
 recorded once the other host is known to hold its outcome; an unacknowledged one
 is never forgotten) `max_records = 1000` (`10..=100000`; above it the oldest
-revoked and rolled back moves are forgotten early), `turn_settle_ms = 10000`
+revoked and rolled back moves are forgotten early), `turn_settle_ms = 10000`, `first_screen_wait_ms = 15000` (longest
+wait for a moved agent's first screen)
 (`100..=600000`, how long an agent that asked to move itself has to stay idle
 before its turn counts as ended) and `request_max_age_ms = 86400000`
 (`1000..=604800000`, after which such a request that was not approved or whose

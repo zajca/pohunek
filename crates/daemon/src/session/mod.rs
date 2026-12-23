@@ -158,6 +158,7 @@ mod custody;
 mod detector;
 mod move_archive;
 mod move_departure;
+mod move_first_screen;
 mod move_import;
 mod move_post_create;
 mod move_preflight;
