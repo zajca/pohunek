@@ -691,3 +691,71 @@ async fn a_preflight_needs_the_live_list_even_from_a_recorded_peer() {
 
     assert!(refused.unwrap_err().contains("reason=not_listed"));
 }
+
+#[tokio::test]
+async fn pairing_the_same_host_again_leaves_one_entry() {
+    let host = Host::new();
+    let peer =
+        |id: &str, peer_id: &str| json!({"host_id": id, "overlay": OVERLAY, "peer_id": peer_id});
+    // A reinstalled daemon keeps its overlay peer, a new overlay registration
+    // keeps the daemon's id.
+    for (first, again) in [
+        (peer("host-old", "peer-a"), peer("host-new", "peer-a")),
+        (peer("host-new", "peer-a"), peer("host-new", "peer-b")),
+    ] {
+        for (method, params) in [
+            (
+                method::MOVE_ALLOW_TARGET,
+                |peer: &Value| json!({"peer": peer, "projects": ["github.com/acme/app"]}),
+            ),
+            (
+                method::MOVE_ALLOW_SOURCE,
+                |peer: &Value| json!({"peer": peer}),
+            ),
+        ] as [(&str, fn(&Value) -> Value); 2]
+        {
+            call(&host.local, method, params(&first))
+                .await
+                .expect("pair");
+            call(&host.local, method, params(&again))
+                .await
+                .expect("pair again");
+        }
+        let listed = call(&host.local, method::MOVE_PEERS, Value::Null)
+            .await
+            .expect("read the list");
+        assert_eq!(listed["send"].as_array().map(Vec::len), Some(1), "{listed}");
+        assert_eq!(listed["send"][0]["peer"], again);
+        assert_eq!(listed["receive"], json!([again]));
+    }
+}
+
+#[tokio::test]
+async fn an_ambiguous_repository_is_answered_with_the_commands_that_remove_one() {
+    let host = Host::new();
+    register_clone(&host, "first", "https://github.com/acme/app.git").await;
+    register_clone(&host, "second", "git@github.com:acme/app.git").await;
+    host.write_list(LISTED);
+
+    let answer = call(
+        &host.remote,
+        method::HANDOVER_CHECK,
+        check_params("owner", 1024),
+    )
+    .await
+    .expect("a check");
+
+    let detail = answer["blockers"]
+        .as_array()
+        .expect("blockers")
+        .iter()
+        .find(|blocker| blocker["code"] == "project_ambiguous")
+        .map(|blocker| blocker["detail"].as_str().expect("detail").to_owned())
+        .expect("an ambiguous project");
+    assert_eq!(
+        detail.matches("`pohunek project rm ").count(),
+        2,
+        "{detail}"
+    );
+    assert!(!detail.contains('<'), "{detail}");
+}

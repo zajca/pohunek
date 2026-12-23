@@ -6,7 +6,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use overlay::{ConfiguredTransport, OverlayRegistry, OverlayTransport};
-use protocol::{CustodyState, MoveAwaits, MoveStep, SessionMoveResult};
+use protocol::{
+    CustodyState, MoveAwaits, MoveSituation, MoveStep, NotificationListParams, SessionMoveResult,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::move_import::{
@@ -16,6 +18,7 @@ use super::move_preflight::Target;
 use super::*;
 use crate::api::{ControlTransport, OverlaySource};
 use crate::governance::HostGovernanceService;
+use crate::notifications::{MoveNoticeSink, NotificationService};
 use crate::session_move::drive::{Asked, Driver, Halt};
 use crate::session_move::peer::PeerLinks;
 use crate::session_move::settle::Settler;
@@ -1358,5 +1361,137 @@ async fn the_agent_of_a_moved_session_is_told_once_what_the_move_did() {
     target.registry.resume(&session()).await.expect("resume");
     assert_eq!(target.registry.owed_move_note(&session(), &cwd).await, None);
     target.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// A plan or move of the session's own request that ends its background work.
+fn own_ending_background() -> Asked {
+    Asked {
+        end_background: true,
+        ..own()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_ends_work_says_so_until_it_is_approved() {
+    let stop = CancellationToken::new();
+    let (source, _target, driving) = asking("ends", "ask", &stop).await;
+    let notifications =
+        NotificationService::open(&source.root.join("notices")).expect("notifications");
+    source
+        .registry
+        .bind_move_notice_sink(MoveNoticeSink::new(notifications.clone()));
+    left_running(&source, "npm run dev").await;
+    driving
+        .move_session(session(), "Laptop", false, own_ending_background())
+        .await
+        .expect("asked");
+
+    let asked = source
+        .registry
+        .inspect(&session())
+        .await
+        .expect("inspect")
+        .custody
+        .expect("a request");
+    assert_eq!(asked.situation, Some(MoveSituation::AwaitingApproval));
+    let noticed = notifications
+        .list(NotificationListParams::default())
+        .expect("notices");
+    let body = serde_json::to_string(&noticed).expect("json");
+    assert!(
+        body.contains("The move ends shell command `npm run dev`"),
+        "{body}"
+    );
+    let planned = driving
+        .move_session(session(), "Laptop", true, owner(false, false))
+        .await
+        .expect("what approving ends");
+    assert_eq!(
+        planned
+            .warnings
+            .iter()
+            .map(|warning| warning.code.as_str())
+            .collect::<Vec<_>>(),
+        ["background_work_ends"]
+    );
+
+    driving
+        .move_session(session(), "Laptop", false, owner(false, false))
+        .await
+        .expect("approved");
+    let approved = source
+        .registry
+        .inspect(&session())
+        .await
+        .expect("inspect")
+        .custody
+        .expect("a request");
+    assert_eq!(approved.situation, Some(MoveSituation::MovesAfterTurn));
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_without_a_name_is_labelled_with_what_reaches_it() {
+    let stop = CancellationToken::new();
+    let source = Target::new("unnamed-source");
+    let target = Target::new("unnamed-target");
+    target.trust_main_checkout();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    wait_for_file_contains(&source.root.join("resumed"), REFERENCE).await;
+    working(&source).await;
+    let mut driving = driver(&source, &target_id, port);
+    let mut unnamed = peer(Some("peer-b"), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    unnamed.display_name = None;
+    let overlay: Arc<dyn OverlayTransport> = Arc::new(ScriptedOverlay::listing(vec![unnamed]));
+    driving.peers = PeerLinks::new(
+        OverlayRegistry::new(vec![
+            ConfiguredTransport::new(overlay, port).expect("configured overlay")
+        ])
+        .expect("registry"),
+    );
+
+    driving
+        .move_session(session(), &target_id, false, own())
+        .await
+        .expect("asked");
+
+    let label = source
+        .registry
+        .inspect(&session())
+        .await
+        .expect("inspect")
+        .custody
+        .and_then(|custody| custody.peer)
+        .map(|peer| peer.label);
+    // `--host` takes the overlay's peer id and not the daemon's id.
+    assert_eq!(label.as_deref(), Some("peer-b"));
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_for_an_ambiguous_target_is_refused_rather_than_called_unlisted() {
+    let stop = CancellationToken::new();
+    let (source, _target, driving) = asking("twice", "ask", &stop).await;
+    let list = fs::read_to_string(source.root.join("move.toml")).expect("move.toml");
+    let host_id = list.split('"').nth(1).expect("the host id").to_owned();
+    private(
+        &source.root.join("move.toml"),
+        &format!(
+            "{list}[[send]]\nhost_id = \"{host_id}\"\npeer = \"netbird:peer-c\"\n\
+             projects = []\n"
+        ),
+    );
+
+    let refused = driving
+        .move_session(session(), &host_id, true, owner(false, false))
+        .await
+        .expect_err("two targets of one id");
+
+    assert!(refused.msg.contains("reason=ambiguous"), "{}", refused.msg);
+    source.registry.stop(&session()).await.expect("stop");
     stop.cancel();
 }
