@@ -163,8 +163,10 @@ pub fn inspect(
 
 /// Captures `request.worktree` as two commits and a bundle part.
 ///
-/// The bundle omits what is reachable from the commits the target has. The
-/// move's ref stays until [`release_refs`].
+/// The bundle omits what is reachable from the commits the target has. A ref
+/// of the move names the captured commit only while the bundle is written: the
+/// commit holds uncommitted files, which a ref would show to `log --all` and
+/// send with `push --mirror`. Nothing reads it from the repository later.
 ///
 /// # Errors
 ///
@@ -184,10 +186,12 @@ pub fn snapshot(
         &[&state.head],
         "pohunek move: index",
     )?;
-    let linked = match request.link {
-        Some(link) => present_commits(&git, &[link.to_owned()])?.pop(),
-        None => None,
-    };
+    // A commit whose history lost an object is no base: the person may have
+    // dropped what it builds on.
+    let linked = request
+        .link
+        .filter(|link| git.run(&["rev-list", "--objects", "--quiet", link]).is_ok())
+        .map(str::to_owned);
     let mut parents = vec![index_commit.as_str()];
     parents.extend(linked.as_deref());
     let worktree_commit = commit(
@@ -197,7 +201,6 @@ pub fn snapshot(
         "pohunek move: work tree",
     )?;
     let reference = move_ref(request.move_id);
-    git.run(&["update-ref", &reference, &worktree_commit])?;
 
     let mut revisions = format!("{reference}\n");
     for have in present_commits(&git, request.target_has)?
@@ -213,10 +216,13 @@ pub fn snapshot(
         .to_str()
         .ok_or_else(|| ContentError::refused("unsafe_path", "the staging path is not UTF-8"))?;
     let revisions = git.input(revisions.as_bytes())?;
-    git.run_with(
+    git.run(&["update-ref", &reference, &worktree_commit])?;
+    let written = git.run_with(
         &["bundle", "create", bundle_name, "--stdin"],
         Some(&revisions),
-    )?;
+    );
+    delete_move_ref(&git, request.move_id)?;
+    written?;
     let header = read_bundle_header(&bundle)?;
     let (size, sha256) = std::fs::File::open(&bundle)
         .and_then(hash_reader)

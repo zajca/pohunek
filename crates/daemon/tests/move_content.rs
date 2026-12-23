@@ -380,6 +380,11 @@ fn every_kind_of_change_arrives_identical_and_no_repository_program_runs() {
     assert!(left.ignored.contains(&"secret.env".to_owned()));
     assert!(!arrived.join("secret.env").exists());
 
+    assert_eq!(
+        git(&hosts.source, &["for-each-ref", "refs/pohunek"]),
+        "",
+        "the capture left a ref"
+    );
     release_refs(&context, &hosts.source, out.path(), MOVE).expect("release");
     assert_eq!(files(&hosts.worktree), before_files);
     assert_eq!(std::fs::read(&index_path).expect("index"), index);

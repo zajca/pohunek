@@ -817,6 +817,47 @@ async fn lossy(target: u16, lost: Lost, stop: &CancellationToken) -> u16 {
     port
 }
 
+/// Asserts that no commit a move captured on `source` is in a history
+/// `git log --all` shows or in what `git push --mirror` sends.
+fn unpublished(source: &Target) {
+    let clone = source.root.join("clone");
+    // The capture is in the repository, held by nothing.
+    let captured: Vec<String> = git_in(&clone, &["fsck", "--unreachable", "--no-reflogs"])
+        .lines()
+        .filter_map(|line| line.strip_prefix("unreachable commit "))
+        .filter(|commit| git_in(&clone, &["cat-file", "commit", commit]).contains("pohunek move:"))
+        .map(str::to_owned)
+        .collect();
+    assert!(!captured.is_empty(), "no captured commit to look for");
+    let mirror = source.root.join("mirror.git");
+    let named = mirror.to_str().expect("utf-8");
+    git_in(&clone, &["init", "-q", "--bare", named]);
+    git_in(&clone, &["push", "-q", "--mirror", named]);
+    let shown = git_in(&clone, &["log", "--all", "--format=%H"]);
+    let sent = git_in(
+        &mirror,
+        &["cat-file", "--batch-all-objects", "--batch-check"],
+    );
+    for commit in captured {
+        assert!(!shown.contains(&commit), "the log shows the capture");
+        assert!(!sent.contains(&commit), "the mirror received the capture");
+    }
+}
+
+/// The output of git with `arguments` in `repository`.
+fn git_in(repository: &std::path::Path, arguments: &[&str]) -> String {
+    let done = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(arguments)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run git");
+    assert!(done.status.success(), "git {arguments:?} failed");
+    String::from_utf8(done.stdout).expect("utf-8 output")
+}
+
 /// Moves a live agent over a network that loses `lost` of the commit, and lets
 /// the source ask what became of it.
 async fn a_commit_that_loses(lost: Lost, tag: &str) {
@@ -844,6 +885,8 @@ async fn a_commit_that_loses(lost: Lost, tag: &str) {
         Some(protocol::MOVE_COMMIT_UNANSWERED)
     );
     assert!(!running(&source).await, "{lost:?}: runs while unsettled");
+    // Waiting, the captured files are in no ref: nothing shows or publishes them.
+    unpublished(&source);
 
     let settler = Settler::new(
         source.registry.clone(),
