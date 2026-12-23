@@ -20,6 +20,8 @@ use super::{SessionRegistry, SessionRegistryConfig};
 use crate::sandbox_host::SandboxHost;
 
 mod diff;
+#[cfg(feature = "test-util")]
+mod follow;
 mod remove;
 mod results;
 mod resume;
