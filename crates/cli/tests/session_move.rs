@@ -1700,8 +1700,8 @@ fn an_allowed_agent_is_told_that_the_move_follows_its_turn() {
     assert_eq!(
         text,
         "fix-login moves to mac-mini when this turn ends.\n\
-         \x20 Nothing more to do: finish the answer. To stay: pohunek session move mac-mini \
-         --cancel\n"
+         \x20 Nothing more to do: finish the answer.\n\
+         \x20 to stay: pohunek session move mac-mini --cancel\n"
     );
     assert_eq!(code, Some(0));
 }

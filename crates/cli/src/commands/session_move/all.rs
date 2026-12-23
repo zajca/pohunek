@@ -20,7 +20,7 @@ use protocol::{
 use serde::Serialize;
 use tokio::time::Instant;
 
-use super::super::session_labels::steps_in;
+use super::super::session_labels::{Effect, Screen};
 use super::{
     ask, background, concerns, confirmed, daemon_refusal, display_name, dry_run, finished, follow,
     has_hard_blocker, inspect, left, may_have_missed, moving_to, needs_consent_here, plan_or_start,
@@ -85,8 +85,7 @@ struct Document<'a> {
 
 impl Report {
     /// Records how one session ended and says it at once.
-    fn add(&mut self, run: &Run<'_>, mut ending: Ending) {
-        ending.commands = steps_in(&ending.message);
+    fn add(&mut self, run: &Run<'_>, ending: Ending) {
         if run.args.json || !succeeded(ending.outcome) {
             eprintln!("{}", ending.message);
         } else {
@@ -184,12 +183,12 @@ pub(super) async fn run(run: &Run<'_>) -> Result<ExitCode, CliError> {
     let mut report = Report::default();
     if is_local_host(run.host) && std::env::var_os(SESSION_ID_ENV).is_some_and(|id| !id.is_empty())
     {
-        let message = format!(
-            "Not moved: `--all` is the owner's command. A session moves itself with: pohunek \
-             session move {}",
-            run.args.to
+        let screen = Screen::default().line(
+            "Not moved: `--all` is the owner's command. A session moves itself with",
+            Effect::Move,
+            format!("pohunek session move {}", run.args.to),
         );
-        report.add(run, run.ending(Outcome::Refused, None, message));
+        report.add(run, run.ending(Outcome::Refused, None, screen));
         return report.close(run);
     }
     let mut client = run.connect().await?;
@@ -387,7 +386,7 @@ fn sort(
             if moving_to(&session, &run.args.to) {
                 return running.push(session);
             }
-            format!("{name} is already moving to {peer}.")
+            Screen::says(format!("{name} is already moving to {peer}."))
         }
         CustodyState::Owner => {
             let asked = custody.is_some_and(|custody| {
@@ -397,7 +396,9 @@ fn sort(
                 )
             });
             if asked && !peer.eq_ignore_ascii_case(&run.args.to) {
-                format!("{name} asked to move to {peer} and keeps that request.")
+                Screen::says(format!(
+                    "{name} asked to move to {peer} and keeps that request."
+                ))
             } else if session.state.is_terminal() {
                 report.stopped += 1;
                 return;
@@ -405,10 +406,17 @@ fn sort(
                 return candidates.push(session);
             }
         }
-        _ => format!(
-            "{name} is not moved: its ownership needs a decision.\n  see: {} session inspect {}",
-            run.pohunek(),
-            run.named(&session.id)
+        _ => Screen::says(format!(
+            "{name} is not moved: its ownership needs a decision."
+        ))
+        .step(
+            "see",
+            Effect::Inspect,
+            format!(
+                "{} session inspect {}",
+                run.pohunek(),
+                run.named(&session.id)
+            ),
         ),
     };
     let ending = run.ending(Outcome::Refused, Some(&session.id), skipped);
@@ -418,8 +426,8 @@ fn sort(
 /// Why `session.move` of one session was not carried out.
 enum Refused {
     /// Holds for every session: the target or this daemon refuses all.
-    Host(String),
-    Session(String),
+    Host(Screen),
+    Session(Screen),
     /// This daemon cannot be asked.
     Lost(CliError),
 }
@@ -440,9 +448,12 @@ async fn call(
         Ok(Err(refusal)) => Err(Refused::Session(refusal.text)),
         Err(error) => match daemon_refusal(&error) {
             Some(refused) if HOST_WIDE.contains(&refused.code.as_str()) => Err(Refused::Host(
-                format!("Not moved, nothing changed: {error}"),
+                Screen::says(format!("Not moved, nothing changed: {error}")),
             )),
-            Some(_) => Err(Refused::Session(format!("Not moved: {}: {error}", id.0))),
+            Some(_) => Err(Refused::Session(Screen::says(format!(
+                "Not moved: {}: {error}",
+                id.0
+            )))),
             None => Err(Refused::Lost(error)),
         },
     }
@@ -533,11 +544,10 @@ async fn approve(
                 return run.ending(
                     Outcome::Lost,
                     Some(id),
-                    format!(
-                        "Not known whether {name} was approved: {error}\n  look: {} session \
-                         inspect {}",
-                        run.pohunek(),
-                        run.named(id)
+                    Screen::says(format!("Not known whether {name} was approved: {error}")).step(
+                        "look",
+                        Effect::Inspect,
+                        format!("{} session inspect {}", run.pohunek(), run.named(id)),
                     ),
                 )
             }
@@ -555,11 +565,13 @@ fn goes_on(run: &Run<'_>, id: &SessionId, why: &CliError) -> Ending {
     run.ending(
         Outcome::Lost,
         Some(id),
-        format!(
-            "This daemon stopped answering ({why}); the started move goes on there.\n  see how \
-             it ends: {} session inspect {}",
-            run.pohunek(),
-            run.named(id)
+        Screen::says(format!(
+            "This daemon stopped answering ({why}); the started move goes on there."
+        ))
+        .step(
+            "see how it ends",
+            Effect::Inspect,
+            format!("{} session inspect {}", run.pohunek(), run.named(id)),
         ),
     )
 }
@@ -799,13 +811,12 @@ async fn carry_out(
             Ok(Waited::TimedOut) => {
                 for one in &pending {
                     let own = one.run(run);
-                    let message = format!(
-                        "Not moved, nothing was stopped: the agent of {} did not finish in time.\n  \
-                         run again when it has: {}",
-                        display_name(&one.session),
-                        own.again()
-                    );
-                    report.add(run, own.ending(Outcome::Refused, Some(&one.id), message));
+                    let screen = Screen::says(format!(
+                        "Not moved, nothing was stopped: the agent of {} did not finish in time.",
+                        display_name(&one.session)
+                    ))
+                    .step("run again when it has", Effect::Move, own.again());
+                    report.add(run, own.ending(Outcome::Refused, Some(&one.id), screen));
                 }
                 return;
             }

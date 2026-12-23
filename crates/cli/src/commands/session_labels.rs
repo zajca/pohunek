@@ -588,50 +588,88 @@ pub(super) fn newer_work_refusal(error: &CliError) -> Option<&ProtocolError> {
     (refused.code == "session_remove_newer_work").then_some(refused)
 }
 
-/// The commands a message of `session move` names, one a line: each stands at
-/// the end of its line, after a colon.
-pub(super) fn steps_in(message: &str) -> Vec<Step> {
-    message
-        .lines()
-        .filter_map(|line| {
-            let at = line.find(": pohunek ")?;
-            let label = line[..at].trim().trim_start_matches("- ");
-            let command = line[at + 2..].trim_end_matches('.').to_owned();
-            let effect = effect_of(&command, label)?;
-            Some(Step::new(command, effect, label))
-        })
-        .collect()
+/// What a command tells: what happened and what can be done next, in the order
+/// it is read. The text and the `commands` of `--json` are both rendered from
+/// it.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Screen {
+    parts: Vec<Part>,
 }
 
-/// What the command a move suggests does.
-fn effect_of(command: &str, label: &str) -> Option<Effect> {
-    let effect = if command.contains(" --cancel") {
-        Effect::CancelRequest
-    } else if command.contains(" --end-background") {
-        Effect::MoveEndingBackground
-    } else if command.contains(" --wait-limit ") {
-        Effect::MoveWaitingLonger
-    } else if command.contains(" session move ") && label.starts_with("the owner") {
-        Effect::ApproveMove
-    } else if command.contains(" session move ") {
-        Effect::Move
-    } else if command.contains(" session take-back ") {
-        Effect::KeepThisCopy
-    } else if command.contains(" session resume ") {
-        Effect::Resume
-    } else if command.contains(" session inspect ")
-        || command.contains(" notifications list")
-        || command.contains(" session list")
-    {
-        Effect::Inspect
-    } else if command.contains(" move allow-to ") {
-        Effect::AllowTarget
-    } else if command.contains(" move allow-from ") {
-        Effect::AllowSource
-    } else if command.contains(" attach ") {
-        Effect::Open
-    } else {
-        return None;
-    };
-    Some(effect)
+#[derive(Debug, Clone)]
+enum Part {
+    /// Words.
+    Says(String),
+    /// A step on a line of its own, below a sentence.
+    Below(Step),
+    /// A step that ends the line its label begins.
+    Line(Step),
+}
+
+impl Screen {
+    /// Words and nothing to do about them.
+    pub(super) fn says(words: impl Into<String>) -> Self {
+        Self::default().say(words)
+    }
+
+    /// Adds `words` on lines of their own.
+    pub(super) fn say(mut self, words: impl Into<String>) -> Self {
+        self.parts.push(Part::Says(words.into()));
+        self
+    }
+
+    /// Adds `  label: command`.
+    pub(super) fn step(
+        mut self,
+        label: impl Into<String>,
+        effect: Effect,
+        command: String,
+    ) -> Self {
+        self.parts
+            .push(Part::Below(Step::new(command, effect, label)));
+        self
+    }
+
+    /// Adds `label: command` as a line that is not indented.
+    pub(super) fn line(
+        mut self,
+        label: impl Into<String>,
+        effect: Effect,
+        command: String,
+    ) -> Self {
+        self.parts
+            .push(Part::Line(Step::new(command, effect, label)));
+        self
+    }
+
+    /// What the person reads.
+    pub(super) fn text(&self) -> String {
+        let lines: Vec<String> = self
+            .parts
+            .iter()
+            .map(|part| match part {
+                Part::Says(words) => words.clone(),
+                Part::Below(step) => format!("  {}: {}", step.description, step.command),
+                Part::Line(step) => format!("{}: {}", step.description, step.command),
+            })
+            .collect();
+        lines.join("\n")
+    }
+
+    /// The commands the text names.
+    pub(super) fn steps(&self) -> Vec<Step> {
+        self.parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Says(_) => None,
+                Part::Below(step) | Part::Line(step) => Some(step.clone()),
+            })
+            .collect()
+    }
+}
+
+impl From<String> for Screen {
+    fn from(words: String) -> Self {
+        Self::says(words)
+    }
 }

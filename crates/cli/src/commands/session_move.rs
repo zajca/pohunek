@@ -36,7 +36,7 @@ use super::attach::run_attach;
 use super::move_hosts;
 use super::plugin::sanitize;
 use super::session::{parse_turn_timeout, resolve_target_pinned};
-use super::session_labels::{called_in, sessions_of, steps_in, Step};
+use super::session_labels::{called_in, sessions_of, Effect, Screen, Step};
 use crate::client::{map_client_error, Client, PinnedHost};
 use crate::error::CliError;
 use crate::paths::Paths;
@@ -378,15 +378,21 @@ impl Run<'_> {
         format!("{} session move {}{session}", self.pohunek(), self.args.to)
     }
 
-    fn ending(&self, outcome: Outcome, id: Option<&SessionId>, message: String) -> Ending {
+    fn ending(
+        &self,
+        outcome: Outcome,
+        id: Option<&SessionId>,
+        screen: impl Into<Screen>,
+    ) -> Ending {
+        let screen = screen.into();
         Ending {
             outcome,
             session_id: id.cloned(),
             to: self.args.to.clone(),
             reason: None,
             blockers: Vec::new(),
-            message,
-            commands: Vec::new(),
+            message: screen.text(),
+            commands: screen.steps(),
         }
     }
 
@@ -407,8 +413,7 @@ async fn run_move(host: &str, paths: &Paths, args: MoveArgs) -> Result<ExitCode,
     if args.all {
         return Box::pin(all::run(&run)).await;
     }
-    let mut ending = Box::pin(drive(&run)).await?;
-    ending.commands = steps_in(&ending.message);
+    let ending = Box::pin(drive(&run)).await?;
     let succeeded = succeeded(ending.outcome);
     if args.json {
         eprintln!("{}", ending.message);
@@ -515,19 +520,27 @@ async fn request(
         Ok(started) => started,
         Err(refusal) => return Ok(run.ending(Outcome::Refused, Some(id), refusal)),
     };
-    let message = if started.awaits == Some(MoveAwaits::Approval) {
-        format!(
-            "Asked: {name} moves to {to} once the owner approves.\n  the owner runs: pohunek \
-             session move {to} {}\n  Nothing is stopped; go on working.",
-            run.named(id)
+    let screen = if started.awaits == Some(MoveAwaits::Approval) {
+        Screen::says(format!(
+            "Asked: {name} moves to {to} once the owner approves."
+        ))
+        .step(
+            "the owner runs",
+            Effect::ApproveMove,
+            format!("pohunek session move {to} {}", run.named(id)),
         )
+        .say("  Nothing is stopped; go on working.")
     } else {
-        format!(
-            "{name} moves to {to} when this turn ends.\n  Nothing more to do: finish the answer. \
-             To stay: pohunek session move {to} --cancel"
+        Screen::says(format!(
+            "{name} moves to {to} when this turn ends.\n  Nothing more to do: finish the answer."
+        ))
+        .step(
+            "to stay",
+            Effect::CancelRequest,
+            format!("pohunek session move {to} --cancel"),
         )
     };
-    Ok(run.ending(Outcome::Requested, Some(id), message))
+    Ok(run.ending(Outcome::Requested, Some(id), screen))
 }
 
 /// The owner runs the move a session asked for: that approves it, and the
@@ -565,10 +578,10 @@ async fn approve(
                 return Ok(run.ending(
                     Outcome::Stayed,
                     Some(id),
-                    format!(
-                        "Not moved: the request ended. {name} stays here.\n  see why: {} \
-                         notifications list",
-                        run.pohunek()
+                    Screen::says(format!("Not moved: the request ended. {name} stays here.")).step(
+                        "see why",
+                        Effect::Inspect,
+                        format!("{} notifications list", run.pohunek()),
                     ),
                 ))
             }
@@ -614,11 +627,13 @@ async fn cancel(
             Some("move_not_cancellable") => Ok(run.ending(
                 Outcome::Refused,
                 Some(id),
-                format!(
-                    "Nothing to withdraw: no move of {name} is waiting to start.\n  see: {} session \
-                     inspect {}",
-                    run.pohunek(),
-                    run.named(id)
+                Screen::says(format!(
+                    "Nothing to withdraw: no move of {name} is waiting to start."
+                ))
+                .step(
+                    "see",
+                    Effect::Inspect,
+                    format!("{} session inspect {}", run.pohunek(), run.named(id)),
                 ),
             )),
             _ => Err(error),
@@ -740,8 +755,8 @@ async fn carry_out(
             Ok(plan) => plan,
             Err(refusal) => return Ok(run.ending(Outcome::Refused, Some(id), refusal)),
         };
-        let refuse = |message: String| {
-            let mut ending = run.ending(Outcome::Refused, Some(id), message);
+        let refuse = |screen: Screen| {
+            let mut ending = run.ending(Outcome::Refused, Some(id), screen);
             ending.blockers.clone_from(&plan.blockers);
             ending
         };
@@ -772,18 +787,25 @@ async fn carry_out(
                 }
                 Waited::Interrupted => return Ok(stopped(run)),
                 Waited::TimedOut => {
-                    return Ok(refuse(format!(
-                        "Not moved, nothing was stopped: the agent of {name} did not finish in \
-                         time.\n  run again when it has, or wait longer: {} --wait-limit 2h",
-                        run.again()
-                    )))
+                    return Ok(refuse(
+                        Screen::says(format!(
+                            "Not moved, nothing was stopped: the agent of {name} did not finish \
+                             in time."
+                        ))
+                        .step(
+                            "run again when it has, or wait longer",
+                            Effect::MoveWaitingLonger,
+                            format!("{} --wait-limit 2h", run.again()),
+                        ),
+                    ))
                 }
                 Waited::Lost => {
-                    return Ok(refuse(format!(
-                        "Not moved, nothing was stopped: this daemon stopped reporting.\n  run \
-                         again: {}",
-                        run.again()
-                    )))
+                    return Ok(refuse(
+                        Screen::says(
+                            "Not moved, nothing was stopped: this daemon stopped reporting.",
+                        )
+                        .step("run again", Effect::Move, run.again()),
+                    ))
                 }
             }
         }
@@ -823,16 +845,15 @@ fn dry_run(
         ending.blockers.clone_from(&plan.blockers);
         return ending;
     }
-    let mut message = format!(
+    let mut screen = Screen::says(format!(
         "Would move {name} ({}) to {}.",
         sanitize(&session.agent),
         run.args.to
-    );
+    ));
     for warning in &plan.warnings {
-        message.push_str("\n  note: ");
-        message.push_str(&text_of(run, warning));
+        screen = screen.say(format!("  note: {}", text_of(run, warning)));
     }
-    run.ending(Outcome::Planned, Some(id), message)
+    run.ending(Outcome::Planned, Some(id), screen)
 }
 
 fn needs_consent_here(blocker: &MoveFinding) -> bool {
@@ -922,10 +943,10 @@ async fn wait_for_consent(
         .map_err(map_client_error)?
         .host_id()
         .to_string();
-    let allow = allow_from_here(to).await;
+    let asked = Screen::says(format!("{to} does not accept sessions from this host yet."));
     run.say(&format!(
-        "{to} does not accept sessions from this host yet.\n  {allow}\n  waiting for that (Ctrl-C \
-         to stop waiting)"
+        "{}\n  waiting for that (Ctrl-C to stop waiting)",
+        allow_from_here(asked, to).await.text()
     ));
     loop {
         // A target that cannot be asked right now is asked again.
@@ -1051,18 +1072,24 @@ fn taken_back(session: &SessionInfo, named: &str) -> String {
 async fn session_of(
     run: &Run<'_>,
     client: &mut pohunek_client::Client,
-) -> Result<Result<SessionId, String>, CliError> {
+) -> Result<Result<SessionId, Screen>, CliError> {
     if let Some(given) = &run.args.session {
         let pinned = PinnedHost::resolve(run.host).await?;
         let resolved = resolve_target_pinned(&pinned, run.paths, given).await?;
         return Ok(Ok(SessionId(resolved.session_id)));
     }
-    let see = format!("  see them: {} session list", run.pohunek());
+    let unnamed = |words: String| {
+        Screen::says(words).step(
+            "see them",
+            Effect::Inspect,
+            format!("{} session list", run.pohunek()),
+        )
+    };
     if !is_local_host(run.host) {
-        return Ok(Err(format!(
-            "Not moved: which session of {} is meant cannot be told from here.\n{see}",
+        return Ok(Err(unnamed(format!(
+            "Not moved: which session of {} is meant cannot be told from here.",
             run.host
-        )));
+        ))));
     }
     if let Some(own) = std::env::var_os(SESSION_ID_ENV)
         .and_then(|value| value.into_string().ok())
@@ -1097,29 +1124,25 @@ async fn session_of(
     });
     match (matching.pop(), matching.as_slice()) {
         (Some(only), []) => Ok(Ok(only.id.clone())),
-        (None, _) => Ok(Err(format!(
-            "Not moved: no session works in this directory.\n{see}"
+        (None, _) => Ok(Err(unnamed(
+            "Not moved: no session works in this directory.".to_owned(),
         ))),
         (Some(last), more) => {
             let _first = run.names.set(listed.clone());
-            let choices: Vec<String> = more
-                .iter()
-                .copied()
-                .chain([last])
-                .map(|session| {
+            let mut screen = Screen::says("Not moved: several sessions work in this directory.");
+            for session in more.iter().copied().chain([last]) {
+                screen = screen.step(
+                    format!("move {}", display_name(session)),
+                    Effect::Move,
                     format!(
-                        "  move {}: {} session move {} {}",
-                        display_name(session),
+                        "{} session move {} {}",
                         run.pohunek(),
                         run.args.to,
                         run.named(&session.id)
-                    )
-                })
-                .collect();
-            Ok(Err(format!(
-                "Not moved: several sessions work in this directory.\n{}",
-                choices.join("\n")
-            )))
+                    ),
+                );
+            }
+            Ok(Err(screen))
         }
     }
 }
@@ -1152,7 +1175,7 @@ async fn subscribe_to(host: &str, paths: &Paths) -> Result<Subscription, CliErro
 /// A refusal of `session.move`: the daemon's code and what the person reads.
 struct Refusal {
     code: String,
-    text: String,
+    text: Screen,
 }
 
 /// Sends `session.move`. A refusal the person can act on is its text.
@@ -1162,7 +1185,7 @@ async fn ask(
     id: &SessionId,
     plan_only: bool,
     end_background: bool,
-) -> Result<Result<SessionMoveResult, String>, CliError> {
+) -> Result<Result<SessionMoveResult, Screen>, CliError> {
     let answered = plan_or_start(client, run, id, plan_only, end_background).await?;
     Ok(answered.map_err(|refused| refused.text))
 }
@@ -1209,45 +1232,60 @@ fn daemon_refusal(error: &CliError) -> Option<&ProtocolError> {
     }
 }
 
-/// What to do on `to` so that it accepts sessions of this machine.
-async fn allow_from_here(to: &str) -> String {
-    move_hosts::own_name(None).await.map_or_else(
-        || format!("on {to}, accept sessions of this host (see pohunek move allow-from --help)"),
-        |own| format!("on {to}, run: pohunek move allow-from {own}"),
-    )
+/// Adds what to do on `to` so that it accepts sessions of this machine.
+async fn allow_from_here(screen: Screen, to: &str) -> Screen {
+    match move_hosts::own_name(None).await {
+        Some(own) => screen.step(
+            format!("on {to}, run"),
+            Effect::AllowSource,
+            format!("pohunek move allow-from {own}"),
+        ),
+        None => screen.say(format!(
+            "  on {to}, accept sessions of this host (see pohunek move allow-from --help)"
+        )),
+    }
 }
 
-async fn refusal(run: &Run<'_>, error: &ProtocolError) -> Option<String> {
+async fn refusal(run: &Run<'_>, error: &ProtocolError) -> Option<Screen> {
     let (to, pohunek) = (&run.args.to, run.pohunek());
-    let text = match error.code.as_str() {
+    let screen = match error.code.as_str() {
         "move_peer_not_allowed" => {
-            let allow = allow_from_here(to).await;
-            format!(
-                "Not moved, nothing changed: {to} is not a move target yet.\n  here: {pohunek} \
-                 move allow-to {to}\n  {allow}\n  then: {}",
-                run.again()
+            let screen = Screen::says(format!(
+                "Not moved, nothing changed: {to} is not a move target yet."
+            ))
+            .step(
+                "here",
+                Effect::AllowTarget,
+                format!("{pohunek} move allow-to {to}"),
+            );
+            allow_from_here(screen, to)
+                .await
+                .step("then", Effect::Move, run.again())
+        }
+        "move_peer_unreachable" => {
+            Screen::says(format!("Not moved, nothing changed: {to} does not answer.")).step(
+                "check that it is on and runs pohunek, then",
+                Effect::Move,
+                run.again(),
             )
         }
-        "move_peer_unreachable" => format!(
-            "Not moved, nothing changed: {to} does not answer.\n  check that it is on and runs \
-             pohunek, then: {}",
-            run.again()
+        "session_move_unsupported" => Screen::says(
+            "Not moved, nothing changed: this daemon does not move sessions; update pohunek.",
         ),
-        "session_move_unsupported" => {
-            "Not moved, nothing changed: this daemon does not move sessions; update pohunek."
-                .to_owned()
+        "move_request_open" => {
+            Screen::says("Not moved: another move of the session waits already.").step(
+                "withdraw it first",
+                Effect::CancelRequest,
+                format!("{pohunek} session move {to} --cancel"),
+            )
         }
-        "move_request_open" => format!(
-            "Not moved: another move of the session waits already.\n  withdraw it first: {pohunek} \
-             session move {to} --cancel"
-        ),
-        "move_blocked" => format!(
-            "Not moved: the session changed while the move was being started.\n  run: {}",
-            run.again()
-        ),
+        "move_blocked" => Screen::says(
+            "Not moved: the session changed while the move was being started.",
+        )
+        .step("run", Effect::Move, run.again()),
         _ => return None,
     };
-    Some(text)
+    Some(screen)
 }
 
 fn confirmed(question: &str) -> Result<bool, CliError> {
@@ -1274,21 +1312,22 @@ fn text_of(run: &Run<'_>, finding: &MoveFinding) -> String {
     }
 }
 
-fn refused(run: &Run<'_>, name: &str, blockers: &[MoveFinding]) -> String {
-    let mut text = format!("Not moved, nothing changed: {name} stays here.");
+fn refused(run: &Run<'_>, name: &str, blockers: &[MoveFinding]) -> Screen {
+    let mut screen = Screen::says(format!("Not moved, nothing changed: {name} stays here."));
     for blocker in blockers {
-        text.push_str("\n  - ");
-        text.push_str(&text_of(run, blocker));
+        screen = screen.say(format!("  - {}", text_of(run, blocker)));
     }
     if blockers
         .iter()
         .any(|blocker| blocker.code == BACKGROUND_WORK)
     {
-        text.push_str("\n  to end that work with the move: ");
-        text.push_str(&run.again());
-        text.push_str(" --end-background");
+        screen = screen.step(
+            "to end that work with the move",
+            Effect::MoveEndingBackground,
+            format!("{} --end-background", run.again()),
+        );
     }
-    text
+    screen
 }
 
 fn display_name(session: &SessionInfo) -> String {
@@ -1367,10 +1406,10 @@ fn left(run: &Run<'_>, id: &SessionId) -> Ending {
     run.ending(
         Outcome::Interrupted,
         Some(id),
-        format!(
-            "\nThe move goes on without this terminal.\n  see how it ends: {} session inspect {}",
-            run.pohunek(),
-            run.named(id)
+        Screen::says("\nThe move goes on without this terminal.").step(
+            "see how it ends",
+            Effect::Inspect,
+            format!("{} session inspect {}", run.pohunek(), run.named(id)),
         ),
     )
 }
@@ -1437,10 +1476,10 @@ async fn finished(
             _interrupted = watch.interrupt.recv() => run.ending(
                 Outcome::Interrupted,
                 Some(id),
-                format!(
-                    "\n{to} owns the session.\n  see how its start ends: pohunek --host {to} \
-                     session inspect {}",
-                    id.0
+                Screen::says(format!("\n{to} owns the session.")).step(
+                    "see how its start ends",
+                    Effect::Inspect,
+                    format!("pohunek --host {to} session inspect {}", id.0),
                 ),
             ),
             arrived = arrived(run, id, live) => arrived,
@@ -1463,9 +1502,10 @@ async fn finished(
             let mut ending = run.ending(
                 Outcome::Stayed,
                 Some(id),
-                format!(
-                    "Not moved: {why}. The session stays here.{agent}\n  run again: {}",
-                    run.again()
+                Screen::says(format!("Not moved: {why}. The session stays here.{agent}")).step(
+                    "run again",
+                    Effect::Move,
+                    run.again(),
                 ),
             );
             ending.reason = Some(reason);
@@ -1485,11 +1525,10 @@ async fn finished(
         None => run.ending(
             Outcome::Lost,
             Some(id),
-            format!(
-                "The daemon stopped reporting; the move goes on there.\n  see how it ends: {} \
-                 session inspect {}",
-                run.pohunek(),
-                run.named(id)
+            Screen::says("The daemon stopped reporting; the move goes on there.").step(
+                "see how it ends",
+                Effect::Inspect,
+                format!("{} session inspect {}", run.pohunek(), run.named(id)),
             ),
         ),
     })
@@ -1497,7 +1536,7 @@ async fn finished(
 
 /// The screen of a handover nobody answered. The design puts no end to it, so
 /// what is said is when the next question comes.
-fn unknown(run: &Run<'_>, id: &SessionId, since: Option<&str>, retry: Option<u64>) -> String {
+fn unknown(run: &Run<'_>, id: &SessionId, since: Option<&str>, retry: Option<u64>) -> Screen {
     let to = &run.args.to;
     // The daemon writes UTC timestamps.
     let since = since
@@ -1506,14 +1545,21 @@ fn unknown(run: &Run<'_>, id: &SessionId, since: Option<&str>, retry: Option<u64
     let within = retry.map_or_else(String::new, |retry| {
         format!(" within {}", spoken(Duration::from_millis(retry)))
     });
-    format!(
+    let (pohunek, named) = (run.pohunek(), run.named(id));
+    Screen::says(format!(
         "Not known yet whether {to} took the session: it did not answer.\n  This is not \
          finished. Work here is paused{since}; nothing is lost.\n  It settles by itself: {to} is \
-         asked again{within} of being reachable. There is no time limit.\n  Worry if {to} has been \
-         reachable longer than that and it is still paused: {pohunek} session inspect {id}\n  \
-         Only if {to} is gone for good: {pohunek} session take-back {id}",
-        pohunek = run.pohunek(),
-        id = run.named(id)
+         asked again{within} of being reachable. There is no time limit."
+    ))
+    .step(
+        format!("Worry if {to} has been reachable longer than that and it is still paused"),
+        Effect::Inspect,
+        format!("{pohunek} session inspect {named}"),
+    )
+    .step(
+        format!("Only if {to} is gone for good"),
+        Effect::KeepThisCopy,
+        format!("{pohunek} session take-back {named}"),
     )
 }
 
@@ -1527,41 +1573,54 @@ async fn arrived(run: &Run<'_>, id: &SessionId, live: bool) -> Ending {
         return run.ending(
             Outcome::Moved,
             Some(id),
-            format!(
-                "Moved. {to} owns the session.\n  resume it there: pohunek --host {to} session \
-                 resume {theirs}",
+            Screen::says(format!("Moved. {to} owns the session.")).step(
+                "resume it there",
+                Effect::Resume,
+                format!("pohunek --host {to} session resume {theirs}"),
             ),
         );
     }
-    let (outcome, message) = match started_on(run, id).await {
+    let (outcome, screen) = match started_on(run, id).await {
         Ok(Some(MoveStep::Running | MoveStep::Away)) if is_local_host(to) => (
             Outcome::Moved,
-            format!("Moved. It runs here now.\n  open it: pohunek attach {theirs}"),
+            Screen::says("Moved. It runs here now.").step(
+                "open it",
+                Effect::Open,
+                format!("pohunek attach {theirs}"),
+            ),
         ),
         Ok(Some(MoveStep::Running | MoveStep::Away)) => (
             Outcome::Moved,
-            format!("Moved. The agent runs on {to}: pohunek attach {to}/{theirs}"),
+            Screen::default().line(
+                format!("Moved. The agent runs on {to}"),
+                Effect::Open,
+                format!("pohunek attach {to}/{theirs}"),
+            ),
         ),
         Ok(Some(MoveStep::NeedsAttention)) => (
             Outcome::Moved,
-            format!("Moved. The agent on {to} waits for you: pohunek attach {to}/{theirs}"),
+            Screen::default().line(
+                format!("Moved. The agent on {to} waits for you"),
+                Effect::Open,
+                format!("pohunek attach {to}/{theirs}"),
+            ),
         ),
         Ok(Some(MoveStep::StartFailed)) => (
             Outcome::StartFailed,
-            format!(
-                "Moved, but the agent did not start on {to}. The session is there.\n  see why: \
-                 {look}"
-            ),
+            Screen::says(format!(
+                "Moved, but the agent did not start on {to}. The session is there."
+            ))
+            .step("see why", Effect::Inspect, look),
         ),
         Ok(_) | Err(_) => (
             Outcome::Lost,
-            format!(
-                "Moved: {to} owns the session, but its start cannot be seen from here.\n  look: \
-                 {look}"
-            ),
+            Screen::says(format!(
+                "Moved: {to} owns the session, but its start cannot be seen from here."
+            ))
+            .step("look", Effect::Inspect, look),
         ),
     };
-    run.ending(outcome, Some(id), message)
+    run.ending(outcome, Some(id), screen)
 }
 
 /// The step the start of the session ends at on the target.

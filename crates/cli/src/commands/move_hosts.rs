@@ -16,6 +16,7 @@ use protocol::{
 };
 
 use super::plugin::sanitize;
+use super::session_labels::{Effect, Screen};
 use crate::client::{map_client_error, Client};
 use crate::error::CliError;
 use crate::paths::Paths;
@@ -116,7 +117,7 @@ async fn records(refresh: bool) -> Result<Vec<HostRecord>, CliError> {
 
 /// The overlay and daemon identity of the host named `host`, or what to do
 /// when there is none.
-async fn pin(host: &str, paths: &Paths) -> Result<Result<MovePeer, String>, CliError> {
+async fn pin(host: &str, paths: &Paths) -> Result<Result<MovePeer, Screen>, CliError> {
     let mut named: Vec<HostRecord> = records(true)
         .await?
         .into_iter()
@@ -130,22 +131,27 @@ async fn pin(host: &str, paths: &Paths) -> Result<Result<MovePeer, String>, CliE
         .collect();
     let (record, rest) = (named.pop(), named);
     let Some(record) = record else {
-        return Ok(Err(format!(
-            "Nothing changed: no overlay lists a host named {host}. Moves go over an overlay.\n  \
-             see the names: pohunek host list"
+        return Ok(Err(Screen::says(format!(
+            "Nothing changed: no overlay lists a host named {host}. Moves go over an overlay."
+        ))
+        .step(
+            "see the names",
+            Effect::Inspect,
+            "pohunek host list".to_owned(),
         )));
     };
     if !rest.is_empty() {
-        return Ok(Err(format!(
-            "Nothing changed: several overlay hosts are named {host}.\n  see them: pohunek host \
-             list"
-        )));
+        return Ok(Err(Screen::says(format!(
+            "Nothing changed: several overlay hosts are named {host}."
+        ))
+        .step("see them", Effect::Inspect, "pohunek host list".to_owned())));
     }
     let Some(peer_id) = record.peer_id else {
-        return Ok(Err(format!(
+        return Ok(Err(Screen::says(format!(
             "Nothing changed: the overlay gives no identity for {host}, so it cannot be \
-             recorded.\n  see why: pohunek doctor"
-        )));
+             recorded."
+        ))
+        .step("see why", Effect::Inspect, "pohunek doctor".to_owned())));
     };
     let mut client = Client::connect(host, paths).await?.into_sdk();
     let status = client
@@ -215,13 +221,13 @@ pub(crate) struct Allowed {
 ///
 /// Returns [`CliError`] when a daemon or an overlay cannot be asked; a refusal
 /// the person can act on is the inner error.
-pub(crate) async fn allow_to(
+pub(super) async fn allow_to(
     host: &str,
     paths: &Paths,
     added: Vec<String>,
     policy: Option<SessionMovePolicy>,
     prepare: Option<bool>,
-) -> Result<Result<Allowed, String>, CliError> {
+) -> Result<Result<Allowed, Screen>, CliError> {
     let peer = match pin(host, paths).await? {
         Ok(peer) => peer,
         Err(refusal) => return Ok(Err(refusal)),
@@ -232,9 +238,9 @@ pub(crate) async fn allow_to(
     let mut added = added;
     if added.is_empty() {
         let Some(origin) = origin_here(&mut client).await? else {
-            return Ok(Err(format!(
+            return Ok(Err(Screen::says(
                 "Nothing changed: which repository is meant cannot be told from this \
-                 directory.\n  name it: pohunek move allow-to {host} --project <host/owner/name>"
+                 directory.\n  name it with --project: see pohunek move allow-to --help",
             )));
         };
         added.push(origin);
@@ -260,14 +266,14 @@ pub(crate) async fn allow_to(
             .collect()
     });
     if stops && stopped.is_empty() {
-        return Ok(Err(format!(
+        return Ok(Err(Screen::says(format!(
             "Nothing changed: {} not sent ahead to {host}.",
             if named.len() == 1 {
                 format!("{} is", sanitize(&named[0]))
             } else {
                 "those repositories are".to_owned()
             }
-        )));
+        ))));
     }
     let mut all = held
         .as_ref()
@@ -378,7 +384,7 @@ async fn run_allow_to(
             Ok(ExitCode::SUCCESS)
         }
         Err(refusal) => {
-            eprintln!("{refusal}");
+            eprintln!("{}", refusal.text());
             Ok(ExitCode::FAILURE)
         }
     }
@@ -389,7 +395,7 @@ async fn run_allow_from(host: &str, paths: &Paths) -> Result<ExitCode, CliError>
     let peer = match pin(host, paths).await? {
         Ok(peer) => peer,
         Err(refusal) => {
-            eprintln!("{refusal}");
+            eprintln!("{}", refusal.text());
             return Ok(ExitCode::FAILURE);
         }
     };
