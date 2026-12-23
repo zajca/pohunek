@@ -7,6 +7,7 @@
 // Rust guideline compliant 2026-12-23
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -449,7 +450,7 @@ fn check_names(
         let entries = objects.entries(&tree)?;
         let before = match before {
             Some(before) => objects.entries(&before)?,
-            None => Rc::default(),
+            None => Rc::from(Vec::new()),
         };
         let before: HashMap<&[u8], &Entry> = before
             .iter()
@@ -483,7 +484,7 @@ struct Objects {
     wanted: ChildStdin,
     found: BufReader<ChildStdout>,
     id_bytes: usize,
-    trees: HashMap<String, Rc<Vec<Entry>>>,
+    trees: HashMap<String, Rc<[Entry]>>,
 }
 
 impl Objects {
@@ -512,13 +513,13 @@ impl Objects {
     }
 
     /// Parses the content of the tree `id` and keeps it.
-    fn keep(&mut self, id: &str, content: &[u8]) -> Result<Rc<Vec<Entry>>, Refusal> {
-        let entries = Rc::new(parse_tree(content, self.id_bytes)?);
+    fn keep(&mut self, id: &str, content: &[u8]) -> Result<Rc<[Entry]>, Refusal> {
+        let entries: Rc<[Entry]> = parse_tree(content, self.id_bytes)?.into();
         self.trees.insert(id.to_owned(), Rc::clone(&entries));
         Ok(entries)
     }
 
-    fn entries(&mut self, id: &str) -> Result<Rc<Vec<Entry>>, Refusal> {
+    fn entries(&mut self, id: &str) -> Result<Rc<[Entry]>, Refusal> {
         if let Some(entries) = self.trees.get(id) {
             return Ok(Rc::clone(entries));
         }
@@ -606,11 +607,19 @@ fn parse_tree(mut tree: &[u8], id_bytes: usize) -> Result<Vec<Entry>, Refusal> {
         entries.push(Entry {
             mode: mode.to_vec(),
             name: rest[..end].to_vec(),
-            id: id.iter().map(|byte| format!("{byte:02x}")).collect(),
+            id: hex(id),
         });
         tree = &rest[end + 1 + id_bytes..];
     }
     Ok(entries)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        // Writing into a `String` cannot fail.
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
 
 fn check_entry(entry: &Entry) -> Result<(), Refusal> {

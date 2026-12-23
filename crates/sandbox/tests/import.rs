@@ -155,7 +155,7 @@ impl Session {
         let guest = self.guest();
         git(
             &guest,
-            &["commit-tree", &tree, "-p", &self.base, "-m", "bent"],
+            &["commit-tree", tree, "-p", &self.base, "-m", "bent"],
         )
     }
 
@@ -590,7 +590,7 @@ fn a_git_that_warns_about_every_tree_does_not_stall_the_import() {
     let guest = session.guest();
     // More warnings about trees than the pipe of stderr holds, and after the
     // trees a blob that the pipe of the pack cannot hold.
-    let paths: String = (0..2000)
+    let paths: Vec<String> = (0..2000)
         .map(|number| {
             let blob = piped(
                 &guest,
@@ -606,7 +606,7 @@ fn a_git_that_warns_about_every_tree_does_not_stall_the_import() {
         .collect();
     // Read from a file: git answers while it reads, more than a pipe holds.
     let listed = session.directory.path().join("trees");
-    std::fs::write(&listed, paths).expect("write the list");
+    std::fs::write(&listed, paths.concat()).expect("write the list");
     let hashed = command(
         &guest,
         &[
@@ -688,12 +688,10 @@ fn jailed(session: &Session) -> Vec<String> {
 /// changes, no output stays and no process runs on. Returns what was said.
 fn exceeds(session: &Session, limits: Limits) -> String {
     let before = kept(session);
-    let said = match session.import_within(limits) {
-        Ok(answer) => match answer.commits {
-            Verdict::Refused { reason } => reason,
-            other => panic!("not refused: {other:?}"),
-        },
-        Err(error) => error.to_string(),
+    // A limit refuses the export; it is no fault of the host to try again.
+    let said = match session.import_within(limits).expect("an answer").commits {
+        Verdict::Refused { reason } => reason,
+        other => panic!("not refused: {other:?}"),
     };
     assert_eq!(kept(session), before, "{said}");
     assert!(!session.directory.path().join("out").exists(), "{said}");
