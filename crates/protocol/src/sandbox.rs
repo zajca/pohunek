@@ -128,7 +128,7 @@ pub struct SandboxResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub snapshot_failure: Option<String>,
-    /// When it was imported (RFC 3339).
+    /// When what is kept was exported (RFC 3339).
     pub exported_at: String,
     /// Folders left out of the snapshot because they hold their own
     /// repository, with control characters quoted; at most

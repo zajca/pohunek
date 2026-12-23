@@ -33,7 +33,8 @@ pub struct SessionDiffResult {
     pub base: String,
     /// Whether `diff` was cut short at a file boundary to stay within
     /// [`crate::MAX_SESSION_DIFF_BYTES`]. When `true`, later files in the
-    /// change set are omitted from `diff` entirely.
+    /// change set are omitted from `diff` entirely; of a sandboxed session,
+    /// each file that did not fit, which [`Self::note`] names.
     pub truncated: bool,
     /// What the diff does not show and why, for a sandboxed session: nothing
     /// came out yet, the snapshot failed, or folders were left out. Control

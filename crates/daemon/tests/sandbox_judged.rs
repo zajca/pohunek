@@ -25,6 +25,11 @@ use crate::sandbox_setup::{git, processes_naming};
 const HOSTILE: &str = "committed-hook-line";
 /// The line only the hook of the working tree holds.
 const HARMLESS: &str = "harmless-hook-line";
+/// The size of the file that lies under many names, and how many.
+const REPEATED_BYTES: usize = 400 * 1024;
+const REPEATED_PATHS: usize = 2000;
+/// Files of long names, together above 8 MiB of names.
+const LONG_NAMES: usize = 40_000;
 /// Longest an operation that nothing holds up may take to be answered.
 const HELD_UP: Duration = Duration::from_secs(60);
 /// A file of this size is above the budget of a whole diff.
@@ -138,6 +143,17 @@ impl Guest {
         let commits = self.transfer(&header(Some(commit)), &self.base);
         let snapshot = self.transfer(&header(snapshot), commit);
         self.publish(&commits, &snapshot, stored);
+    }
+
+    /// Spools an export without commits whose snapshot failed.
+    fn export_no_snapshot(&self, why: &str) {
+        let nothing = self.transfer(&Header::default(), &self.base);
+        let failed = Header {
+            failure: Some(why.to_owned()),
+            ..Header::default()
+        };
+        let snapshot = self.transfer(&failed, &self.base);
+        self.publish(&nothing, &snapshot, SystemTime::now());
     }
 
     /// Spools an export whose commits did not leave the guest.
@@ -264,7 +280,9 @@ pub(crate) async fn judges_exports(
     std::fs::create_dir_all(repository.join("docs")).expect("create docs");
     std::fs::write(repository.join("docs/ai.md"), "be kind\n").expect("write a file");
     std::os::unix::fs::symlink("docs/ai.md", repository.join("AGENTS.md")).expect("link");
-    git(repository, &["add", "AGENTS.md", "docs/ai.md"]);
+    // And one that leads out of the tree, which makes no file of it run.
+    std::os::unix::fs::symlink("/nonexistent/notes", repository.join("GEMINI.md")).expect("link");
+    git(repository, &["add", "AGENTS.md", "GEMINI.md", "docs/ai.md"]);
     git(repository, &["commit", "-q", "-m", "instructions"]);
 
     let created: protocol::SessionNewResult = call(
@@ -305,6 +323,8 @@ pub(crate) async fn judges_exports(
     shows_both_parts_and_pins_what_was_seen(&mut asked).await;
     names_what_runs_from_history_and_through_links(&mut asked).await;
     shows_flagged_files_beside_one_too_large(&mut asked).await;
+    holds_no_more_of_a_diff_than_it_shows(&mut asked).await;
+    lists_more_names_than_one_answer_of_git_holds(&mut asked).await;
     refuses_a_branch_that_cannot_be_written(&mut asked).await;
     takes_nothing_the_guest_says_about_showing(&mut asked).await;
     holds_up_nothing_else_while_it_imports(&mut asked, socket).await;
@@ -394,6 +414,68 @@ async fn says_that_nothing_came_out(asked: &mut Asked<'_>) {
     assert!(refused.msg.contains("disk is full"), "{refused:?}");
     let remedy = refused.recover.expect("a remedy");
     assert!(remedy.contains("session resume"), "{remedy}");
+
+    // No commits, and the uncommitted work did not come out either.
+    asked.guest.export_no_snapshot("no room for the snapshot");
+    let refused = asked.refusal(json!({})).await;
+    assert_eq!(refused.code, "sandbox_import_refused", "{refused:?}");
+    assert!(refused.msg.contains("no room"), "{refused:?}");
+}
+
+/// One file of some hundred kibibytes under many names: what the daemon holds
+/// of the diff does not grow with them.
+async fn holds_no_more_of_a_diff_than_it_shows(asked: &mut Asked<'_>) {
+    let guest = &asked.guest;
+    guest.reset();
+    // Long lines: the diff of one file is within the budget on its own.
+    let content = format!("{}\n", "x".repeat(99)).repeat(REPEATED_BYTES / 100);
+    for number in 0..REPEATED_PATHS {
+        guest.write(&format!("same/{number:05}"), &content);
+    }
+    let commit = guest.commit();
+    guest.export(&commit, None, SystemTime::now());
+    // Taken in first: the peak below is that of the comparison.
+    asked
+        .take(json!({"preview": true, "branch": "repeated"}))
+        .await;
+
+    let before = peak_memory_kib();
+    let diff = asked.diff().await;
+    let grown = peak_memory_kib().saturating_sub(before);
+
+    assert!(diff.truncated);
+    assert!(
+        grown < REPEATED_BYTES * REPEATED_PATHS / 1024 / 2,
+        "the daemon grew by {grown} KiB"
+    );
+}
+
+/// The most memory this process, which runs the daemon, has had.
+fn peak_memory_kib() -> usize {
+    std::fs::read_to_string("/proc/self/status")
+        .expect("read the status")
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kib| kib.parse().ok())
+        .expect("the peak")
+}
+
+/// More names than the output git commands are bounded to elsewhere.
+async fn lists_more_names_than_one_answer_of_git_holds(asked: &mut Asked<'_>) {
+    let guest = &asked.guest;
+    guest.reset();
+    let long = "n".repeat(230);
+    for number in 0..LONG_NAMES {
+        guest.write(&format!("long/{long}{number:05}"), "x\n");
+    }
+    let commit = guest.commit();
+    guest.export(&commit, None, SystemTime::now());
+
+    let seen = asked
+        .take(json!({"preview": true, "branch": "listed"}))
+        .await;
+    assert_eq!(seen.outcome, SandboxTakeOutcome::Preview, "{seen:?}");
 }
 
 /// The commit holds another hook than the working tree.
@@ -430,6 +512,13 @@ async fn shows_both_parts_and_pins_what_was_seen(asked: &mut Asked<'_>) {
     let exported_at = sandbox.result.expect("a result").exported_at;
     assert!(exported_at.starts_with("2001-09-09"), "{exported_at}");
 
+    // The diff ends with the command that takes what it showed.
+    let shown = diff.note.clone().expect("a note");
+    assert_eq!(
+        pinned(&shown)["expected"]["snapshot"],
+        json!(snapshot),
+        "{shown}"
+    );
     let unaccepted = asked.refusal(json!({})).await;
     assert!(
         unaccepted.msg.starts_with("the commits hold"),
@@ -502,6 +591,7 @@ async fn names_what_runs_from_history_and_through_links(asked: &mut Asked<'_>) {
     guest.write("AGENTS.override.md", "x\n");
     guest.write("opencode.jsonc", "{}\n");
     guest.write(".husky/post-commit", "x\n");
+    guest.write("ordinary", "x\n");
     let commit = guest.commit();
     // Gone from the working tree, and still in the commit that lands.
     std::fs::remove_file(guest.work().join(".husky/post-commit")).expect("remove the hook");
@@ -521,6 +611,7 @@ async fn names_what_runs_from_history_and_through_links(asked: &mut Asked<'_>) {
         ] {
             assert!(names.contains(&wanted), "{wanted}: {names:?}");
         }
+        assert!(!names.contains(&"ordinary"), "{names:?}");
     }
     assert!(
         seen.notes
@@ -552,7 +643,9 @@ async fn shows_flagged_files_beside_one_too_large(asked: &mut Asked<'_>) {
     assert!(flagged < after, "{}", diff.diff);
     let note = diff.note.expect("a note");
     assert!(note.contains("not shown for its size: `.aaa`"), "{note}");
-    assert!(note.contains("git --git-dir"), "{note}");
+    // The command it gives runs no program and shows control characters.
+    assert!(note.contains("diff --no-ext-diff --no-textconv"), "{note}");
+    assert!(note.contains("| cat -v"), "{note}");
 }
 
 async fn refuses_a_branch_that_cannot_be_written(asked: &mut Asked<'_>) {
@@ -590,13 +683,36 @@ async fn takes_nothing_the_guest_says_about_showing(asked: &mut Asked<'_>) {
     asked.results_git(&["config", "diff.external", &program]);
     asked.results_git(&["config", "diff.shown.textconv", &program]);
     asked.results_git(&["config", "attr.tree", "refs/pohunek/result"]);
+    // Choices of what a diff hides and how it is ordered.
+    let order = asked.results.join("order");
+    std::fs::write(&order, "file\n").expect("write the order");
+    let order = order.display().to_string();
+    asked.results_git(&["config", "diff.orderFile", &order]);
+    asked.results_git(&["config", "diff.ignoreSubmodules", "all"]);
     asked.guest.reset();
     asked.guest.write(".gitattributes", "* diff=shown\n");
     asked.guest.write("file", "content\n");
+    let base = asked.guest.base.clone();
+    let pointer = format!("160000,{base},vendor");
+    asked.guest.git(&["add", "-A"]);
+    asked
+        .guest
+        .git(&["update-index", "--add", "--cacheinfo", &pointer]);
+    std::fs::create_dir(asked.guest.work().join("vendor")).expect("create the folder");
     let commit = asked.guest.commit();
     asked.guest.export(&commit, None, SystemTime::now());
 
     let diff = asked.diff().await;
     assert!(diff.diff.contains("+content"), "{}", diff.diff);
+    assert!(
+        diff.diff.contains(&format!("+Subproject commit {base}")),
+        "{}",
+        diff.diff
+    );
+    // The pointer runs by itself and the plain file does not: each text is
+    // that of the file it is listed for.
+    let pointer = diff.diff.find("+Subproject commit").expect("the pointer");
+    let plain = diff.diff.find("+content").expect("the file");
+    assert!(pointer < plain, "{}", diff.diff);
     assert!(!mark.exists(), "a program showed a file of the guest");
 }

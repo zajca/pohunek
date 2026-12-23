@@ -83,6 +83,17 @@ impl SessionRegistry {
         };
         let base_commit = sandbox.base_commit.clone();
         let scope = GitScope::new(RepoHookLayer::Skip, &search_path);
+        let pin = match (&repository, &state_shown) {
+            (Some(repository), Some(shown)) => Some(format!(
+                "to take what is shown here: `pohunek sandbox take {} --expect {}:{}:{} \
+                 --accept-auto-run-files`, with `--uncommitted` for both parts",
+                id.0,
+                shown.commit,
+                shown.snapshot.as_deref().unwrap_or_default(),
+                branch_at(repository, &scope, &sandbox.branch)?,
+            )),
+            _ => None,
+        };
         let compared = tokio::task::spawn_blocking(move || {
             let tip = result.snapshot.as_ref().unwrap_or(&result.commit);
             let from = match (base, repository) {
@@ -97,6 +108,7 @@ impl SessionRegistry {
         .await
         .map_err(|error| failed(format!("the diff task panicked: {error}")))??;
         note.extend(compared.left_out);
+        note.extend(pin.filter(|_command| compared.flagged));
         Ok(SessionDiffResult {
             diff: compared.diff,
             base: shown,
@@ -105,6 +117,17 @@ impl SessionRegistry {
             sandbox: state_shown,
         })
     }
+}
+
+/// Where `branch` of the owner's repository stands, empty when there is none.
+fn branch_at(repository: &Path, scope: &GitScope, branch: &str) -> Result<String, ProtocolError> {
+    let name = format!("refs/heads/{branch}");
+    let output = git_output(
+        repository,
+        scope,
+        &["rev-parse", "--verify", "--quiet", &name],
+    )?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn failed(detail: String) -> ProtocolError {
@@ -186,6 +209,8 @@ struct File {
 
 struct Compared {
     diff: String,
+    /// Some file of it runs by itself.
+    flagged: bool,
     truncated: bool,
     left_out: Vec<String>,
 }
@@ -229,6 +254,7 @@ fn parts(
     if parts.iter().all(|part| part.files.is_empty()) {
         return Ok(Compared {
             diff: String::new(),
+            flagged: false,
             truncated: false,
             left_out: Vec::new(),
         });
@@ -253,6 +279,10 @@ fn fitted(results: &ResultRepository, mut parts: Vec<Part>) -> Compared {
             }
         }
     }
+    let flagged = parts
+        .iter()
+        .flat_map(|part| &part.files)
+        .any(|file| file.first);
     let mut diff = String::new();
     let mut omitted = Vec::new();
     for part in &mut parts {
@@ -276,7 +306,8 @@ fn fitted(results: &ResultRepository, mut parts: Vec<Part>) -> Compared {
             let name = quoted_guest_name(&file.path);
             let command = match std::str::from_utf8(&file.path) {
                 Ok(path) if name == path => format!(
-                    "; read it on the daemon's computer with `git --git-dir {directory} diff {} {} -- {}`",
+                    "; read it on the daemon's computer with `git --no-pager --git-dir {directory} diff \
+                     --no-ext-diff --no-textconv {} {} -- {} | cat -v`",
                     file.from,
                     file.to,
                     shell_word(path)
@@ -294,6 +325,7 @@ fn fitted(results: &ResultRepository, mut parts: Vec<Part>) -> Compared {
     }
     Compared {
         diff,
+        flagged,
         truncated,
         left_out,
     }
@@ -307,17 +339,25 @@ fn files(results: &ResultRepository, from: &str, to: &str) -> Result<Vec<File>, 
     args.extend(DIFF_OUTPUT_FLAGS);
     // Without renames, the files come as `changes` lists them.
     args.extend(["--no-textconv", "--submodule=short", "--no-renames"]);
+    // The owner's choices for what a diff hides and in which order would set
+    // the texts apart from the listed files.
+    args.extend(["--ignore-submodules=none", "-O/dev/null"]);
     args.extend(["--end-of-options", from, to, "--"]);
-    let texts = results.stream(&args, |output| split(output))?;
+    let flagged: std::collections::HashSet<Vec<u8>> = flagged.into_iter().collect();
+    let first: Vec<bool> = changes
+        .iter()
+        .map(|change| flagged.contains(&change.path))
+        .collect();
+    let texts = results.stream(&args, |output| split(output, &first))?;
     if texts.len() != changes.len() {
         return Err("git compared other files than it listed".to_owned());
     }
-    let flagged: std::collections::HashSet<Vec<u8>> = flagged.into_iter().collect();
     Ok(changes
         .into_iter()
         .zip(texts)
-        .map(|(change, text)| File {
-            first: flagged.contains(&change.path),
+        .zip(first)
+        .map(|((change, text), first)| File {
+            first,
             path: change.path,
             text,
             shown: false,
@@ -327,15 +367,30 @@ fn files(results: &ResultRepository, from: &str, to: &str) -> Result<Vec<File>, 
         .collect())
 }
 
-/// The output of `git diff` cut into the diffs of its files. A file whose diff
-/// is above the budget of the whole is `None`; no more than that is held of
-/// it, and the text of those that no room is left for is kept only up to the
-/// budget each of files that run by themselves may still need.
-fn split(output: &mut dyn BufRead) -> io::Result<Vec<Option<String>>> {
-    let mut files: Vec<Option<Vec<u8>>> = Vec::new();
+/// The output of `git diff` cut into the diffs of its files, the one at an
+/// index of `first` marked as running by itself. A guest can name one large
+/// file at any number of paths, so no more is held than could be shown: one
+/// budget of a diff for the marked files and one for the others. A file beyond
+/// it is `None`.
+fn split(output: &mut dyn BufRead, first: &[bool]) -> io::Result<Vec<Option<String>>> {
+    let mut files = Vec::new();
+    let mut held = [0_usize; 2];
+    let mut current: Option<Vec<u8>> = None;
     let mut header = Vec::new();
     let mut line = Vec::new();
     let mut at_start = true;
+    let mut close = |files: &mut Vec<Option<String>>, text: Option<Vec<u8>>| {
+        let class = usize::from(first.get(files.len()).copied().unwrap_or_default());
+        files.push(text.and_then(|text| {
+            let text = String::from_utf8_lossy(&text).into_owned();
+            let total = held[class].saturating_add(escaped_len(&text));
+            (total <= MAX_SESSION_DIFF_BYTES).then(|| {
+                held[class] = total;
+                text
+            })
+        }));
+    };
+    let mut open = false;
     loop {
         line.clear();
         let limit = u64::try_from(MAX_SESSION_DIFF_BYTES).unwrap_or(u64::MAX);
@@ -346,23 +401,25 @@ fn split(output: &mut dyn BufRead) -> io::Result<Vec<Option<String>>> {
         // A file that changes its type comes as two diffs under one header.
         if at_start && line.starts_with(FILE_HEADER) && line != header {
             header.clone_from(&line);
-            files.push(Some(Vec::new()));
+            if open {
+                close(&mut files, current.take());
+            }
+            open = true;
+            current = Some(Vec::new());
         }
         at_start = line.ends_with(b"\n");
-        if let Some(file) = files.last_mut() {
-            if let Some(text) = file {
-                if text.len() + line.len() > MAX_SESSION_DIFF_BYTES {
-                    *file = None;
-                } else {
-                    text.extend_from_slice(&line);
-                }
+        if let Some(text) = &mut current {
+            if text.len() + line.len() > MAX_SESSION_DIFF_BYTES {
+                current = None;
+            } else {
+                text.extend_from_slice(&line);
             }
         }
     }
-    Ok(files
-        .into_iter()
-        .map(|file| file.map(|text| String::from_utf8_lossy(&text).into_owned()))
-        .collect())
+    if open {
+        close(&mut files, current);
+    }
+    Ok(files)
 }
 
 /// The bytes `text` takes as a JSON string.

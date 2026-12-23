@@ -23,6 +23,9 @@ const MESSAGE_BYTES: u64 = 4096;
 /// Most symlinks whose targets are read, among the changed ones and among
 /// those that tools follow; further ones count as leading anywhere.
 const MAX_LINKS_READ: usize = 256;
+/// Most bytes of file names a list of a result repository is kept of. A guest
+/// can make long names at any number of paths.
+const MAX_LISTED_BYTES: usize = 64 * 1024 * 1024;
 /// Most links followed one after another, as file systems bound them.
 const MAX_LINK_HOPS: usize = 40;
 
@@ -219,9 +222,11 @@ impl ResultRepository {
         ];
         self.stream(&args, |output| {
             let mut changes = Vec::new();
+            let mut listed = 0;
             // `:old new oid oid status`, NUL, path, NUL.
             while let Some(header) = field(output)? {
                 let path = field(output)?.ok_or_else(unreadable)?;
+                listed = bounded(listed, &path)?;
                 changes.push(parse_change(&header, path).ok_or_else(unreadable)?);
             }
             Ok(changes)
@@ -271,6 +276,7 @@ impl ResultRepository {
         ];
         let links = self.stream(&args, |output| {
             let mut links = HashMap::new();
+            let mut listed = 0;
             while let Some(record) = field(output)? {
                 // `mode type id`, tab, path.
                 let tab = record
@@ -281,6 +287,7 @@ impl ResultRepository {
                 let head = std::str::from_utf8(head).map_err(|_error| unreadable())?;
                 if let Some(rest) = head.strip_prefix(SYMLINK_MODE) {
                     let id = rest.rsplit(' ').next().ok_or_else(unreadable)?;
+                    listed = bounded(listed, path)?;
                     links.insert(path[1..].to_vec(), id.to_owned());
                 }
             }
@@ -299,13 +306,14 @@ impl ResultRepository {
             let first = at.pop();
             pending.extend(first);
             let mut hops = 0;
+            // What lies outside the tree is nothing a change could name.
+            let mut outside = false;
             while let Some(name) = pending.pop_front() {
                 match name.as_slice() {
                     b"" | b"." => continue,
                     b".." => {
-                        // Above the root is outside the tree, which holds
-                        // nothing a change could name.
                         if at.pop().is_none() {
+                            outside = true;
                             break;
                         }
                         continue;
@@ -318,6 +326,7 @@ impl ResultRepository {
                 };
                 hops += 1;
                 if hops > MAX_LINK_HOPS {
+                    outside = true;
                     break;
                 }
                 followed.paths.insert(path);
@@ -327,11 +336,15 @@ impl ResultRepository {
                 let target = &targets[id];
                 at.pop();
                 if target.starts_with(b"/") {
+                    outside = true;
                     break;
                 }
                 for part in components(target).into_iter().rev() {
                     pending.push_front(part);
                 }
+            }
+            if outside {
+                continue;
             }
             if !at.is_empty() {
                 followed.paths.insert(at.join(&b'/'));
@@ -375,6 +388,17 @@ fn is_listed(path: &[u8]) -> bool {
             .iter()
             .any(|name| component.eq_ignore_ascii_case(name.as_bytes()))
     })
+}
+
+/// `listed` bytes of names with those of `path`, within the bound.
+fn bounded(listed: usize, path: &[u8]) -> io::Result<usize> {
+    let listed = listed.saturating_add(path.len());
+    if listed > MAX_LISTED_BYTES {
+        return Err(io::Error::other(
+            "the file names are too long to list; resume the session, commit fewer files and stop it",
+        ));
+    }
+    Ok(listed)
 }
 
 fn unreadable() -> io::Error {

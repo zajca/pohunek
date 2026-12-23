@@ -15,10 +15,10 @@ use std::time::Duration;
 
 use protocol::{
     quoted_guest_name, ErrorClass, ProtocolError, SandboxName, SandboxNames, SandboxResult,
-    SandboxTakeOutcome, SandboxTakeParams, SandboxTakeResult, SandboxTakeState, SandboxTaken,
-    SessionId, SessionSandbox, MAX_SANDBOX_TAKE_NAMES, SANDBOX_BRANCH_CHECKED_OUT_CODE,
-    SANDBOX_BRANCH_DIVERGED_CODE, SANDBOX_IMPORT_REFUSED_CODE, SANDBOX_RESULT_CHANGED_CODE,
-    SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
+    SandboxSnapshotState, SandboxTakeOutcome, SandboxTakeParams, SandboxTakeResult,
+    SandboxTakeState, SandboxTaken, SessionId, SessionSandbox, MAX_SANDBOX_TAKE_NAMES,
+    SANDBOX_BRANCH_CHECKED_OUT_CODE, SANDBOX_BRANCH_DIVERGED_CODE, SANDBOX_IMPORT_REFUSED_CODE,
+    SANDBOX_RESULT_CHANGED_CODE, SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
 };
 
 use super::super::diff::git_output;
@@ -242,12 +242,19 @@ impl Take {
     /// Refuses when the last export brought nothing and no earlier one holds
     /// work, which would otherwise read as nothing to take.
     fn require_work(&self, result: &SandboxResult) -> Result<(), ProtocolError> {
-        let Some(reason) = &result.commits_failure else {
-            return Ok(());
-        };
         if result.commit != self.sandbox.base_commit || result.snapshot.is_some() {
             return Ok(());
         }
+        // Without commits, a snapshot that did not come out is all there was.
+        let reason = result.commits_failure.as_ref().or_else(|| {
+            result
+                .snapshot_failure
+                .as_ref()
+                .filter(|_reason| result.snapshot_state == SandboxSnapshotState::Failed)
+        });
+        let Some(reason) = reason else {
+            return Ok(());
+        };
         Err(ProtocolError::new(
             ErrorClass::Runtime,
             SANDBOX_IMPORT_REFUSED_CODE,
@@ -302,8 +309,9 @@ impl Take {
             SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
             format!("{what} files that tools run by themselves: {listed}"),
             Some(format!(
-                "read them under {parts} of `pohunek session diff {id}`, then run \
-                 `{command} --expect {expected} --accept-auto-run-files`"
+                "read them under {parts} of `pohunek session diff {id}` and run the command \
+                 it ends with; `{command} --expect {expected} --accept-auto-run-files` takes \
+                 what this refusal is about"
             )),
         )
     }
