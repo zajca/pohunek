@@ -97,6 +97,7 @@ pub(super) fn new_record(
         complete: None,
         pending: None,
         paused: None,
+        sent: Vec::new(),
         updated_at: timestamp_now(),
     }
 }

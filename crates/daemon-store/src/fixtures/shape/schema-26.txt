@@ -33,6 +33,10 @@ checkpoint.role
 checkpoint.role=source
 checkpoint.role=target
 checkpoint.schema_version
+checkpoint.sent
+checkpoint.sent[].checkpoint_id
+checkpoint.sent[].conversation_bytes
+checkpoint.sent[].tree_digest
 checkpoint.session_id
 checkpoint.updated_at
 move

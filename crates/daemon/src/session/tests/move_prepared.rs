@@ -461,6 +461,8 @@ async fn an_idle_session_is_sent_ahead_once_and_a_later_turn_sends_what_changed(
     preparer.pass().await;
     let third = held(&source, MoveRole::Source).expect("prepared");
     assert_ne!(third.checkpoint_id, second.checkpoint_id);
+    // Only what the target may still hold is traced.
+    assert_eq!(traced(&source), vec![third.checkpoint_id.clone()]);
 
     source.registry.stop(&session()).await.expect("stop");
     stop.cancel();
@@ -704,8 +706,67 @@ async fn a_full_target_pauses_the_preparation() {
         (None, Some("limit"))
     );
     assert_eq!((record.pending, record.complete), (None, None));
+    assert_eq!(
+        record.sent,
+        Vec::new(),
+        "nothing the target was asked to keep"
+    );
     assert_eq!(held(&target, MoveRole::Target), None);
     source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// The checkpoints `host` traces as sent.
+fn traced(host: &Target) -> Vec<String> {
+    Store::new(host.root.join("metadata.jsonl"))
+        .load_checkpoints()
+        .expect("checkpoints")
+        .into_iter()
+        .filter(|record| record.role == MoveRole::Source)
+        .flat_map(|record| record.sent)
+        .map(|sent| sent.checkpoint_id)
+        .collect()
+}
+
+/// A target that does not answer may still hold the capture, so the source
+/// keeps the trace of it for as long as it has the session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_target_leaves_a_trace_that_lasts_as_long_as_the_session() {
+    let stop = CancellationToken::new();
+    let serving = CancellationToken::new();
+    let (source, _target, mut preparer, target_id, _port) = paired("silent", true, &serving).await;
+    preparer.pass().await;
+    let slot = held(&source, MoveRole::Source).expect("prepared");
+    let commit = slot.prepared_commit.clone().expect("a commit");
+    serving.cancel();
+    private(
+        &source.root.join("move.toml"),
+        &format!(
+            "[[send]]\nhost_id = \"{target_id}\"\npeer = \"netbird:peer-b\"\n\
+             projects = [\"github.com/acme/app\"]\n"
+        ),
+    );
+
+    preparer.pass().await;
+    assert_eq!(held(&source, MoveRole::Source), Some(slot.clone()));
+
+    let store = Store::new(source.root.join("metadata.jsonl"));
+    let mut record = store.load_checkpoints().expect("checkpoints").remove(0);
+    record.updated_at = "2000-01-01T00:00:00Z".to_owned();
+    let _ = store.record_checkpoint(&record).expect("aged");
+    preparer.pass().await;
+
+    assert_eq!(held(&source, MoveRole::Source), None);
+    assert_eq!(traced(&source), vec![slot.checkpoint_id.clone()]);
+    collect(&source);
+    assert!(!holds(&source, &commit), "the expired capture stays kept");
+    let shown = source.registry.inspect(&session()).await.expect("session");
+    assert_eq!(shown.preparation, None);
+
+    source.registry.stop(&session()).await.expect("stop");
+    source.registry.remove(&session()).await.expect("remove");
+    preparer.pass().await;
+    assert_eq!(traced(&source), Vec::<String>::new());
     stop.cancel();
 }
 

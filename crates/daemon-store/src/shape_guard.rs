@@ -57,8 +57,8 @@ use super::{
     ActiveAgentOrigin, BackgroundPolicy, CheckpointRecord, CheckpointSlot, CreateRequest, Custody,
     DesiredState, LaunchRights, MoveOutcome, MoveRecord, MoveRequest, MoveRequester, MoveRole,
     MoveWhen, NativeIdentityOrdering, PostCreate, ProjectRecord, Record, ResumeBinding,
-    RuntimeRecord, SentContent, SessionRecord, SessionTransaction, StoredInputRules,
-    TransactionKind, WorkerProcess, WorktreeBinding, WorktreeStatus,
+    RuntimeRecord, SentCheckpoint, SentContent, SessionRecord, SessionTransaction,
+    StoredInputRules, TransactionKind, WorkerProcess, WorktreeBinding, WorktreeStatus,
 };
 use pohunek_native_session::{
     ExistenceCheckKind, NameMatch, NativeArg, NativeReferenceProvenance, SessionRefKind,
@@ -420,6 +420,7 @@ fn checkpoint_json() -> Value {
         "complete": slot("c-1"),
         "pending": slot("c-2"),
         "paused": "disk",
+        "sent": [{"checkpoint_id": "c-2", "tree_digest": "tree", "conversation_bytes": 30}],
         "updated_at": "2026-12-23T00:00:00Z",
     })
 }
@@ -437,8 +438,15 @@ fn assert_every_checkpoint_field_is_reviewed(record: &CheckpointRecord) {
         complete,
         pending: _,
         paused: _,
+        sent,
         updated_at: _,
     } = record;
+    for SentCheckpoint {
+        checkpoint_id: _,
+        tree_digest: _,
+        conversation_bytes: _,
+    } in sent
+    {}
     let _: &MoveRole = role;
     let _: &HostRef = peer;
     if let Some(CheckpointSlot {
@@ -1335,6 +1343,8 @@ const ABSOLUTE_FREE: &[&str] = &[
     "checkpoint.pending.kept_in",
     "checkpoint.pending.kept[]",
     "checkpoint.paused",
+    "checkpoint.sent[].checkpoint_id",
+    "checkpoint.sent[].tree_digest",
     "checkpoint.updated_at",
     "move.move_id",
     "move.session_id",

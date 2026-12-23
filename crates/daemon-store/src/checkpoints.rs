@@ -46,6 +46,21 @@ pub struct CheckpointSlot {
     pub full_bytes: u64,
 }
 
+/// A capture the source has sent, or was about to send, and that the other host
+/// may therefore hold.
+///
+/// It is the only ground on which the source accepts a take-over from that
+/// host, and it says what the session looked like then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentCheckpoint {
+    /// Id of the checkpoint.
+    pub checkpoint_id: String,
+    /// Digest of the worktree's content as it was captured.
+    pub tree_digest: String,
+    /// Bytes of the conversation and its companion files then.
+    pub conversation_bytes: u64,
+}
+
 /// What one host knows about the preparation of a session for another one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointRecord {
@@ -66,6 +81,11 @@ pub struct CheckpointRecord {
     /// Why preparation is paused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<String>,
+    /// Source only: every capture the other host may still hold, oldest first.
+    /// Written before its first byte leaves and dropped only when a later one
+    /// is confirmed there, or with the record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<SentCheckpoint>,
     /// When the record last changed (RFC 3339).
     pub updated_at: String,
 }

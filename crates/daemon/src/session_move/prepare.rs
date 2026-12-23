@@ -191,10 +191,11 @@ impl Preparer {
     }
 
     /// Has a target drop what was sent of a session that can no longer move
-    /// from here or is no longer prepared for it, then forgets it here: nothing
-    /// could link to it. A target that does not answer is asked again, less
-    /// and less often, until the preparation expires. Also releases what this
-    /// host was sent and no longer needs. Returns when to ask next.
+    /// from here or is no longer prepared for it, then forgets it here. A
+    /// target that does not answer is asked again, less and less often; the
+    /// trace of what it may hold stays as long as the session does, while what
+    /// is kept here is released once it expires. Also releases what this host
+    /// was sent and no longer needs. Returns when to ask next.
     async fn tidy(&mut self, list: &MovePeersResult) -> Option<Instant> {
         let records = match self.sessions.checkpoint_records().await {
             Ok(records) => records,
@@ -218,15 +219,28 @@ impl Preparer {
             let key = (id.0.clone(), record.peer.host_id.clone());
             let now = Instant::now();
             let expired = self.sessions.expired(&record);
-            if let Some(retry) = self.dropping.get(&key).filter(|retry| retry.due > now) {
-                if !expired {
-                    next = Some(next.map_or(retry.due, |next| next.min(retry.due)));
-                    continue;
+            if expired {
+                if let Err(error) = self
+                    .sessions
+                    .release_sent_preparation(&id, &record.peer)
+                    .await
+                {
+                    warn!(session_id = %id.0, code = %error.code, "an expired capture stays kept");
                 }
+            }
+            // The trace of a removed session ends now, whatever the target says.
+            let gone = !self.sessions.has_session(&id).await;
+            if let Some(retry) = self
+                .dropping
+                .get(&key)
+                .filter(|retry| !gone && retry.due > now)
+            {
+                next = Some(next.map_or(retry.due, |next| next.min(retry.due)));
+                continue;
             }
             if let Err(error) = self.drop_there(&id, &record.peer).await {
                 debug!(session_id = %id.0, code = %error.code, "the target keeps it");
-                if !expired {
+                if !gone {
                     let limits = self.sessions.move_limits();
                     let wait = self
                         .dropping
@@ -350,17 +364,12 @@ impl Preparer {
             .map_or(0, |custody| custody.epoch);
         let ours = self
             .sessions
-            .begin_sent_preparation(
-                id,
-                &peer,
-                &checkpoint_id,
-                epoch,
-                &repository,
-                &departure.worktree.repository,
-            )
+            .begin_sent_preparation(&departure, &peer, &checkpoint_id, epoch)
             .await?;
         // Linked only to what both hosts still hold.
         let link = ours.filter(|ours| check.prepared_commit.as_ref() == Some(ours));
+        // Whether the target was asked to keep the capture.
+        let mut asked = false;
         let sent = self
             .send(
                 &driver,
@@ -371,12 +380,18 @@ impl Preparer {
                 check.haves,
                 link,
                 &cancel,
+                &mut asked,
             )
             .await;
         let Err(error) = sent else {
             return Ok(());
         };
-        if let Err(abandoned) = self.sessions.abandon_sent_preparation(id, &peer).await {
+        let unsent = (!asked).then_some(checkpoint_id.as_str());
+        if let Err(abandoned) = self
+            .sessions
+            .abandon_sent_preparation(id, &peer, unsent)
+            .await
+        {
             warn!(session_id = %id.0, code = %abandoned.code, "an unsent capture stays kept");
         }
         // Asking again would capture the same and be refused the same: the next
@@ -408,6 +423,7 @@ impl Preparer {
         haves: Vec<String>,
         link: Option<String>,
         cancel: &CancellationToken,
+        asked: &mut bool,
     ) -> Result<(), ProtocolError> {
         let id = &departure.session_id;
         let root = self.sessions.prepared_root()?;
@@ -477,6 +493,7 @@ impl Preparer {
             sent = upload => sent?,
         }
         // Not cancelled from here: what the target keeps is recorded here too.
+        *asked = true;
         let completed = target
             .call::<method::HandoverPrepareComplete>(HandoverPrepareCompleteParams {
                 checkpoint_id: checkpoint_id.to_owned(),

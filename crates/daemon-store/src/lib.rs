@@ -93,7 +93,7 @@ mod shape_guard;
 #[cfg(test)]
 mod legacy_binding_tests;
 
-pub use checkpoints::{CheckpointRecord, CheckpointSlot};
+pub use checkpoints::{CheckpointRecord, CheckpointSlot, SentCheckpoint};
 pub use custody::Custody;
 pub use dry_run::{DryRun, DryRunState};
 pub use launch_pin::LaunchPin;

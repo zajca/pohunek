@@ -15,12 +15,13 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use super::custody::same_host;
+use super::move_departure::Departure;
 use super::move_prepared::{new_record, new_slot, refused, remove_directory, superseded};
 use super::move_source::{gave_up, owns};
 use super::move_stream::blocking;
 use super::{timestamp_now, SessionRegistry};
 use crate::checkpoint::{release_kept, ContentError};
-use crate::store::{CheckpointRecord, CheckpointSlot, MoveRole, StoreMutation};
+use crate::store::{CheckpointRecord, CheckpointSlot, MoveRole, SentCheckpoint, StoreMutation};
 
 /// Prefix of the scratch directories of git runs.
 const SCRATCH_PREFIX: &str = "scratch-";
@@ -60,6 +61,9 @@ impl SessionRegistry {
         let view = records
             .into_iter()
             .filter(|record| record.role == MoveRole::Source && record.session_id == id.0)
+            .filter(|record| {
+                record.complete.is_some() || record.pending.is_some() || record.paused.is_some()
+            })
             .max_by(|one, other| one.updated_at.cmp(&other.updated_at))
             .map(|record| {
                 Box::new(SessionPreparation {
@@ -295,18 +299,17 @@ impl SessionRegistry {
         Ok(())
     }
 
-    /// Records the capture `checkpoint_id` this host is about to keep and send
-    /// to `peer`, dropping one that never arrived. Returns the commit the
-    /// capture may link to.
+    /// Records the capture `checkpoint_id` of `departure` this host is about to
+    /// keep and send to `peer`, dropping one that never arrived. Returns the
+    /// commit the capture may link to.
     pub(crate) async fn begin_sent_preparation(
         &self,
-        session_id: &SessionId,
+        departure: &Departure,
         peer: &HostRef,
         checkpoint_id: &str,
         epoch: u64,
-        repository: &str,
-        kept_in: &Path,
     ) -> Result<Option<String>, ProtocolError> {
+        let session_id = &departure.session_id;
         let root = self.prepared_root()?;
         let _guard = self.lock_lifecycle(session_id).await;
         let mut record = self
@@ -315,9 +318,14 @@ impl SessionRegistry {
             .unwrap_or_else(|| new_record(session_id, MoveRole::Source, peer));
         self.discard_pending(&mut record, &root).await?;
         let mut slot = new_slot(checkpoint_id, epoch);
-        slot.repository = Some(repository.to_owned());
-        slot.kept_in = Some(kept_in.display().to_string());
+        slot.repository = Some(departure.repository.clone());
+        slot.kept_in = Some(departure.worktree.repository.display().to_string());
         record.pending = Some(slot);
+        record.sent.push(SentCheckpoint {
+            checkpoint_id: checkpoint_id.to_owned(),
+            tree_digest: departure.state.digest(),
+            conversation_bytes: departure.conversation_bytes,
+        });
         // Once the later captures outweigh the one that holds everything, a
         // new full one costs less than what the chain drags along.
         let linkable = record
@@ -360,12 +368,41 @@ impl SessionRegistry {
         slot.prepared_commit = Some(prepared_commit);
         slot.bytes = bytes;
         slot.chain_bytes = bundle_bytes;
+        // The other host holds this one or a later one from now on.
+        record
+            .sent
+            .retain(|sent| sent.checkpoint_id == checkpoint_id);
         self.promote(record, slot, linked).await?;
         blocking(move || remove_directory(&directory)).await
     }
 
-    /// Releases a capture that did not arrive.
+    /// Releases a capture that did not arrive. `unsent` names it when the other
+    /// host was never asked to keep it, so it cannot hold it.
     pub(crate) async fn abandon_sent_preparation(
+        &self,
+        session_id: &SessionId,
+        peer: &HostRef,
+        unsent: Option<&str>,
+    ) -> Result<(), ProtocolError> {
+        let root = self.prepared_root()?;
+        let _guard = self.lock_lifecycle(session_id).await;
+        let Some(mut record) = self
+            .prepared_record(session_id, MoveRole::Source, peer)
+            .await?
+        else {
+            return Ok(());
+        };
+        self.discard_pending(&mut record, &root).await?;
+        record
+            .sent
+            .retain(|sent| Some(sent.checkpoint_id.as_str()) != unsent);
+        self.write_prepared(record).await
+    }
+
+    /// Releases what this host keeps of the captures it sent `peer` of
+    /// `session_id`, and keeps the trace of them: the other host has not said
+    /// that it dropped them.
+    pub(crate) async fn release_sent_preparation(
         &self,
         session_id: &SessionId,
         peer: &HostRef,
@@ -378,8 +415,20 @@ impl SessionRegistry {
         else {
             return Ok(());
         };
+        if record.pending.is_none() && record.complete.is_none() {
+            return Ok(());
+        }
         self.discard_pending(&mut record, &root).await?;
+        if let Some(held) = record.complete.take() {
+            self.drop_checkpoint(&record, &held, &root).await?;
+        }
+        record.paused = None;
         self.write_prepared(record).await
+    }
+
+    /// Whether this host has a session `id`.
+    pub(crate) async fn has_session(&self, id: &SessionId) -> bool {
+        self.inner.sessions.read().await.contains_key(id)
     }
 
     /// The commit this host last sent ahead of `session_id` to `peer`.
