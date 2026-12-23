@@ -224,7 +224,10 @@ The optional `[move]` table bounds what a session move stages under the
 daemon's state directory: `max_part_bytes = 1073741824` (one bundle or
 conversation file), `max_move_bytes = 4294967296` (one move),
 `max_staging_bytes = 17179869184` (all moves together), `max_age_days = 7`
-(`1..=365`, after which staged data expires), `git_timeout_ms = 600000`
+(`1..=365`, after which staged data expires), `max_prepared_bytes = 8589934592`
+(what one end holds of captures sent ahead of moves; at the limit preparation
+pauses and moves send in full), `prepared_max_age_days = 7` (`1..=365`, after
+which a host drops what was sent ahead to it), `git_timeout_ms = 600000`
 (one git command of a move), `retry_initial_ms = 5000` and
 `retry_max_ms = 300000` (`100..=86400000`, the waits between asking the other
 host of a move for an answer it owes, doubling from the first to the second) and

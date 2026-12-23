@@ -102,6 +102,11 @@ impl PendingStream {
         self.size
     }
 
+    /// Name of the part.
+    pub(super) fn part(&self) -> &str {
+        &self.part
+    }
+
     /// Digest of the whole part.
     pub(super) fn sha256(&self) -> &str {
         &self.sha256
@@ -294,9 +299,23 @@ impl SessionRegistry {
             expires_at: Instant::now() + self.inner.config.attach_token_ttl,
             prepared: false,
         };
-        let received = self
+        let mut received = self
             .received_part(&pending, record.manifest_digest.clone(), root.clone())
             .await?;
+        // What was sent ahead need not come again.
+        if received.is_none() {
+            if let Some(held) = self
+                .held_for_move(&pending.session_id, &pending.source)
+                .await
+            {
+                if let Err(error) = self.seed_from(&held, &root, &pending).await {
+                    tracing::warn!(code = %error.code, "a held part is not reused");
+                }
+                received = self
+                    .received_part(&pending, record.manifest_digest.clone(), root.clone())
+                    .await?;
+            }
+        }
         if let Some(received) = received.as_ref().filter(|received| received.complete) {
             if received.len != pending.size || received.sha256 != pending.sha256 {
                 return Err(stream_error(

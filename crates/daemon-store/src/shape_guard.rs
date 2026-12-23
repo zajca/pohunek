@@ -405,9 +405,11 @@ fn checkpoint_json() -> Value {
             "manifest_digest": "digest",
             "prepared_commit": "commit",
             "repository": "github.com/acme/app",
+            "kept_in": "/srv/app",
             "kept": [id],
             "bytes": 10,
             "chain_bytes": 20,
+            "full_bytes": 10,
         })
     };
     json!({
@@ -446,9 +448,11 @@ fn assert_every_checkpoint_field_is_reviewed(record: &CheckpointRecord) {
         manifest_digest: _,
         prepared_commit: _,
         repository: _,
+        kept_in: _,
         kept: _,
         bytes: _,
         chain_bytes: _,
+        full_bytes: _,
     }) = complete
     {}
 }
@@ -1320,12 +1324,14 @@ const ABSOLUTE_FREE: &[&str] = &[
     "checkpoint.complete.manifest_digest",
     "checkpoint.complete.prepared_commit",
     "checkpoint.complete.repository",
+    "checkpoint.complete.kept_in",
     "checkpoint.complete.kept[]",
     "checkpoint.pending.checkpoint_id",
     "checkpoint.pending.captured_at",
     "checkpoint.pending.manifest_digest",
     "checkpoint.pending.prepared_commit",
     "checkpoint.pending.repository",
+    "checkpoint.pending.kept_in",
     "checkpoint.pending.kept[]",
     "checkpoint.paused",
     "checkpoint.updated_at",

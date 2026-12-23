@@ -7,6 +7,8 @@
 //! max_move_bytes = 4294967296                      # everything of one move
 //! max_staging_bytes = 17179869184                  # all staged moves together
 //! max_age_days = 7                                 # staged data expires after this
+//! max_prepared_bytes = 8589934592                  # everything sent ahead of moves
+//! prepared_max_age_days = 7                        # what was received ahead expires
 //! git_timeout_ms = 600000                          # one git command of a move
 //! stream_idle_timeout_ms = 30000                   # silence that ends a part stream
 //! retry_initial_ms = 5000                          # first wait before a peer is asked again
@@ -61,6 +63,10 @@ pub struct MoveLimits {
     pub max_staging_bytes: u64,
     /// Age after which staged data expires.
     pub max_age: Duration,
+    /// Most bytes the preparations of one end hold together.
+    pub max_prepared_bytes: u64,
+    /// Age after which a host drops what was sent ahead to it.
+    pub prepared_max_age: Duration,
     /// Longest run of one git command of a move.
     pub git_timeout: Duration,
     /// Longest silence of the stream that carries a part.
@@ -90,6 +96,8 @@ pub const DEFAULT_MOVE_LIMITS: MoveLimits = MoveLimits {
     max_move_bytes: 4 << 30,
     max_staging_bytes: 16 << 30,
     max_age: Duration::from_secs(7 * SECONDS_PER_DAY),
+    max_prepared_bytes: 8 << 30,
+    prepared_max_age: Duration::from_secs(7 * SECONDS_PER_DAY),
     git_timeout: Duration::from_mins(10),
     stream_idle_timeout: Duration::from_secs(30),
     retry_initial: Duration::from_secs(5),
@@ -116,6 +124,16 @@ pub(crate) struct RawMoveLimits {
     max_staging_bytes: u64,
     #[serde(default = "default_age", skip_serializing_if = "is_default_age")]
     max_age_days: u64,
+    #[serde(
+        default = "default_prepared",
+        skip_serializing_if = "is_default_prepared"
+    )]
+    max_prepared_bytes: u64,
+    #[serde(
+        default = "default_prepared_age",
+        skip_serializing_if = "is_default_prepared_age"
+    )]
+    prepared_max_age_days: u64,
     #[serde(
         default = "default_timeout",
         skip_serializing_if = "is_default_timeout"
@@ -171,6 +189,8 @@ impl RawMoveLimits {
             max_move_bytes: default_move() + 1,
             max_staging_bytes: default_staging() + 1,
             max_age_days: default_age() + 1,
+            max_prepared_bytes: default_prepared() + 1,
+            prepared_max_age_days: default_prepared_age() + 1,
             git_timeout_ms: default_timeout() + 1,
             stream_idle_timeout_ms: default_idle() + 1,
             retry_initial_ms: default_retry_initial() + 1,
@@ -199,6 +219,16 @@ impl RawMoveLimits {
                 self.max_move_bytes..=MAX_MOVE_LIMIT_BYTES,
             ),
             ("move.max_age_days", self.max_age_days, AGE_DAYS),
+            (
+                "move.max_prepared_bytes",
+                self.max_prepared_bytes,
+                MIN_MOVE_LIMIT_BYTES..=MAX_MOVE_LIMIT_BYTES,
+            ),
+            (
+                "move.prepared_max_age_days",
+                self.prepared_max_age_days,
+                AGE_DAYS,
+            ),
             ("move.git_timeout_ms", self.git_timeout_ms, GIT_TIMEOUT_MS),
             (
                 "move.stream_idle_timeout_ms",
@@ -243,6 +273,8 @@ impl RawMoveLimits {
             max_move_bytes: self.max_move_bytes,
             max_staging_bytes: self.max_staging_bytes,
             max_age: Duration::from_secs(self.max_age_days * SECONDS_PER_DAY),
+            max_prepared_bytes: self.max_prepared_bytes,
+            prepared_max_age: Duration::from_secs(self.prepared_max_age_days * SECONDS_PER_DAY),
             git_timeout: Duration::from_millis(self.git_timeout_ms),
             stream_idle_timeout: Duration::from_millis(self.stream_idle_timeout_ms),
             retry_initial: Duration::from_millis(self.retry_initial_ms),
@@ -269,6 +301,8 @@ impl From<MoveLimits> for RawMoveLimits {
             max_move_bytes: limits.max_move_bytes,
             max_staging_bytes: limits.max_staging_bytes,
             max_age_days: limits.max_age.as_secs() / SECONDS_PER_DAY,
+            max_prepared_bytes: limits.max_prepared_bytes,
+            prepared_max_age_days: limits.prepared_max_age.as_secs() / SECONDS_PER_DAY,
             git_timeout_ms: millis(limits.git_timeout),
             stream_idle_timeout_ms: millis(limits.stream_idle_timeout),
             retry_initial_ms: millis(limits.retry_initial),
@@ -293,6 +327,12 @@ fn default_staging() -> u64 {
 }
 fn default_age() -> u64 {
     DEFAULT_MOVE_LIMITS.max_age.as_secs() / SECONDS_PER_DAY
+}
+fn default_prepared() -> u64 {
+    DEFAULT_MOVE_LIMITS.max_prepared_bytes
+}
+fn default_prepared_age() -> u64 {
+    DEFAULT_MOVE_LIMITS.prepared_max_age.as_secs() / SECONDS_PER_DAY
 }
 fn default_timeout() -> u64 {
     millis(DEFAULT_MOVE_LIMITS.git_timeout)
@@ -350,6 +390,20 @@ fn is_default_staging(value: &u64) -> bool {
 )]
 fn is_default_age(value: &u64) -> bool {
     *value == default_age()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_prepared(value: &u64) -> bool {
+    *value == default_prepared()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_prepared_age(value: &u64) -> bool {
+    *value == default_prepared_age()
 }
 #[expect(
     clippy::trivially_copy_pass_by_ref,

@@ -13,8 +13,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use protocol::{
-    method, HandoverPrepareCompleteParams, HostRef, MoveFinding, MovePeersResult, MoveSendEntry,
-    ProtocolError, SessionId,
+    method, HandoverPrepareCompleteParams, HandoverPrepareDropParams, HostRef, MoveFinding,
+    MovePeersResult, MoveSendEntry, ProtocolError, SessionId,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -25,7 +25,10 @@ use super::drive::{upload_slot, Driver, Opener};
 use super::peer::{call_error, PeerLinks};
 use crate::checkpoint::{keep_captured, HostRef as ManifestHost, Preparation};
 use crate::session::{CaptureRequest, SessionRegistry, TurnState};
-use crate::store::MoveRequester;
+use crate::store::{CheckpointRecord, MoveRequester, MoveRole};
+
+/// Why a source record stands still: a limit of one of the hosts.
+const PAUSED_LIMIT: &str = "limit";
 
 /// What the current idle period of a session still owes.
 #[derive(Debug, Clone, Copy)]
@@ -33,6 +36,13 @@ struct Quiet {
     due: Instant,
     done: bool,
     turn: Option<u64>,
+}
+
+/// When a target that did not answer a drop is asked again.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    due: Instant,
+    wait: std::time::Duration,
 }
 
 /// Sends captures ahead of moves.
@@ -43,10 +53,30 @@ pub(crate) struct Preparer {
     host_id: String,
     config_dir: Arc<Path>,
     quiet: HashMap<String, Quiet>,
+    /// Drops a target still owes, by session and host.
+    dropping: HashMap<(String, String), Retry>,
 }
 
 fn failed(code: &'static str, message: &str) -> ProtocolError {
     ProtocolError::new(protocol::ErrorClass::Daemon, code, message.to_owned(), None)
+}
+
+/// Whether the `send` list still prepares what `record` was sent for. A record
+/// that holds nothing names no repository; its host has to prepare something.
+fn still_prepared(list: &MovePeersResult, record: &CheckpointRecord) -> bool {
+    let repository = record
+        .complete
+        .iter()
+        .chain(&record.pending)
+        .find_map(|slot| slot.repository.as_deref());
+    list.send
+        .iter()
+        .filter(|entry| entry.peer.host_id == record.peer.host_id)
+        .any(|entry| {
+            repository.map_or(!entry.prepare.is_empty(), |repository| {
+                entry.prepare.iter().any(|project| project == repository)
+            })
+        })
 }
 
 /// A finding that stops the preparation; a running turn or background work
@@ -72,6 +102,7 @@ impl Preparer {
             host_id,
             config_dir: Arc::from(config_dir),
             quiet: HashMap::new(),
+            dropping: HashMap::new(),
         }
     }
 
@@ -98,10 +129,14 @@ impl Preparer {
 
     /// Prepares every session that is due. Returns when the next one is.
     pub(crate) async fn pass(&mut self) -> Option<Instant> {
-        if let Err(error) = self.sessions.release_obsolete_preparations().await {
-            warn!(code = %error.code, "an obsolete preparation stays kept");
-        }
         let list = self.list().await?;
+        let next = self.prepare_due(&list).await;
+        // A host that does not answer a drop must not delay what is due.
+        let owed = self.tidy(&list).await;
+        next.into_iter().chain(owed).min()
+    }
+
+    async fn prepare_due(&mut self, list: &MovePeersResult) -> Option<Instant> {
         if list.send.iter().all(|entry| entry.prepare.is_empty()) {
             self.quiet.clear();
             return None;
@@ -130,7 +165,7 @@ impl Preparer {
             let due = if quiet.due > now {
                 quiet.due
             } else {
-                match self.prepare(&id, &list).await {
+                match self.prepare(&id, list).await {
                     Ok(()) => {
                         self.quiet.insert(
                             id.0.clone(),
@@ -152,6 +187,84 @@ impl Preparer {
             next = Some(next.map_or(due, |next| next.min(due)));
         }
         next
+    }
+
+    /// Has a target drop what was sent of a session that can no longer move
+    /// from here or is no longer prepared for it, then forgets it here: nothing
+    /// could link to it. A target that does not answer is asked again, less
+    /// and less often, until the preparation expires. Also releases what this
+    /// host was sent and no longer needs. Returns when to ask next.
+    async fn tidy(&mut self, list: &MovePeersResult) -> Option<Instant> {
+        let records = match self.sessions.checkpoint_records().await {
+            Ok(records) => records,
+            Err(error) => {
+                warn!(code = %error.code, "preparations cannot be read");
+                return None;
+            }
+        };
+        let mut next: Option<Instant> = None;
+        for record in records {
+            if record.role != MoveRole::Source {
+                continue;
+            }
+            let id = SessionId(record.session_id.clone());
+            // A move under way may be building on it.
+            if self.sessions.has_outgoing_move(&id).await
+                || (self.sessions.may_send(&id).await && still_prepared(list, &record))
+            {
+                continue;
+            }
+            let key = (id.0.clone(), record.peer.host_id.clone());
+            let now = Instant::now();
+            let expired = self.sessions.expired(&record);
+            if let Some(retry) = self.dropping.get(&key).filter(|retry| retry.due > now) {
+                if !expired {
+                    next = Some(next.map_or(retry.due, |next| next.min(retry.due)));
+                    continue;
+                }
+            }
+            if let Err(error) = self.drop_there(&id, &record.peer).await {
+                debug!(session_id = %id.0, code = %error.code, "the target keeps it");
+                if !expired {
+                    let limits = self.sessions.move_limits();
+                    let wait = self
+                        .dropping
+                        .get(&key)
+                        .map_or(limits.retry_initial, |retry| {
+                            (retry.wait * 2).min(limits.retry_max)
+                        });
+                    let due = now + wait;
+                    self.dropping.insert(key, Retry { due, wait });
+                    next = Some(next.map_or(due, |next| next.min(due)));
+                    continue;
+                }
+            }
+            self.dropping.remove(&key);
+            if let Err(error) = self
+                .sessions
+                .forget_sent_preparation(&id, &record.peer)
+                .await
+            {
+                warn!(session_id = %id.0, code = %error.code, "not forgotten");
+            }
+        }
+        if let Err(error) = self.sessions.release_obsolete_preparations().await {
+            warn!(code = %error.code, "an obsolete preparation stays kept");
+        }
+        next
+    }
+
+    async fn drop_there(&self, id: &SessionId, peer: &HostRef) -> Result<(), ProtocolError> {
+        let limits = self.sessions.move_limits();
+        let mut target = self.peers.connect(peer, limits.git_timeout).await?;
+        target
+            .call::<method::HandoverPrepareDrop>(HandoverPrepareDropParams {
+                session_id: id.clone(),
+                source_host_id: self.host_id.clone(),
+            })
+            .await
+            .map(drop)
+            .map_err(call_error)
     }
 
     async fn list(&self) -> Option<MovePeersResult> {
@@ -236,7 +349,14 @@ impl Preparer {
             .map_or(0, |custody| custody.epoch);
         let ours = self
             .sessions
-            .begin_sent_preparation(id, &peer, &checkpoint_id, epoch, &repository)
+            .begin_sent_preparation(
+                id,
+                &peer,
+                &checkpoint_id,
+                epoch,
+                &repository,
+                &departure.worktree.repository,
+            )
             .await?;
         // Linked only to what both hosts still hold.
         let link = ours.filter(|ours| check.prepared_commit.as_ref() == Some(ours));
@@ -252,12 +372,25 @@ impl Preparer {
                 &cancel,
             )
             .await;
-        if sent.is_err() {
-            if let Err(error) = self.sessions.abandon_sent_preparation(id, &peer).await {
-                warn!(session_id = %id.0, code = %error.code, "an unsent capture stays kept");
-            }
+        let Err(error) = sent else {
+            return Ok(());
+        };
+        if let Err(abandoned) = self.sessions.abandon_sent_preparation(id, &peer).await {
+            warn!(session_id = %id.0, code = %abandoned.code, "an unsent capture stays kept");
         }
-        sent
+        // Asking again would capture the same and be refused the same: the next
+        // turn tries again.
+        if matches!(error.code.as_str(), "prepare_limit" | "limit_exceeded") {
+            if let Err(paused) = self
+                .sessions
+                .pause_preparation(id, &peer, PAUSED_LIMIT)
+                .await
+            {
+                warn!(session_id = %id.0, code = %paused.code, "not recorded");
+            }
+            return Ok(());
+        }
+        Err(error)
     }
 
     #[expect(
@@ -309,6 +442,17 @@ impl Preparer {
         {
             return Err(failed("prepare_off", "preparation was switched off"));
         }
+        let incoming = departing.parts.iter().map(|part| part.size).sum();
+        if let Some(record) = self
+            .sessions
+            .prepared_record(id, MoveRole::Source, peer)
+            .await?
+        {
+            let linked = departing.code.linked.is_some();
+            self.sessions
+                .check_prepared_cap(&record, incoming, linked)
+                .await?;
+        }
         self.keep(departure, checkpoint_id, departing.code.clone())
             .await?;
         let limits = self.sessions.move_limits();
@@ -344,7 +488,8 @@ impl Preparer {
         if completed.prepared_commit != departing.code.worktree_commit {
             return Err(failed("prepare_differs", "the target kept another commit"));
         }
-        let bytes = departing.parts.iter().map(|part| part.size).sum();
+        let total: u64 = departing.parts.iter().map(|part| part.size).sum();
+        let bundle = departing.code.bundle.size;
         self.sessions
             .finish_sent_preparation(
                 id,
@@ -352,7 +497,8 @@ impl Preparer {
                 checkpoint_id,
                 departing.manifest_digest,
                 completed.prepared_commit,
-                bytes,
+                total.saturating_sub(bundle),
+                bundle,
                 departing.code.linked.is_some(),
             )
             .await

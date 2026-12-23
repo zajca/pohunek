@@ -159,6 +159,7 @@ mod create_request;
 mod custody;
 mod detector;
 mod move_archive;
+mod move_checkpoints;
 mod move_departure;
 mod move_first_screen;
 mod move_import;

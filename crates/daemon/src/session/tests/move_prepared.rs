@@ -10,7 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::move_drive::{driver, ended, idle, owner, private, serve, with_session};
 use super::move_import::{
-    capture, capture_again, commit, send, session, source_host, stage, Checkpoint, SESSION,
+    capture, capture_again, commit, send, session, source_host, stage, Checkpoint, REFERENCE,
+    SESSION,
 };
 use super::move_preflight::{Target, JSON_TRUST};
 use crate::checkpoint::sha256_hex;
@@ -579,4 +580,136 @@ async fn a_first_preparation_and_one_from_the_next_owner_are_taken() {
     send_part(&target, SECOND, "manifest", &back.manifest)
         .await
         .expect("the next owner is at the same epoch");
+}
+
+/// Switching preparation off drops what both hosts hold of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn switching_preparation_off_drops_what_both_hosts_hold() {
+    let stop = CancellationToken::new();
+    let (source, target, mut preparer, target_id, _port) = paired("opted-out", true, &stop).await;
+    preparer.pass().await;
+    assert!(held(&target, MoveRole::Target).is_some());
+
+    private(
+        &source.root.join("move.toml"),
+        &format!(
+            "[[send]]\nhost_id = \"{target_id}\"\npeer = \"netbird:peer-b\"\n\
+             projects = [\"github.com/acme/app\"]\n"
+        ),
+    );
+    preparer.pass().await;
+
+    assert_eq!(held(&target, MoveRole::Target), None);
+    assert_eq!(held(&source, MoveRole::Source), None);
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_drops_what_grew_too_old_and_what_no_record_names() {
+    let stop = CancellationToken::new();
+    let (source, target, mut preparer, ..) = paired("expired", true, &stop).await;
+    preparer.pass().await;
+    let slot = held(&target, MoveRole::Target).expect("received");
+    let commit = slot.prepared_commit.expect("a commit");
+    let left = target
+        .root
+        .join("prepared")
+        .join("01LEFTBEHIND000000000000");
+    fs::create_dir_all(&left).expect("a directory a crash left");
+    let store = Store::new(target.root.join("metadata.jsonl"));
+    let mut record = store.load_checkpoints().expect("checkpoints").remove(0);
+    record.updated_at = "2000-01-01T00:00:00Z".to_owned();
+    let _ = store.record_checkpoint(&record).expect("aged");
+    // Another session's record, whose repository is gone.
+    "s-01SESSION00000000000000002".clone_into(&mut record.session_id);
+    if let Some(slot) = record.complete.as_mut() {
+        "01CHECKPOINTGONE00000000".clone_into(&mut slot.checkpoint_id);
+        slot.kept_in = Some("/nonexistent/repository".to_owned());
+    }
+    let _ = store.record_checkpoint(&record).expect("a second");
+
+    target
+        .registry
+        .release_obsolete_preparations()
+        .await
+        .expect("tidy");
+
+    assert_eq!(store.load_checkpoints().expect("checkpoints"), Vec::new());
+    assert!(!left.exists());
+    collect(&target);
+    assert!(!holds(&target, &commit));
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// A target at its limit takes nothing more, and the source says why it waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_target_pauses_the_preparation() {
+    let stop = CancellationToken::new();
+    let source = Target::configured("limit-source", JSON_TRUST, |config| {
+        config.move_limits.turn_settle = std::time::Duration::ZERO;
+    });
+    let target = Target::configured("limit-target", JSON_TRUST, |config| {
+        config.move_limits.max_prepared_bytes = 1;
+    });
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    idle(&source).await;
+    let peers = driver(&source, &target_id, port).peers;
+    private(
+        &source.root.join("move.toml"),
+        &format!(
+            "[[send]]\nhost_id = \"{target_id}\"\npeer = \"netbird:peer-b\"\n\
+             projects = [\"github.com/acme/app\"]\nprepare = [\"github.com/acme/app\"]\n"
+        ),
+    );
+    let mut preparer = Preparer::new(
+        source.registry.clone(),
+        peers,
+        "h-a".to_owned(),
+        &source.root,
+    );
+
+    preparer.pass().await;
+
+    let record = Store::new(source.root.join("metadata.jsonl"))
+        .load_checkpoints()
+        .expect("checkpoints")
+        .remove(0);
+    assert_eq!(record.paused.as_deref(), Some("limit"));
+    assert_eq!((record.pending, record.complete), (None, None));
+    assert_eq!(held(&target, MoveRole::Target), None);
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// Only what a conversation gained travels again.
+#[tokio::test]
+async fn a_later_capture_sends_only_what_the_conversation_gained() {
+    let target = Target::new("prepared-conversation");
+    let first = capture(&target, FIRST, 1);
+    send_prepared(&target, FIRST, &first).await;
+    let base = complete(&target, FIRST, &first).await.expect("complete");
+    let held = &first.parts[1].1;
+    let conversation = target.root.join(format!(
+        "source-{FIRST}/config-home/sessions/anywhere/{REFERENCE}.jsonl"
+    ));
+    let mut grown = fs::read(&conversation).expect("conversation");
+    grown.extend_from_slice(b"{\"turn\":2}\n");
+    fs::write(&conversation, &grown).expect("grow");
+
+    let second = capture_again(&target, FIRST, SECOND, &base);
+    send_part(&target, SECOND, "manifest", &second.manifest)
+        .await
+        .expect("manifest");
+    let (part, content) = &second.parts[1];
+    let opened = target
+        .registry
+        .open_prepared_part(&params(SECOND, part, content, 1), source_host())
+        .await
+        .expect("open");
+
+    assert_eq!(part, "conversation-0");
+    assert_eq!(opened.received, held.len() as u64);
 }

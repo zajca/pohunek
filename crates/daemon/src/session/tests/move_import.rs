@@ -138,11 +138,14 @@ fn capture_of(
     let config_home = source.join("config-home");
     let folder = config_home.join("sessions/anywhere");
     fs::create_dir_all(&folder).expect("conversation dir");
-    fs::write(
-        folder.join(format!("{REFERENCE}.jsonl")),
-        format!("{{\"id\":\"{REFERENCE}\"}}\n"),
-    )
-    .expect("conversation");
+    // A later capture finds what the conversation gained meanwhile.
+    if !folder.join(format!("{REFERENCE}.jsonl")).exists() {
+        fs::write(
+            folder.join(format!("{REFERENCE}.jsonl")),
+            format!("{{\"id\":\"{REFERENCE}\"}}\n"),
+        )
+        .expect("conversation");
+    }
 
     let limits = pohunek_service_config::DEFAULT_MOVE_LIMITS;
     let area = Staging::open(&source.join(format!("staging-{move_id}")), limits)

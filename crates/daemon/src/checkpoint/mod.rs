@@ -222,7 +222,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Size and SHA-256 of everything `reader` yields.
-fn hash_reader(mut reader: impl Read) -> std::io::Result<(u64, String)> {
+pub(crate) fn hash_reader(mut reader: impl Read) -> std::io::Result<(u64, String)> {
     let mut hasher = Sha256::new();
     let size = std::io::copy(&mut reader, &mut hasher)?;
     Ok((size, hex(&hasher.finalize())))

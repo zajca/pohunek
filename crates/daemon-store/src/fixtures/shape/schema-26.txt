@@ -5,7 +5,9 @@ checkpoint.complete.captured_at
 checkpoint.complete.chain_bytes
 checkpoint.complete.checkpoint_id
 checkpoint.complete.epoch
+checkpoint.complete.full_bytes
 checkpoint.complete.kept
+checkpoint.complete.kept_in
 checkpoint.complete.manifest_digest
 checkpoint.complete.prepared_commit
 checkpoint.complete.repository
@@ -21,7 +23,9 @@ checkpoint.pending.captured_at
 checkpoint.pending.chain_bytes
 checkpoint.pending.checkpoint_id
 checkpoint.pending.epoch
+checkpoint.pending.full_bytes
 checkpoint.pending.kept
+checkpoint.pending.kept_in
 checkpoint.pending.manifest_digest
 checkpoint.pending.prepared_commit
 checkpoint.pending.repository

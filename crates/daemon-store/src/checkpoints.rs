@@ -31,14 +31,19 @@ pub struct CheckpointSlot {
     /// Identity of the repository that holds its code, once it is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
+    /// Path of the repository its packs are kept in, on the host of the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_in: Option<String>,
     /// The checkpoint ids whose kept packs this one needs: its own, those it
     /// links to, and those it replaced that are not released yet.
     #[serde(default)]
     pub kept: Vec<String>,
-    /// Bytes its parts hold.
+    /// Bytes of the files it holds beside the code.
     pub bytes: u64,
-    /// Bytes the chain of linked checkpoints holds, this one included.
+    /// Bytes of the code bundles of its chain, its own included.
     pub chain_bytes: u64,
+    /// Bytes of the bundle the chain started with, which holds everything.
+    pub full_bytes: u64,
 }
 
 /// What one host knows about the preparation of a session for another one.

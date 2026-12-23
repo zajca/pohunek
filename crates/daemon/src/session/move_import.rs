@@ -484,9 +484,8 @@ impl SessionRegistry {
             config_home: target.config_home.clone(),
             // The caller holds the lifecycle lock, so the record stands.
             prepared: self
-                .prepared_record(&session_id, MoveRole::Target, &record.peer)
-                .await?
-                .and_then(|record| record.complete)
+                .held_for_move(&session_id, &record.peer)
+                .await
                 .and_then(|slot| slot.prepared_commit),
         };
         let staging = root.to_path_buf();
