@@ -1017,7 +1017,11 @@ async fn shortens_a_long_name_and_lists_the_others(asked: &mut Asked<'_>) {
     let [shortened, after] = seen.auto_run.names.as_slice() else {
         panic!("{:?}", seen.notes);
     };
-    assert!(shortened.name.starts_with(".husky/nnn"), "{}", shortened.name);
+    assert!(
+        shortened.name.starts_with(".husky/nnn"),
+        "{}",
+        shortened.name
+    );
     assert!(
         shortened.name.contains("bytes shortened") && shortened.name.ends_with("/the-end-of-it"),
         "{}",

@@ -1237,9 +1237,10 @@ impl SandboxHost {
             let covered = added.is_some_and(|added| {
                 parts.iter().any(|part| {
                     part.added.is_none()
-                        && part.entries.iter().any(|entry| {
-                            entry.folder == added.folder && entry.path == added.entry
-                        })
+                        && part
+                            .entries
+                            .iter()
+                            .any(|entry| entry.folder == added.folder && entry.path == added.entry)
                 })
             });
             match (walked, added) {

@@ -103,26 +103,24 @@ async fn session_reading(
     // Far above what any build of a scenario takes.
     let deadline = Duration::from_mins(5);
     session_reading_within(
-        deadline,
+        (tool_spare_bytes, deadline),
         name,
         directory,
         read,
         files,
-        tool_spare_bytes,
         script,
         wanted,
     )
     .await
 }
 
-/// [`session_reading`] on a host whose builds are given up after `deadline`.
+/// [`session_reading`] on a host that also gives a build up after `deadline`.
 async fn session_reading_within(
-    deadline: Duration,
+    (tool_spare_bytes, deadline): (u64, Duration),
     name: &str,
     directory: &Path,
     read: Vec<PathBuf>,
     files: &[PathBuf; 6],
-    tool_spare_bytes: u64,
     script: &str,
     wanted: &[&str],
 ) -> (Vec<String>, Vec<String>) {
@@ -345,12 +343,11 @@ async fn a_folder_that_does_not_answer_costs_no_other() {
     );
     // Only the folder that never answers can run out of this.
     let (notes, _) = session_reading_within(
-        Duration::from_secs(15),
+        (TOOL_SPARE_BYTES, Duration::from_secs(15)),
         "unanswered",
         directory.path(),
         vec![stalled.clone(), shared.join("good")],
         &files,
-        TOOL_SPARE_BYTES,
         &script,
         &["\ntool-arrived", "\ngood-arrived"],
     )
@@ -663,8 +660,11 @@ async fn a_folder_that_became_a_link_is_not_written_through() {
             moved = moved.display(),
         ),
     );
-    std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .expect("make the wrapper run");
+    std::fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("make the wrapper run");
 
     let servers = spawn_servers_configured("swapped", Some(""), |_config| {}).await;
     let mut local = connect_unix(&servers.socket).await;
@@ -726,7 +726,9 @@ async fn a_folder_inside_a_tool_that_does_not_fit_arrives() {
     )
     .await;
     assert!(
-        notes.iter().any(|note| note.starts_with("rust is left out")),
+        notes
+            .iter()
+            .any(|note| note.starts_with("rust is left out")),
         "{notes:?}"
     );
     assert!(
