@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use nix::mount::{mount, MsFlags};
 use nix::sys::reboot::{reboot, RebootMode};
-use nix::sys::signal::{killpg, Signal};
+use nix::sys::signal::{kill, killpg, Signal};
 use nix::sys::socket::{connect, socket, AddressFamily, SockFlag, SockType, VsockAddr};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{setsid, Pid};
@@ -52,6 +52,9 @@ pub(crate) const GUEST_PATH: &str = "/usr/bin:/bin";
 const DISK_LETTERS: &str = "abcdefghij";
 /// Pause between two looks for the program's end.
 const WAIT_POLL: Duration = Duration::from_millis(10);
+/// How long the processes a program left behind have to end before the final
+/// export.
+const END_GRACE: Duration = Duration::from_secs(2);
 /// How long the rest of the terminal output may take after the program ended.
 /// A process the program left behind keeps the terminal open for ever.
 const DRAIN_DEADLINE: Duration = Duration::from_secs(1);
@@ -114,6 +117,9 @@ fn run() -> io::Result<()> {
         &tools,
     );
     if let (Ok(_), Some(checkout)) = (&outcome, &checkout) {
+        // What the program left running would write on past the export, and
+        // the host would take the export for all there is.
+        end_other_processes();
         // On the disk first: an export that overruns loses no write.
         nix::unistd::sync();
         export(checkout);
@@ -283,12 +289,51 @@ fn enter_root(seeded: bool, tools: bool) -> io::Result<()> {
     std::env::set_current_dir("/")
 }
 
+/// Ends every process but this one, the guest's first: each is asked, and
+/// killed when [`END_GRACE`] has passed.
+fn end_other_processes() {
+    // Only the first process of a machine may signal everything.
+    if nix::unistd::getpid().as_raw() != 1 {
+        return;
+    }
+    let everyone = Pid::from_raw(-1);
+    // Nobody left to signal is what this asks for.
+    let _ = kill(everyone, Signal::SIGTERM);
+    let deadline = Instant::now() + END_GRACE;
+    // Every process left behind becomes this one's child, so no child left
+    // means nothing runs.
+    while let Ok(state) = waitpid(None, Some(WaitPidFlag::WNOHANG)) {
+        if state == WaitStatus::StillAlive {
+            if Instant::now() >= deadline {
+                let _ = kill(everyone, Signal::SIGKILL);
+            }
+            thread::sleep(WAIT_POLL);
+        }
+    }
+}
+
 /// Clones the seed at the checkout's path, unless an earlier launch did: the
-/// work on the session disk stays as it was left.
+/// work on the session disk stays as it was left. The clone is made aside and
+/// moved there when it is complete, so one that failed or was cut off is made
+/// again.
 fn check_out(checkout: &Checkout, user: Option<&GuestUser>) -> io::Result<()> {
     if Path::new(&checkout.path).join(".git").exists() {
         return Ok(());
     }
+    let mut aside = checkout.clone();
+    aside.path.push_str(".checking-out");
+    match fs::remove_dir_all(&aside.path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    clone_seed(&aside, user)?;
+    // Its files are on the disk before the name says it is complete.
+    nix::unistd::sync();
+    fs::rename(&aside.path, &checkout.path)
+}
+
+/// The clone of the seed with the session's branch and settings.
+fn clone_seed(checkout: &Checkout, user: Option<&GuestUser>) -> io::Result<()> {
     if let (Some(user), Some(parent)) = (user, Path::new(&checkout.path).parent()) {
         crate::user::create_for(user, parent)?;
     }

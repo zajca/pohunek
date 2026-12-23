@@ -206,7 +206,8 @@ impl Work {
     }
 
     /// A header that names the folders of `nested` the owner would miss: not
-    /// those that are ignored anyway, nor submodules `head` already points at.
+    /// those that are ignored anyway, nor submodules that hold nothing beside
+    /// what `head` points at.
     fn named(&self, head: &str, nested: Vec<OsString>) -> io::Result<Header> {
         let mut header = Header::default();
         for folder in nested {
@@ -223,7 +224,7 @@ impl Work {
                     .stderr(Stdio::piped())
                     .output()?,
             )?;
-            if ignored || entry.starts_with(b"160000 ") {
+            if ignored || self.only_points(&folder, &entry) {
                 continue;
             }
             let bytes = folder.into_vec();
@@ -234,6 +235,38 @@ impl Work {
             }
         }
         Ok(header)
+    }
+
+    /// Whether `entry` is a commit pointer and the repository at `folder` has
+    /// it checked out, has no change in its working tree and has no commit
+    /// that none of its remotes holds. One that git cannot read is not.
+    fn only_points(&self, folder: &OsStr, entry: &[u8]) -> bool {
+        let mut fields = entry.split(u8::is_ascii_whitespace);
+        if fields.next() != Some(b"160000") {
+            return false;
+        }
+        let Some(pointer) = fields.nth(1) else {
+            return false;
+        };
+        let ask = |arguments: &[&str]| -> io::Result<Vec<u8>> {
+            let output = self
+                .git()
+                // Its objects are its own, not those of the clone around it.
+                .env_remove("GIT_OBJECT_DIRECTORY")
+                .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                .arg("-C")
+                .arg(folder)
+                .args(arguments)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()?;
+            Ok(checked(output)?.trim_ascii_end().to_vec())
+        };
+        let elsewhere = ["rev-list", "--count", "--all", "HEAD", "--not", "--remotes"];
+        ask(&["rev-parse", "--verify", "HEAD"]).is_ok_and(|head| head == pointer)
+            && ask(&["status", "--porcelain", "--untracked-files=all"])
+                .is_ok_and(|changes| changes.is_empty())
+            && ask(&elsewhere).is_ok_and(|count| count == b"0")
     }
 
     /// Sends `header` and the pack of what its tip adds to `excluded`.

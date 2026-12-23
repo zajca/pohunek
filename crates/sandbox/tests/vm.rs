@@ -26,6 +26,7 @@ use pohunek_sandbox::egress::Policy;
 use pohunek_sandbox::firecracker::{run, Firecracker, Images, Session};
 use pohunek_sandbox::host_command::{Action, Reply, Request};
 use pohunek_sandbox::import::{import, GitProgram, Request as ImportRequest, Verdict, LIMITS};
+use pohunek_sandbox::ExtraRef;
 use pohunek_sandbox::{
     initrd, Artifact, Checkout, InstanceId, Plan, Readiness, ReapOutcome, SandboxError,
     StopOutcome, Vendor, VsockPort,
@@ -387,14 +388,22 @@ fn a_checkout_from_the_seed_disk_takes_commits_that_survive_a_launch() {
         author_email: "inside@example.invalid".to_owned(),
         extra_ref: None,
     });
+    a_checkout_that_fails_is_made_again(&host, &mut plan);
     let mut session = host.start(
         &plan,
-        "cd /home/owner/work/project && cat tracked && git rev-parse --abbrev-ref HEAD \
+        "cd /home/owner/work/project && test -z \"$(git remote)\" && echo alone \
+         && cat tracked && git rev-parse --abbrev-ref HEAD \
          && echo change >> tracked && git commit -qam inside && echo made:$(git rev-list --count HEAD):$(git log -1 --format=%an) \
-         && echo loose > untracked && git init -q dep",
+         && echo loose > untracked && git init -q dep \
+         && git clone -q . mirror && git init -q vendor \
+         && git -C vendor -c user.name=v -c user.email=v@example.invalid \
+         commit -q --allow-empty -m only-here && git add mirror vendor && git commit -qm pointers \
+         && { setsid sh -c 'trap \"echo late > on-term; exit 0\" TERM; : > /tmp/trapped; sleep 60 & wait' \
+         </dev/null >/dev/null 2>&1 & } && while [ ! -e /tmp/trapped ]; do sleep 0.01; done",
         24,
         100,
     );
+    session.expect("alone");
     session.expect("from the host");
     session.expect("sandbox/scenario");
     session.expect("made:2:Inside");
@@ -410,9 +419,32 @@ fn a_checkout_from_the_seed_disk_takes_commits_that_survive_a_launch() {
         24,
         100,
     );
-    session.expect("kept:2:change");
+    session.expect("kept:3:change");
     let (code, output) = session.exit_code();
     assert_eq!(code, Some(0), "{output}");
+}
+
+/// A first launch that cannot finish its checkout, which the next one must
+/// not take for a finished one.
+fn a_checkout_that_fails_is_made_again(host: &Host, plan: &mut Plan) {
+    let checkout = plan.checkout.as_mut().expect("a checkout");
+    checkout.extra_ref = Some(ExtraRef {
+        name: "refs/pohunek/extra".to_owned(),
+        // No object of the seed: the checkout ends at this step.
+        commit: "1".repeat(40),
+    });
+    let mut session = host.start(plan, "echo ran", 24, 100);
+    let (code, output) = session.exit_code();
+    assert_eq!(code, Some(1), "{output}");
+    assert!(output.contains("the guest failed"), "{output}");
+    plan.checkout.as_mut().expect("a checkout").extra_ref = None;
+    // The instance is described again for the plan that works; its session
+    // disk, with what the launch left, stays.
+    let record = host
+        .provider
+        .state_directory
+        .join("instances/s-checkout/instance.json");
+    std::fs::remove_file(record).expect("forget the plan");
 }
 
 /// What the guest sent as it ended passes the import jail: its commit, the
@@ -446,8 +478,9 @@ fn taken_in(host: &Host, instance: &str, seed: &Path, base: &str) {
         panic!("not accepted: {answer:?}");
     };
     assert_ne!(head, snapshot);
-    // "dep", in hex.
-    assert_eq!(answer.left_out, ["646570"], "{answer:?}");
+    // "dep" and "vendor", in hex. "mirror" points at a commit its remote
+    // holds; the commit "vendor" points at is nowhere else.
+    assert_eq!(answer.left_out, ["646570", "76656e646f72"], "{answer:?}");
     assert!(!answer.unexported_refs, "{answer:?}");
 
     // The accepted packs beside the seed hold exactly what was made.
@@ -469,8 +502,9 @@ fn taken_in(host: &Host, instance: &str, seed: &Path, base: &str) {
         std::fs::copy(&path, taken.join("objects/pack").join(name)).expect("copy a pack");
     }
     let files = host_git(&taken, &["ls-tree", "--name-only", snapshot]);
-    assert_eq!(files, "tracked\nuntracked");
-    assert_eq!(host_git(&taken, &["rev-parse", &format!("{head}^")]), base);
+    // "on-term" is what a process left behind wrote as it was ended.
+    assert_eq!(files, "mirror\non-term\ntracked\nuntracked\nvendor");
+    assert_eq!(host_git(&taken, &["rev-parse", &format!("{head}~2")]), base);
 }
 
 #[test]
