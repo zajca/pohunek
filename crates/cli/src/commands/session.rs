@@ -34,7 +34,6 @@ use protocol::{
 
 use serde::Serialize;
 
-use super::command_line::Place;
 mod launch_dir;
 mod remove;
 
@@ -46,7 +45,7 @@ use super::plugin::sanitize;
 pub(crate) use super::session_detection::run_detection;
 use super::session_labels::{
     accept_loss, attach_ownership_label, newer_work_refusal, preparation_label, print_inspect_note,
-    print_list_notes,
+    print_list_notes, removal_elsewhere, render_remove_tree_human,
 };
 use super::{host_fanout, sandbox};
 use crate::client::{Client, PinnedHost};
@@ -1381,70 +1380,14 @@ pub(crate) async fn run_remove_tree(
             session_id: SessionId(target.session_id.clone()),
             accept_unconfirmed_cleanup,
         })
-        .await;
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => return Err(removal_elsewhere(error, host, target)),
-    };
+        .await
+        .map_err(|error| removal_elsewhere(error, host, target))?;
     if json {
         print!("{}", crate::commands::render_json(&result)?);
     } else {
         print!("{}", render_remove_tree_human(&result));
     }
     Ok(remove_tree_succeeded(&result, &target.session_id))
-}
-
-/// The refusal to cascade over a copy another host owns, with the command that
-/// deletes the copy on the host that was asked. The general advice, the same
-/// command with `--host`, would remove the copy the other host runs.
-fn removal_elsewhere(mut error: CliError, host: &PinnedHost, target: &Target) -> CliError {
-    if let CliError::Protocol(refused)
-    | CliError::Client(pohunek_client::ClientError::RemoteProtocol {
-        source: refused, ..
-    }) = &mut error
-    {
-        if refused.code == "session_moved" {
-            let alone = Place::new(host.label(), None).run(&["session", "rm", &target.session_id]);
-            refused.recover = Some(format!(
-                "to delete only the copy {}, run `{alone}`",
-                Place::new(host.label(), None)
-                    .host()
-                    .map_or_else(|| "here".to_owned(), |host| format!("on {host}"))
-            ));
-        }
-    }
-    error
-}
-
-/// Renders one `session.remove_tree` node: the session, its outcome and the
-/// reason that kept or refused it, indented by depth.
-fn render_remove_tree_human(result: &SessionRemoveTreeResult) -> String {
-    let mut output = String::new();
-    for node in &result.sessions {
-        let indent = "  ".repeat(node.depth as usize);
-        let status = match node.outcome {
-            SessionTreeOutcome::Removed => "removed".to_owned(),
-            SessionTreeOutcome::Kept => match node.keep_reason {
-                Some(reason) => match node.hold {
-                    Some(hold) => format!("kept ({}: {})", reason.as_str(), hold.as_str()),
-                    None => format!("kept ({})", reason.as_str()),
-                },
-                None => "kept".to_owned(),
-            },
-            SessionTreeOutcome::Refused => match &node.error {
-                Some(error) => format!("refused ({}: {})", error.code, error.msg),
-                None => "refused".to_owned(),
-            },
-            SessionTreeOutcome::Unknown => "unknown".to_owned(),
-        };
-        let _ = writeln!(output, "{indent}{} {status}", node.session_id.0);
-    }
-    let _ = writeln!(
-        output,
-        "removed={} kept={} refused={}",
-        result.removed, result.kept, result.refused
-    );
-    output
 }
 
 /// Run `session input` against the daemon for `host`.

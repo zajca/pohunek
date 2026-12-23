@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use protocol::{
     method, CustodyState, MoveSituation, PreparedSession, ProtocolError, SessionInfo,
-    SessionListParams,
+    SessionListParams, SessionRemoveTreeResult, SessionTreeOutcome,
 };
 
 use super::command_line::{Line, Place};
@@ -627,6 +627,63 @@ pub(super) fn accept_loss(
         eprintln!("{message}");
     }
     Ok(false)
+}
+
+/// The refusal to cascade over a copy another host owns, with the command that
+/// deletes the copy on the host that was asked. The general advice, the same
+/// command with `--host`, would remove the copy the other host runs.
+pub(super) fn removal_elsewhere(
+    mut error: CliError,
+    host: &PinnedHost,
+    target: &Target,
+) -> CliError {
+    if let CliError::Protocol(refused)
+    | CliError::Client(pohunek_client::ClientError::RemoteProtocol {
+        source: refused, ..
+    }) = &mut error
+    {
+        if refused.code == "session_moved" {
+            let alone = Place::new(host.label(), None).run(&["session", "rm", &target.session_id]);
+            refused.recover = Some(format!(
+                "to delete only the copy {}, run `{alone}`",
+                Place::new(host.label(), None)
+                    .host()
+                    .map_or_else(|| "here".to_owned(), |host| format!("on {host}"))
+            ));
+        }
+    }
+    error
+}
+
+/// Renders one `session.remove_tree` node: the session, its outcome and the
+/// reason that kept or refused it, indented by depth.
+pub(super) fn render_remove_tree_human(result: &SessionRemoveTreeResult) -> String {
+    let mut output = String::new();
+    for node in &result.sessions {
+        let indent = "  ".repeat(node.depth as usize);
+        let status = match node.outcome {
+            SessionTreeOutcome::Removed => "removed".to_owned(),
+            SessionTreeOutcome::Kept => match node.keep_reason {
+                Some(reason) => match node.hold {
+                    Some(hold) => format!("kept ({}: {})", reason.as_str(), hold.as_str()),
+                    None => format!("kept ({})", reason.as_str()),
+                },
+                None => "kept".to_owned(),
+            },
+            SessionTreeOutcome::Refused => match &node.error {
+                Some(error) => format!("refused ({}: {})", error.code, error.msg),
+                None => "refused".to_owned(),
+            },
+            SessionTreeOutcome::Unknown => "unknown".to_owned(),
+        };
+        let _ = writeln!(output, "{indent}{} {status}", node.session_id.0);
+    }
+    let _ = writeln!(
+        output,
+        "removed={} kept={} refused={}",
+        result.removed, result.kept, result.refused
+    );
+    output
 }
 
 /// The daemon's refusal to remove newer work that only this copy holds.
