@@ -18,6 +18,7 @@ use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
@@ -35,6 +36,11 @@ mod netbird_status;
 const SESSION: &str = "s-01K0MOVE0000000000000000AA";
 /// The name the person types for the target.
 const TARGET: &str = "mac-mini";
+/// How long a slow plan takes: long enough for a signal to arrive first.
+const PLAN_DELAY: Duration = Duration::from_secs(2);
+/// How long a command that should end by itself may take before the scenario
+/// calls it hanging.
+const HANG: Duration = Duration::from_secs(30);
 
 /// What a scripted daemon answers.
 #[derive(Default)]
@@ -81,6 +87,11 @@ struct Script {
     listed: Vec<Value>,
     /// The refusal a plan of `session.take_over` answers.
     refused_plan: Option<ProtocolError>,
+    /// The refusal `session.take_back` answers.
+    refused_take_back: Option<ProtocolError>,
+    /// The plan, counted from zero, whose call is announced here and answered
+    /// only after [`PLAN_DELAY`].
+    slow_plan: Option<(usize, Sender<()>)>,
 }
 
 /// One session of a [`Herd`].
@@ -353,6 +364,9 @@ fn take_over_answer(script: &Script, request: &Request) -> Option<Result<Value, 
             json!({"removed": true, "stopped": false, "worktrees_removed": 0, "worktrees_failed": 0})
         }
         "session.take_back" => {
+            if let Some(refusal) = &script.refused_take_back {
+                return Some(Err(refusal.clone()));
+            }
             script
                 .written
                 .lock()
@@ -447,6 +461,10 @@ fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
                 return Ok(started);
             }
             let call = script.planned.fetch_add(1, Ordering::SeqCst);
+            if let Some((_, asked)) = script.slow_plan.as_ref().filter(|(at, _)| *at == call) {
+                asked.send(()).expect("the scenario listens");
+                std::thread::sleep(PLAN_DELAY);
+            }
             match (&script.plan_ending_background, &script.later_plan) {
                 (Some(plan), _) if ending => plan.clone(),
                 (_, Some((from, plan))) if call >= *from => plan.clone(),
@@ -750,8 +768,9 @@ fn a_host_that_is_no_target_yet_gets_the_commands_that_make_it_one() {
     assert_eq!(
         text,
         "Not moved, nothing changed: mac-mini is not a move target yet.\n\
-         \x20 here: pohunek move allow-to mac-mini\n\
-         \x20 on mac-mini, accept sessions of this host (see pohunek move allow-from --help)\n\
+         \x20 allow it: pohunek move allow-to mac-mini\n\
+         \x20 on mac-mini, accept sessions of the host that runs this one: pohunek move allow-from, \
+         with its name in `pohunek host list` there\n\
          \x20 then: pohunek session move mac-mini\n"
     );
     assert_eq!(code, Some(1));
@@ -1045,7 +1064,7 @@ fn preparing_is_asked_for_and_says_what_is_sent_and_who_loses_it() {
     assert_eq!(
         text,
         "Sessions may move to mac-mini from: github.com/acme/app\n\
-         \x20 once, on mac-mini: pohunek move allow-from nb-self\n\
+         \x20 once, on mac-mini, run: pohunek move allow-from nb-self\n\
          Sent ahead to mac-mini: github.com/acme/app\n\
          \x20 after each finished turn of their sessions: the conversation and the work its \
          repository does not hold there, uncommitted files included, so a move sends less\n\
@@ -1101,7 +1120,7 @@ fn a_host_is_paired_by_the_name_the_host_list_shows() {
     assert_eq!(
         text,
         "Sessions may move to mac-mini from: github.com/acme/api, github.com/acme/app\n\
-         \x20 once, on mac-mini: pohunek move allow-from nb-self\n"
+         \x20 once, on mac-mini, run: pohunek move allow-from nb-self\n"
     );
     assert_eq!(code, Some(0));
     let (text, code) = run(&["move", "allow-from", TARGET]);
@@ -1455,7 +1474,8 @@ fn the_consent_of_the_target_is_waited_for_in_a_terminal() {
              End it and move? [y/N] y\n\
              Moving fix-login (claude) to mac-mini.\n\
              mac-mini does not accept sessions from this host yet.\n\
-             \x20 on mac-mini, accept sessions of this host (see pohunek move allow-from --help)\n\
+             \x20 on mac-mini, accept sessions of the host that runs this one: pohunek move \
+             allow-from, with its name in `pohunek host list` there\n\
              \x20 waiting for that (Ctrl-C to stop waiting)\n\
              \x20 stopping the agent\n\
              \x20 sending\n\
@@ -1708,7 +1728,7 @@ fn an_allowed_agent_is_told_that_the_move_follows_its_turn() {
         text,
         "fix-login moves to mac-mini when this turn ends.\n\
          \x20 Nothing more to do: finish the answer.\n\
-         \x20 to stay: pohunek session move mac-mini --cancel\n"
+         \x20 to stay: pohunek session move mac-mini fix-login --cancel\n"
     );
     assert_eq!(code, Some(0));
 }
@@ -1839,7 +1859,8 @@ fn all_moves_what_can_move_and_names_what_cannot() {
     let output = all(&machines).output().expect("run the CLI");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "Not moved, nothing changed: docs stays here.\n  - nobody can answer\n"
+        "Not moved, nothing changed: docs stays here.\n  - nobody can answer\n  in a terminal, \
+         run: pohunek session move mac-mini s-2\n"
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
@@ -2158,7 +2179,10 @@ fn a_take_over_asks_one_short_question_and_says_how_to_open_the_session() {
     assert_eq!(
         text,
         format!(
-            "{QUESTION} [y/N] y\nfix-login runs here now.\n  open it: pohunek attach fix-login\n\
+            "Checking that mac-mini does not answer; this can take a minute.\n\
+             {QUESTION} [y/N] y\n\
+             Starting fix-login here, after one more check of mac-mini.\n\
+             fix-login runs here now.\n  open it: pohunek attach fix-login\n\
              \x20 When mac-mini answers again, the copy there is stopped and kept.\n"
         )
     );
@@ -2209,7 +2233,8 @@ fn a_source_that_answers_is_offered_a_move_that_brings_everything() {
     assert!(succeeded, "{text}");
     assert!(
         text.starts_with(
-            "mac-mini is on again. Move fix-login here with everything it holds? [Y/n] "
+            "Checking that mac-mini does not answer; this can take a minute.\n\
+             mac-mini is on again. Move fix-login here with everything it holds? [Y/n] "
         ),
         "{text}"
     );
@@ -2256,7 +2281,7 @@ fn a_list_gives_a_moved_session_one_line_and_an_open_choice_its_commands() {
         "fix-login runs on two hosts, here and on mac-mini.\n\
          \x20 keep this one: pohunek session take-back fix-login   (the copy on mac-mini is \
          stopped and kept)\n\
-         \x20 keep the one on mac-mini: pohunek --host mac-mini session take-back fix-login   \
+         \x20 keep the one on mac-mini: on mac-mini, run: pohunek session take-back fix-login   \
          (the copy here is stopped and kept)\n"
     );
     let old = notes(
@@ -2272,7 +2297,11 @@ fn a_list_gives_a_moved_session_one_line_and_an_open_choice_its_commands() {
         old.contains("The newer work is here, stopped and kept."),
         "{old}"
     );
-    assert!(old.contains("pohunek session rm fix-login"), "{old}");
+    // A deletion names the id: a name can move on to another session.
+    assert!(
+        old.contains(&format!("drop this one: pohunek session rm {SESSION} ")),
+        "{old}"
+    );
     let new = notes(vec![moved("owner", None, true, "running")], &[]);
     assert!(new.contains("The newer work is on mac-mini"), "{new}");
     assert!(
@@ -2344,7 +2373,8 @@ fn a_contested_take_over_gives_agents_commands_that_run_as_they_are() {
                 "description": "keep this one; the copy on mac-mini is stopped and kept",
             },
             {
-                "command": "pohunek --host mac-mini session take-back fix-login",
+                "command": "pohunek session take-back fix-login",
+                "host": "mac-mini",
                 "effect": "keep_other_copy",
                 "description": "keep the one on mac-mini; the copy here is stopped and kept",
             },
@@ -2684,4 +2714,563 @@ fn json_of_a_move_gives_every_next_step_as_a_command_with_its_effect() {
         .map(|(effect, command)| (effect.to_owned(), command)),
         "{printed}"
     );
+}
+
+/// Runs `command` to its end, and fails when it does not come.
+fn ends(command: &mut std::process::Command) -> (String, Option<i32>) {
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the CLI");
+    let pid = Pid::from_raw(i32::try_from(child.id()).expect("a pid"));
+    let (ended, end) = channel();
+    std::thread::spawn(move || ended.send(child.wait_with_output().expect("the CLI's output")));
+    let Ok(output) = end.recv_timeout(HANG) else {
+        kill(pid, Signal::SIGKILL).expect("stop the hanging CLI");
+        panic!("the command did not end");
+    };
+    screen(&output)
+}
+
+/// A moved session whose other host its records name `peer`.
+fn moved_to(state: &str, reason: Option<&str>, newer: bool, peer: &str) -> Value {
+    let mut info = moved(state, reason, newer, "stopped");
+    info["custody"]["peer"]["label"] = json!(peer);
+    info
+}
+
+#[test]
+fn an_inspect_of_another_host_names_that_host_in_every_command() {
+    let listed = vec![moved_to(
+        "superseded",
+        Some("newer_work_here"),
+        false,
+        "desktop",
+    )];
+    let machines = Machines::new(
+        Script::default(),
+        Script {
+            listed,
+            ..Script::default()
+        },
+    );
+
+    let (text, code) = ran(
+        &machines,
+        &["--host", TARGET, "session", "inspect", SESSION],
+    );
+
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains(
+            "fix-login runs on desktop from an older state. The newer work is on mac-mini, \
+             stopped and kept.\n\
+             \x20 keep this one: on mac-mini, run: pohunek session take-back fix-login   (the \
+             copy on desktop is stopped and kept)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "\x20 drop this one: pohunek --host mac-mini session rm {SESSION}   "
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_take_back_for_another_host_is_a_command_to_run_there() {
+    let listed = vec![moved("away", None, false, "stopped")];
+    let machines = Machines::new(
+        Script::default(),
+        Script {
+            listed,
+            refused_take_back: Some(refusal_of("session_take_back_local_only")),
+            ..Script::default()
+        },
+    );
+    let arguments = ["--host", TARGET, "session", "take-back", "fix-login"];
+
+    let (unasked, code) = ran(&machines, &arguments);
+
+    assert_eq!(code, Some(1), "{unasked}");
+    assert!(
+        unasked.ends_with(
+            "To accept that, on mac-mini, run: pohunek session take-back fix-login --yes\n"
+        ),
+        "{unasked}"
+    );
+
+    let (refused, code) = ran(&machines, &[&arguments[..], &["--yes"]].concat());
+
+    assert_eq!(code, Some(1), "{refused}");
+    assert_eq!(
+        refused,
+        "Not taken back, nothing changed: only mac-mini itself does this.\n\
+         \x20 on mac-mini, run: pohunek session take-back fix-login --yes\n"
+    );
+}
+
+#[test]
+fn a_move_that_waits_already_is_withdrawn_with_its_host_and_session() {
+    let mut waiting = custody("owner", "waiting", None);
+    waiting["peer"]["label"] = json!("desktop");
+    let machines = Machines::new(
+        Script {
+            plan: Some(refused("move_request_open")),
+            before: waiting.clone(),
+            after: waiting,
+            ..Script::default()
+        },
+        Script::default(),
+    );
+
+    let (text, code) = screen(&machines.run());
+
+    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(
+        text,
+        "Not moved: a move of the session to desktop waits already.\n\
+         \x20 withdraw it first: pohunek session move desktop fix-login --cancel\n"
+    );
+}
+
+/// The commands of a `--json` result: effect, command and host.
+fn printed_commands(output: &Output) -> Vec<(String, String, Value)> {
+    let printed: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
+    printed["ok"]["commands"]
+        .as_array()
+        .expect("commands")
+        .iter()
+        .map(|step| {
+            (
+                step["effect"].as_str().expect("effect").to_owned(),
+                step["command"].as_str().expect("command").to_owned(),
+                step["host"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_first_pairing_without_a_terminal_gives_the_exact_commands() {
+    let machines = Machines::new(
+        Script {
+            plan: Some(Ok(planned(
+                &[
+                    finding("target_not_allowed", "not a move target yet"),
+                    finding("source_not_allowed", "not accepted there yet"),
+                ],
+                &[],
+            ))),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    netbird(&machines);
+    let mut command = machines.command();
+    command.args(["--json", SESSION]);
+
+    let output = command.output().expect("run the CLI");
+
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(!text.contains('<'), "{text}");
+    assert_eq!(
+        printed_commands(&output),
+        [
+            (
+                "allow_target",
+                "pohunek move allow-to mac-mini --project github.com/acme/app".to_owned(),
+                Value::Null
+            ),
+            (
+                "allow_source",
+                "pohunek move allow-from nb-self".to_owned(),
+                json!(TARGET)
+            ),
+            (
+                "move",
+                format!("pohunek session move mac-mini {SESSION}"),
+                Value::Null
+            ),
+        ]
+        .map(|(effect, command, host)| (effect.to_owned(), command, host)),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_target_is_told_to_accept_the_host_that_runs_the_session() {
+    let machines = Machines::of_three(
+        Script::default(),
+        Script::default(),
+        Script {
+            plan: Some(Ok(planned(
+                &[finding("source_not_allowed", "not accepted there yet")],
+                &[],
+            ))),
+            before: custody("owner", "running", None),
+            ..Script::default()
+        },
+    );
+    let bin = machines.here.root().join("bin");
+    FakeNetbird::new(machines.here.root(), &bin).install(&NbStatus::new(
+        "127.0.0.1",
+        vec![
+            NbPeer::new(TARGET, "key-mac", "127.0.0.2"),
+            NbPeer::new("desktop", "key-desk", "127.0.0.3"),
+        ],
+    ));
+
+    let (text, code) = ran(
+        &machines,
+        &["--host", "desktop", "session", "move", TARGET, SESSION],
+    );
+
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("on mac-mini, run: pohunek move allow-from desktop\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_target_that_cannot_tell_who_calls_is_named_with_the_reason() {
+    for (reason, sentence) in [
+        (
+            "address_not_one_peer",
+            "mac-mini cannot tell which host is calling (address_not_one_peer).",
+        ),
+        ("ambiguous", "several move targets are named mac-mini."),
+    ] {
+        let machines = Machines::new(
+            Script {
+                plan: Some(Err(ProtocolError::move_peer_not_allowed(reason))),
+                before: custody("owner", "running", None),
+                ..Script::default()
+            },
+            Script::default(),
+        );
+
+        let (text, code) = screen(&machines.run());
+
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains(sentence), "{text}");
+        assert!(!text.contains("is not a move target yet"), "{text}");
+    }
+}
+
+#[test]
+fn pairing_a_host_again_says_what_the_old_entry_allowed() {
+    let machines = Machines::new(
+        Script {
+            held_entry: json!({
+                "peer": {"host_id": "host_before", "overlay": "netbird", "peer_id": "key-mac"},
+                "projects": ["github.com/acme/old"],
+                "session_may_move": "allow",
+                "on_lid_close": false,
+            }),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    netbird(&machines);
+
+    let (text, code) = ran(
+        &machines,
+        &[
+            "move",
+            "allow-to",
+            TARGET,
+            "--project",
+            "github.com/acme/app",
+        ],
+    );
+
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.starts_with(
+            "The earlier entry of mac-mini is replaced: it was recorded under another identity.\n\
+             \x20 not allowed there any more: github.com/acme/old; add each again with --project\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_ctrl_c_while_the_target_is_asked_starts_nothing() {
+    let written = Written::default();
+    let (asked, waiting) = channel();
+    let machines = Machines::new(
+        Script {
+            plan: Some(Ok(planned(&[], &[]))),
+            slow_plan: Some((1, asked)),
+            after: custody("away", "away", None),
+            events: steps(),
+            written: Arc::clone(&written),
+            ..Script::default()
+        },
+        Script {
+            before: custody("owner", "running", None),
+            ..Script::default()
+        },
+    );
+    let child = machines
+        .command()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the CLI");
+    waiting
+        .recv_timeout(HANG)
+        .expect("the plan before the start");
+
+    kill(
+        Pid::from_raw(i32::try_from(child.id()).expect("a pid")),
+        Signal::SIGINT,
+    )
+    .expect("interrupt the CLI");
+    let (text, code) = screen(&child.wait_with_output().expect("the CLI ends"));
+
+    assert_eq!(code, Some(130), "{text}");
+    assert!(
+        text.ends_with("Stopped waiting; nothing was stopped. fix-login stays here.\n"),
+        "{text}"
+    );
+    assert!(written.lock().expect("written").is_empty(), "{text}");
+}
+
+#[test]
+fn a_watched_move_ends_at_every_state_that_is_not_the_running_move() {
+    for (custody, sentence) in [
+        (
+            custody("conflict", "away", None),
+            "The move is over: two hosts claim the session now.",
+        ),
+        (
+            custody("owner", "taken_back", None),
+            "The move is over: the session was taken back here.",
+        ),
+        (
+            custody("superseded", "away", None),
+            "The move is over: another host took the session over.",
+        ),
+        (
+            Value::Null,
+            "Not moved: the move ended. The session stays here.",
+        ),
+    ] {
+        let machines = Machines::new(
+            Script {
+                plan: Some(Ok(planned(&[], &[]))),
+                after: custody.clone(),
+                events: vec![custody],
+                held: true,
+                ..Script::default()
+            },
+            Script::default(),
+        );
+
+        let (text, code) = ends(&mut machines.command());
+
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains(sentence), "{text}");
+    }
+}
+
+#[test]
+fn an_attach_goes_on_when_the_session_on_its_host_was_moved_again_and_kept() {
+    let machines = Machines::new(
+        Script {
+            attach: Some(refusal_of("session_moved")),
+            before: custody("away", "away", None),
+            after: custody("away", "away", None),
+            ..Script::default()
+        },
+        Script {
+            attach: Some(refusal_of("target_reached")),
+            before: custody("owner", "rolled_back", None),
+            after: custody("owner", "rolled_back", None),
+            held: true,
+            ..Script::default()
+        },
+    );
+    let mut command = machines
+        .here
+        .command(pohunek_test_support::bin_exe("pohunek"));
+    command
+        .args(["attach", SESSION])
+        .env("PATH", machines.here.root().join("bin"))
+        .stdin(Stdio::null());
+
+    let (text, _code) = ends(&mut command);
+
+    assert!(text.contains("target_reached"), "{text}");
+}
+
+#[test]
+fn a_request_that_waits_for_the_owner_is_listed_with_its_two_commands() {
+    let mut asked = session(&custody("owner", "requested", None));
+    asked["custody"]["situation"] = json!("awaiting_approval");
+
+    assert_eq!(
+        notes(vec![asked], &[]),
+        "fix-login asked to move to mac-mini; it waits for your approval.\n\
+         \x20 approve: pohunek session move mac-mini fix-login\n\
+         \x20 keep it here: pohunek session move mac-mini fix-login --cancel\n"
+    );
+}
+
+/// A request of the session that waits for the owner while its agent works.
+fn requested_while_working(written: &Written) -> Machines {
+    let ends_work = json!({"code": "background_work_ends",
+        "detail": "the move ends shell command `npm run dev`; it is not started again"});
+    Machines::new(
+        Script {
+            plan: Some(Ok(planned_with(
+                &[],
+                &json!({"awaits": "approval", "warnings": [ends_work]}),
+            ))),
+            awaits: Some("turn_end"),
+            before: custody("owner", "requested", None),
+            after: custody("owner", "waiting", None),
+            activities: vec!["working"],
+            held: true,
+            written: Arc::clone(written),
+            ..Script::default()
+        },
+        Script::default(),
+    )
+}
+
+#[test]
+fn an_approval_that_must_not_wait_approves_nothing_while_the_agent_works() {
+    let written = Written::default();
+    let machines = requested_while_working(&written);
+
+    let (text, code) = ends(machines.command().arg("--no-wait"));
+
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.starts_with("Not moved, nothing changed: the agent of fix-login is working.\n"),
+        "{text}"
+    );
+    assert!(written.lock().expect("written").is_empty(), "{text}");
+}
+
+#[test]
+fn an_approval_waits_no_longer_than_asked_and_says_what_the_move_ends() {
+    let written = Written::default();
+    let machines = requested_while_working(&written);
+
+    let (text, code) = ends(machines.command().args(["--wait-limit", "200ms"]));
+
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains(
+            "  note: the move ends shell command `npm run dev`; it is not started again\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            "Approved, not moved yet: the agent of fix-login did not finish in time. It moves to \
+             mac-mini when its turn ends.\n\
+             \x20 to stay: pohunek session move mac-mini fix-login --cancel\n"
+        ),
+        "{text}"
+    );
+    assert_eq!(written.lock().expect("written").len(), 1, "{text}");
+}
+
+#[test]
+fn a_repeated_command_quotes_a_name_with_spaces() {
+    let mut named = moved("owner", None, false, "running");
+    named["custody"] = Value::Null;
+    named["name"] = json!("fix login");
+    let machines = Machines::new(
+        Script {
+            listed: vec![named],
+            plan: Some(Ok(planned(
+                &[finding("background_work", "a shell command runs")],
+                &[],
+            ))),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+
+    let (text, code) = ran(&machines, &["session", "move", TARGET, "fix login"]);
+
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.ends_with("pohunek session move mac-mini 'fix login' --end-background\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_wait_for_an_agent_of_another_host_names_the_host_in_its_hint() {
+    let machines = Machines::of_three(
+        Script::default(),
+        Script::default(),
+        Script {
+            plan: Some(Ok(planned(&[finding("session_not_idle", WORKING)], &[]))),
+            before: custody("owner", "running", None),
+            after: custody("owner", "running", None),
+            activities: vec!["blocked"],
+            held: true,
+            ..Script::default()
+        },
+    );
+
+    let mut command = machines
+        .here
+        .command(pohunek_test_support::bin_exe("pohunek"));
+    command
+        .args(["--host", "desktop", "session", "move", TARGET, SESSION])
+        .args(["--wait-limit", "200ms"])
+        .env("PATH", machines.here.root().join("bin"))
+        .stdin(Stdio::null());
+    let (text, code) = ends(&mut command);
+
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("give it with `pohunek attach desktop/fix-login`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_take_back_of_an_expired_conversation_quotes_the_directory() {
+    let mut info = moved("away", Some("conversation_expired"), false, "stopped");
+    info["cwd"] = json!("/work space/app");
+    let machines = Machines::new(
+        Script {
+            listed: vec![info],
+            ..Script::default()
+        },
+        Script::default(),
+    );
+
+    let (text, code) = ran(&machines, &["session", "take-back", "fix-login", "--yes"]);
+
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.ends_with("pohunek session new --agent claude --cwd '/work space/app'\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_take_over_that_cannot_be_chosen_says_why_to_a_program() {
+    let machines = holding(Script::default(), Script::default());
+
+    let output = take_over(&machines, &["--json", "other"])
+        .output()
+        .expect("run the CLI");
+
+    let printed: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
+    assert_eq!(printed["ok"]["reason"], "not_prepared", "{printed}");
 }

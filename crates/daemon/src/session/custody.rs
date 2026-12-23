@@ -115,15 +115,22 @@ fn situation(
         moved.and_then(|record| record.reason.as_deref()) == Some(protocol::MOVE_NEWER_WORK_HERE);
     match state {
         CustodyState::Owner if newer_work_on_peer => Some(MoveSituation::NewerWorkOnPeer),
-        CustodyState::Owner => step
-            .filter(|step| matches!(step, MoveStep::Requested | MoveStep::Waiting))
-            .map(|_| MoveSituation::MovesAfterTurn),
+        CustodyState::Owner => step.and_then(pending_situation),
         CustodyState::Fenced => Some(MoveSituation::Moving),
         CustodyState::Releasing => Some(MoveSituation::AwaitingTarget),
         CustodyState::Superseded if newer_work_here => Some(MoveSituation::NewerWorkHere),
         CustodyState::Away | CustodyState::Superseded => Some(MoveSituation::MovedAway),
         CustodyState::Conflict => Some(MoveSituation::TwoHosts),
         CustodyState::Unknown => None,
+    }
+}
+
+/// What a person is told about a move that was asked for and has not started.
+fn pending_situation(step: MoveStep) -> Option<MoveSituation> {
+    match step {
+        MoveStep::Requested => Some(MoveSituation::AwaitingApproval),
+        MoveStep::Waiting => Some(MoveSituation::MovesAfterTurn),
+        _ => None,
     }
 }
 
@@ -149,7 +156,7 @@ fn show_request(entry: &mut SessionEntry, record: &MoveRecord) {
         since: Some(record.created_at.clone()),
         reason: None,
         newer_work_on_peer: false,
-        situation: Some(MoveSituation::MovesAfterTurn),
+        situation: pending_situation(record.step),
     }));
 }
 

@@ -1268,7 +1268,7 @@ pub(crate) async fn run_inspect(
         print!("{}", crate::commands::render_json(&info)?);
     } else {
         print!("{}", render_inspect_human(&info));
-        print_inspect_note(&mut client, &info).await?;
+        print_inspect_note(&mut client, host.label(), &info).await?;
     }
 
     Ok(())

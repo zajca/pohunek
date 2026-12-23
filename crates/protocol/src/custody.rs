@@ -44,6 +44,8 @@ crate::tolerant_enum!(CustodyState);
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export, export_to = "MoveSituation.ts"))]
 pub enum MoveSituation {
+    /// The session asked to move and the owner has not approved it.
+    AwaitingApproval,
     /// A move to the other host waits for the end of the turn.
     MovesAfterTurn,
     /// A move is running and the session is paused here.
