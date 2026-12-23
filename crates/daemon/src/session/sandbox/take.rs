@@ -37,6 +37,11 @@ const FETCH_TIMEOUT: Duration = Duration::from_mins(10);
 /// Most bytes one list of names takes in an answer. Its three lists, or the
 /// message of a refusal, stay within one line of the protocol.
 const MAX_NAMES_BYTES: usize = MAX_CONTROL_LINE_BYTES / 5;
+/// Bytes of the start and of the end of a name that is shown shortened, so
+/// that a file is still told apart from its folder. [`MAX_SANDBOX_TAKE_NAMES`]
+/// of the longest such forms fit in [`MAX_NAMES_BYTES`].
+const SHORT_HEAD_BYTES: usize = 32;
+const SHORT_TAIL_BYTES: usize = 64;
 
 /// What one take reads and writes.
 struct Take {
@@ -689,25 +694,68 @@ impl Take {
     }
 }
 
+/// The first [`MAX_SANDBOX_TAKE_NAMES`] of `paths` and how many follow. One
+/// that would leave no room for those after it is shown shortened.
 fn names<'a>(paths: impl Iterator<Item = &'a [u8]>) -> SandboxNames {
-    let mut listed = SandboxNames::default();
+    let mut paths: Vec<&[u8]> = paths.collect();
+    let omitted = paths.len().saturating_sub(MAX_SANDBOX_TAKE_NAMES);
+    paths.truncate(MAX_SANDBOX_TAKE_NAMES);
+    let short: Vec<(SandboxName, usize)> = paths.iter().map(|path| sized(short(path))).collect();
+    let mut reserved: usize = short.iter().map(|(_, length)| length).sum();
     let mut room = MAX_NAMES_BYTES;
-    for path in paths {
-        let name = SandboxName {
-            name: quoted_guest_name(path),
-            bytes: hex(path),
-        };
-        // Two strings always serialize.
-        let length = serde_json::to_string(&name).map_or(usize::MAX, |json| json.len());
-        // Once one is left out, so is every later one.
-        if listed.omitted == 0 && listed.names.len() < MAX_SANDBOX_TAKE_NAMES && length <= room {
-            room -= length;
-            listed.names.push(name);
-        } else {
-            listed.omitted = listed.omitted.saturating_add(1);
-        }
+    let names = paths
+        .iter()
+        .zip(short)
+        .map(|(path, (short, short_length))| {
+            reserved -= short_length;
+            let left = room.saturating_sub(reserved);
+            // The hexadecimal form alone takes twice the name's length.
+            let whole = (path.len() < left / 2).then(|| sized(whole(path)));
+            let (name, length) = whole
+                .filter(|(_, length)| *length <= left)
+                .unwrap_or((short, short_length));
+            room = room.saturating_sub(length);
+            name
+        })
+        .collect();
+    SandboxNames {
+        names,
+        omitted: u32::try_from(omitted).unwrap_or(u32::MAX),
     }
-    listed
+}
+
+/// `name` and the bytes it takes in an answer.
+fn sized(name: SandboxName) -> (SandboxName, usize) {
+    // Two strings always serialize.
+    let length = serde_json::to_string(&name).map_or(usize::MAX, |json| json.len());
+    (name, length)
+}
+
+fn whole(path: &[u8]) -> SandboxName {
+    SandboxName {
+        name: quoted_guest_name(path),
+        bytes: hex(path),
+    }
+}
+
+/// `path` with its middle left out and marked so. It carries no bytes: they
+/// would read as the whole name.
+fn short(path: &[u8]) -> SandboxName {
+    let Some(cut) = path
+        .len()
+        .checked_sub(SHORT_HEAD_BYTES + SHORT_TAIL_BYTES)
+        .filter(|cut| *cut > 0)
+    else {
+        return whole(path);
+    };
+    SandboxName {
+        name: format!(
+            "{}[... {cut} bytes shortened ...]{}",
+            quoted_guest_name(&path[..SHORT_HEAD_BYTES]),
+            quoted_guest_name(&path[path.len() - SHORT_TAIL_BYTES..])
+        ),
+        bytes: String::new(),
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

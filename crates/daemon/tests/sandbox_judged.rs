@@ -347,6 +347,7 @@ pub(crate) async fn judges_exports(
     answers_within_one_line(&mut asked).await;
     asks_at_every_take_about_what_lies_behind_a_link(&mut asked).await;
     follows_no_target_longer_than_a_path(&mut asked).await;
+    shortens_a_long_name_and_lists_the_others(&mut asked).await;
     compares_with_the_commit_below_a_taken_snapshot(&mut asked).await;
     diffs_without_the_owners_repository(&mut asked).await;
     holds_up_nothing_else_while_it_imports(&mut asked, socket).await;
@@ -992,6 +993,44 @@ async fn follows_no_target_longer_than_a_path(asked: &mut Asked<'_>) {
     for wanted in [".windsurf", "long-way"] {
         assert!(names.contains(&wanted), "{wanted}: {names:?}");
     }
+}
+
+/// A name that is above the room of a whole answer hides no other.
+async fn shortens_a_long_name_and_lists_the_others(asked: &mut Asked<'_>) {
+    let guest = &asked.guest;
+    guest.reset();
+    let blob = guest.run(&["hash-object", "-w", "--stdin"], b"x\n");
+    let blob = String::from_utf8_lossy(&blob).trim().to_owned();
+    // Deep, not long in one part, which git takes in no pack. It is longer than
+    // a command line takes, so git reads it from its input.
+    let deep = format!("{}/", "n".repeat(200)).repeat(1500);
+    let long = format!(".husky/{deep}the-end-of-it");
+    let entries = format!("100644 {blob}\t{long}\n100644 {blob}\t.husky/zz-after\n");
+    guest.run(&["update-index", "--index-info"], entries.as_bytes());
+    let commit = guest.commit_index();
+    guest.export(&commit, None, SystemTime::now());
+
+    let seen = asked
+        .take(json!({"preview": true, "branch": "long-name"}))
+        .await;
+    assert_eq!(seen.auto_run.omitted, 0, "{:?}", seen.notes);
+    let [shortened, after] = seen.auto_run.names.as_slice() else {
+        panic!("{:?}", seen.notes);
+    };
+    assert!(shortened.name.starts_with(".husky/nnn"), "{}", shortened.name);
+    assert!(
+        shortened.name.contains("bytes shortened") && shortened.name.ends_with("/the-end-of-it"),
+        "{}",
+        shortened.name
+    );
+    assert_eq!(shortened.bytes, "");
+    assert_eq!(after.name, ".husky/zz-after");
+    let refused = asked.refusal(json!({"branch": "long-name"})).await;
+    assert!(
+        refused.msg.contains("`.husky/zz-after`") && !refused.msg.contains("too long"),
+        "{}",
+        refused.msg
+    );
 }
 
 /// Against a branch that holds the taken snapshot, the uncommitted files are
