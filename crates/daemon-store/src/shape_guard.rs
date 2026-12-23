@@ -692,6 +692,7 @@ fn assert_every_field_is_reviewed(
             move_id: _,
             peer: _,
             since: _,
+            may_hold_newer_work: _,
         } = &**custody;
         let _: &CustodyState = state;
     }

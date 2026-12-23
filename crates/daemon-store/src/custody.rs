@@ -24,4 +24,9 @@ pub struct Custody {
     pub peer: Option<HostRef>,
     /// When the state was entered (RFC 3339).
     pub since: String,
+    /// The copy here may hold work the owner of the session does not have: it
+    /// owned the session when a claim took that from it, and nothing showed
+    /// that the other host started from all of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_hold_newer_work: bool,
 }

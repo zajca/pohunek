@@ -161,6 +161,11 @@ pub struct SessionCustody {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub newer_work_on_peer: bool,
+    /// The answering host does not own the session, and its copy may hold work
+    /// the owner does not have: removing it needs that said.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub newer_work_here: bool,
     /// What a person is told about this; absent when the session is simply
     /// here.
     #[serde(default, skip_serializing_if = "Option::is_none")]

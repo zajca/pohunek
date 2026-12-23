@@ -953,6 +953,7 @@ fn session_full() -> SessionInfo {
             since: Some("2026-12-22T00:00:00Z".to_owned()),
             reason: Some("committed".to_owned()),
             newer_work_on_peer: true,
+            newer_work_here: true,
             situation: Some(protocol::MoveSituation::MovedAway),
         })),
         preparation: Some(Box::new(protocol::SessionPreparation {

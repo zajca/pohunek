@@ -2839,6 +2839,7 @@ fn arrived_by_move(fixture: &Installation, session: &str, step: MoveStep) {
         move_id: Some(record.move_id.clone()),
         peer: Some(peer),
         since: now,
+        may_hold_newer_work: false,
     };
     Store::new(fixture.paths.data_dir.join("metadata.jsonl"))
         .record_ownership(session, Some(&custody), &[record])

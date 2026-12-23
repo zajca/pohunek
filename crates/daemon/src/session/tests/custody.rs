@@ -83,6 +83,7 @@ async fn arrived(rig: &mut Rig, move_id: &str, from: &str, epoch: u64) {
         move_id: Some(move_id.to_owned()),
         peer: Some(host(from)),
         since: now,
+        may_hold_newer_work: false,
     };
     crate::store::Store::new(rig.store_path())
         .record_ownership(&rig.session.id.0, Some(&custody), &[record])
@@ -752,6 +753,7 @@ async fn a_releasing_session_with_a_live_worker_is_stopped_at_startup() {
         move_id: None,
         peer: Some(host("b")),
         since: "2026-12-22T00:00:00Z".to_owned(),
+        may_hold_newer_work: false,
     };
     crate::store::Store::new(rig.store_path())
         .replace_custody(&rig.session.id.0, &custody_record)

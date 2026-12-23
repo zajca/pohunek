@@ -430,8 +430,14 @@ impl Rig {
     }
 
     pub(super) async fn remove(&self) {
+        // A copy another host claimed may hold newer work; a scenario is done
+        // with it all the same.
         self.registry
-            .remove(&self.session.id)
+            .remove_with_consent(
+                &self.session.id,
+                crate::session::UnconfirmedCleanup::Refuse,
+                true,
+            )
             .await
             .expect("retire fixture worker");
     }

@@ -117,6 +117,7 @@ fn owned(fixture: &Fixture, epoch: u64) -> SessionRecord {
         move_id: None,
         peer: None,
         since: NOW.to_owned(),
+        may_hold_newer_work: false,
     }));
     record
 }

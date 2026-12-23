@@ -121,7 +121,16 @@ fn custody_after(
 ) -> Option<Custody> {
     let claims_another = claim.owner.host_id != known.owner.host_id;
     let state = custody.map_or(CustodyState::Owner, |custody| custody.state);
+    // What cannot be compared counts as newer.
+    let may_hold_newer_work = match state {
+        CustodyState::Owner | CustodyState::Fenced | CustodyState::Releasing => arriving
+            .is_none_or(|record| record.reason.as_deref() == Some(protocol::MOVE_NEWER_WORK_HERE)),
+        // The owner confirmed that it has everything.
+        CustodyState::Away => false,
+        _ => custody.is_some_and(|custody| custody.may_hold_newer_work),
+    };
     let changed = |state, peer: HostRef| Custody {
+        may_hold_newer_work,
         epoch: claim.epoch,
         state,
         // A take-over is the move with the host it names.
@@ -704,6 +713,7 @@ impl SessionRegistry {
             move_id: Some(move_id),
             peer: Some(peer),
             since: now,
+            may_hold_newer_work: false,
         };
         self.write_claim(id, Some(&custody), &records).await?;
         drop(guard);
@@ -715,6 +725,30 @@ impl SessionRegistry {
         Ok(SessionTakeBackResult {
             session: self.inspect(id).await?,
         })
+    }
+
+    /// Ends the moves of the removed session `id` that had sent nothing: nothing
+    /// is left that could carry them.
+    async fn end_requests_of_removed(&self, id: &SessionId) {
+        let open = match self.session_moves(id).await {
+            Ok(records) => records,
+            Err(error) => {
+                warn!(session_id = %id.0, code = %error.code, "moves of a removed session stay");
+                return;
+            }
+        };
+        for record in open.into_iter().filter(|record| {
+            record.role == MoveRole::Source
+                && record.outcome.is_none()
+                && record.step != MoveStep::Releasing
+        }) {
+            if let Err(error) = self
+                .rollback_source_move(&record.move_id, "session_removed")
+                .await
+            {
+                warn!(session_id = %id.0, code = %error.code, "a move of a removed session stays");
+            }
+        }
     }
 
     /// Revokes every move that brings `id` here and reverts its import. The
@@ -847,10 +881,10 @@ impl SessionRegistry {
     ///
     /// Returns the store error.
     pub(crate) async fn may_hold_newer_work(&self, id: &SessionId) -> Result<bool, ProtocolError> {
-        Ok(self.session_moves(id).await?.iter().any(|record| {
-            record.role == MoveRole::Source
-                && record.reason.as_deref() == Some(protocol::MOVE_NEWER_WORK_HERE)
-        }))
+        Ok(self
+            .entry_custody(id)
+            .await?
+            .is_some_and(|custody| custody.may_hold_newer_work))
     }
 
     /// Whether `id` is `peer`'s here, at `epoch` or later.
@@ -881,7 +915,11 @@ impl SessionRegistry {
         lose_newer_work: bool,
     ) -> Result<SessionRemoveResult, ProtocolError> {
         self.refuse_losing_sandbox_work(id).await?;
-        let superseded = self.is_superseded(id).await;
+        // A copy this host does not own.
+        let superseded = matches!(
+            self.entry_custody(id).await,
+            Ok(Some(custody)) if custody.state != CustodyState::Owner
+        );
         let held = if superseded {
             self.conversation_held(id).await
         } else {
@@ -890,6 +928,7 @@ impl SessionRegistry {
         let removed = self
             .remove_with_unanswered(id, cleanup, UnansweredStop::Refuse, lose_newer_work)
             .await?;
+        self.end_requests_of_removed(id).await;
         if superseded {
             self.note_newer_work_dropped(id).await;
             // The removal stands; a later move here then finds the files.
@@ -925,15 +964,22 @@ impl SessionRegistry {
     ///
     /// Returns `session_remove_newer_work` or the store error.
     async fn refuse_losing_newer_work(&self, id: &SessionId) -> Result<(), ProtocolError> {
-        if !self.is_superseded(id).await {
-            return Ok(());
-        }
-        let Some(record) = self.session_moves(id).await?.into_iter().find(|record| {
-            record.role == MoveRole::Source
-                && record.reason.as_deref() == Some(protocol::MOVE_NEWER_WORK_HERE)
-        }) else {
+        let Ok(Some(custody)) = self.entry_custody(id).await else {
             return Ok(());
         };
+        if custody.state == CustodyState::Owner || !custody.may_hold_newer_work {
+            return Ok(());
+        }
+        // Only a take-over says from how old a state the other host started.
+        let checkpoint = self
+            .session_moves(id)
+            .await?
+            .into_iter()
+            .find(|record| record.role == MoveRole::Source && record.checkpoint_id.is_some())
+            .and_then(|record| record.checkpoint_id);
+        let peer = custody
+            .peer
+            .map_or_else(|| "another host".to_owned(), |peer| peer.label);
         let name = self
             .inner
             .sessions
@@ -944,8 +990,8 @@ impl SessionRegistry {
             .unwrap_or_else(|| id.0.clone());
         Err(ProtocolError::session_remove_newer_work(
             &name,
-            &record.peer.label,
-            &age_of_capture(record.checkpoint_id.as_deref()),
+            &peer,
+            &age_of_capture(checkpoint.as_deref()),
         ))
     }
 

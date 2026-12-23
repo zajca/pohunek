@@ -537,6 +537,15 @@ async fn a_source_that_moved_elsewhere_meanwhile_is_in_conflict_until_taken_back
     assert_eq!(custody(&pair.source), Some((CustodyState::Conflict, 2)));
     assert_eq!(custody(&pair.target), Some((CustodyState::Conflict, 2)));
 
+    // Two hosts claim it: neither copy is deleted without that said.
+    let refused = pair
+        .target
+        .registry
+        .remove_with_consent(&session(), UnconfirmedCleanup::Refuse, false)
+        .await
+        .expect_err("the copy may hold the newer work");
+    assert_eq!(refused.code, "session_remove_newer_work");
+
     pair.source
         .registry
         .take_back(
@@ -1119,4 +1128,111 @@ async fn a_take_back_of_a_copy_that_is_being_replaced_restores_its_conversation(
         .expect("the copy resumes its own conversation");
     pair.source.registry.stop(&session()).await.expect("stop");
     pair.stop.cancel();
+}
+
+/// A take-back claims the session without having seen what was done on the
+/// other host since: that copy is not deleted unasked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_superseded_by_a_take_back_is_removed_only_on_request() {
+    let source = quick("kept-work-source");
+    let target = quick("kept-work-target");
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    idle(&source).await;
+    let driving = driver(&source, &target_id, port);
+    let moved = driving
+        .move_session(session(), &target_id, false, owner(false, false))
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    driving.sessions.wait_for_driver(&moved).await;
+    assert_eq!(ended(&source, &moved).await, MoveStep::Away);
+    started(&target, &moved).await;
+    let there = worktree(&target).await;
+    fs::write(there.join("there.txt"), "done on the other host\n").expect("write");
+
+    source
+        .registry
+        .take_back(
+            &protocol::SessionTakeBackParams {
+                session_id: session(),
+                confirm: true,
+            },
+            "h-a",
+        )
+        .await
+        .expect("take back");
+    let settler = Settler::new(
+        source.registry.clone(),
+        PeerLinks::new(super::move_drive::overlays(
+            "peer-b",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        )),
+        "h-a".to_owned(),
+    );
+    wait_until("the other host to hear of the take-back", || async {
+        Box::pin(settler.pass()).await;
+        (custody(&target) == Some((CustodyState::Superseded, 3))).then_some(())
+    })
+    .await;
+
+    assert_eq!(situation(&target).await, Some(MoveSituation::NewerWorkHere));
+    let refused = target
+        .registry
+        .remove_with_consent(&session(), UnconfirmedCleanup::Refuse, false)
+        .await
+        .expect_err("the only copy of that work");
+    assert_eq!(refused.code, "session_remove_newer_work");
+    assert!(there.join("there.txt").exists());
+    target
+        .registry
+        .remove_with_consent(&session(), UnconfirmedCleanup::Refuse, true)
+        .await
+        .expect("removed on request");
+    stop.cancel();
+}
+
+/// An agent asks for its own move and the session is removed before anyone
+/// carries it: nothing stays open, and the settlement rests.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_session_leaves_no_requested_move_behind() {
+    let source = quick("removed-request-source");
+    let target = quick("removed-request-target");
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    idle(&source).await;
+    // Nobody answers a question for a session that asks for itself.
+    target.trust_main_checkout();
+    let driving = driver(&source, &target_id, port);
+    let asked = crate::session_move::drive::Asked {
+        requester: crate::store::MoveRequester::Session,
+        ..owner(false, false)
+    };
+    let moved = driving
+        .move_session(session(), &target_id, false, asked)
+        .await
+        .expect("asked")
+        .move_id
+        .expect("a move");
+
+    source
+        .registry
+        .remove_with_consent(&session(), UnconfirmedCleanup::Accept, false)
+        .await
+        .expect("removed");
+
+    let record = record_of(&source, &moved);
+    assert_eq!(record.step, MoveStep::RolledBack, "{record:?}");
+    assert_eq!(record.outcome, Some(crate::store::MoveOutcome::Revoked));
+    assert!(source
+        .registry
+        .pending_requests()
+        .await
+        .expect("requests")
+        .is_empty());
+    stop.cancel();
 }

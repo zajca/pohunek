@@ -10,6 +10,7 @@
 
 // Rust guideline compliant 2026-06-26
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use protocol::{
@@ -91,8 +92,10 @@ fn forbids_runtime(custody: Option<&Custody>) -> bool {
 pub(super) fn view(custody: &Custody, moved: Option<&MoveRecord>) -> SessionCustody {
     let newer_work_on_peer =
         custody.state == CustodyState::Owner && moved.is_some_and(|record| record.peer_newer_work);
+    let newer_work_here = custody.state != CustodyState::Owner && custody.may_hold_newer_work;
     SessionCustody {
-        situation: situation(custody.state, moved, newer_work_on_peer),
+        newer_work_here,
+        situation: situation(custody.state, moved, newer_work_on_peer, newer_work_here),
         state: custody.state,
         epoch: custody.epoch,
         peer: custody.peer.clone(),
@@ -109,10 +112,9 @@ fn situation(
     state: CustodyState,
     moved: Option<&MoveRecord>,
     newer_work_on_peer: bool,
+    newer_work_here: bool,
 ) -> Option<MoveSituation> {
     let step = moved.map(|record| record.step);
-    let newer_work_here =
-        moved.and_then(|record| record.reason.as_deref()) == Some(protocol::MOVE_NEWER_WORK_HERE);
     match state {
         CustodyState::Owner if newer_work_on_peer => Some(MoveSituation::NewerWorkOnPeer),
         CustodyState::Owner => step
@@ -149,6 +151,7 @@ fn show_request(entry: &mut SessionEntry, record: &MoveRecord) {
         since: Some(record.created_at.clone()),
         reason: None,
         newer_work_on_peer: false,
+        newer_work_here: false,
         situation: Some(MoveSituation::MovesAfterTurn),
     }));
 }
@@ -432,6 +435,7 @@ impl SessionRegistry {
             })
         };
         drop(persist);
+        self.inner.moves_written.fetch_add(1, Ordering::Release);
         self.inner.move_written.notify_one();
         if let Some(info) = published {
             self.emit(protocol::event::SESSION_UPDATED, &info);
@@ -591,6 +595,7 @@ impl SessionRegistry {
             move_id: Some(record.move_id.clone()),
             peer: Some(record.peer.clone()),
             since: record.updated_at.clone(),
+            may_hold_newer_work: false,
         });
         // Waits for an input write in flight, so none lands after the fence.
         let _input = match step {
@@ -642,8 +647,11 @@ impl SessionRegistry {
         reason: &str,
     ) -> Result<(), ProtocolError> {
         let id = SessionId(record.session_id.clone());
-        let current = self.entry_custody(&id).await?;
-        let ours = custody_is_of(current.as_ref(), &record);
+        // A removed session has no custody; the move still ends.
+        let current = self.entry_custody(&id).await.ok();
+        let ours = current
+            .as_ref()
+            .is_some_and(|current| custody_is_of(current.as_ref(), &record));
         let fenced = ours && !matches!(record.step, MoveStep::Requested | MoveStep::Waiting);
         if !ours {
             // Another host or a person decided meanwhile: the move ends and
@@ -660,6 +668,7 @@ impl SessionRegistry {
             move_id: Some(record.move_id.clone()),
             peer: Some(record.peer.clone()),
             since: record.updated_at.clone(),
+            may_hold_newer_work: false,
         });
         self.commit_move_step(custody, &record).await?;
         if record.restart_on_rollback {
@@ -743,6 +752,7 @@ impl SessionRegistry {
                     move_id: Some(record.move_id.clone()),
                     peer: Some(record.peer.clone()),
                     since: record.updated_at.clone(),
+                    may_hold_newer_work: false,
                 });
                 self.commit_move_step(custody, &record).await?;
             }

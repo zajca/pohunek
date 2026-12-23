@@ -1073,6 +1073,8 @@ struct SessionRegistryInner {
     /// Sessions whose attached terminals may not type, because this host does
     /// not own them; read by the attach input path, which cannot await.
     input_fenced: std::sync::Mutex<HashSet<SessionId>>,
+    /// Move steps written so far.
+    moves_written: std::sync::atomic::AtomicU64,
     /// Signalled when a move record is written, for the settlement of moves.
     move_written: tokio::sync::Notify,
     /// Source moves a driver of this daemon instance is carrying out; the
@@ -3297,6 +3299,7 @@ impl SessionRegistry {
                 packages,
                 lifecycle_locks: SessionLocks::default(),
                 input_fenced: std::sync::Mutex::new(HashSet::new()),
+                moves_written: std::sync::atomic::AtomicU64::new(0),
                 move_written: tokio::sync::Notify::new(),
                 moves_driven: std::sync::Mutex::new(HashSet::new()),
                 creates: CreateTasks::default(),

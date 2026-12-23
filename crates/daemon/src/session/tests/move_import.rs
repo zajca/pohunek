@@ -763,6 +763,7 @@ async fn give_away(target: &mut Target) -> PathBuf {
         move_id: Some(record.move_id.clone()),
         peer: Some(source_host()),
         since: "2026-12-22T00:00:00Z".to_owned(),
+        may_hold_newer_work: false,
     };
     Store::new(target.root.join("metadata.jsonl"))
         .record_custody(&custody, &record)

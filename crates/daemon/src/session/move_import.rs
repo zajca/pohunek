@@ -867,6 +867,7 @@ impl SessionRegistry {
                 move_id: Some(record.move_id.clone()),
                 peer: Some(record.peer.clone()),
                 since: now.clone(),
+                may_hold_newer_work: false,
             })),
         };
         let binding = WorktreeBinding {

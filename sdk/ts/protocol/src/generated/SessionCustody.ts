@@ -41,6 +41,11 @@ export type SessionCustody = {
    */
   newer_work_on_peer?: boolean;
   /**
+   * The answering host does not own the session, and its copy may hold work
+   * the owner does not have: removing it needs that said.
+   */
+  newer_work_here?: boolean;
+  /**
    * What a person is told about this; absent when the session is simply
    * here.
    */

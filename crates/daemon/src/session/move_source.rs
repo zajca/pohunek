@@ -8,6 +8,7 @@ use protocol::{
     AgentActivity, CustodyState, ErrorClass, HostRef, MoveStep, ProtocolError, SessionId,
     SessionState,
 };
+use std::sync::atomic::Ordering;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -422,6 +423,7 @@ impl SessionRegistry {
         DrivenMove {
             registry: self.clone(),
             move_id: move_id.to_owned(),
+            written_before: self.inner.moves_written.load(Ordering::Acquire),
         }
     }
 
@@ -432,6 +434,7 @@ impl SessionRegistry {
             .then(|| DrivenMove {
                 registry: self.clone(),
                 move_id: move_id.to_owned(),
+                written_before: self.inner.moves_written.load(Ordering::Acquire),
             })
     }
 
@@ -469,12 +472,18 @@ impl SessionRegistry {
 pub(crate) struct DrivenMove {
     registry: SessionRegistry,
     move_id: String,
+    /// The move steps written when the driver took over.
+    written_before: u64,
 }
 
 impl Drop for DrivenMove {
     fn drop(&mut self) {
         self.registry.driven().remove(&self.move_id);
-        // What the driver left unfinished is the settlement's.
-        self.registry.inner.move_written.notify_one();
+        // What the driver left unfinished is the settlement's, at once when it
+        // got anywhere. A driver that wrote nothing must not wake the
+        // settlement, which would only start it again.
+        if self.registry.inner.moves_written.load(Ordering::Acquire) != self.written_before {
+            self.registry.inner.move_written.notify_one();
+        }
     }
 }
