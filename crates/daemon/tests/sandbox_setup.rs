@@ -355,6 +355,7 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     .await;
 
     refuses_a_secret_folder(&mut local, directory.path(), &repository).await;
+    takes_the_pinned_toolchain(&mut local, &servers.socket, directory.path(), &repository).await;
     starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
     starts_from_what_origin_holds(&mut local, &servers.socket, directory.path(), &repository).await;
 }
@@ -431,6 +432,61 @@ async fn refuses_a_secret_folder(
     assert!(refusal.msg.contains(".ssh"), "{refusal:?}");
     std::fs::remove_file(&shared).expect("remove the link");
     std::fs::rename(&aside, &shared).expect("put the folder back");
+}
+
+/// The toolchain the base commit pins is inside, and a file that names no
+/// toolchain brings in nothing.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn takes_the_pinned_toolchain(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    directory: &Path,
+    repository: &Path,
+) {
+    let toolchains = directory.join("home/.rustup/toolchains");
+    for name in ["1.2.3-test", "9.9.9-other"] {
+        std::fs::create_dir_all(toolchains.join(name)).expect("create a toolchain");
+        std::fs::write(toolchains.join(name).join("marker"), "x").expect("write a file");
+    }
+    for (name, channel, listed) in [
+        ("pinned", "1.2.3", "toolchains:1.2.3-test:"),
+        ("hostile", "../../.ssh", "toolchains::"),
+    ] {
+        std::fs::write(
+            repository.join("rust-toolchain.toml"),
+            format!("[toolchain]\nchannel = \"{channel}\"\n"),
+        )
+        .expect("write the pin");
+        git(repository, &["add", "rust-toolchain.toml"]);
+        git(repository, &["commit", "-q", "-m", name]);
+        let created: protocol::SessionNewResult = call(
+            local,
+            method::SESSION_NEW,
+            json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true,
+                   "repo": repository, "name": name}),
+        )
+        .await;
+        let id = created.session.id;
+        let script = "printf 'toolchains:%s:\\n' \"$(ls ~/.rustup/toolchains 2>/dev/null)\"; \
+                      test -e ~/.ssh || echo ssh:absent";
+        let _: serde_json::Value = call(
+            local,
+            method::SESSION_INPUT,
+            json!({"session_id": id, "text": script}),
+        )
+        .await;
+        let wanted = [listed, "\nssh:absent"];
+        pohunek_test_support::wait::wait_until("the toolchains inside", || {
+            read_screen(socket, &id, &wanted)
+        })
+        .await;
+        let _: protocol::SessionRemoveResult = call(
+            local,
+            method::SESSION_REMOVE_DISCARDING_WORK,
+            json!({"session_id": id}),
+        )
+        .await;
+    }
 }
 
 /// The home of the scenarios and the folder the owner adds: a tool, beside it a

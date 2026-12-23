@@ -440,12 +440,16 @@ impl SandboxHost {
             return None;
         }
         let (status, detail) = match self.status().await {
-            Ok(status) if status.state == SandboxSetupState::Ready => {
-                (DoctorStatus::Ok, "sandboxed sessions can start")
-            }
+            Ok(status) if status.state == SandboxSetupState::Ready => match self.refused_folder() {
+                None => (DoctorStatus::Ok, "sandboxed sessions can start".to_owned()),
+                Some(refusal) => (
+                    DoctorStatus::Warn,
+                    format!("sandboxed sessions do not start: {refusal}"),
+                ),
+            },
             _ => (
                 DoctorStatus::Warn,
-                "the sandbox was set up and is not ready; run `pohunek sandbox status`",
+                "the sandbox was set up and is not ready; run `pohunek sandbox status`".to_owned(),
             ),
         };
         Some(DoctorCheck::new("sandbox", status, detail))
@@ -495,7 +499,11 @@ impl SandboxHost {
             })
             .await?;
         }
-        self.check(&files).await
+        let status = self.check(&files).await?;
+        if status.state == SandboxSetupState::Ready {
+            self.build_known_tools(&files.images).await;
+        }
+        Ok(status)
     }
 
     /// Writes the ramdisk and runs the provider's setup over the installed

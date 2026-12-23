@@ -557,6 +557,26 @@ pub(super) fn pinned_channel(content: &str) -> Option<String> {
 }
 
 impl SandboxHost {
+    /// Builds the disks of the known tools ahead of the first session, which
+    /// then waits only for what changed. What is left out is said at a create.
+    pub(super) async fn build_known_tools(&self, images: &Images) {
+        let mut notes = Vec::new();
+        if let Err(error) = self.tool_disks(images, None, &mut notes).await {
+            tracing::warn!(error = %error.msg, "the tool disks are not built");
+        }
+        for note in notes {
+            tracing::info!(note = %note.escape_debug(), "a tool folder is not in the sandbox");
+        }
+    }
+
+    /// The sentence that refuses a folder of `[sandbox] read`, when one does.
+    pub(super) fn refused_folder(&self) -> Option<String> {
+        self.config
+            .read
+            .iter()
+            .find_map(|folder| added_folder(&self.config.home, folder).err())
+    }
+
     /// The tool disks of a session, built where the host has none of what the
     /// folders hold now. `notes` takes what is left out.
     ///
