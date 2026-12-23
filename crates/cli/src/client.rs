@@ -152,16 +152,6 @@ impl Client {
         Self::connect_pinned_with(host, paths, options_for(paths)).await
     }
 
-    /// [`Self::connect_pinned`] with a custom daemon response timeout.
-    pub(crate) async fn connect_pinned_with_request_timeout(
-        host: &PinnedHost,
-        paths: &Paths,
-        request_timeout: Duration,
-    ) -> Result<Self, CliError> {
-        let options = options_for(paths).with_request_timeout(request_timeout);
-        Self::connect_pinned_with(host, paths, options).await
-    }
-
     async fn connect_pinned_with(
         host: &PinnedHost,
         paths: &Paths,

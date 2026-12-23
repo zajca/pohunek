@@ -10,7 +10,7 @@ use protocol::{
     SandboxTakeState, SessionId, SANDBOX_IMPORT_REFUSED_CODE, SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
 };
 
-use super::{confirm_loss, may_ask, SETUP_RESPONSE_TIMEOUT};
+use super::{confirm_loss, may_ask};
 use crate::client::{Client, PinnedHost};
 use crate::commands::plugin::sanitize;
 use crate::commands::render_json;
@@ -45,9 +45,7 @@ pub(crate) struct Args {
 pub(super) async fn run(host: &str, paths: &Paths, args: Args) -> Result<ExitCode, CliError> {
     let pinned = PinnedHost::resolve(host).await?;
     let target = resolve_target_pinned(&pinned, paths, &args.target).await?;
-    // Taking in a large export and fetching it can take minutes.
-    let mut client =
-        Client::connect_with_request_timeout(host, paths, SETUP_RESPONSE_TIMEOUT).await?;
+    let mut client = Client::connect(host, paths).await?;
     let mut params = SandboxTakeParams {
         session_id: SessionId(target.session_id),
         branch: args.branch,
@@ -64,7 +62,13 @@ pub(super) async fn run(host: &str, paths: &Paths, args: Args) -> Result<ExitCod
             .map_err(|error| on_host(error, host, &params.session_id.0))?;
         params.preview = false;
         if seen.outcome == SandboxTakeOutcome::Preview {
-            if !ask(&seen, &mut params) {
+            let id = &params.session_id.0;
+            let named = if crate::target::is_local_host(host) {
+                id.clone()
+            } else {
+                format!("{host}/{id}")
+            };
+            if !ask(&seen, &mut params, &named) {
                 eprintln!("Nothing was taken.");
                 return Ok(ExitCode::FAILURE);
             }
@@ -141,7 +145,7 @@ fn remote_commands(refusal: &mut ProtocolError, host: &str, id: &str) {
 }
 
 /// Asks what `params` leaves open. Returns whether the take goes on.
-fn ask(seen: &SandboxTakeResult, params: &mut SandboxTakeParams) -> bool {
+fn ask(seen: &SandboxTakeResult, params: &mut SandboxTakeParams, named: &str) -> bool {
     for note in &seen.notes {
         eprintln!("{}", sanitize(note));
     }
@@ -159,11 +163,14 @@ fn ask(seen: &SandboxTakeResult, params: &mut SandboxTakeParams) -> bool {
     };
     if flagged.total() > 0 && !params.accept_auto_run_files {
         list("Tools run these files by themselves", flagged);
-        params.accept_auto_run_files = confirm_loss(if params.uncommitted {
-            "Take them? Read them under both parts of `session diff` first. [y/N] "
+        let parts = if params.uncommitted {
+            "both parts"
         } else {
-            "Take them? Read them under \"Committed changes\" of `session diff` first. [y/N] "
-        });
+            "\"Committed changes\""
+        };
+        params.accept_auto_run_files = confirm_loss(&format!(
+            "Take them? Read them under {parts} of `pohunek session diff {named}` first. [y/N] "
+        ));
         return params.accept_auto_run_files;
     }
     true

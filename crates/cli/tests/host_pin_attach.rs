@@ -340,6 +340,13 @@ fn result_for(request: &Request) -> Value {
         protocol::method::SESSION_ATTACH => json!({ "stream_id": STREAM_ID }),
         protocol::method::SESSION_DETACH => json!({ "detached": true, "error": null }),
         protocol::method::SESSION_INSPECT => session(),
+        protocol::method::SESSION_DIFF => json!({
+            "diff": "",
+            "base": "base",
+            "truncated": false,
+            "note": format!("to take what is shown here: `pohunek sandbox take {SESSION_ID} --expect a::`"),
+            "sandbox": {"commit": "a"}
+        }),
         protocol::method::SESSION_LIST => json!([session()]),
         protocol::method::SESSION_STOP => json!({ "stopped": true }),
         protocol::method::SUBSCRIBE => json!({ "subscribed": true }),
@@ -563,4 +570,20 @@ fn a_sandbox_refusal_of_a_remote_host_names_the_host_in_its_step() {
             "{args:?}: {shown}"
         );
     }
+}
+
+#[test]
+fn a_sandbox_diff_of_a_remote_host_names_the_host_in_the_take_it_offers() {
+    let scene = Scene::new(false);
+    let target = format!("peer-a/{SESSION_ID}");
+    let output = scene
+        .command_of(&["session", "diff", target.as_str()])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pohunek session diff");
+    let shown = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        shown.contains(&format!("`pohunek sandbox take {target} --expect a::`")),
+        "{shown}"
+    );
 }

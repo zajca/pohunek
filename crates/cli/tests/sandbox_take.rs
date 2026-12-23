@@ -24,7 +24,7 @@ const PRIVATE_DIR_MODE: u32 = 0o700;
 /// Ends the question about uncommitted files.
 const UNCOMMITTED: &str = "take them too? [y/N]";
 /// Ends the question about files that run by themselves.
-const AUTO_RUN: &str = "`session diff` first. [y/N]";
+const AUTO_RUN: &str = "`pohunek session diff s-take-1` first. [y/N]";
 /// What the shell prints after the client exits.
 const EXITED: &str = "client-exit:";
 /// The session the fixture daemon holds.

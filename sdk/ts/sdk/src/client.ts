@@ -196,7 +196,13 @@ export class Client {
         SESSION_REMOVE_REQUEST_BUDGET_MS,
       );
     }
-    if (method === "sandbox.take" || method === "session.diff") {
+    // Both wait for an export: a diff only where its session is sandboxed.
+    if (
+      method === "sandbox.take" ||
+      (method === "session.diff" &&
+        this.options.explicitRequestTimeoutMs === undefined &&
+        (await this.isSandboxed((params as Methods["session.diff"]["params"]).session_id)))
+    ) {
       return this.callDedicated(
         method,
         params as Methods["sandbox.take"]["params"],
@@ -237,6 +243,20 @@ export class Client {
    * missing `limit` is what makes the walk, so a caller that wants one page
    * passes one. The set is ordered by id, so the page order is the answer.
    */
+  /** Whether the daemon says the session runs in a sandbox. A refusal to say so
+   * is left to the request that follows. */
+  private async isSandboxed(sessionId: string): Promise<boolean> {
+    try {
+      const session = await this.call("session.inspect", sessionId);
+      return session.sandbox !== undefined && session.sandbox !== null;
+    } catch (error: unknown) {
+      if (error instanceof ClientError && (error.kind === "protocol" || error.kind === "remoteProtocol")) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
   private async listSessions(params: SessionListParams | null): Promise<SessionInfo[]> {
     const query: SessionListParams = params ?? {};
     if (query.limit !== undefined) {
@@ -924,7 +944,8 @@ export class Client {
     const snapshot = snapshotParams(params);
     const inherited = shared.poisoned === undefined ? shared.selectedVersion : undefined;
     const lifecycle = LIFECYCLE_OPERATIONS.get(method);
-    const requestTimeoutMs = isLifecycleMethod(method) && this.options.explicitRequestTimeoutMs !== undefined
+    const chosenWins = isLifecycleMethod(method) || method === "sandbox.take" || method === "session.diff";
+    const requestTimeoutMs = chosenWins && this.options.explicitRequestTimeoutMs !== undefined
       ? this.options.explicitRequestTimeoutMs
       : Math.max(this.options.requestTimeoutMs, wireTimeoutMs + DEDICATED_REQUEST_HEADROOM_MS);
     const client = await Client.connectTransport(

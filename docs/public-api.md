@@ -6197,6 +6197,13 @@ Public exports:
   the worker delivers on its own stall policy); a worker silent past that ends a removal with
   `worker_operation_failed`, and a stop through the service manager. The Hermes integration passes an explicit
   `request_timeout_ms`, which keeps overriding these budgets.
+  `sandbox.take`, and `session.diff` of a sandboxed session, wait for an export
+  of up to hundreds of megabytes: their generic `call::<...>` forms use a
+  dedicated connection with a response budget of 15 minutes
+  (`SANDBOX_TAKE_REQUEST_BUDGET_MS`) plus 1 second of headroom. A diff first
+  asks `session.inspect` whether the session is sandboxed; a diff of any other
+  session keeps the ordinary timeout, and so does every diff and take when the
+  caller chose a `request_timeout`.
   `with_request_timeout` explicitly overrides
   these budgets, including with a shorter deadline; assigning a nondefault value
   to the public `ClientOptions.request_timeout` field has the same effect.
@@ -6692,6 +6699,9 @@ Public exports:
   switches exhaustively on `ClientError.kind` must handle the new kinds.
   The typed call opts into the configured host reader grace when it sends
   initial input.
+  `sandbox.take` and `session.diff` follow the Rust client: the diff of a
+  sandboxed session and every take get `SANDBOX_TAKE_REQUEST_BUDGET_MS`, and an
+  explicit `requestTimeoutMs` replaces it.
   A request that times out, is answered with another request's id, or is
   answered with an unparsable line (or whose `subscribe` fails) leaves its
   control connection unusable, because a late reply could be read as the answer

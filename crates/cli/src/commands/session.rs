@@ -2286,7 +2286,7 @@ pub(crate) async fn run_diff(
     base: Option<String>,
     json: bool,
 ) -> Result<(), CliError> {
-    let mut client = super::sandbox::diff_client(host, paths).await?;
+    let mut client = Client::connect_pinned(host, paths).await?;
     let result = client
         .call::<method::SessionDiff>(diff_params(target, base))
         .await?;
@@ -2294,7 +2294,12 @@ pub(crate) async fn run_diff(
     if json {
         print!("{}", crate::commands::render_json(&result)?);
     } else {
-        super::sandbox::print_diff(&result, &target.session_id);
+        let named = if crate::target::is_local_host(host.label()) {
+            target.session_id.clone()
+        } else {
+            format!("{}/{}", host.label(), target.session_id)
+        };
+        super::sandbox::print_diff(&result, &target.session_id, &named);
     }
     Ok(())
 }

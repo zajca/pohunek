@@ -8,3 +8,8 @@ would write, a refusal prints a command that is held to the refused state
 The import limits the paths a tree expands to and each session's result
 repository keeps only the last commits and snapshot
 (`crates/daemon/src/session/sandbox/repository.rs`).
+`sandbox.take` and the diff of a sandboxed session wait up to 15 minutes unless
+the caller chose a timeout; other diffs keep the ordinary one. Commands shown
+for a session of a remote host name the host, a take of a running session says
+that later work is not included, `HEAD` is refused as a branch, and both work on
+a bare project under `safe.bareRepository=explicit`.

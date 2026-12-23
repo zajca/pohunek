@@ -9,6 +9,8 @@ mod config_registry_reads;
 mod diagnose_overlays;
 #[path = "discovery_snapshot.rs"]
 mod discovery_snapshot;
+#[path = "export_deadline.rs"]
+mod export_deadline;
 #[path = "failed_overlays_remedy.rs"]
 mod failed_overlays_remedy;
 #[path = "lifecycle_budgets.rs"]

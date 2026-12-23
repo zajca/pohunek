@@ -22,7 +22,7 @@ use protocol::{
 };
 use sha2::{Digest as _, Sha256};
 
-use crate::client::{Client, PinnedHost};
+use crate::client::Client;
 use crate::commands::plugin::sanitize;
 use crate::commands::plugin_index::{checked_url, redirect_policy};
 use crate::commands::render_json;
@@ -45,20 +45,22 @@ const MIB: u64 = 1024 * 1024;
 /// Set for a program that runs inside a session.
 const SESSION_ID_VARIABLE: &str = "POHUNEK_SESSION_ID";
 
-/// A connection that waits long enough for a diff: a sandboxed session exports
-/// its work and the daemon takes it in before it is compared.
-pub(super) async fn diff_client(host: &PinnedHost, paths: &Paths) -> Result<Client, CliError> {
-    Client::connect_pinned_with_request_timeout(host, paths, SETUP_RESPONSE_TIMEOUT).await
-}
-
 /// Writes the diff of `session_id` to stdout, and to stderr what it leaves
-/// out, so that a piped diff holds only the diff.
-pub(super) fn print_diff(result: &SessionDiffResult, session_id: &str) {
+/// out, so that a piped diff holds only the diff. `named` is the session as the
+/// owner reaches it from here.
+pub(super) fn print_diff(result: &SessionDiffResult, session_id: &str, named: &str) {
     if result.truncated {
         eprintln!("warning: diff for session {session_id} was truncated to fit the size cap");
     }
     if let Some(note) = &result.note {
-        eprintln!("{note}");
+        let command = "pohunek sandbox take";
+        eprintln!(
+            "{}",
+            note.replace(
+                &format!("{command} {session_id} "),
+                &format!("{command} {named} ")
+            )
+        );
     }
     // A sandbox's guest wrote the files, so a terminal is given none of what
     // it would act on; a pipe gets the diff as it is.
