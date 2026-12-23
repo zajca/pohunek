@@ -15,6 +15,7 @@
 //! retry_max_ms = 300000                            # longest wait between two asks
 //! record_max_age_days = 90                         # a settled move is recorded this long
 //! max_records = 1000                               # move records kept at most
+//! take_over_probes = 3                             # asks before a silent owner counts
 //! turn_settle_ms = 10000                           # idle this long ends a turn
 //! first_screen_wait_ms = 15000                     # wait for a moved agent's first screen
 //! request_max_age_ms = 86400000                    # an unanswered request lapses
@@ -38,6 +39,9 @@ const AGE_DAYS: std::ops::RangeInclusive<u64> = 1..=365;
 const RECORD_AGE_DAYS: std::ops::RangeInclusive<u64> = 1..=3650;
 /// Smallest and largest accepted `move.max_records`.
 const RECORDS: std::ops::RangeInclusive<u64> = 10..=100_000;
+/// Smallest and largest accepted `move.take_over_probes`: one lost packet must
+/// not make a host count as silent.
+const PROBES: std::ops::RangeInclusive<u64> = 2..=20;
 /// Smallest and largest accepted `move.turn_settle_ms`.
 const SETTLE_MS: std::ops::RangeInclusive<u64> = 100..=600_000;
 /// Smallest and largest accepted `move.first_screen_wait_ms`.
@@ -79,6 +83,9 @@ pub struct MoveLimits {
     pub record_max_age: Duration,
     /// Move records above which the oldest harmless ones are forgotten early.
     pub max_records: u64,
+    /// How often the owner of a session is asked, `retry_initial` apart and
+    /// each within `stream_idle_timeout`, before a take-over counts it silent.
+    pub take_over_probes: u64,
     /// How long an agent that asked to move has to stay idle before its turn
     /// counts as ended.
     pub turn_settle: Duration,
@@ -104,6 +111,7 @@ pub const DEFAULT_MOVE_LIMITS: MoveLimits = MoveLimits {
     retry_max: Duration::from_mins(5),
     record_max_age: Duration::from_secs(90 * SECONDS_PER_DAY),
     max_records: 1000,
+    take_over_probes: 3,
     turn_settle: Duration::from_secs(10),
     // Past the detector's startup grace and the confirmations of a dialog.
     first_screen_wait: Duration::from_secs(15),
@@ -161,6 +169,8 @@ pub(crate) struct RawMoveLimits {
         skip_serializing_if = "is_default_records"
     )]
     max_records: u64,
+    #[serde(default = "default_probes", skip_serializing_if = "is_default_probes")]
+    take_over_probes: u64,
     #[serde(default = "default_settle", skip_serializing_if = "is_default_settle")]
     turn_settle_ms: u64,
     #[serde(
@@ -197,6 +207,7 @@ impl RawMoveLimits {
             retry_max_ms: default_retry_max() + 1,
             record_max_age_days: default_record_age() + 1,
             max_records: default_records() + 1,
+            take_over_probes: default_probes() + 1,
             turn_settle_ms: default_settle() + 1,
             first_screen_wait_ms: default_first_screen() + 1,
             request_max_age_ms: default_request_age() + 1,
@@ -247,6 +258,7 @@ impl RawMoveLimits {
                 RECORD_AGE_DAYS,
             ),
             ("move.max_records", self.max_records, RECORDS),
+            ("move.take_over_probes", self.take_over_probes, PROBES),
             ("move.turn_settle_ms", self.turn_settle_ms, SETTLE_MS),
             (
                 "move.first_screen_wait_ms",
@@ -281,6 +293,7 @@ impl RawMoveLimits {
             retry_max: Duration::from_millis(self.retry_max_ms),
             record_max_age: Duration::from_secs(self.record_max_age_days * SECONDS_PER_DAY),
             max_records: self.max_records,
+            take_over_probes: self.take_over_probes,
             turn_settle: Duration::from_millis(self.turn_settle_ms),
             first_screen_wait: Duration::from_millis(self.first_screen_wait_ms),
             request_max_age: Duration::from_millis(self.request_max_age_ms),
@@ -309,6 +322,7 @@ impl From<MoveLimits> for RawMoveLimits {
             retry_max_ms: millis(limits.retry_max),
             record_max_age_days: limits.record_max_age.as_secs() / SECONDS_PER_DAY,
             max_records: limits.max_records,
+            take_over_probes: limits.take_over_probes,
             turn_settle_ms: millis(limits.turn_settle),
             first_screen_wait_ms: millis(limits.first_screen_wait),
             request_max_age_ms: millis(limits.request_max_age),
@@ -349,6 +363,9 @@ fn default_retry_max() -> u64 {
 }
 fn default_record_age() -> u64 {
     DEFAULT_MOVE_LIMITS.record_max_age.as_secs() / SECONDS_PER_DAY
+}
+fn default_probes() -> u64 {
+    DEFAULT_MOVE_LIMITS.take_over_probes
 }
 fn default_records() -> u64 {
     DEFAULT_MOVE_LIMITS.max_records
@@ -446,6 +463,13 @@ fn is_default_record_age(value: &u64) -> bool {
 )]
 fn is_default_records(value: &u64) -> bool {
     *value == default_records()
+}
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+fn is_default_probes(value: &u64) -> bool {
+    *value == default_probes()
 }
 #[expect(
     clippy::trivially_copy_pass_by_ref,

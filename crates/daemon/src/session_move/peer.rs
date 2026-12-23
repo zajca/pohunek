@@ -91,6 +91,22 @@ impl PeerLinks {
     /// # Errors
     ///
     /// Returns `move_peer_unreachable` or the peer's own refusal.
+    /// Whether the daemon of `peer` gives any answer, a refusal included.
+    pub(crate) async fn answers(&self, peer: &HostRef, budget: Duration) -> bool {
+        let Ok(address) = self.address(peer).await else {
+            return false;
+        };
+        let options = ClientOptions::default()
+            .with_request_timeout(budget)
+            .with_origin_source(OriginSource::Omitted);
+        let connected =
+            Client::connect_trusted_tcp_addr_with_options(peer.label.clone(), address, options);
+        matches!(
+            tokio::time::timeout(budget, connected).await,
+            Ok(Ok(_) | Err(ClientError::Protocol(_) | ClientError::RemoteProtocol { .. }))
+        )
+    }
+
     pub(crate) async fn connect(
         &self,
         peer: &HostRef,

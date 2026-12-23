@@ -1,0 +1,482 @@
+//! `session.take_over`: a target starts a session from what its owner sent
+//! ahead, and the two hosts settle who owns it once they meet again.
+
+// Rust guideline compliant 2026-12-23
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use pohunek_test_support::wait::{guard, wait_until};
+use protocol::{CustodyState, SessionState, SessionTakeOverParams, SessionTakeOverResult};
+use tokio_util::sync::CancellationToken;
+
+use super::move_drive::{driver, ended, idle, owner, private, serve, serve_as, with_session};
+use super::move_import::{session, started, SESSION};
+use super::move_preflight::{Target, JSON_TRUST};
+use crate::session_move::peer::PeerLinks;
+use crate::session_move::prepare::Preparer;
+use crate::session_move::settle::Settler;
+use crate::session_move::take_over::take_over;
+use crate::store::{CheckpointRecord, MoveRecord, MoveRole, Store};
+
+/// A source that sent its idle session ahead to a served target.
+struct Pair {
+    source: Target,
+    target: Target,
+    preparer: Preparer,
+    target_id: String,
+    stop: CancellationToken,
+}
+
+fn quick(tag: &str) -> Target {
+    Target::configured(tag, JSON_TRUST, |config| {
+        config.move_limits.turn_settle = Duration::ZERO;
+        config.move_limits.take_over_probes = 2;
+        config.move_limits.retry_initial = Duration::from_millis(1);
+    })
+}
+
+/// Has `source` send its session ahead to the served host `target_id`.
+fn prepare_for(source: &Target, target_id: &str) {
+    private(
+        &source.root.join("move.toml"),
+        &format!(
+            "[[send]]\nhost_id = \"{target_id}\"\npeer = \"netbird:peer-b\"\n\
+             projects = [\"github.com/acme/app\"]\nprepare = [\"github.com/acme/app\"]\n"
+        ),
+    );
+}
+
+async fn prepared(tag: &str) -> Pair {
+    let stop = CancellationToken::new();
+    let source = quick(&format!("{tag}-source"));
+    let target = quick(&format!("{tag}-target"));
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    idle(&source).await;
+    let peers = driver(&source, &target_id, port).peers;
+    prepare_for(&source, &target_id);
+    let mut preparer = Preparer::new(
+        source.registry.clone(),
+        peers,
+        "h-a".to_owned(),
+        &source.root,
+    );
+    preparer.pass().await;
+    assert!(checkpoint(&target, MoveRole::Target).is_some(), "received");
+    Pair {
+        source,
+        target,
+        preparer,
+        target_id,
+        stop,
+    }
+}
+
+/// Peers as a host sees them when nothing lists the one it looks for.
+fn silent() -> PeerLinks {
+    PeerLinks::new(super::move_drive::overlays(
+        "nobody",
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        1,
+    ))
+}
+
+/// Peers through which the target reaches the source at `port`.
+fn towards_source(port: u16) -> PeerLinks {
+    PeerLinks::new(super::move_drive::overlays(
+        "peer-a",
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port,
+    ))
+}
+
+async fn take(
+    pair: &Pair,
+    peers: &PeerLinks,
+    confirm: bool,
+) -> Result<SessionTakeOverResult, String> {
+    take_over(
+        &pair.target.registry,
+        peers,
+        &SessionTakeOverParams {
+            session_id: session(),
+            confirm,
+        },
+        &pair.target_id,
+    )
+    .await
+    .map_err(|error| error.msg)
+}
+
+fn checkpoint(host: &Target, role: MoveRole) -> Option<CheckpointRecord> {
+    Store::new(host.root.join("metadata.jsonl"))
+        .load_checkpoints()
+        .expect("checkpoints")
+        .into_iter()
+        .find(|record| record.role == role)
+}
+
+/// The take-over `host` recorded that did not end revoked.
+fn take_over_record(host: &Target) -> MoveRecord {
+    Store::new(host.root.join("metadata.jsonl"))
+        .load_moves()
+        .expect("moves")
+        .into_iter()
+        .find(|record| {
+            record.checkpoint_id.is_some()
+                && record.outcome == Some(crate::store::MoveOutcome::Committed)
+        })
+        .expect("a take-over")
+}
+
+fn custody(host: &Target) -> Option<(CustodyState, u64)> {
+    Store::new(host.root.join("metadata.jsonl"))
+        .load_session(SESSION)
+        .expect("store")
+        .and_then(|record| record.custody)
+        .map(|custody| (custody.state, custody.epoch))
+}
+
+async fn worktree(host: &Target) -> PathBuf {
+    host.registry
+        .inspect(&session())
+        .await
+        .expect("session")
+        .cwd
+}
+
+/// Delivers what the target owes the source, now served at `port`.
+async fn tell_the_source(pair: &Pair, port: u16) {
+    let settler = Settler::new(
+        pair.target.registry.clone(),
+        towards_source(port),
+        pair.target_id.clone(),
+    );
+    wait_until("the source to hear of the take-over", || async {
+        Box::pin(settler.pass()).await;
+        pair.target
+            .registry
+            .pending_notices()
+            .await
+            .expect("notices")
+            .is_empty()
+            .then_some(())
+    })
+    .await;
+}
+
+/// Ends the agent the take-over started.
+async fn stop_taken(pair: &Pair) {
+    let record = take_over_record(&pair.target);
+    started(&pair.target, &record.move_id).await;
+    pair.target
+        .registry
+        .stop(&session())
+        .await
+        .expect("stop the taken session");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_over_is_planned_and_refused_while_the_source_answers() {
+    let pair = prepared("answers").await;
+    let (_, port) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+
+    let refused = take(&pair, &towards_source(port), true)
+        .await
+        .expect_err("the source is there");
+    assert!(refused.contains("reason=source_answers"), "{refused}");
+
+    let plan = take(&pair, &silent(), false).await.expect("plan");
+    let held = checkpoint(&pair.target, MoveRole::Target)
+        .and_then(|record| record.complete)
+        .expect("received");
+    assert_eq!(plan.captured_at, held.captured_at);
+    assert_eq!(plan.peer.peer_id, "peer-a");
+    assert_eq!(plan.session, None);
+    assert_eq!(custody(&pair.target), None, "a plan changes nothing");
+
+    pair.source.registry.stop(&session()).await.expect("stop");
+    pair.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_returns_is_superseded_and_keeps_its_newer_work() {
+    let mut pair = prepared("returns").await;
+    let left = worktree(&pair.source).await;
+    fs::write(left.join("later.txt"), "after the capture\n").expect("write");
+
+    let taken = take(&pair, &silent(), true).await.expect("take over");
+    let here = taken.session.expect("a session");
+    let custody_here = here.custody.expect("custody");
+    assert_eq!(
+        (custody_here.state, custody_here.epoch),
+        (CustodyState::Owner, 2)
+    );
+    assert!(!Path::new(&here.cwd).join("later.txt").exists());
+    assert_eq!(checkpoint(&pair.target, MoveRole::Target), None);
+
+    // The source lets go of what it had prepared and restarts before the word
+    // reaches it; the trace of what it sent outlives both.
+    let peer = checkpoint(&pair.source, MoveRole::Source)
+        .expect("prepared")
+        .peer;
+    pair.source
+        .registry
+        .release_sent_preparation(&session(), &peer)
+        .await
+        .expect("release");
+    pair.source.restart().await;
+    let (_, port) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+    tell_the_source(&pair, port).await;
+
+    let old = pair
+        .source
+        .registry
+        .inspect(&session())
+        .await
+        .expect("session");
+    let returned_custody = old.custody.expect("custody");
+    assert_eq!(returned_custody.state, CustodyState::Superseded);
+    assert_eq!(
+        returned_custody.reason.as_deref(),
+        Some(protocol::MOVE_NEWER_WORK_HERE)
+    );
+    assert_ne!(old.state, SessionState::Running);
+    assert_eq!(
+        fs::read_to_string(left.join("later.txt")).expect("kept"),
+        "after the capture\n"
+    );
+
+    pair.source.restart().await;
+    assert_eq!(custody(&pair.source), Some((CustodyState::Superseded, 2)));
+    assert!(left.join("later.txt").exists());
+    stop_taken(&pair).await;
+    pair.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_over_that_fails_can_be_tried_again_from_the_same_checkpoint() {
+    let pair = prepared("retried").await;
+    let held = checkpoint(&pair.target, MoveRole::Target)
+        .and_then(|record| record.complete)
+        .expect("received");
+    let part = pair
+        .target
+        .root
+        .join("prepared")
+        .join(&held.checkpoint_id)
+        .join("conversation-0");
+    let aside = pair.target.root.join("aside");
+    fs::rename(&part, &aside).expect("lose a part");
+
+    take(&pair, &silent(), true)
+        .await
+        .expect_err("a part is missing");
+    assert_eq!(custody(&pair.target), None);
+    assert_eq!(
+        checkpoint(&pair.target, MoveRole::Target).and_then(|record| record.complete),
+        Some(held)
+    );
+
+    fs::rename(&aside, &part).expect("put it back");
+    take(&pair, &silent(), true).await.expect("take over");
+    assert_eq!(custody(&pair.target), Some((CustodyState::Owner, 2)));
+
+    stop_taken(&pair).await;
+    pair.source.registry.stop(&session()).await.expect("stop");
+    pair.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drop_asked_after_a_take_over_is_answered_with_it() {
+    let mut pair = prepared("dropped").await;
+    take(&pair, &silent(), true).await.expect("take over");
+    assert_eq!(custody(&pair.source), Some((CustodyState::Owner, 1)));
+
+    // The source switches preparation off and asks the target to drop it.
+    private(
+        &pair.source.root.join("move.toml"),
+        &format!(
+            "[[send]]\nhost_id = \"{}\"\npeer = \"netbird:peer-b\"\n\
+             projects = [\"github.com/acme/app\"]\n",
+            pair.target_id
+        ),
+    );
+    pair.preparer.pass().await;
+
+    assert_eq!(custody(&pair.source), Some((CustodyState::Superseded, 2)));
+    let trace = checkpoint(&pair.source, MoveRole::Source).expect("kept until confirmed");
+    assert_eq!(trace.sent.len(), 1);
+    stop_taken(&pair).await;
+    pair.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drop_and_a_take_over_cannot_both_succeed() {
+    let pair = prepared("raced").await;
+    let peer = checkpoint(&pair.target, MoveRole::Target)
+        .expect("received")
+        .peer;
+
+    let id = session();
+    let (taken, dropped) = {
+        let peers = silent();
+        tokio::join!(
+            take(&pair, &peers, true),
+            pair.target.registry.answer_prepare_drop(&id, &peer)
+        )
+    };
+
+    let confirmed = matches!(dropped, Ok((true, None)));
+    assert_ne!(
+        confirmed,
+        taken.is_ok(),
+        "take-over {taken:?}, drop {dropped:?}"
+    );
+    if taken.is_ok() {
+        stop_taken(&pair).await;
+    }
+    pair.source.registry.stop(&session()).await.expect("stop");
+    pair.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_moved_elsewhere_meanwhile_is_in_conflict_until_taken_back() {
+    let pair = prepared("moved-on").await;
+    let third = quick("moved-on-third");
+    let (third_id, third_port) = serve(&third, &pair.stop).await;
+    let driving = driver(&pair.source, &third_id, third_port);
+    let moved = driving
+        .move_session(session(), &third_id, false, owner(false, false))
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    driving.sessions.wait_for_driver(&moved).await;
+    assert_eq!(ended(&pair.source, &moved).await, protocol::MoveStep::Away);
+    assert_eq!(started(&third, &moved).await, protocol::MoveStep::Running);
+
+    take(&pair, &silent(), true).await.expect("take over");
+    // Its agent starts before the source is heard of again, as it does when a
+    // host really was away.
+    started(&pair.target, &take_over_record(&pair.target).move_id).await;
+    let (_, port) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+    tell_the_source(&pair, port).await;
+
+    assert_eq!(custody(&pair.source), Some((CustodyState::Conflict, 2)));
+    assert_eq!(custody(&pair.target), Some((CustodyState::Conflict, 2)));
+
+    pair.source
+        .registry
+        .take_back(
+            &protocol::SessionTakeBackParams {
+                session_id: session(),
+                confirm: true,
+            },
+            "h-a",
+        )
+        .await
+        .expect("take back");
+    assert_eq!(custody(&pair.source), Some((CustodyState::Owner, 3)));
+    let owed = pair
+        .source
+        .registry
+        .pending_notices()
+        .await
+        .expect("notices");
+    for host in [&pair.target_id, &third_id] {
+        assert!(
+            owed.iter().any(|notice| &notice.peer.host_id == host),
+            "{owed:?}"
+        );
+    }
+    stop_taken(&pair).await;
+    third.registry.stop(&session()).await.expect("stop");
+    idle(&pair.target).await;
+    pair.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_that_arrives_before_the_taken_session_starts_is_answered_at_once() {
+    let pair = prepared("claimed-first").await;
+    let third = quick("claimed-first-third");
+    let (third_id, third_port) = serve(&third, &pair.stop).await;
+    let driving = driver(&pair.source, &third_id, third_port);
+    let moved = driving
+        .move_session(session(), &third_id, false, owner(false, false))
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    driving.sessions.wait_for_driver(&moved).await;
+    assert_eq!(started(&third, &moved).await, protocol::MoveStep::Running);
+    let (_, port) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+
+    let gate = pair.target.registry.hold_next_moved_start(&session());
+    let peers = silent();
+    let (taken, ()) = tokio::join!(take(&pair, &peers, true), async {
+        guard("the take-over to be stored", gate.entered.notified()).await;
+        tell_the_source(&pair, port).await;
+        gate.release.notify_one();
+    });
+
+    let refused = taken.expect_err("two hosts claim it");
+    assert!(refused.contains("was not started"), "{refused}");
+    let shown = pair
+        .target
+        .registry
+        .inspect(&session())
+        .await
+        .expect("listed here");
+    assert_ne!(shown.state, SessionState::Running);
+    let custody = shown.custody.expect("custody");
+    assert_eq!(custody.state, CustodyState::Conflict);
+    assert_eq!(custody.move_step, Some(protocol::MoveStep::StartFailed));
+    assert_eq!(
+        custody.reason.as_deref(),
+        Some(protocol::MOVE_CLAIMED_ELSEWHERE)
+    );
+    // The source passed the session on, so the claimant is the third host.
+    let claimant = custody.peer.expect("the claimant is named");
+    assert_eq!(claimant.host_id, third_id);
+    assert!(
+        refused.contains(&format!("host {} claims it too", claimant.label)),
+        "{refused}"
+    );
+
+    pair.target
+        .registry
+        .take_back(
+            &protocol::SessionTakeBackParams {
+                session_id: session(),
+                confirm: true,
+            },
+            &pair.target_id,
+        )
+        .await
+        .expect("take back");
+    let resumed = pair
+        .target
+        .registry
+        .resume(&session())
+        .await
+        .expect("the session starts once it is taken back");
+    let custody = resumed.custody;
+    assert!(
+        custody.as_ref().is_none_or(|custody| {
+            custody.state == CustodyState::Owner
+                && custody.reason.as_deref() != Some(protocol::MOVE_CLAIMED_ELSEWHERE)
+        }),
+        "{custody:?}"
+    );
+
+    pair.target
+        .registry
+        .stop(&session())
+        .await
+        .expect("stop the taken session");
+    third.registry.stop(&session()).await.expect("stop");
+    pair.stop.cancel();
+}

@@ -14,5 +14,6 @@ pub mod repository;
 pub mod settle;
 #[cfg(test)]
 mod stream_tests;
+pub(crate) mod take_over;
 #[cfg(test)]
 pub(crate) mod tests;

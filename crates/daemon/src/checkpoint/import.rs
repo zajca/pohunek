@@ -92,6 +92,8 @@ pub struct ImportRequest<'a> {
     /// The prepared commit this host has recorded for the session, the only
     /// one the manifest may link to.
     pub prepared: Option<&'a str>,
+    /// The commits are kept in `repo` already and no bundle came.
+    pub kept: bool,
     /// Where the content goes.
     pub destination: Destination<'a>,
 }
@@ -453,8 +455,23 @@ pub fn import_code_journaled(
     let git = Git::new(context, request.repo, scratch.path());
     let code = request.code;
     check_branch_name(&git, &code.branch)?;
-    let bundle = check_bundle(&git, code, request.area, request.move_id)?;
-    fetch_bundle(&git, &bundle, request.move_id)?;
+    if request.kept {
+        // The objects are already here, held by a kept pack.
+        let needed = [
+            code.head.clone(),
+            code.index_commit.clone(),
+            code.worktree_commit.clone(),
+        ];
+        if present_commits(&git, &needed)?.len() != needed.len() {
+            return Err(ContentError::refused(
+                "missing_prerequisite",
+                "the repository no longer holds the prepared state",
+            ));
+        }
+    } else {
+        let bundle = check_bundle(&git, code, request.area, request.move_id)?;
+        fetch_bundle(&git, &bundle, request.move_id)?;
+    }
 
     let planned = plan(&git, request).and_then(|(plan, imported)| {
         journal(&plan)?;

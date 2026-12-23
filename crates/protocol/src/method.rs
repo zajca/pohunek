@@ -19,9 +19,10 @@ use crate::{
     SessionResizeParams, SessionResizeResult, SessionResumeParams, SessionResumeResult,
     SessionRetentionParams, SessionRetentionResult, SessionScreenParams, SessionScreenResult,
     SessionSearchParams, SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult,
-    SessionStopResult, SessionTakeBackParams, SessionTakeBackResult, SessionWaitParams,
-    SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams,
-    SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult,
+    SessionStopResult, SessionTakeBackParams, SessionTakeBackResult, SessionTakeOverParams,
+    SessionTakeOverResult, SessionWaitParams, SessionWaitResult, SessionWaitTurnParams,
+    SessionWaitTurnResult, SetupResolveParams, SetupResolveResult, WorktreeRemoveParams,
+    WorktreeRemoveResult,
 };
 
 /// A typed control-protocol method contract.
@@ -262,6 +263,15 @@ method_table!(
     SessionTakeBackResult,
     "SessionTakeBackParams",
     "SessionTakeBackResult";
+
+    /// Start a session here from what the host that owns it sent ahead.
+    SessionTakeOver,
+    SESSION_TAKE_OVER,
+    "session.take_over",
+    SessionTakeOverParams,
+    SessionTakeOverResult,
+    "SessionTakeOverParams",
+    "SessionTakeOverResult";
 
     /// Read which hosts sessions may move to and are accepted from.
     MovePeers,

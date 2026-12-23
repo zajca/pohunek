@@ -75,6 +75,7 @@ mod move_post_create;
 mod move_preflight;
 mod move_prepared;
 mod move_settle;
+mod move_take_over;
 mod muse_hook;
 mod native_recovery;
 mod native_supersede;

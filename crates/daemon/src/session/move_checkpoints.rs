@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use protocol::{HostRef, ProtocolError, SessionId, SessionPreparation};
+use protocol::{HandoverTakenOver, HostRef, ProtocolError, SessionId, SessionPreparation};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -21,7 +21,9 @@ use super::move_source::{gave_up, owns};
 use super::move_stream::blocking;
 use super::{timestamp_now, SessionRegistry};
 use crate::checkpoint::{release_kept, ContentError};
-use crate::store::{CheckpointRecord, CheckpointSlot, MoveRole, SentCheckpoint, StoreMutation};
+use crate::store::{
+    CheckpointRecord, CheckpointSlot, MoveOutcome, MoveRole, SentCheckpoint, StoreMutation,
+};
 
 /// Prefix of the scratch directories of git runs.
 const SCRATCH_PREFIX: &str = "scratch-";
@@ -534,8 +536,8 @@ impl SessionRegistry {
         .await
     }
 
-    /// Drops everything this host holds of `session_id` from `source`. Returns
-    /// whether there was anything.
+    /// Drops everything this host holds of `session_id` from `source`, once it
+    /// has served. Returns whether there was anything.
     ///
     /// # Errors
     ///
@@ -548,6 +550,56 @@ impl SessionRegistry {
         self.drop_record(session_id, MoveRole::Target, source).await
     }
 
+    /// What this host answers `source` that asks it to drop what it sent of
+    /// `session_id`: whether there was anything, or the take-over it must learn
+    /// of first. Both are decided under one lock with the take-over.
+    ///
+    /// # Errors
+    ///
+    /// Returns `prepare_in_use` while a take-over runs, or a store, repository
+    /// or staging error.
+    pub(crate) async fn answer_prepare_drop(
+        &self,
+        session_id: &SessionId,
+        source: &HostRef,
+    ) -> Result<(bool, Option<HandoverTakenOver>), ProtocolError> {
+        let _guard = self.lock_lifecycle(session_id).await;
+        let moves = self.load_moves().await?;
+        let taken = moves.iter().filter(|record| {
+            record.session_id == session_id.0
+                && record.role == MoveRole::Target
+                && same_host(&record.peer, source)
+        });
+        for record in taken {
+            let Some(checkpoint_id) = record.checkpoint_id.clone() else {
+                continue;
+            };
+            match record.outcome {
+                Some(MoveOutcome::Committed) if !record.peer_acknowledged => {
+                    return Ok((
+                        false,
+                        Some(HandoverTakenOver {
+                            move_id: record.move_id.clone(),
+                            checkpoint_id,
+                            epoch: record.epoch_to,
+                        }),
+                    ));
+                }
+                None => {
+                    return Err(refused(
+                        "prepare_in_use",
+                        "the session is being taken over from it",
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        let dropped = self
+            .drop_record_locked(session_id, MoveRole::Target, source)
+            .await?;
+        Ok((dropped, None))
+    }
+
     /// Releases and forgets what this host holds with `peer` in `role`.
     async fn drop_record(
         &self,
@@ -555,8 +607,18 @@ impl SessionRegistry {
         role: MoveRole,
         peer: &HostRef,
     ) -> Result<bool, ProtocolError> {
-        let root = self.prepared_root()?;
         let _guard = self.lock_lifecycle(session_id).await;
+        self.drop_record_locked(session_id, role, peer).await
+    }
+
+    /// [`Self::drop_record`] for a caller that holds the lifecycle lock.
+    async fn drop_record_locked(
+        &self,
+        session_id: &SessionId,
+        role: MoveRole,
+        peer: &HostRef,
+    ) -> Result<bool, ProtocolError> {
+        let root = self.prepared_root()?;
         let Some(mut record) = self.prepared_record(session_id, role, peer).await? else {
             return Ok(false);
         };

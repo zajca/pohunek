@@ -672,6 +672,9 @@ async fn handle_negotiated(
         method::SESSION_MOVE => Box::pin(handover::handle_session_move(request, state)).await,
         method::SESSION_MOVE_CANCEL => handover::handle_session_move_cancel(request, state).await,
         method::SESSION_TAKE_BACK => session::handle_session_take_back(request, state).await,
+        method::SESSION_TAKE_OVER => {
+            Box::pin(session::handle_session_take_over(request, state)).await
+        }
         method::MOVE_PEERS => handover::handle_move_peers(request, state).await,
         method::MOVE_ALLOW_TARGET => handover::handle_move_allow_target(request, state).await,
         method::MOVE_ALLOW_SOURCE => handover::handle_move_allow_source(request, state).await,
@@ -1062,6 +1065,7 @@ fn mutation_target(request: &Request) -> Option<&str> {
         method::SESSION_REMOVE_TREE
             | method::SESSION_TAKE_BACK
             | method::SESSION_REMOVE_DISCARDING_WORK
+            | method::SESSION_TAKE_OVER
             | method::SESSION_RESIZE
             | method::SESSION_SET_METADATA
             | method::SESSION_RENAME

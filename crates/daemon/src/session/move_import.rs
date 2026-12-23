@@ -169,6 +169,8 @@ struct Import {
     config_home: PathBuf,
     /// The commit of an earlier capture this host keeps for the session.
     prepared: Option<String>,
+    /// The code is in the repository already.
+    from_kept: bool,
 }
 
 /// Imports the code and the conversation; reverts both when either fails.
@@ -188,6 +190,8 @@ fn import(
         code: &work.manifest.code,
         area,
         prepared: work.prepared.as_deref(),
+        // A take-over starts from what this host was sent earlier.
+        kept: work.from_kept,
         destination: Destination {
             new_worktree: &new_worktree,
             kept: work.kept.clone(),
@@ -473,6 +477,7 @@ impl SessionRegistry {
             .ok_or_else(|| refused("move_blocked", "this host makes no session worktrees"))?;
         let session_id = SessionId(record.session_id.clone());
         let work = Import {
+            from_kept: record.checkpoint_id.is_some(),
             context,
             directory: directory.clone(),
             manifest: manifest.clone(),
@@ -967,7 +972,7 @@ impl SessionRegistry {
             }
         };
         if outcome == Some(HandoverOutcome::Committed) {
-            self.after_commit(move_id).await;
+            self.after_commit(move_id, true).await;
         }
         Ok(outcome)
     }
@@ -1032,7 +1037,7 @@ impl SessionRegistry {
         move_id: &str,
     ) -> Result<(), ProtocolError> {
         self.install_under_locks(session_id, move_id).await?;
-        self.after_commit(move_id).await;
+        self.after_commit(move_id, false).await;
         Ok(())
     }
 
@@ -1047,7 +1052,7 @@ impl SessionRegistry {
     }
 
     /// Drops the files of a committed move and starts its session.
-    async fn after_commit(&self, move_id: &str) {
+    async fn after_commit(&self, move_id: &str, starts_later: bool) {
         // A registry without a directory for move data staged nothing there.
         if let Ok(root) = self.move_root() {
             let (owned, limits) = (move_id.to_owned(), self.inner.config.move_limits);
@@ -1066,6 +1071,15 @@ impl SessionRegistry {
                 );
             }
         }
+        let taken_over = self
+            .find_move(move_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.checkpoint_id.is_some());
+        if starts_later && taken_over {
+            return;
+        }
         let registry = self.clone();
         let move_id = move_id.to_owned();
         tokio::spawn(async move { registry.start_moved_in(&move_id).await });
@@ -1078,6 +1092,8 @@ impl SessionRegistry {
                 return Ok(());
             };
             let id = SessionId(record.session_id.clone());
+            #[cfg(test)]
+            self.hold_moved_start(&id).await;
             if !self.claim_start(&id, move_id).await? {
                 return Ok(());
             }
@@ -1098,7 +1114,18 @@ impl SessionRegistry {
                         "a moved session did not start; recovery: resume it once the cause \
                          is removed"
                     );
-                    self.write_step(&id, move_id, MoveStep::StartFailed, Some(error.code))
+                    let claimed = self.entry_custody(&id).await?.is_some_and(|custody| {
+                        matches!(
+                            custody.state,
+                            CustodyState::Conflict | CustodyState::Superseded
+                        )
+                    });
+                    let reason = if claimed {
+                        protocol::MOVE_CLAIMED_ELSEWHERE.to_owned()
+                    } else {
+                        error.code
+                    };
+                    self.write_step(&id, move_id, MoveStep::StartFailed, Some(reason))
                         .await
                 }
             }

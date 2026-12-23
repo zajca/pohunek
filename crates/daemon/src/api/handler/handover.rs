@@ -183,11 +183,14 @@ pub(super) async fn handle_handover_prepare_drop(
     let dropped = async {
         let params = parse_params::<HandoverPrepareDropParams>(request)?;
         let source = prepare_peer(state, &params.session_id, &params.source_host_id).await?;
-        let dropped = state
+        let (dropped, taken_over) = state
             .sessions
-            .drop_preparation(&params.session_id, &source)
+            .answer_prepare_drop(&params.session_id, &source)
             .await?;
-        Ok(HandoverPrepareDropResult { dropped })
+        Ok(HandoverPrepareDropResult {
+            dropped,
+            taken_over,
+        })
     };
     respond(request, dropped.await)
 }

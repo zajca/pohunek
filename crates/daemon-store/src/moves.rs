@@ -446,6 +446,18 @@ impl Store {
         let mut committed = current;
         committed.outcome = Some(MoveOutcome::Committed);
         committed.step = MoveStep::Committed;
+        // The host a session is taken over from does not know yet; the word it
+        // is owed is part of the commit.
+        if committed.checkpoint_id.is_some() {
+            committed.notice_epoch = Some(committed.epoch_to);
+            committed.peer_acknowledged = false;
+        }
+        // The host a session is taken over from does not know yet; the word it
+        // is owed is part of the commit.
+        if committed.checkpoint_id.is_some() {
+            committed.notice_epoch = Some(committed.epoch_to);
+            committed.peer_acknowledged = false;
+        }
         now.clone_into(&mut committed.updated_at);
         upsert_move(&mut records, &committed);
         match records

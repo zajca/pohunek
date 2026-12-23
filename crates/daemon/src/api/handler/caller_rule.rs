@@ -102,6 +102,7 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         method::SESSION_NEW => CallerRule::SpawnAttested,
         method::SESSION_ADOPT
         | method::SESSION_TAKE_BACK
+        | method::SESSION_TAKE_OVER
         | method::MOVE_ALLOW_TARGET
         | method::MOVE_ALLOW_SOURCE
         | method::PACKAGE_BIND_PROFILE

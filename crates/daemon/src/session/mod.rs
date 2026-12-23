@@ -170,6 +170,7 @@ pub(crate) use move_preflight::launch_args_digest;
 mod move_record;
 mod move_source;
 mod move_stream;
+pub(crate) mod move_take_over;
 use detector::DetectionSnapshot;
 mod diff;
 mod forward;
@@ -1224,6 +1225,9 @@ struct SessionRegistryInner {
     /// intent commit.
     #[cfg(test)]
     stop_intent_hold: std::sync::Mutex<Option<crate::runtime::lifecycle::tests::StartGate>>,
+    /// Holds the next start of a moved-in session before it claims it.
+    #[cfg(test)]
+    moved_start_hold: std::sync::Mutex<Option<crate::runtime::lifecycle::tests::StartGate>>,
     /// Holds the next input a watcher received, after it was counted as pending
     /// and before it is applied, together with the name of the watcher.
     #[cfg(test)]
@@ -3369,6 +3373,8 @@ impl SessionRegistry {
                 #[cfg(test)]
                 stop_intent_hold: std::sync::Mutex::new(None),
                 #[cfg(test)]
+                moved_start_hold: std::sync::Mutex::new(None),
+                #[cfg(test)]
                 input_hold: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 native_id_hold: std::sync::Mutex::new(None),
@@ -4788,6 +4794,40 @@ impl SessionRegistry {
             gate.entered.notify_one();
             gate.release.notified().await;
         }
+    }
+
+    /// Parks the start of a moved-in session when a test armed the hold.
+    #[cfg(test)]
+    async fn hold_moved_start(&self, id: &SessionId) {
+        let gate = self
+            .inner
+            .moved_start_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|gate| gate.session_id.as_deref().is_none_or(|held| held == id.0));
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
+    /// Arms a hold that parks the next start of the moved-in session `id`.
+    #[cfg(test)]
+    pub(crate) fn hold_next_moved_start(
+        &self,
+        id: &SessionId,
+    ) -> crate::runtime::lifecycle::tests::StartGate {
+        let gate = crate::runtime::lifecycle::tests::StartGate {
+            session_id: Some(id.0.clone()),
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        };
+        *self
+            .inner
+            .moved_start_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate.clone());
+        gate
     }
 
     /// Parks a stop before its durable intent commit when a test armed the

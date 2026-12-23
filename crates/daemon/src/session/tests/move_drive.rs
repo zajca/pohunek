@@ -43,7 +43,7 @@ pub(super) fn private(path: &Path, text: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("private file");
 }
 
-fn overlays(peer_id: &str, address: IpAddr, port: u16) -> OverlayRegistry {
+pub(super) fn overlays(peer_id: &str, address: IpAddr, port: u16) -> OverlayRegistry {
     let transport: Arc<dyn OverlayTransport> =
         Arc::new(ScriptedOverlay::listing(vec![peer(Some(peer_id), address)]));
     OverlayRegistry::new(vec![
@@ -60,16 +60,28 @@ pub(super) async fn serve(target: &Target, stop: &CancellationToken) -> (String,
         &target.root.join("move.toml"),
         &format!("[[receive]]\nhost_id = \"{SOURCE}\"\npeer = \"netbird:peer-a\"\n"),
     );
+    serve_as(target, "peer-a", stop).await
+}
+
+/// Serves `host` to a caller its overlay lists as `caller`, leaving its
+/// `move.toml` as it is.
+pub(super) async fn serve_as(
+    host: &Target,
+    caller: &str,
+    stop: &CancellationToken,
+) -> (String, u16) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&host.root, fs::Permissions::from_mode(0o700)).expect("private root");
     let governance = Arc::new(HostGovernanceService::open_test());
     let host_id = governance.host_id().expect("host id").to_string();
     let state = DaemonState::new(
         HealthInfo::new("test"),
-        target.registry.clone(),
+        host.registry.clone(),
         governance,
-        overlays("peer-a", CALLER, 18_722),
+        overlays(caller, CALLER, 18_722),
         OverlaySource::Default,
     )
-    .with_move_config_dir(target.root.clone())
+    .with_move_config_dir(host.root.clone())
     .with_transport(ControlTransport::Remote)
     .with_remote_peer(SocketAddr::new(CALLER, 40_000));
     let address = crate::api::serve_loopback(state, stop).await;

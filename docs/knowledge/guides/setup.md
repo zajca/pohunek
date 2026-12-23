@@ -234,7 +234,7 @@ host of a move for an answer it owes, doubling from the first to the second) and
 `stream_idle_timeout_ms = 30000` (`1000..=3600000`, silence that ends a part
 stream), `record_max_age_days = 90` (`1..=3650`, how long a settled move stays
 recorded once the other host is known to hold its outcome; an unacknowledged one
-is never forgotten) `max_records = 1000` (`10..=100000`; above it the oldest
+is never forgotten) `take_over_probes = 3` (`2..=20`; how often the owner of a session is asked, `retry_initial_ms` apart, before `session take-over` counts it silent) `max_records = 1000` (`10..=100000`; above it the oldest
 revoked and rolled back moves are forgotten early), `turn_settle_ms = 10000`, `first_screen_wait_ms = 15000` (longest
 wait for a moved agent's first screen)
 (`100..=600000`, how long an agent that asked to move itself has to stay idle

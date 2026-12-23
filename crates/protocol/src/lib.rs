@@ -94,8 +94,9 @@ pub use condition::{SessionCondition, SessionRecovery};
 pub use custody::{
     CustodyState, HostRef, MoveAwaits, MoveStep, SessionCustody, SessionMoveCancelParams,
     SessionMoveCancelResult, SessionMoveParams, SessionMoveResult, SessionPreparation,
-    SessionTakeBackParams, SessionTakeBackResult, MOVE_COMMIT_UNANSWERED,
-    MOVE_CONVERSATION_EXPIRED, MOVE_NEWER_WORK_HERE,
+    SessionTakeBackParams, SessionTakeBackResult, SessionTakeOverParams, SessionTakeOverResult,
+    MOVE_CLAIMED_ELSEWHERE, MOVE_COMMIT_UNANSWERED, MOVE_CONVERSATION_EXPIRED,
+    MOVE_NEWER_WORK_HERE,
 };
 #[doc(inline)]
 pub use decimal::{
@@ -153,8 +154,9 @@ pub use handover::{
     HandoverPrepareCompleteResult, HandoverPrepareDropParams, HandoverPrepareDropResult,
     HandoverPrepareParams, HandoverResolveParams, HandoverResolveResult, HandoverStageParams,
     HandoverStageResult, HandoverStreamReply, HandoverSupersedeParams, HandoverSupersedeResult,
-    MoveAllowSourceParams, MoveAllowTargetParams, MoveFinding, MovePeer, MovePeersResult,
-    MoveRequestedBy, MoveSendEntry, MoveTargetLimits, SessionMovePolicy, SupersedeEffect,
+    HandoverTakenOver, MoveAllowSourceParams, MoveAllowTargetParams, MoveFinding, MovePeer,
+    MovePeersResult, MoveRequestedBy, MoveSendEntry, MoveTargetLimits, SessionMovePolicy,
+    SupersedeEffect,
 };
 #[doc(inline)]
 #[doc(inline)]

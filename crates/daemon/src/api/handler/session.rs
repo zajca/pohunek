@@ -5,17 +5,14 @@
 //! registry — not this module — owns all session state and locking; these fns
 //! are thin transport glue.
 
+use crate::session_move::peer::PeerLinks;
+use crate::session_move::take_over::take_over;
 use protocol::{
     ErrorClass, ProtocolError, Request, Response, SessionAdoptParams, SessionAttachParams,
     SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams,
     SessionDetectionParams, SessionDiffParams, SessionId, SessionInputParams, SessionListParams,
     SessionLossGroupsParams, SessionNewHookQuestion, SessionNewParams, SessionNewResult,
-    SessionOutputParams, SessionReadParams, SessionReleaseAgentParams,
-    SessionRemoveDiscardingWorkParams, SessionRemoveTreeParams, SessionRenameParams,
-    SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams,
-    SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams,
-    SessionSearchParams, SessionSetMetadataParams, SessionTakeBackParams, SessionWaitParams,
-    SessionWaitTurnParams,
+    SessionOutputParams, SessionReadParams, SessionReleaseAgentParams, SessionRemoveDiscardingWorkParams, SessionRemoveTreeParams, SessionRenameParams, SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams, SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams, SessionSearchParams, SessionSetMetadataParams, SessionTakeBackParams, SessionWaitParams, SessionWaitTurnParams, SessionTakeOverParams,
 };
 
 use super::caller_rule::tree_of;
@@ -124,6 +121,53 @@ pub(super) async fn handle_session_take_back(request: &Request, state: &DaemonSt
         }
     };
     match state.sessions.take_back(&params, &own_host_id).await {
+        Ok(result) => ok_value(request, &result),
+        Err(err) => error_value(request, err),
+    }
+}
+
+/// `session.take_over`: served on the local control socket only, because it
+/// decides which host owns a session.
+pub(super) async fn handle_session_take_over(request: &Request, state: &DaemonState) -> Response {
+    if state.transport != ControlTransport::Local {
+        return error_value(
+            request,
+            ProtocolError::new(
+                ErrorClass::Daemon,
+                "session_take_over_local_only",
+                "taking a session over is served on the local control socket only",
+                Some("run the command on the host that is to run the session".to_owned()),
+            ),
+        );
+    }
+    let taken = async {
+        let params = parse_params::<SessionTakeOverParams>(request)?;
+        if !state.sessions.session_move_enabled() {
+            return Err(ProtocolError::new(
+                ErrorClass::Daemon,
+                "session_move_unsupported",
+                "this daemon does not move sessions",
+                None,
+            ));
+        }
+        let own_host_id = state.governance.host_id().map_err(|error| {
+            ProtocolError::new(
+                ErrorClass::Daemon,
+                "move_host_identity_unavailable",
+                format!("this host's identity cannot be read: {error}"),
+                None,
+            )
+        })?;
+        let peers = PeerLinks::new(state.discovery.registry().clone());
+        Box::pin(take_over(
+            &state.sessions,
+            &peers,
+            &params,
+            &own_host_id.to_string(),
+        ))
+        .await
+    };
+    match taken.await {
         Ok(result) => ok_value(request, &result),
         Err(err) => error_value(request, err),
     }

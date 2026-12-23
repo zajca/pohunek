@@ -1038,6 +1038,39 @@ impl ProtocolError {
         )
     }
 
+    /// The canonical `runtime/session_take_over_refused` error.
+    /// Code is stable: `session_take_over_refused`.
+    #[must_use]
+    pub fn session_take_over_refused(reason: &'static str) -> Self {
+        Self::new(
+            ErrorClass::Runtime,
+            "session_take_over_refused",
+            format!("the session cannot be taken over (reason={reason})"),
+            None,
+        )
+    }
+
+    /// The canonical `runtime/session_take_over_conflict` error: the session is
+    /// stored here, and `claimant` claims it too. `running` says whether its
+    /// agent runs here.
+    /// Code is stable: `session_take_over_conflict`.
+    #[must_use]
+    pub fn session_take_over_conflict(session_id: &str, claimant: &str, running: bool) -> Self {
+        let agent = if running {
+            "its agent runs here"
+        } else {
+            "its agent was not started"
+        };
+        Self::new(
+            ErrorClass::Runtime,
+            "session_take_over_conflict",
+            format!("the session is stored here and {agent}: host {claimant} claims it too"),
+            Some(format!(
+                "run `pohunek session take-back {session_id}` on the host that is to keep it"
+            )),
+        )
+    }
+
     /// The canonical `daemon/move_peer_not_allowed` error: the caller or the
     /// named host is not admitted for session moves. `reason` names which
     /// check failed and never repeats a value the caller sent.

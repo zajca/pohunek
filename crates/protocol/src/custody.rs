@@ -159,6 +159,9 @@ pub const MOVE_CONVERSATION_EXPIRED: &str = "conversation_expired";
 /// what the other host took the session over from.
 pub const MOVE_NEWER_WORK_HERE: &str = "newer_work_here";
 
+/// Why a session that was brought here was not started: another host claims it.
+pub const MOVE_CLAIMED_ELSEWHERE: &str = "claimed_elsewhere";
+
 /// Parameters of `session.take_back`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -181,6 +184,44 @@ pub struct SessionTakeBackParams {
 pub struct SessionTakeBackResult {
     /// The session as this host owns it.
     pub session: SessionInfo,
+}
+
+/// Parameters of `session.take_over`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionTakeOverParams.ts"))]
+#[serde(deny_unknown_fields)]
+pub struct SessionTakeOverParams {
+    /// Session to start here from what its host sent ahead.
+    pub session_id: SessionId,
+    /// The caller accepts that the other copy may still run and may hold newer
+    /// work, which is not included. Without it only the plan is answered.
+    #[serde(default)]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub confirm: bool,
+}
+
+/// Result of `session.take_over`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionTakeOverResult.ts"))]
+pub struct SessionTakeOverResult {
+    /// The host that owns the session and does not answer.
+    pub peer: HostRef,
+    /// The session's name there, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub name: Option<String>,
+    /// When the state this host holds was captured (RFC 3339, that host's
+    /// clock).
+    pub captured_at: String,
+    /// How old that state is by this host's clock, in seconds.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub age_seconds: u64,
+    /// The session as this host owns it; absent from a plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub session: Option<SessionInfo>,
 }
 
 /// Parameters of `session.move`.

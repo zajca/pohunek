@@ -24,6 +24,7 @@ use super::allow_list;
 use super::drive::{upload_slot, Driver, Opener};
 use super::peer::{call_error, PeerLinks};
 use crate::checkpoint::{keep_captured, HostRef as ManifestHost, Preparation};
+use crate::session::OwnerClaim;
 use crate::session::{CaptureRequest, SessionRegistry, TurnState};
 use crate::store::{CheckpointRecord, MoveRequester, MoveRole};
 
@@ -133,7 +134,7 @@ impl Preparer {
         let list = self.list().await?;
         let next = self.prepare_due(&list).await;
         // A host that does not answer a drop must not delay what is due.
-        let owed = self.tidy(&list).await;
+        let owed = Box::pin(self.tidy(&list)).await;
         next.into_iter().chain(owed).min()
     }
 
@@ -272,14 +273,35 @@ impl Preparer {
     async fn drop_there(&self, id: &SessionId, peer: &HostRef) -> Result<(), ProtocolError> {
         let limits = self.sessions.move_limits();
         let mut target = self.peers.connect(peer, limits.git_timeout).await?;
-        target
+        let answer = target
             .call::<method::HandoverPrepareDrop>(HandoverPrepareDropParams {
                 session_id: id.clone(),
                 source_host_id: self.host_id.clone(),
             })
             .await
-            .map(drop)
-            .map_err(call_error)
+            .map_err(call_error)?;
+        let Some(taken) = answer.taken_over else {
+            return Ok(());
+        };
+        let claim = OwnerClaim {
+            epoch: taken.epoch,
+            owner: peer.clone(),
+        };
+        self.sessions
+            .supersede_from_peer(
+                id,
+                &taken.move_id,
+                claim,
+                peer.clone(),
+                &self.host_id,
+                Some(&taken.checkpoint_id),
+            )
+            .await?;
+        // The target keeps what it holds until it has heard the answer.
+        Err(failed(
+            "prepare_taken_over",
+            "the target took the session over",
+        ))
     }
 
     async fn list(&self) -> Option<MovePeersResult> {

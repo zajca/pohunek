@@ -305,6 +305,7 @@ fn import(
             code,
             area,
             prepared: None,
+            kept: false,
             destination: Destination {
                 new_worktree: &path_for,
                 kept,
@@ -439,6 +440,7 @@ fn import_over(
             code,
             area,
             prepared,
+            kept: false,
             destination: Destination {
                 new_worktree: &path_for,
                 kept: None,

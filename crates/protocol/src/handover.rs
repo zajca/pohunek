@@ -337,11 +337,31 @@ pub struct HandoverPrepareDropParams {
     pub source_host_id: String,
 }
 
+/// A take-over of the caller's session its target has not been able to tell
+/// yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HandoverTakenOver.ts"))]
+pub struct HandoverTakenOver {
+    /// Id of the move that connects the two hosts from now on.
+    pub move_id: String,
+    /// The checkpoint the session was taken over from.
+    pub checkpoint_id: String,
+    /// The epoch the answering host owns the session at.
+    #[cfg_attr(feature = "ts", ts(type = "number"))]
+    pub epoch: u64,
+}
+
 /// Result of `handover.prepare_drop`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export, export_to = "HandoverPrepareDropResult.ts"))]
 pub struct HandoverPrepareDropResult {
+    /// The take-over of the session the caller has not learned of; nothing was
+    /// dropped then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub taken_over: Option<HandoverTakenOver>,
     /// Whether this host held anything of the session.
     pub dropped: bool,
 }
