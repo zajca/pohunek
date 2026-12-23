@@ -53,12 +53,20 @@ pub(super) fn configuration(plan: &Plan) -> Value {
     let read_only = plan.read_only_disks.len() + plan.tool_disks.len();
     let drives: Vec<Value> = (0..=read_only)
         .map(|index| {
-            json!({
+            let writable = index == read_only;
+            let mut drive = json!({
                 "drive_id": format!("disk{index}"),
                 "path_on_host": disk_path(index),
                 "is_root_device": false,
-                "is_read_only": index < read_only,
-            })
+                "is_read_only": !writable,
+            });
+            // The default, `Unsafe`, offers the guest no flush, so what it
+            // synced stays in the host's page cache and a power loss of the
+            // host loses it. `Writeback` makes a flush an `fsync` of the disk.
+            if writable {
+                drive["cache_type"] = json!("Writeback");
+            }
+            drive
         })
         .collect();
     json!({
