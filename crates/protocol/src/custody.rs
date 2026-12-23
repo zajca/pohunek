@@ -195,6 +195,67 @@ pub struct SessionTakeBackResult {
     pub session: SessionInfo,
 }
 
+/// Parameters of `session.remove` and `session.remove_accepting_unconfirmed`.
+///
+/// A bare session id is the shape every daemon of the protocol window
+/// understands. The object form adds what a person has to agree to, which it
+/// always states: another object is refused, not read as a removal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionRemoveParams.ts"))]
+#[serde(untagged)]
+pub enum SessionRemoveParams {
+    /// The session to remove; a removal that would lose work nothing else has
+    /// is refused.
+    Id(SessionId),
+    /// The session to remove, with the caller's acknowledgement.
+    Options {
+        /// The session to remove.
+        session_id: SessionId,
+        /// The caller accepts that newer work only this copy of a moved
+        /// session holds is lost.
+        lose_newer_work: bool,
+    },
+}
+
+impl SessionRemoveParams {
+    /// The removal of `session_id` that acknowledges the loss of newer work.
+    #[must_use]
+    pub fn losing_newer_work(session_id: SessionId) -> Self {
+        Self::Options {
+            session_id,
+            lose_newer_work: true,
+        }
+    }
+
+    /// The session and whether the loss of newer work is acknowledged.
+    #[must_use]
+    pub fn into_parts(self) -> (SessionId, bool) {
+        match self {
+            Self::Id(session_id) => (session_id, false),
+            Self::Options {
+                session_id,
+                lose_newer_work,
+            } => (session_id, lose_newer_work),
+        }
+    }
+}
+
+impl From<SessionId> for SessionRemoveParams {
+    fn from(session_id: SessionId) -> Self {
+        Self::Id(session_id)
+    }
+}
+
+/// Result of `session.keep`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionKeepResult.ts"))]
+pub struct SessionKeepResult {
+    /// The session, no longer saying that another host has newer work.
+    pub session: SessionInfo,
+}
+
 /// Parameters of `session.take_over`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

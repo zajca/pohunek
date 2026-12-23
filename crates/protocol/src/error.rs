@@ -1025,6 +1025,25 @@ impl ProtocolError {
         error
     }
 
+    /// The canonical `runtime/session_remove_newer_work` error: the copy of
+    /// `name` here holds work nothing else has. `peer` is the host that owns
+    /// the session, `age` how long ago the state it started from was taken.
+    /// Code is stable: `session_remove_newer_work`.
+    #[must_use]
+    pub fn session_remove_newer_work(name: &str, peer: &str, age: &str) -> Self {
+        Self::new(
+            ErrorClass::Runtime,
+            "session_remove_newer_work",
+            format!(
+                "{name} holds newer work than {peer} has, and only this copy has it: {peer} was \
+                 started from its state of {age}"
+            ),
+            Some(format!(
+                "to remove it all the same, acknowledge the loss: `pohunek session rm {name} --yes`"
+            )),
+        )
+    }
+
     /// The canonical `runtime/session_take_back_refused` error.
     ///
     /// `reason` is `not_moved`, `move_running` or `unconfirmed`.

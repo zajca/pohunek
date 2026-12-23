@@ -18,14 +18,14 @@
 // Rust guideline compliant 2026-06-26
 
 use protocol::{
-    CustodyState, HostRef, MoveStep, ProtocolError, SessionId, SessionTakeBackParams,
-    SessionTakeBackResult, SupersedeEffect,
+    CustodyState, HostRef, MoveStep, ProtocolError, SessionId, SessionKeepResult,
+    SessionRemoveResult, SessionTakeBackParams, SessionTakeBackResult, SupersedeEffect,
 };
 use tracing::{info, warn};
 
-use super::{move_error, not_durable_error, same_host};
+use super::{move_error, not_durable_error, same_host, CustodyUse};
 use crate::session::move_source::TurnState;
-use crate::session::{timestamp_now, SessionRegistry};
+use crate::session::{timestamp_now, SessionRegistry, UnansweredStop, UnconfirmedCleanup};
 use crate::store::{
     Custody, MoveOutcome, MoveRecord, MoveRequester, MoveRole, SentCheckpoint, Store, StoreMutation,
 };
@@ -168,6 +168,27 @@ fn taken_over_record(
         forgotten: false,
         peer_newer_work: false,
         checkpoint_id: Some(taken.checkpoint_id.to_owned()),
+    }
+}
+
+/// How long ago the checkpoint `id` was captured, which its id records.
+fn age_of_capture(id: Option<&str>) -> String {
+    let Some(seconds) = id
+        .and_then(|id| ulid::Ulid::from_string(id).ok())
+        .and_then(|id| id.datetime().elapsed().ok())
+        .map(|age| age.as_secs())
+    else {
+        return "an earlier time".to_owned();
+    };
+    let counted = |count: u64, unit: &str| {
+        let plural = if count == 1 { "" } else { "s" };
+        format!("{count} {unit}{plural} ago")
+    };
+    match seconds {
+        0..=59 => "less than a minute ago".to_owned(),
+        60..=3599 => counted(seconds / 60, "minute"),
+        3600..=86_399 => counted(seconds / 3600, "hour"),
+        _ => counted(seconds / 86_400, "day"),
     }
 }
 
@@ -766,6 +787,109 @@ impl SessionRegistry {
             self.entry_custody(id).await,
             Ok(Some(custody)) if custody.state == CustodyState::Superseded
         )
+    }
+
+    /// [`Self::remove_with`] with the owner's answer on newer work that only
+    /// this copy of a moved session holds.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::remove`], and `session_remove_newer_work` when
+    /// such work would be lost without `lose_newer_work`.
+    pub async fn remove_with_consent(
+        &self,
+        id: &SessionId,
+        cleanup: UnconfirmedCleanup,
+        lose_newer_work: bool,
+    ) -> Result<SessionRemoveResult, ProtocolError> {
+        self.refuse_losing_sandbox_work(id).await?;
+        let superseded = self.is_superseded(id).await;
+        let removed = self
+            .remove_with_unanswered(id, cleanup, UnansweredStop::Refuse, lose_newer_work)
+            .await?;
+        if superseded {
+            self.note_newer_work_dropped(id).await;
+        }
+        Ok(removed)
+    }
+
+    /// Whether `session.remove` of this one session may go on: the copy is
+    /// this host's to delete, and no work only it holds is lost unasked.
+    ///
+    /// # Errors
+    ///
+    /// Returns the custody refusal, `session_remove_newer_work` or the store
+    /// error.
+    pub(crate) async fn ensure_removable(
+        &self,
+        id: &SessionId,
+        lose_newer_work: bool,
+    ) -> Result<(), ProtocolError> {
+        self.ensure_custody(id, CustodyUse::Remove).await?;
+        if lose_newer_work {
+            return Ok(());
+        }
+        self.refuse_losing_newer_work(id).await
+    }
+
+    /// Refuses a removal that would lose work only the copy here holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns `session_remove_newer_work` or the store error.
+    async fn refuse_losing_newer_work(&self, id: &SessionId) -> Result<(), ProtocolError> {
+        if !self.is_superseded(id).await {
+            return Ok(());
+        }
+        let Some(record) = self.session_moves(id).await?.into_iter().find(|record| {
+            record.role == MoveRole::Source
+                && record.reason.as_deref() == Some(protocol::MOVE_NEWER_WORK_HERE)
+        }) else {
+            return Ok(());
+        };
+        let name = self
+            .inner
+            .sessions
+            .read()
+            .await
+            .get(id)
+            .and_then(|entry| entry.info.name.clone())
+            .unwrap_or_else(|| id.0.clone());
+        Err(ProtocolError::session_remove_newer_work(
+            &name,
+            &record.peer.label,
+            &age_of_capture(record.checkpoint_id.as_deref()),
+        ))
+    }
+
+    /// Stops saying that the other host has newer work of `id`. Nothing is
+    /// deleted on either host; a later word of newer work says it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns `session_not_found`, `session_external_read_only` or the store
+    /// error.
+    pub async fn keep_here(&self, id: &SessionId) -> Result<SessionKeepResult, ProtocolError> {
+        self.ensure_not_external(id).await?;
+        {
+            let _guard = self.lock_lifecycle(id).await;
+            let custody = self.entry_custody(id).await?;
+            if let Some(move_id) = custody.as_ref().and_then(|custody| custody.move_id.clone()) {
+                if let Some(mut record) = self
+                    .find_move(&move_id)
+                    .await?
+                    .filter(|record| record.role == MoveRole::Target && record.peer_newer_work)
+                {
+                    record.peer_newer_work = false;
+                    record.updated_at = timestamp_now();
+                    self.write_claim(id, custody.as_ref(), std::slice::from_ref(&record))
+                        .await?;
+                }
+            }
+        }
+        Ok(SessionKeepResult {
+            session: self.inspect(id).await?,
+        })
     }
 
     /// Queues the word that the copy of `id` with newer work was removed here.

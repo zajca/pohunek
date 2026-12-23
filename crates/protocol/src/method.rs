@@ -13,7 +13,7 @@ use crate::{
     DaemonDoctorResult, DaemonHealthResult, HandoverCheckParams, HandoverCheckResult,
     HandoverOpenParams, HandoverOpenResult, HandoverPrepareCompleteParams,
     HandoverPrepareCompleteResult, HandoverPrepareDropParams, HandoverPrepareDropResult,
-    HandoverPrepareParams, HandoverResolveParams, HandoverResolveResult, HandoverStageParams, HandoverStageResult, HandoverSupersedeParams, HandoverSupersedeResult, HookReview, HostCapabilities, HostDiscoverParams, HostGovernanceStatus, HostRecord, HostResolution, HostResolveParams, IntegrationDoctorParams, IntegrationDoctorResult, IntegrationInstallParams, IntegrationInstallResult, IntegrationStatusParams, IntegrationStatusResult, IntegrationUninstallParams, IntegrationUninstallResult, MoveAllowSourceParams, MoveAllowTargetParams, MovePeersResult, NotificationCreateParams, NotificationCreateResult, NotificationListParams, NotificationListResult, PackageBindProfileParams, PackageBindProfileResult, PackageChangeResult, PackageCreatePresetParams, PackageCreateProfileParams, PackageCreateProfileResult, PackageDoctorParams, PackageDoctorResult, PackageInspectParams, PackageInspectResult, PackageInstallParams, PackageInstallResult, PackageLinkParams, PackageListResult, PackageRemoveProfileParams, PackageRemoveProfileResult, PackageSelectParams, PackageSetEnabledParams, PackageUninstallParams, PackageUninstallResult, PluginIndexApplyParams, PluginIndexApplyResult, ProjectActionParams, ProjectActionResult, ProjectActionsParams, ProjectActionsResult, ProjectAddParams, ProjectAnswerHooksParams, ProjectCandidatesParams, ProjectCandidatesResult, ProjectHookScriptsParams, ProjectInfo, ProjectListParams, ProjectPromptParams, ProjectPromptResult, ProjectRemoveParams, ProjectRemoveResult, ProjectRenameParams, ProjectSetSandboxParams, ProjectShowParams, ProjectShowResult, SandboxSetupParams, SandboxStatus, SandboxTakeParams, SandboxTakeResult, SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult, SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult, SessionDiffParams, SessionDiffResult, SessionId, SessionInfo, SessionInputParams, SessionInputResult, SessionListParams, SessionLossGroupsParams, SessionLossGroupsResult, SessionMoveCancelParams, SessionMoveCancelResult, SessionMoveParams, SessionMoveResult, SessionNewParams, SessionNewResult, SessionOutputParams, SessionOutputResult, SessionReadParams, SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveDiscardingWorkParams, SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult, SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams, SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionRetentionResult, SessionScreenParams, SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult, SessionStopResult, SessionTakeBackParams, SessionTakeBackResult, SessionTakeOverParams, SessionTakeOverResult, SessionWaitParams, SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams, SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult, SessionPreparedResult,
+    HandoverPrepareParams, HandoverResolveParams, HandoverResolveResult, HandoverStageParams, HandoverStageResult, HandoverSupersedeParams, HandoverSupersedeResult, HookReview, HostCapabilities, HostDiscoverParams, HostGovernanceStatus, HostRecord, HostResolution, HostResolveParams, IntegrationDoctorParams, IntegrationDoctorResult, IntegrationInstallParams, IntegrationInstallResult, IntegrationStatusParams, IntegrationStatusResult, IntegrationUninstallParams, IntegrationUninstallResult, MoveAllowSourceParams, MoveAllowTargetParams, MovePeersResult, NotificationCreateParams, NotificationCreateResult, NotificationListParams, NotificationListResult, PackageBindProfileParams, PackageBindProfileResult, PackageChangeResult, PackageCreatePresetParams, PackageCreateProfileParams, PackageCreateProfileResult, PackageDoctorParams, PackageDoctorResult, PackageInspectParams, PackageInspectResult, PackageInstallParams, PackageInstallResult, PackageLinkParams, PackageListResult, PackageRemoveProfileParams, PackageRemoveProfileResult, PackageSelectParams, PackageSetEnabledParams, PackageUninstallParams, PackageUninstallResult, PluginIndexApplyParams, PluginIndexApplyResult, ProjectActionParams, ProjectActionResult, ProjectActionsParams, ProjectActionsResult, ProjectAddParams, ProjectAnswerHooksParams, ProjectCandidatesParams, ProjectCandidatesResult, ProjectHookScriptsParams, ProjectInfo, ProjectListParams, ProjectPromptParams, ProjectPromptResult, ProjectRemoveParams, ProjectRemoveResult, ProjectRenameParams, ProjectSetSandboxParams, ProjectShowParams, ProjectShowResult, SandboxSetupParams, SandboxStatus, SandboxTakeParams, SandboxTakeResult, SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult, SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult, SessionDiffParams, SessionDiffResult, SessionId, SessionInfo, SessionInputParams, SessionInputResult, SessionListParams, SessionLossGroupsParams, SessionLossGroupsResult, SessionMoveCancelParams, SessionMoveCancelResult, SessionMoveParams, SessionMoveResult, SessionNewParams, SessionNewResult, SessionOutputParams, SessionOutputResult, SessionReadParams, SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveDiscardingWorkParams, SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult, SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams, SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionRetentionResult, SessionScreenParams, SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult, SessionStopResult, SessionTakeBackParams, SessionTakeBackResult, SessionTakeOverParams, SessionTakeOverResult, SessionWaitParams, SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams, SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult, SessionPreparedResult, SessionKeepResult, SessionRemoveParams,
 };
 
 /// A typed control-protocol method contract.
@@ -174,9 +174,9 @@ method_table!(
     SessionRemove,
     SESSION_REMOVE,
     "session.remove",
-    SessionId,
+    SessionRemoveParams,
     SessionRemoveResult,
-    "SessionId",
+    "SessionRemoveParams",
     "SessionRemoveResult";
 
     /// Evict a session like `session.remove`, but accept the unreadable-marker
@@ -186,9 +186,9 @@ method_table!(
     SessionRemoveAcceptingUnconfirmed,
     SESSION_REMOVE_ACCEPTING_UNCONFIRMED,
     "session.remove_accepting_unconfirmed",
-    SessionId,
+    SessionRemoveParams,
     SessionRemoveResult,
-    "SessionId",
+    "SessionRemoveParams",
     "SessionRemoveResult";
 
     /// [`SessionRemove`] that also deletes work of the session's sandbox that
@@ -254,6 +254,15 @@ method_table!(
     SessionTakeBackResult,
     "SessionTakeBackParams",
     "SessionTakeBackResult";
+
+    /// Stop saying that another host has newer work of a session.
+    SessionKeep,
+    SESSION_KEEP,
+    "session.keep",
+    SessionId,
+    SessionKeepResult,
+    "SessionId",
+    "SessionKeepResult";
 
     /// Start a session here from what the host that owns it sent ahead.
     SessionTakeOver,

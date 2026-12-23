@@ -326,6 +326,18 @@ fn take_over_answer(script: &Script, request: &Request) -> Option<Result<Value, 
             json!({"peer": one["peer"], "name": one["name"],
                    "captured_at": one["captured_at"], "age_seconds": one["age_seconds"]})
         }
+        "session.remove"
+            if !request.params().is_object()
+                && script.listed.first().is_some_and(|session| {
+                    session["custody"]["reason"] == json!("newer_work_here")
+                }) =>
+        {
+            return Some(Err(ProtocolError::session_remove_newer_work(
+                "fix-login",
+                "mac-mini",
+                "38 minutes ago",
+            )))
+        }
         "session.remove" => {
             script
                 .written
@@ -2361,7 +2373,8 @@ fn removal(machines: &Machines, arguments: &[&str]) -> std::process::Command {
     command
 }
 
-const LOST: &str = "fix-login holds newer work than mac-mini has, and only this copy has it.";
+const LOST: &str = "fix-login holds newer work than mac-mini has, and only this copy has it: \
+                    mac-mini was started from its state of 38 minutes ago.";
 
 #[test]
 fn removing_newer_work_asks_once_and_a_bare_enter_keeps_it() {
@@ -2386,7 +2399,8 @@ fn removing_newer_work_asks_once_and_a_bare_enter_keeps_it() {
 #[test]
 fn removing_newer_work_without_a_terminal_needs_the_flag() {
     let (machines, written) = newer_work_here();
-    let command = "pohunek session rm fix-login --yes";
+    // The command that deletes names the session by its id.
+    let command = format!("pohunek session rm {SESSION} --yes");
 
     let (refused, code) = screen(
         &removal(&machines, &["fix-login"])
@@ -2443,7 +2457,9 @@ fn removing_newer_work_on_another_host_asks_the_same() {
 
     assert_eq!(code, Some(1), "{refused}");
     assert!(
-        refused.contains("pohunek --host mac-mini session rm fix-login --yes"),
+        refused.contains(&format!(
+            "pohunek --host mac-mini session rm {SESSION} --yes"
+        )),
         "{refused}"
     );
     assert!(written.lock().expect("written").is_empty());

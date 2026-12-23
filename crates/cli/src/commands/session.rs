@@ -22,10 +22,10 @@ use protocol::{
     SessionDiffParams, SessionId, SessionInfo, SessionInputParams, SessionInputResult,
     SessionInputWait, SessionListFilter, SessionListParams, SessionNewParams, SessionOutputParams,
     SessionReadFormat, SessionReadParams, SessionReadResult, SessionReadSource,
-    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams,
-    SessionResizeParams, SessionResumeParams, SessionRetentionParams, SessionRetentionResult,
-    SessionRuntimeIdentity, SessionScreenParams, SessionSetMetadataParams, SessionState,
-    SessionStopResult, SessionTreeOutcome, SessionTurnCursor, SessionTurnEventKind,
+    SessionRemoveParams, SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult,
+    SessionRenameParams, SessionResizeParams, SessionResumeParams, SessionRetentionParams,
+    SessionRetentionResult, SessionRuntimeIdentity, SessionScreenParams, SessionSetMetadataParams,
+    SessionState, SessionStopResult, SessionTreeOutcome, SessionTurnCursor, SessionTurnEventKind,
     SessionTurnProgress, SessionWaitParams, SessionWaitTurnParams, SessionWaitTurnReason,
     SessionWaitTurnResult, SessionWarningKind, StateSource, SubagentLifecycle, TerminalWatermark,
     MAX_SESSION_INPUT_BYTES, MAX_SESSION_OUTPUT_BYTES, MAX_SESSION_READ_LINES,
@@ -44,7 +44,8 @@ use super::hooks_question;
 use super::plugin::sanitize;
 pub(crate) use super::session_detection::run_detection;
 use super::session_labels::{
-    attach_ownership_label, preparation_label, print_inspect_note, print_list_notes,
+    accept_loss, attach_ownership_label, newer_work_refusal, preparation_label, print_inspect_note,
+    print_list_notes,
 };
 use super::{host_fanout, sandbox};
 use crate::client::{Client, PinnedHost};
@@ -1288,7 +1289,7 @@ pub(crate) async fn ensure_lifecycle_allowed(
     paths: &Paths,
     target: &Target,
     operation: &'static str,
-) -> Result<Option<SessionInfo>, CliError> {
+) -> Result<(), CliError> {
     let mut sdk = Client::connect_pinned(host, paths).await?.into_sdk();
     let sessions = sdk
         .call::<protocol::method::SessionList>(SessionListParams {
@@ -1309,9 +1310,7 @@ pub(crate) async fn ensure_lifecycle_allowed(
             session_id: target.session_id.clone(),
         });
     }
-    Ok(sessions
-        .into_iter()
-        .find(|session| session.id.0 == target.session_id))
+    Ok(())
 }
 
 /// Run `session stop` against the daemon for `host`.

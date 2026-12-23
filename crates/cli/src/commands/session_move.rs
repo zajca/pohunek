@@ -113,6 +113,14 @@ pub(crate) enum MoveCommand {
         json: bool,
     },
 
+    /// Stop showing that another host has newer work of a session. Nothing is
+    /// deleted on either host.
+    #[command(hide = true)]
+    Keep {
+        /// Session target: `session-id` or `<host>/<session-id>`.
+        target: Target,
+    },
+
     /// Own a moved session again when its other host is gone.
     #[command(hide = true)]
     TakeBack {
@@ -149,7 +157,9 @@ impl MoveCommand {
             Self::Move {
                 to, session: None, ..
             } => vec![global, to],
-            Self::TakeBack { target, .. } => vec![target_host(target, global)],
+            Self::TakeBack { target, .. } | Self::Keep { target } => {
+                vec![target_host(target, global)]
+            }
             Self::TakeOver { .. } => vec![global],
         }
     }
@@ -189,6 +199,10 @@ impl MoveCommand {
             }
             Self::TakeOver { session, yes, json } => {
                 take_over::run(global, paths, session.as_deref(), yes, json).await
+            }
+            Self::Keep { target } => {
+                let host = effective_host(global, Some(&target));
+                run_keep(&host, paths, &target).await
             }
             Self::TakeBack { target, yes } => {
                 let host = effective_host(global, Some(&target));
@@ -947,6 +961,25 @@ fn spoken(duration: Duration) -> String {
 }
 
 /// Takes back a session whose other host is gone.
+async fn run_keep(host: &str, paths: &Paths, target: &Target) -> Result<ExitCode, CliError> {
+    let pinned = PinnedHost::resolve(host).await?;
+    let id = SessionId(
+        resolve_target_pinned(&pinned, paths, target)
+            .await?
+            .session_id,
+    );
+    let mut client = Client::connect_pinned(&pinned, paths).await?.into_sdk();
+    let kept = client
+        .call::<method::SessionKeep>(id)
+        .await
+        .map_err(map_client_error)?;
+    println!(
+        "{} stays as it is here. Nothing was deleted; the other copy stays on its host.",
+        display_name(&kept.session)
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
 async fn run_take_back(
     host: &str,
     paths: &Paths,

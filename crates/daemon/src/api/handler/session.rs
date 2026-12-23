@@ -12,7 +12,7 @@ use protocol::{
     SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams,
     SessionDetectionParams, SessionDiffParams, SessionId, SessionInputParams, SessionListParams,
     SessionLossGroupsParams, SessionNewHookQuestion, SessionNewParams, SessionNewResult,
-    SessionOutputParams, SessionReadParams, SessionReleaseAgentParams, SessionRemoveDiscardingWorkParams, SessionRemoveTreeParams, SessionRenameParams, SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams, SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams, SessionSearchParams, SessionSetMetadataParams, SessionTakeBackParams, SessionWaitParams, SessionWaitTurnParams, SessionTakeOverParams, SessionPreparedResult,
+    SessionOutputParams, SessionReadParams, SessionReleaseAgentParams, SessionRemoveDiscardingWorkParams, SessionRemoveTreeParams, SessionRenameParams, SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams, SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams, SessionSearchParams, SessionSetMetadataParams, SessionTakeBackParams, SessionWaitParams, SessionWaitTurnParams, SessionTakeOverParams, SessionPreparedResult, SessionRemoveParams,
 };
 
 use super::caller_rule::tree_of;
@@ -160,6 +160,18 @@ pub(super) async fn handle_session_take_over(request: &Request, state: &DaemonSt
         .await
     };
     match taken.await {
+        Ok(result) => ok_value(request, &result),
+        Err(err) => error_value(request, err),
+    }
+}
+
+/// `session.keep`: the note about newer work on the other host is dismissed.
+pub(super) async fn handle_session_keep(request: &Request, sessions: &SessionRegistry) -> Response {
+    let id = match parse_params::<SessionId>(request) {
+        Ok(id) => id,
+        Err(err) => return error_value(request, err),
+    };
+    match sessions.keep_here(&id).await {
         Ok(result) => ok_value(request, &result),
         Err(err) => error_value(request, err),
     }
@@ -367,11 +379,14 @@ async fn remove_session(
     sessions: &SessionRegistry,
     cleanup: UnconfirmedCleanup,
 ) -> Response {
-    let id = match parse_params::<SessionId>(request) {
-        Ok(id) => id,
+    let (id, lose_newer_work) = match parse_params::<SessionRemoveParams>(request) {
+        Ok(params) => params.into_parts(),
         Err(err) => return error_value(request, err),
     };
-    match sessions.remove_with(&id, cleanup).await {
+    match sessions
+        .remove_with_consent(&id, cleanup, lose_newer_work)
+        .await
+    {
         Ok(result) => ok_value(request, &result),
         Err(err) => error_value(request, err),
     }

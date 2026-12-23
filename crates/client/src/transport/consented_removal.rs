@@ -2,7 +2,7 @@
 
 // Rust guideline compliant 2026-12-23
 
-use protocol::{SessionId, SessionRemoveResult};
+use protocol::{SessionRemoveParams, SessionRemoveResult};
 
 use super::{Client, ClientError, SESSION_REMOVE_REQUEST_BUDGET_MS};
 
@@ -15,10 +15,10 @@ impl Client {
     /// deadline elapses.
     pub async fn session_remove_accepting_unconfirmed(
         &mut self,
-        session_id: SessionId,
+        params: impl Into<SessionRemoveParams>,
     ) -> Result<SessionRemoveResult, ClientError> {
         self.call_lifecycle::<protocol::method::SessionRemoveAcceptingUnconfirmed>(
-            session_id,
+            params.into(),
             SESSION_REMOVE_REQUEST_BUDGET_MS,
             |host, timeout| ClientError::SessionRemoveOutcomeUnknown { host, timeout },
         )

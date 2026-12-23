@@ -5424,7 +5424,7 @@ fn session_remove_accepting_unconfirmed_is_an_additive_method_with_the_remove_sh
     };
     let remove = spec(method::SESSION_REMOVE);
     let accepting = spec(method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED);
-    assert_eq!(remove.params_ts, "SessionId");
+    assert_eq!(remove.params_ts, "SessionRemoveParams");
     assert_eq!(accepting.params_ts, remove.params_ts);
     assert_eq!(accepting.output_ts, remove.output_ts);
 }

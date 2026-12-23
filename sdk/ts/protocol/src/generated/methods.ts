@@ -107,6 +107,7 @@ import type {
   SessionInfo,
   SessionInputParams,
   SessionInputResult,
+  SessionKeepResult,
   SessionListParams,
   SessionLossGroupsParams,
   SessionLossGroupsResult,
@@ -123,7 +124,7 @@ import type {
   SessionReadResult,
   SessionReleaseAgentParams,
   SessionReleaseAgentResult,
-  SessionRemoveDiscardingWorkParams,
+  SessionRemoveDiscardingWorkParams, SessionRemoveParams,
   SessionRemoveResult,
   SessionRemoveTreeParams,
   SessionRemoveTreeResult,
@@ -224,6 +225,7 @@ export interface Methods {
   "session.diff": { params: SessionDiffParams; output: SessionDiffResult };
   "session.input": { params: SessionInputParams; output: SessionInputResult };
   "session.inspect": { params: SessionId; output: SessionInfo };
+  "session.keep": { params: SessionId; output: SessionKeepResult };
   "session.list": { params: SessionListParams; output: SessionInfo[] };
   "session.loss_groups": { params: SessionLossGroupsParams; output: SessionLossGroupsResult };
   "session.move": { params: SessionMoveParams; output: SessionMoveResult };
@@ -233,8 +235,8 @@ export interface Methods {
   "session.prepared": { params: null; output: SessionPreparedResult };
   "session.read": { params: SessionReadParams; output: SessionReadResult };
   "session.release_agent": { params: SessionReleaseAgentParams; output: SessionReleaseAgentResult };
-  "session.remove": { params: SessionId; output: SessionRemoveResult };
-  "session.remove_accepting_unconfirmed": { params: SessionId; output: SessionRemoveResult };
+  "session.remove": { params: SessionRemoveParams; output: SessionRemoveResult };
+  "session.remove_accepting_unconfirmed": { params: SessionRemoveParams; output: SessionRemoveResult };
   "session.remove_discarding_work": { params: SessionRemoveDiscardingWorkParams; output: SessionRemoveResult };
   "session.remove_tree": { params: SessionRemoveTreeParams; output: SessionRemoveTreeResult };
   "session.rename": { params: SessionRenameParams; output: SessionRenameResult };
@@ -320,6 +322,7 @@ export const METHOD_NAMES = [
   "session.diff",
   "session.input",
   "session.inspect",
+  "session.keep",
   "session.list",
   "session.loss_groups",
   "session.move",

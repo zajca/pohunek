@@ -12,7 +12,7 @@ use super::session::format_age;
 use serde::Serialize;
 
 use protocol::{
-    method, CustodyState, MoveStep, PreparedSession, SessionInfo, SessionListParams,
+    method, CustodyState, MoveStep, PreparedSession, ProtocolError, SessionInfo, SessionListParams,
     MOVE_NEWER_WORK_HERE,
 };
 
@@ -20,7 +20,7 @@ use super::plugin::sanitize;
 use crate::client::{Client, PinnedHost};
 use crate::error::CliError;
 use crate::paths::Paths;
-use crate::target::is_local_host;
+use crate::target::{is_local_host, Target};
 
 /// The ownership row: the current owner's label and how many clients are
 /// attached to the session, as the daemon reported the view.
@@ -108,6 +108,8 @@ pub(super) enum Effect {
     KeepOtherCopy,
     /// Deletes a copy that holds work nothing else has.
     DeleteNewerWork,
+    /// Stops saying that another host has newer work; nothing is deleted.
+    DismissNote,
     /// Says what a take-over would do and changes nothing.
     PlanTakeOver,
     /// Starts the session here from the state sent ahead.
@@ -268,6 +270,12 @@ pub(super) fn moved_note(
                  {peer}, stopped and kept. Nothing has to be done to keep this one."
             ),
             vec![
+                Choice::new(
+                    "stop showing this",
+                    format!("{pohunek} session keep {here}"),
+                    Effect::DismissNote,
+                )
+                .with_consequence("nothing is deleted"),
                 Choice::new(
                     "see the newer work",
                     format!("{remote} session inspect {there}"),
@@ -507,30 +515,20 @@ pub(crate) async fn run_list_moved(host: &str, paths: &Paths) -> Result<(), CliE
     Ok(())
 }
 
-/// Asks before `session rm` deletes work only this copy has. `false` when the
-/// removal must not go on; what to do has been said then. `host` is where the
-/// copy is, `info` its record there.
-pub(crate) async fn confirm_removal(
+/// Whether the person accepts the loss the daemon refused a removal over; what
+/// to do without that has been said otherwise. `host` is where the copy is,
+/// `yes` the consent given on the command line.
+pub(super) fn accept_loss(
+    refused: &ProtocolError,
     host: &PinnedHost,
-    paths: &Paths,
-    info: Option<&SessionInfo>,
+    target: &Target,
+    yes: bool,
     json: bool,
 ) -> Result<bool, CliError> {
-    let Some(info) = info else {
+    if yes {
         return Ok(true);
-    };
-    let Some(custody) = info.custody.as_ref().filter(|custody| {
-        custody.state == CustodyState::Superseded
-            && custody.reason.as_deref() == Some(MOVE_NEWER_WORK_HERE)
-    }) else {
-        return Ok(true);
-    };
-    let peer = custody
-        .peer
-        .as_ref()
-        .map_or_else(|| "the other host".to_owned(), |peer| sanitize(&peer.label));
-    let name = sanitize(info.name.as_deref().unwrap_or(&info.id.0));
-    let lost = format!("{name} holds newer work than {peer} has, and only this copy has it.");
+    }
+    let lost = format!("{}.", sanitize(&refused.msg));
     if !json && std::io::stdin().is_terminal() {
         print!("{lost} Remove it and lose that work? [y/N] ");
         std::io::stdout().flush().map_err(CliError::Io)?;
@@ -544,23 +542,34 @@ pub(crate) async fn confirm_removal(
         }
         return Ok(agreed);
     }
-    let mut client = Client::connect_pinned(host, paths).await?;
-    let every = client.session_list(SessionListParams::default()).await?;
     let command = format!(
         "{} session rm {} --yes",
         pohunek_of(host.label()),
-        called_in(&info.id.0, &every)
+        target.session_id
     );
     let message = format!("Not removed. {lost}\n  to remove it anyway: {command}");
     if json {
-        let refused = serde_json::json!({
+        let refusal = serde_json::json!({
             "outcome": "confirm_needed",
+            "code": refused.code,
             "message": message,
             "commands": [Step::new(command, Effect::DeleteNewerWork, "remove it anyway")],
         });
-        print!("{}", crate::commands::render_json(&refused)?);
+        print!("{}", crate::commands::render_json(&refusal)?);
     } else {
         eprintln!("{message}");
     }
     Ok(false)
+}
+
+/// The daemon's refusal to remove newer work that only this copy holds.
+pub(super) fn newer_work_refusal(error: &CliError) -> Option<&ProtocolError> {
+    let (CliError::Protocol(refused)
+    | CliError::Client(pohunek_client::ClientError::RemoteProtocol {
+        source: refused, ..
+    })) = error
+    else {
+        return None;
+    };
+    (refused.code == "session_remove_newer_work").then_some(refused)
 }

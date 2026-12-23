@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::move_drive::{driver, ended, idle, owner, private, serve, serve_as, with_session};
 use super::move_import::{session, started, SESSION};
 use super::move_preflight::{Target, JSON_TRUST};
+use crate::session::UnconfirmedCleanup;
 use crate::session_move::peer::PeerLinks;
 use crate::session_move::prepare::Preparer;
 use crate::session_move::settle::Settler;
@@ -313,9 +314,24 @@ async fn a_source_that_returns_is_superseded_and_keeps_its_newer_work() {
     assert!(newer_work_shown(&pair.target).await, "and keeps saying it");
 
     // Dropping the newer copy settles it on both hosts.
-    pair.source
+    let refused = pair
+        .source
         .registry
         .remove(&session())
+        .await
+        .expect_err("only this copy has the newer work");
+    assert_eq!(refused.code, "session_remove_newer_work", "{}", refused.msg);
+    assert!(
+        refused.msg.ends_with("less than a minute ago"),
+        "{}",
+        refused.msg
+    );
+    assert_eq!(custody(&pair.source), Some((CustodyState::Superseded, 2)));
+    assert!(left.join("later.txt").exists(), "nothing was touched");
+
+    pair.source
+        .registry
+        .remove_with_consent(&session(), UnconfirmedCleanup::Refuse, true)
         .await
         .expect("remove the superseded copy");
     tell_the_target(&pair).await;
@@ -642,6 +658,45 @@ async fn a_removal_after_a_take_back_leaves_the_claim_as_the_take_back_made_it()
     assert_eq!(owed[0].claim.epoch, 3);
     assert!(!owed[0].newer_work_dropped);
     stop_taken(&pair).await;
+    pair.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dismissed_note_of_newer_work_returns_with_newer_work_again() {
+    let mut pair = prepared("dismissed").await;
+    let left = worktree(&pair.source).await;
+    fs::write(left.join("later.txt"), "after the capture\n").expect("write");
+    take(&pair, &silent(), true).await.expect("take over");
+    let notice = pair
+        .target
+        .registry
+        .pending_notices()
+        .await
+        .expect("notices")
+        .pop()
+        .expect("the source is owed the claim");
+    let (_, port) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+    tell_the_source(&pair, port).await;
+    assert!(newer_work_shown(&pair.target).await);
+
+    let kept = pair
+        .target
+        .registry
+        .keep_here(&session())
+        .await
+        .expect("keep");
+    assert!(!kept.session.custody.expect("custody").newer_work_on_peer);
+    pair.target.restart().await;
+    assert!(!newer_work_shown(&pair.target).await, "it stays dismissed");
+    assert!(left.join("later.txt").exists(), "nothing was deleted");
+
+    // The source says it again.
+    pair.target
+        .registry
+        .apply_notice_answer(&notice, notice.claim.clone(), true, &pair.target_id)
+        .await
+        .expect("apply");
+    assert!(newer_work_shown(&pair.target).await);
     pair.stop.cancel();
 }
 

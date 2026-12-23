@@ -66,7 +66,6 @@
 //! A new lock use follows this order or updates this section in the same
 //! change.
 
-use custody::CustodyUse;
 pub use custody::{ClaimAnswer, OwnerClaim, PendingNotice, SourceMoveRequest, SourceProgress};
 pub(crate) use move_departure::{
     prefix_digest, CaptureRequest, Departing, Departure, OutgoingPart,
@@ -5828,7 +5827,12 @@ impl SessionRegistry {
     /// propagated, so the caller still returns the original input error.
     async fn rollback_failed_initial_input(&self, id: &SessionId) {
         if let Err(err) = self
-            .remove_with_unanswered(id, UnconfirmedCleanup::Refuse, UnansweredStop::Escalate)
+            .remove_with_unanswered(
+                id,
+                UnconfirmedCleanup::Refuse,
+                UnansweredStop::Escalate,
+                false,
+            )
             .await
         {
             warn!(
@@ -7861,10 +7865,11 @@ impl SessionRegistry {
         id: &SessionId,
         cleanup: UnconfirmedCleanup,
         unanswered: UnansweredStop,
+        lose_newer_work: bool,
     ) -> Result<SessionRemoveResult, ProtocolError> {
         self.ensure_not_external_session(id).await?;
         let _guard = self.lock_lifecycle(id).await;
-        self.ensure_custody(id, CustodyUse::Remove).await?;
+        self.ensure_removable(id, lose_newer_work).await?;
         let prove_and_remove_conflict = {
             let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;

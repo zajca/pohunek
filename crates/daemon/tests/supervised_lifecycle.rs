@@ -199,7 +199,7 @@ async fn managed_cli_lists_sessions_and_rejects_self_attach_across_daemon_restar
     fixture.assert_same_runtime(&before).await;
     drop(attach);
     client
-        .call::<method::SessionRemove>(SessionId(session))
+        .call::<method::SessionRemove>(SessionId(session).into())
         .await
         .expect("retire managed CLI session");
 }
@@ -1533,7 +1533,7 @@ async fn remove_session(fixture: &Installation, session: &str) {
     fixture
         .client()
         .await
-        .call::<method::SessionRemove>(SessionId(session.to_owned()))
+        .call::<method::SessionRemove>(SessionId(session.to_owned()).into())
         .await
         .unwrap_or_else(|error| panic!("remove {session}: {error}"));
 }
@@ -2363,7 +2363,7 @@ impl Crashed {
         let removed = fixture
             .client()
             .await
-            .call::<method::SessionRemove>(SessionId(self.session.clone()))
+            .call::<method::SessionRemove>(SessionId(self.session.clone()).into())
             .await
             .expect("the removal of a runtime whose sweep is complete");
         assert!(removed.removed && removed.accepted_unconfirmed_processes.is_empty());
@@ -2392,7 +2392,7 @@ impl Crashed {
         let refused = fixture
             .client()
             .await
-            .call::<method::SessionRemove>(SessionId(self.session.clone()))
+            .call::<method::SessionRemove>(SessionId(self.session.clone()).into())
             .await
             .expect_err("the removal beside an unattributed process is refused");
         let ClientError::Protocol(error) = refused else {
@@ -2608,7 +2608,7 @@ async fn a_non_dumpable_descendant_in_the_worker_unit_does_not_survive_retiremen
     let removed = fixture
         .client()
         .await
-        .call::<method::SessionRemove>(SessionId(session))
+        .call::<method::SessionRemove>(SessionId(session).into())
         .await
         .expect("the removal needs no consent");
     assert!(removed.removed && removed.accepted_unconfirmed_processes.is_empty());

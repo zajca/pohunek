@@ -16,13 +16,13 @@ use protocol::{
     ProtocolVersion, ProtocolVersionRange, Request, Response, SessionDetectionParams,
     SessionDetectionResult, SessionId, SessionInputParams, SessionInputResult, SessionListParams,
     SessionNewParams, SessionNewResult, SessionOutputParams, SessionOutputResult,
-    SessionReadParams, SessionReadResult, SessionRemoveResult, SessionRemoveTreeParams,
-    SessionRemoveTreeResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
-    SessionResumeResult, SessionRetentionParams, SessionScreenParams, SessionScreenResult,
-    SessionSearchParams, SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult,
-    SessionStopResult, SessionWaitParams, SessionWaitResult, SessionWaitTurnParams,
-    SessionWaitTurnResult, ATTENTION_CHILDREN_METADATA_KEY, ENV_DAEMON_ID, ENV_SESSION_ID,
-    MAX_CONTROL_LINE_BYTES, PROTOCOL_VERSION,
+    SessionReadParams, SessionReadResult, SessionRemoveParams, SessionRemoveResult,
+    SessionRemoveTreeParams, SessionRemoveTreeResult, SessionResizeParams, SessionResizeResult,
+    SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams,
+    SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams,
+    SessionSetMetadataResult, SessionStopResult, SessionWaitParams, SessionWaitResult,
+    SessionWaitTurnParams, SessionWaitTurnResult, ATTENTION_CHILDREN_METADATA_KEY, ENV_DAEMON_ID,
+    ENV_SESSION_ID, MAX_CONTROL_LINE_BYTES, PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -1040,8 +1040,9 @@ impl Client {
             return Ok(CallGate::Routed(serde_json::to_value(result)?));
         }
         if name == protocol::method::SESSION_REMOVE {
-            let session_id = serde_json::from_value::<SessionId>(serde_json::to_value(params)?)?;
-            let result = self.session_remove(session_id).await?;
+            let params =
+                serde_json::from_value::<SessionRemoveParams>(serde_json::to_value(params)?)?;
+            let result = self.session_remove(params).await?;
             return Ok(CallGate::Routed(serde_json::to_value(result)?));
         }
         if name == protocol::method::SESSION_REMOVE_DISCARDING_WORK {
@@ -1050,10 +1051,9 @@ impl Client {
             return Ok(CallGate::Routed(serde_json::to_value(result)?));
         }
         if name == protocol::method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED {
-            let session_id = serde_json::from_value::<SessionId>(serde_json::to_value(params)?)?;
-            let result = self
-                .session_remove_accepting_unconfirmed(session_id)
-                .await?;
+            let params =
+                serde_json::from_value::<SessionRemoveParams>(serde_json::to_value(params)?)?;
+            let result = self.session_remove_accepting_unconfirmed(params).await?;
             return Ok(CallGate::Routed(serde_json::to_value(result)?));
         }
         if name == protocol::method::SESSION_WAIT {
@@ -1615,10 +1615,10 @@ impl Client {
     /// deadline elapses.
     pub async fn session_remove(
         &mut self,
-        session_id: SessionId,
+        params: impl Into<SessionRemoveParams>,
     ) -> Result<SessionRemoveResult, ClientError> {
         self.call_lifecycle::<protocol::method::SessionRemove>(
-            session_id,
+            params.into(),
             SESSION_REMOVE_REQUEST_BUDGET_MS,
             |host, timeout| ClientError::SessionRemoveOutcomeUnknown { host, timeout },
         )

@@ -672,6 +672,7 @@ async fn handle_negotiated(
         method::SESSION_MOVE => Box::pin(handover::handle_session_move(request, state)).await,
         method::SESSION_MOVE_CANCEL => handover::handle_session_move_cancel(request, state).await,
         method::SESSION_TAKE_BACK => session::handle_session_take_back(request, state).await,
+        method::SESSION_KEEP => session::handle_session_keep(request, &state.sessions).await,
         method::SESSION_TAKE_OVER => {
             Box::pin(session::handle_session_take_over(request, state)).await
         }
@@ -1057,9 +1058,7 @@ async fn caller_class(state: &DaemonState) -> CallerClass {
 fn mutation_target(request: &Request) -> Option<&str> {
     let direct = matches!(
         request.method(),
-        method::SESSION_STOP
-            | method::SESSION_REMOVE
-            | method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED
+        method::SESSION_STOP | method::SESSION_KEEP
     );
     let nested = matches!(
         request.method(),
@@ -1082,8 +1081,13 @@ fn mutation_target(request: &Request) -> Option<&str> {
         request.params().as_str()
     } else if nested {
         nested_session_id()
-    } else if request.method() == method::SESSION_RESUME {
-        // A bare id, or the object form that adds the profile-change decision.
+    } else if matches!(
+        request.method(),
+        method::SESSION_RESUME
+            | method::SESSION_REMOVE
+            | method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED
+    ) {
+        // A bare id, or the object form that adds the owner's decision.
         request.params().as_str().or_else(nested_session_id)
     } else {
         None
