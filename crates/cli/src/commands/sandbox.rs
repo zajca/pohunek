@@ -8,7 +8,7 @@
 // Rust guideline compliant 2026-12-22
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write as _};
+use std::io::{self, IsTerminal as _, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -16,11 +16,12 @@ use std::time::Duration;
 use clap::Subcommand;
 use protocol::{
     method, ErrorClass, ProtocolError, SandboxDownload, SandboxFile, SandboxPacking,
-    SandboxSetupParams, SandboxSetupState, SandboxStatus, SANDBOX_UNAVAILABLE_CODE,
+    SandboxSetupParams, SandboxSetupState, SandboxStatus, SessionSandbox, SANDBOX_UNAVAILABLE_CODE,
 };
 use sha2::{Digest as _, Sha256};
 
 use crate::client::Client;
+use crate::commands::plugin::sanitize;
 use crate::commands::plugin_index::{checked_url, redirect_policy};
 use crate::commands::render_json;
 use crate::error::CliError;
@@ -34,6 +35,8 @@ const STALL_TIMEOUT: Duration = Duration::from_mins(1);
 /// How long the daemon may take to check the files and the host.
 const SETUP_RESPONSE_TIMEOUT: Duration = Duration::from_mins(15);
 const MIB: u64 = 1024 * 1024;
+/// Set for a program that runs inside a session.
+const SESSION_ID_VARIABLE: &str = "POHUNEK_SESSION_ID";
 
 /// `pohunek sandbox` subcommands.
 #[derive(Debug, Subcommand)]
@@ -95,11 +98,20 @@ async fn setup(paths: &Paths, json: bool) -> Result<SandboxStatus, CliError> {
     )
     .await?;
     let status = client.call::<method::SandboxStatusMethod>(()).await?;
+    install(&mut client, paths, status, json).await
+}
+
+/// Installs what `status` says is missing, and returns the status after it.
+async fn install(
+    client: &mut Client,
+    paths: &Paths,
+    status: SandboxStatus,
+    json: bool,
+) -> Result<SandboxStatus, CliError> {
     let fetched = match status.state {
         SandboxSetupState::NotSetUp if !status.downloads.is_empty() => {
             if !json {
-                let bytes: u64 = status.downloads.iter().map(|download| download.bytes).sum();
-                eprintln!("Downloading {} MB.", bytes.div_ceil(MIB));
+                eprintln!("Downloading {} MB.", download_mib(&status.downloads));
             }
             Some(fetch_all(paths, &status.downloads).await?)
         }
@@ -113,6 +125,104 @@ async fn setup(paths: &Paths, json: bool) -> Result<SandboxStatus, CliError> {
             .transpose()?,
     };
     client.call::<method::SandboxSetup>(params).await
+}
+
+/// One line for a session's sandbox: its branch and the commit it started from.
+pub(crate) fn summary(sandbox: &SessionSandbox) -> String {
+    let branch = sanitize(&sandbox.branch);
+    match sandbox.base_commit.get(..12) {
+        Some(commit) => format!("branch {branch} from {}", sanitize(commit)),
+        None => format!("branch {branch}"),
+    }
+}
+
+fn download_mib(downloads: &[SandboxDownload]) -> u64 {
+    let bytes: u64 = downloads.iter().map(|download| download.bytes).sum();
+    bytes.div_ceil(MIB)
+}
+
+/// Whether this process may ask before a download: a person at a terminal,
+/// not a script, a `--json` consumer or a program inside a session.
+pub(crate) fn may_ask(json: bool) -> bool {
+    !json
+        && io::stdin().is_terminal()
+        && io::stderr().is_terminal()
+        && std::env::var_os(SESSION_ID_VARIABLE).is_none()
+}
+
+/// Asks `question` on the terminal.
+pub(crate) fn confirm_on_terminal(question: &str) -> bool {
+    eprint!("{question}");
+    // A prompt that cannot be flushed still takes its answer.
+    let _ = io::stderr().flush();
+    answered_yes(&mut io::stdin().lock())
+}
+
+/// The answer read from `input`: an empty line is yes, the end of input no.
+fn answered_yes(input: &mut impl io::BufRead) -> bool {
+    let mut line = String::new();
+    match input.read_line(&mut line) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes"),
+    }
+}
+
+/// Makes the sandbox of `host` usable before a sandboxed session is created
+/// there, asking once before a download through `confirm`; without one, a
+/// download refuses. Returns whether a setup ran.
+///
+/// # Errors
+///
+/// Returns `sandbox_unavailable` with the one remedy when the host cannot run
+/// the session, and the errors of the setup.
+pub(crate) async fn ready_for_create(
+    host: &str,
+    paths: &Paths,
+    confirm: Option<fn(&str) -> bool>,
+) -> Result<bool, CliError> {
+    let mut client =
+        Client::connect_with_request_timeout(host, paths, SETUP_RESPONSE_TIMEOUT).await?;
+    let status = client.call::<method::SandboxStatusMethod>(()).await?;
+    match status.state {
+        // A daemon that runs no sandbox refuses the create itself.
+        SandboxSetupState::Ready | SandboxSetupState::Off => return Ok(false),
+        SandboxSetupState::NotSetUp if crate::target::is_local_host(host) => {}
+        SandboxSetupState::NotSetUp => {
+            return Err(unavailable(
+                "the sandbox is not set up",
+                &format!("run `pohunek sandbox setup` on {host}"),
+            ));
+        }
+        _ => return Err(not_ready(&status)),
+    }
+    if !status.downloads.is_empty() {
+        let question = format!(
+            "The sandbox is not set up. Download {} MB and set it up now? [Y/n] ",
+            download_mib(&status.downloads)
+        );
+        if !confirm.is_some_and(|confirm| confirm(&question)) {
+            return Err(unavailable(
+                "the sandbox is not set up",
+                "run `pohunek sandbox setup`",
+            ));
+        }
+    }
+    let status = install(&mut client, paths, status, confirm.is_none()).await?;
+    if status.state == SandboxSetupState::Ready {
+        Ok(true)
+    } else {
+        Err(not_ready(&status))
+    }
+}
+
+fn not_ready(status: &SandboxStatus) -> CliError {
+    unavailable(
+        status.what.as_deref().unwrap_or("the sandbox is not ready"),
+        status
+            .remedy
+            .as_deref()
+            .unwrap_or("run `pohunek sandbox status`"),
+    )
 }
 
 fn report(status: &SandboxStatus, json: bool) -> Result<ExitCode, CliError> {
@@ -301,3 +411,7 @@ fn write_capped(input: &mut impl Read, path: &Path, bytes: u64) -> io::Result<()
     }
     Err(io::Error::other("an unpacked file has another size"))
 }
+
+#[cfg(test)]
+#[path = "sandbox_tests.rs"]
+mod tests;
