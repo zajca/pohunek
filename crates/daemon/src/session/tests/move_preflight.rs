@@ -261,7 +261,7 @@ impl Target {
             &format!(
                 "#!/bin/sh\n\
                  case \" $* \" in *' resume '*) echo \"$*\" >>'{resumed}'; \
-                 if [ -p '{screen}' ]; then while read -r next <'{screen}'; do case $next in \
+                 if [ -p '{screen}' ]; then exec 3<>'{screen}'; while read -r next <&3; do case $next in \
                  ask) printf 'action required\\r\\n';; ready) break;; exit) exit 1;; esac; done; \
                  printf '\\033[2J\\033[3J\\033[H'; fi; \
                  printf 'ready\\r\\n'; exec cat >>'{typed}';; esac\n\
