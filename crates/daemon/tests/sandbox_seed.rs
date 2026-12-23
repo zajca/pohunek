@@ -25,6 +25,9 @@ use crate::package_methods::{
 };
 use crate::sandbox_setup::{config, git, machine_files, read_screen, set_up};
 
+/// A file name with characters outside ASCII and a space.
+const OUTSIDE_ASCII: &str = "attached-žluťoučký kůň";
+
 /// Longer than any build of these repositories and far shorter than the stall.
 const SHORT_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -128,6 +131,7 @@ async fn a_seed_is_built_within_a_deadline_under_any_setting_of_the_owner() {
         .await
         .expect_err("a build that does not end");
     assert!(refused.msg.contains("not built within"), "{refused:?}");
+    no_partial_seed(directory.path());
 
     a_waiting_build_holds_up_no_status(&host, directory.path()).await;
     no_room_for_the_seed_is_named(&host, directory.path()).await;
@@ -251,6 +255,44 @@ async fn no_room_for_the_seed_is_named(host: &SandboxHost, directory: &Path) {
     }
     let remedy = refused.recover.expect("a remedy");
     assert!(remedy.starts_with("free space"), "{remedy}");
+    no_partial_seed(directory);
+}
+
+/// A build that did not finish keeps none of the room it took.
+fn no_partial_seed(directory: &Path) {
+    let left: Vec<PathBuf> = std::fs::read_dir(directory.join("sandbox/seeds"))
+        .expect("the seeds")
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| path.extension().is_some_and(|end| end == "partial"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The seed holds the file under its own name, and the clone of it is clean.
+/// The name is not typed: the guest's shell finds it.
+async fn holds_the_name_outside_ascii(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    session: &protocol::SessionInfo,
+) {
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id,
+               "text": "echo attached-*; cat attached-*; echo; \
+                        echo changed:$(git status --porcelain | wc -l); echo nam\"\"ed"}),
+    )
+    .await;
+    let screen = pohunek_test_support::wait::wait_until("the name inside", || {
+        read_screen(socket, &session.id, &["\nnamed"])
+    })
+    .await;
+    for wanted in [OUTSIDE_ASCII, "\nheld-under-that-name", "\nchanged:0"] {
+        assert!(
+            screen.contains(wanted),
+            "the guest does not show {wanted:?}: {screen}"
+        );
+    }
 }
 
 /// What the guest's program says of the history it was given.
@@ -325,6 +367,9 @@ async fn a_shallow_clone_without_an_author_is_worked_on_and_taken() {
     .await;
     let origin = directory.path().join("origin");
     repository_with_history(&origin);
+    std::fs::write(origin.join(OUTSIDE_ASCII), "held-under-that-name").expect("write a file");
+    git(&origin, &["add", OUTSIDE_ASCII]);
+    git(&origin, &["commit", "-q", "--amend", "--no-edit"]);
     let shallow = directory.path().join("shallow");
     clone_of(&origin, &shallow, &["--depth", "2"]);
     // Empty values here win over whatever the account that runs this has.
@@ -340,6 +385,7 @@ async fn a_shallow_clone_without_an_author_is_worked_on_and_taken() {
         "\nhistory:three,two,\n",
     )
     .await;
+    holds_the_name_outside_ascii(&mut local, &servers.socket, &session).await;
     // The full history of the same commit is another seed.
     let full = history_inside(
         &mut local,

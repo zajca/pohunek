@@ -99,10 +99,13 @@ pub(super) async fn repository(
         return Ok(finished);
     }
     let staged = seeds.join(format!("{name}.git.partial"));
+    // What a daemon that ended during a build left behind.
     match fs::remove_dir_all(&staged) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
+    // Declared before the gits that write it, so that they are ended first.
+    let _partial = Partial(staged.clone());
     // Without a template, so no hook or description of the host comes with it.
     let format = if commit.len() == SHA256_ID_CHARS {
         "sha256"
@@ -186,6 +189,21 @@ pub(super) async fn repository(
     }
     fs::rename(&staged, &finished)?;
     Ok(finished)
+}
+
+/// A seed being built. It goes with its build, however that ends: one that
+/// failed or was abandoned keeps no room. A finished seed has another name.
+struct Partial(PathBuf);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        match fs::remove_dir_all(&self.0) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                tracing::warn!(seed = %self.0.display(), %error, "a partial seed is kept");
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Waits for the two gits that copied a history, and gives the error of the
