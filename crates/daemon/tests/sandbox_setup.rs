@@ -108,6 +108,7 @@ async fn instance_for_a_repository(directory: &Path, config: SandboxHostConfig) 
             branch: "sandbox/scenario".to_owned(),
             author_name: "Owner".to_owned(),
             author_email: "owner@example.invalid".to_owned(),
+            extra_ref: None,
         },
     };
     let host = SandboxHost::new(config);
@@ -353,6 +354,78 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     removal_deletes_the_disk_on_request(&mut local, directory.path(), &session).await;
 
     starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
+    starts_from_what_origin_holds(&mut local, &servers.socket, directory.path(), &repository).await;
+}
+
+/// The commits of `origin` are fetched on the host and are inside: the head of
+/// the branch and the extra ref a caller asks for. No branch of the host
+/// moves, although the branch is checked out there.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn starts_from_what_origin_holds(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    directory: &Path,
+    repository: &Path,
+) {
+    let origin = directory.join("origin.git");
+    let other = directory.join("other");
+    let path = |at: &Path| at.to_str().expect("a UTF-8 fixture path").to_owned();
+    git(
+        repository,
+        &["clone", "-q", "--bare", &path(repository), &path(&origin)],
+    );
+    git(repository, &["remote", "add", "origin", &path(&origin)]);
+    git(&origin, &["clone", "-q", &path(&origin), &path(&other)]);
+    git(&other, &["commit", "-q", "--allow-empty", "-m", "proposed"]);
+    git(&other, &["push", "-q", "origin", "HEAD:refs/pull/1/head"]);
+    let proposed = head_of(&other);
+    git(&other, &["reset", "-q", "--hard", "HEAD~1"]);
+    git(&other, &["commit", "-q", "--allow-empty", "-m", "upstream"]);
+    git(&other, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+    let before = head_of(repository);
+
+    let created: protocol::SessionNewResult = call(
+        local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true, "repo": repository,
+               "branch": "main", "branch_source": "remote",
+               "fetch_ref": {"source_ref": "refs/pull/1/head", "commit": proposed}}),
+    )
+    .await;
+    let session = created.session;
+    let fetched = created.fetched_ref.expect("the extra ref");
+    assert_eq!(fetched.commit, proposed);
+    assert_eq!(
+        session.sandbox.expect("a sandboxed session").base_commit,
+        head_of(&other)
+    );
+    let script = format!(
+        "git log -1 --format=at:%s; git log -1 --format=extra:%s {}",
+        fetched.fetched_ref
+    );
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id, "text": script}),
+    )
+    .await;
+    pohunek_test_support::wait::wait_until("the fetched commits", || {
+        read_screen(socket, &session.id, &["at:upstream", "extra:proposed"])
+    })
+    .await;
+    assert_eq!(head_of(repository), before, "no branch of the host moved");
+    let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session.id)).await;
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn head_of(repository: &Path) -> String {
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("run git");
+    String::from_utf8_lossy(&head.stdout).trim().to_owned()
 }
 
 /// A profile that sets a host variable is for a session on the host.
@@ -603,7 +676,6 @@ async fn starts_from_the_named_checkout(
     for extra in [
         json!({"cwd": below}),
         json!({"cwd": linked, "repo": repository}),
-        json!({"repo": repository, "branch": "other", "branch_source": "remote"}),
     ] {
         let refusal = refused(local, method::SESSION_NEW, request(extra)).await;
         assert_eq!(refusal.code, "bad_request", "{refusal:?}");

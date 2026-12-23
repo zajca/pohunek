@@ -197,10 +197,15 @@ impl SandboxHost {
         let seeds = self.config.directory.join(SEEDS);
         create_private_directory(&seeds).map_err(|error| failed(error.to_string()))?;
         let commit = &work.checkout.commit;
-        let repository = seed::repository(&work.git, &seeds, &work.repository, commit)
+        let extra = work
+            .checkout
+            .extra_ref
+            .as_ref()
+            .map(|extra| extra.commit.as_str());
+        let repository = seed::repository(&work.git, &seeds, &work.repository, commit, extra)
             .await
             .map_err(|error| failed(format!("the seed cannot be built: {error}")))?;
-        let disk = seeds.join(format!("{commit}.ext4"));
+        let disk = seeds.join(format!("{}.ext4", seed::name_of(commit, extra)));
         let request = Action::Seed {
             repository,
             disk: disk.clone(),

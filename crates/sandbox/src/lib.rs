@@ -27,7 +27,7 @@ mod plan;
 pub mod relay;
 
 pub use artifact::{verify, Stamp};
-pub use checkout::Checkout;
+pub use checkout::{Checkout, ExtraRef};
 pub use contract::{
     LaunchCommand, Provider, Readiness, ReapOutcome, SandboxError, StopOutcome, VmLimits,
 };

@@ -104,6 +104,10 @@ pub struct Size {
 /// What the host tells the guest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one start message exists per session, and its size is of no account"
+)]
 pub enum HostMessage {
     /// Run the program on a terminal of this size.
     Start {

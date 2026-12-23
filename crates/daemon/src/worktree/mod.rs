@@ -63,6 +63,7 @@ mod remote;
 mod removal;
 mod repo_hook_permission;
 mod repo_hooks;
+mod sandbox_start;
 mod stderr_drain;
 mod stderr_tail;
 mod submodules;
@@ -87,6 +88,7 @@ use repo_hooks::{check_required_layer, host_hook_script};
 pub(crate) use repo_hooks::{
     git_config_count, git_hooks_env_conflict, git_hooks_off_pairs, host_hook_scripts, RepoHookLayer,
 };
+pub(crate) use sandbox_start::{start_point, StartPoint};
 use stderr_tail::{CaptureSettings, HookOrigin, StderrCapture};
 
 /// Interpreter used to run the setup script, so a script without an executable

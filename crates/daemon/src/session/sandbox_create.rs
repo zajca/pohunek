@@ -6,8 +6,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
-use pohunek_sandbox::Checkout;
+use pohunek_sandbox::{Checkout, ExtraRef};
 use pohunek_worker_protocol::{BaseEnv, SandboxLaunch};
 use protocol::{
     ErrorClass, ProtocolError, SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider,
@@ -20,6 +21,7 @@ use super::{runtime_error, SessionRegistry};
 use crate::agent::ResolvedAgent;
 use crate::sandbox_host::Work;
 use crate::store::ProjectRecord;
+use crate::worktree::{StartPoint, WorktreeRequest};
 
 /// The one runtime a sandboxed session runs.
 const SHELL_RUNTIME: &str = "shell";
@@ -180,6 +182,34 @@ impl SessionRegistry {
         ))
     }
 
+    fn worktree_manager(&self) -> Result<Arc<crate::worktree::WorktreeManager>, ProtocolError> {
+        self.inner.worktree.clone().ok_or_else(|| {
+            runtime_error(
+                "worktree_not_configured",
+                "the daemon is not configured for worktree binding",
+            )
+        })
+    }
+
+    /// The commits the session of `request` starts with.
+    async fn start_point(
+        &self,
+        request: WorktreeRequest,
+        checked_out: PathBuf,
+        search_path: &crate::runtime::SearchPath,
+    ) -> Result<StartPoint, ProtocolError> {
+        let search_path = search_path.clone();
+        self.inner
+            .background
+            .spawn_blocking("sandbox_start_point", move || {
+                crate::worktree::start_point(&request, &checked_out, &search_path)
+            })
+            .await
+            .map_err(|_join_error| {
+                runtime_error("git_failed", "choosing the start commit panicked")
+            })?
+    }
+
     /// What a new sandboxed session works on: a base commit of the repository
     /// and its prepared instance. No worktree is made and no hook runs.
     ///
@@ -218,28 +248,17 @@ impl SessionRegistry {
             .unwrap_or_else(|| format!("sandbox/{}", params.name.as_deref().unwrap_or(&id.0)));
         crate::worktree::validate_git_ref_arg(&branch, "branch")?;
         let checked_out = checked_out_at(&git, &repo, params).await?;
-        let commit = base_commit(&git, &checked_out, params, project.as_ref()).await?;
+        let request = start_request(id, params, &repo, &branch, project.as_ref());
+        let start = self
+            .start_point(request, checked_out.clone(), search_path)
+            .await?;
+        let commit = start.commit.clone();
         let uncommitted = git_line(&git, &checked_out, &["status", "--porcelain"])
             .await?
             .is_some();
-        let manager = self.inner.worktree.clone().ok_or_else(|| {
-            runtime_error(
-                "worktree_not_configured",
-                "the daemon is not configured for worktree binding",
-            )
-        })?;
-        let path = manager.worktree_path(&id.0, &repo, &branch)?;
-        let checkout = Checkout {
-            path: path.to_string_lossy().into_owned(),
-            commit: commit.clone(),
-            branch: branch.clone(),
-            author_name: git_line(&git, &repo, &["config", "user.name"])
-                .await?
-                .unwrap_or_default(),
-            author_email: git_line(&git, &repo, &["config", "user.email"])
-                .await?
-                .unwrap_or_default(),
-        };
+        let path_of = self.worktree_manager()?;
+        let path = path_of.worktree_path(&id.0, &repo, &branch)?;
+        let checkout = guest_checkout(&git, &repo, &path, &branch, &start).await?;
         let prepared = host
             .prepare(
                 &id.0,
@@ -250,14 +269,21 @@ impl SessionRegistry {
                 },
             )
             .await?;
-        let warnings = uncommitted
-            .then(|| SessionWarning {
-                kind: SessionWarningKind::UncommittedOutside,
-                message: "uncommitted files of the checkout are not inside the sandbox".to_owned(),
-                detail: None,
-            })
-            .into_iter()
-            .collect();
+        let mut warnings = start.warnings.clone();
+        warnings.extend(uncommitted.then(|| SessionWarning {
+            kind: SessionWarningKind::UncommittedOutside,
+            message: "uncommitted files of the checkout are not inside the sandbox".to_owned(),
+            detail: None,
+        }));
+        let fetched_ref = start.fetched_ref.clone();
+        // Dropping it deletes the temporary refs, which runs git.
+        self.inner
+            .background
+            .spawn_blocking("release_start_point", move || drop(start))
+            .await
+            .map_err(|_join_error| {
+                runtime_error("git_failed", "releasing the fetched refs panicked")
+            })?;
         Ok(TargetResolution {
             launch_cwd: path,
             repo: Some(repo),
@@ -269,7 +295,7 @@ impl SessionRegistry {
             reference_outside_repository: false,
             hook_stderr_tails: Vec::new(),
             worktree_source: None,
-            fetched_ref: None,
+            fetched_ref,
             sandbox: Some(Box::new(SandboxStart {
                 info: SessionSandbox {
                     image: prepared.image,
@@ -283,20 +309,67 @@ impl SessionRegistry {
     }
 }
 
-/// Refuses what only a worktree on the host can do with its target.
+/// The request a worktree of this session would be bound from. The host runs
+/// no repository hook for it.
+fn start_request(
+    id: &SessionId,
+    params: &SessionNewParams,
+    repo: &Path,
+    branch: &str,
+    project: Option<&ProjectRecord>,
+) -> WorktreeRequest {
+    WorktreeRequest {
+        session_id: id.0.clone(),
+        repo: repo.to_path_buf(),
+        branch: branch.to_owned(),
+        base_branch: params
+            .base_branch
+            .clone()
+            .or_else(|| project.and_then(|record| record.default_base_branch.clone())),
+        project_id: project.map(ProjectRecord::id),
+        agent: params.agent.clone(),
+        branch_source: params
+            .branch_source
+            .unwrap_or(protocol::BranchSource::Local),
+        on_diverged: params.on_diverged,
+        fetch_ref: params.fetch_ref.clone(),
+        skip_repo_hooks: true,
+        ask_repo_hooks: false,
+    }
+}
+
+/// What the guest checks out: `start` on `branch` at `path`, committed as the
+/// owner of `repo`.
+async fn guest_checkout(
+    git: &Path,
+    repo: &Path,
+    path: &Path,
+    branch: &str,
+    start: &StartPoint,
+) -> Result<Checkout, ProtocolError> {
+    Ok(Checkout {
+        path: path.to_string_lossy().into_owned(),
+        commit: start.commit.clone(),
+        branch: branch.to_owned(),
+        author_name: git_line(git, repo, &["config", "user.name"])
+            .await?
+            .unwrap_or_default(),
+        author_email: git_line(git, repo, &["config", "user.email"])
+            .await?
+            .unwrap_or_default(),
+        extra_ref: start.fetched_ref.as_ref().map(|fetched| ExtraRef {
+            name: fetched.fetched_ref.clone(),
+            commit: fetched.commit.clone(),
+        }),
+    })
+}
+
+/// Refuses what a sandboxed session cannot do with its target.
 ///
 /// # Errors
 ///
 /// Returns `bad_request`, naming the fields.
 fn check_target_options(params: &SessionNewParams) -> Result<(), ProtocolError> {
-    let fetches = params.branch_source == Some(protocol::BranchSource::Remote)
-        || params.on_diverged.is_some()
-        || params.fetch_ref.is_some();
-    if fetches {
-        return Err(ProtocolError::bad_request(
-            "a sandboxed session does not support branch_source, on_diverged or fetch_ref",
-        ));
-    }
     if params.cwd.is_some() && (params.repo.is_some() || params.project.is_some()) {
         return Err(ProtocolError::bad_request(
             "a sandboxed session does not take cwd beside a repository or project: \
@@ -329,37 +402,6 @@ async fn checked_out_at(
         ));
     }
     Ok(cwd.to_path_buf())
-}
-
-/// The commit a session of `repo` starts from: the requested base branch, the
-/// project's default one, or what is checked out.
-///
-/// # Errors
-///
-/// Returns `invalid_base_branch` for a name that is no commit.
-async fn base_commit(
-    git: &Path,
-    repo: &Path,
-    params: &SessionNewParams,
-    project: Option<&ProjectRecord>,
-) -> Result<String, ProtocolError> {
-    let base = params
-        .base_branch
-        .clone()
-        .or_else(|| project.and_then(|record| record.default_base_branch.clone()))
-        .unwrap_or_else(|| "HEAD".to_owned());
-    crate::worktree::validate_git_ref_arg(&base, "base branch")?;
-    let commit = format!("{base}^{{commit}}");
-    git_line(git, repo, &["rev-parse", "--verify", &commit])
-        .await?
-        .ok_or_else(|| {
-            ProtocolError::new(
-                ErrorClass::Runtime,
-                "invalid_base_branch",
-                format!("{base} names no commit of the repository"),
-                Some("name a branch or commit that exists".to_owned()),
-            )
-        })
 }
 
 /// The first line git answers in `repository`, or `None` when it answers

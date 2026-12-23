@@ -381,6 +381,7 @@ fn a_checkout_from_the_seed_disk_takes_commits_that_survive_a_launch() {
         branch: "sandbox/scenario".to_owned(),
         author_name: "Inside".to_owned(),
         author_email: "inside@example.invalid".to_owned(),
+        extra_ref: None,
     });
     let mut session = host.start(
         &plan,

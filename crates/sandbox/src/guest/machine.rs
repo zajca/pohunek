@@ -226,6 +226,9 @@ fn check_out(checkout: &Checkout) -> io::Result<()> {
     inside(&["config", "user.name", &checkout.author_name])?;
     inside(&["config", "user.email", &checkout.author_email])?;
     inside(&["config", "commit.gpgSign", "false"])?;
+    if let Some(extra) = &checkout.extra_ref {
+        inside(&["update-ref", &extra.name, &extra.commit])?;
+    }
     // Nothing is fetched or pushed from inside.
     inside(&["remote", "remove", "origin"])
 }

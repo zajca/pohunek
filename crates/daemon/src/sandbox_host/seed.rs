@@ -13,6 +13,13 @@ use tokio::process::Command;
 
 /// The ref of a seed, so nothing in it is unreachable.
 const SEED_REF: &str = "refs/heads/base";
+/// The ref of the second history of a seed that has one.
+const EXTRA_REF: &str = "refs/heads/extra";
+
+/// The name of the seed of these commits, up to its extension.
+pub(super) fn name_of(commit: &str, extra: Option<&str>) -> String {
+    extra.map_or_else(|| commit.to_owned(), |extra| format!("{commit}-{extra}"))
+}
 
 /// The bare repository of the seed of `commit`, under `seeds`, built from
 /// `repository` unless it is there.
@@ -24,12 +31,14 @@ pub(super) async fn repository(
     seeds: &Path,
     repository: &Path,
     commit: &str,
+    extra: Option<&str>,
 ) -> io::Result<PathBuf> {
-    let finished = seeds.join(format!("{commit}.git"));
+    let name = name_of(commit, extra);
+    let finished = seeds.join(format!("{name}.git"));
     if finished.is_dir() {
         return Ok(finished);
     }
-    let staged = seeds.join(format!("{commit}.git.partial"));
+    let staged = seeds.join(format!("{name}.git.partial"));
     match fs::remove_dir_all(&staged) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
@@ -61,7 +70,12 @@ pub(super) async fn repository(
     else {
         return Err(io::Error::other("git was started without its pipes"));
     };
-    tokio::io::AsyncWriteExt::write_all(&mut wanted, format!("{commit}\n").as_bytes()).await?;
+    let mut revisions = format!("{commit}\n");
+    if let Some(extra) = extra {
+        revisions.push_str(extra);
+        revisions.push('\n');
+    }
+    tokio::io::AsyncWriteExt::write_all(&mut wanted, revisions.as_bytes()).await?;
     drop(wanted);
     tokio::io::copy(&mut packed, &mut received).await?;
     drop(received);
@@ -76,6 +90,13 @@ pub(super) async fn repository(
         .arg(&staged)
         .args(["update-ref", SEED_REF, commit]))
     .await?;
+    if let Some(extra) = extra {
+        run(host_git(git)
+            .arg("-C")
+            .arg(&staged)
+            .args(["update-ref", EXTRA_REF, extra]))
+        .await?;
+    }
     fs::rename(&staged, &finished)?;
     Ok(finished)
 }

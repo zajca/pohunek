@@ -6915,9 +6915,12 @@ SDK error mapping:
   field without it answers `daemon/session_new_sandbox_unsupported` and creates nothing. `SessionInfo.sandbox` describes
   the sandbox of a session that has one, and `ProjectInfo.sandbox_required` marks a project whose sessions must have one.
   A sandboxed session starts from the commit checked out at `cwd`, or in the repository's main checkout when `repo`
-  or `project` names it, unless `base_branch` or the project's default base branch says otherwise. It takes no
-  `branch_source: "remote"`, `on_diverged` or `fetch_ref`, no `cwd` beside `repo` or `project`, and no `cwd` below the
-  root of its checkout; each is `daemon/bad_request`.
+  or `project` names it, unless `base_branch` or the project's default base branch says otherwise, and from the branch
+  of its name where that exists. The host fetches what a worktree would fetch: the base branch, `origin/<branch>` with
+  `branch_source: "remote"`, and the ref of `fetch_ref`, which is in the sandbox under the reported name. No branch of
+  the host is created or moved, so `on_diverged` only says whether the session starts from the remote head of a
+  diverged branch. It takes no `cwd` beside `repo` or `project` and no `cwd` below the root of its checkout; each is
+  `daemon/bad_request`.
 - `session.new` with attention isolation metadata (`pohunek.attention.children` set to `isolate`, sent directly, through the CLI `--meta`, or through the Rust client's `session.new` parameters) is gated the same way: unless the daemon reports
   `session_attention_isolation_supported` the call fails with `daemon/session_attention_isolation_unsupported`
   (`ClientError.kind` `sessionAttentionIsolationUnsupported`) and no `session.new` is sent, because an older daemon would keep the metadata

@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 
 /// Longest path, name, branch or address of a checkout, in bytes.
 const MAX_CHECKOUT_TEXT_BYTES: usize = 1024;
-/// Room the checkout of a start message takes at most: its five texts with
+/// Room the checkout of a start message takes at most: its seven texts with
 /// their escapes, and the field names.
-pub(crate) const MAX_CHECKOUT_MESSAGE_BYTES: usize = 6 * 5 * MAX_CHECKOUT_TEXT_BYTES;
+pub(crate) const MAX_CHECKOUT_MESSAGE_BYTES: usize = 6 * 7 * MAX_CHECKOUT_TEXT_BYTES;
 
 /// What the guest checks out. The host writes it; nothing of it is secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +27,24 @@ pub struct Checkout {
     pub author_name: String,
     /// E-mail address of the commits made inside.
     pub author_email: String,
+    /// A ref the guest gets beside the branch, at a commit the seed holds too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_ref: Option<ExtraRef>,
+}
+
+/// One ref of the guest's clone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraRef {
+    /// Its full name, below `refs/`.
+    pub name: String,
+    /// The commit it names.
+    pub commit: String,
+}
+
+/// Whether `text` is a full object id.
+fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 impl Checkout {
@@ -42,8 +60,10 @@ impl Checkout {
             && path
                 .components()
                 .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
-        let id = matches!(self.commit.len(), 40 | 64)
-            && self.commit.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let id = is_object_id(&self.commit)
+            && self.extra_ref.as_ref().is_none_or(|extra| {
+                extra.name.starts_with("refs/") && line(&extra.name) && is_object_id(&extra.commit)
+            });
         let branch = !self.branch.is_empty() && !self.branch.starts_with('-');
         direct
             && id
