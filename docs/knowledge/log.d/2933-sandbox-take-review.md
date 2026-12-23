@@ -1,0 +1,10 @@
+## Unreleased (2026-12-23, reviewing and taking sandboxed work, #2933)
+
+`session.diff` of a sandboxed session shows the commits and the uncommitted
+changes as two labelled parts and carries `sandbox`; a terminal is shown the
+guest's control characters written out. `sandbox.take` names exactly what it
+would write, a refusal prints a command that is held to the refused state
+(`--expect`), and `sandbox_import_refused` says that nothing came out.
+The import limits the paths a tree expands to and each session's result
+repository keeps only the last commits and snapshot
+(`crates/daemon/src/session/sandbox/repository.rs`).

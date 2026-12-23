@@ -13,6 +13,15 @@ const CHUNK_BYTES: usize = 64 * 1024;
 /// The receiver's answer for a stored transfer.
 const STORED: u8 = 1;
 
+/// What [`receive`] says of a transfer above its limit.
+const TOO_LARGE: &str = "the transfer is too large";
+
+/// Whether `error` of [`receive`] is a transfer above its limit.
+#[must_use]
+pub fn is_too_large(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::InvalidData && error.to_string() == TOO_LARGE
+}
+
 /// Sends everything `from` holds over `to` and waits for the receiver's word.
 ///
 /// # Errors
@@ -66,9 +75,7 @@ pub fn receive(from: &mut impl Read, to: &mut impl Write, limit: u64) -> io::Res
         total = total
             .checked_add(length as u64)
             .filter(|total| *total <= limit)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "the transfer is too large")
-            })?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, TOO_LARGE))?;
         from.read_exact(&mut chunk[..length])?;
         to.write_all(&chunk[..length])?;
     }

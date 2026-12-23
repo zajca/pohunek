@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::SystemTime;
 
 use pohunek_sandbox::host_command::{Action, Reply};
 use pohunek_sandbox::import::{Answer, Verdict};
@@ -15,6 +16,7 @@ use pohunek_sandbox::InstanceId;
 use protocol::{ProtocolError, SandboxRefusedConnection};
 
 use super::{refused, seed, unavailable, SandboxHost};
+use crate::runtime::lifecycle::LifecycleGuard;
 
 /// Directory of the result repositories, one per session.
 const RESULTS: &str = "results";
@@ -23,6 +25,57 @@ pub const RESULT_REF: &str = "refs/pohunek/result";
 /// The ref of the last accepted snapshot; absent for a clean working tree.
 pub const SNAPSHOT_REF: &str = "refs/pohunek/snapshot";
 
+/// Address space of each git the host runs on a result repository. The paths
+/// of an imported tree are limited, so only a defect gets near it.
+const RESULT_GIT_ADDRESS_SPACE: u64 = 4 * 1024 * 1024 * 1024;
+/// Settings that keep such a git within that space on a large repository: by
+/// default it maps packs without limit and reserves room for a thread per
+/// processor.
+const RESULT_GIT_SETTINGS: [(&str, &str); 3] = [
+    ("core.packedGitWindowSize", "32m"),
+    ("core.packedGitLimit", "512m"),
+    ("pack.threads", "1"),
+];
+
+/// Exclusive use of one session's export and result repository.
+pub(crate) type ResultsHold = LifecycleGuard;
+
+/// Gives `command`, a git that reads a result repository, its limits. Called
+/// before the subcommand is added; what git starts inherits the space limit.
+pub(crate) fn limit_result_git(command: &mut std::process::Command) {
+    for (key, value) in RESULT_GIT_SETTINGS {
+        command.arg("-c").arg(format!("{key}={value}"));
+    }
+    limit_address_space(command);
+}
+
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "pre_exec sets the limit of the child alone")]
+fn limit_address_space(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+
+    let allowed = getrlimit(Resource::As)
+        .maximum
+        .map_or(RESULT_GIT_ADDRESS_SPACE, |maximum| {
+            maximum.min(RESULT_GIT_ADDRESS_SPACE)
+        });
+    let limit = Rlimit {
+        current: Some(allowed),
+        maximum: Some(allowed),
+    };
+    // SAFETY: the closure makes one system call and touches no memory of the
+    // parent.
+    unsafe {
+        command.pre_exec(move || Ok(setrlimit(Resource::As, limit)?));
+    }
+}
+
+/// Sandboxed sessions run on Linux only, so no other host has a result to read.
+#[cfg(not(target_os = "linux"))]
+fn limit_address_space(_command: &mut std::process::Command) {}
+
 /// One import that has to be recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Imported {
@@ -30,9 +83,29 @@ pub struct Imported {
     pub answer: Answer,
     /// Whether nothing on the session's disk is newer than the export.
     pub complete: bool,
+    /// When the export was stored; `None` when that cannot be read.
+    pub exported_at: Option<SystemTime>,
 }
 
 impl SandboxHost {
+    /// Waits for exclusive use of the export and result repository of session
+    /// `id`.
+    pub(crate) async fn hold_results(&self, id: &str) -> ResultsHold {
+        self.results.acquire(id).await
+    }
+
+    /// When the export that the next import takes was stored.
+    fn exported_at(&self, id: &str) -> Option<SystemTime> {
+        let spool = self.spool(id);
+        ["final", "live", "oversized", "claimed"]
+            .iter()
+            .find_map(|name| {
+                fs::metadata(spool.join(name).join("commits"))
+                    .and_then(|file| file.modified())
+                    .ok()
+            })
+    }
+
     /// The result repository of session `id`, which may not exist.
     #[must_use]
     pub fn result_repository(&self, id: &str) -> PathBuf {
@@ -54,16 +127,22 @@ impl SandboxHost {
     /// accepted. `None` when there is nothing to take in.
     ///
     /// The export stays until [`Self::discard_export`], so a caller that fails
-    /// to record the outcome imports it again.
+    /// to record the outcome imports it again. The caller holds the results of
+    /// `id`.
     ///
     /// # Errors
     ///
     /// Returns a `sandbox_unavailable` error when the import cannot run.
-    pub async fn import(&self, id: &str, git: &Path) -> Result<Option<Imported>, ProtocolError> {
+    pub(crate) async fn import(
+        &self,
+        _held: &ResultsHold,
+        id: &str,
+        git: &Path,
+    ) -> Result<Option<Imported>, ProtocolError> {
         if !self.spool(id).is_dir() {
             return Ok(None);
         }
-        let _turn = self.turn.lock().await;
+        let exported_at = self.exported_at(id);
         let (files, instance) = self.addressed(id).await?;
         let failed = |what: String| unavailable(&what, "run `pohunek doctor`");
         let unrecorded =
@@ -87,7 +166,34 @@ impl SandboxHost {
         move_refs(git, &results, &work.commit, &answer)
             .await
             .map_err(unrecorded)?;
-        Ok(Some(Imported { answer, complete }))
+        Ok(Some(Imported {
+            answer,
+            complete,
+            exported_at,
+        }))
+    }
+
+    /// Drops what neither ref of the result repository of session `id` reaches,
+    /// so it holds no more than the last commits and snapshot. Called once
+    /// their ids are recorded, with the results held.
+    ///
+    /// # Errors
+    ///
+    /// Returns why git could not.
+    pub(crate) async fn prune_results(
+        &self,
+        _held: &ResultsHold,
+        id: &str,
+        git: &Path,
+    ) -> io::Result<()> {
+        let mut command = seed::host_git(git);
+        limit_result_git(command.as_std_mut());
+        command
+            .args(["-c", "repack.writeBitmaps=false"])
+            .arg("--git-dir")
+            .arg(self.result_repository(id))
+            .args(["repack", "-a", "-d", "-l", "-q"]);
+        run(&mut command).await
     }
 
     /// Asks the running machine of session `id` for an export of what it has
@@ -177,6 +283,14 @@ async fn create_result_repository(
     .await?;
     fs::create_dir_all(at.join("objects/pack"))?;
     fs::create_dir_all(at.join("objects/info"))?;
+    // In the repository too: a fetch from it reads it with its own settings.
+    for (key, value) in RESULT_GIT_SETTINGS {
+        run(seed::host_git(git)
+            .arg("--git-dir")
+            .arg(at)
+            .args(["config", key, value]))
+        .await?;
+    }
     // The history of a shallow clone ends in the results where it does in
     // the seed; git takes that from no alternate.
     match fs::copy(seed.join("shallow"), at.join("shallow")) {
@@ -194,6 +308,7 @@ async fn create_result_repository(
 async fn move_refs(git: &Path, results: &Path, base: &str, answer: &Answer) -> io::Result<()> {
     let update = |name: &'static str, to: Option<String>| async move {
         let mut command = seed::host_git(git);
+        limit_result_git(command.as_std_mut());
         command.arg("--git-dir").arg(results).arg("update-ref");
         match to {
             Some(commit) => command.arg(name).arg(commit),
@@ -219,7 +334,9 @@ async fn move_refs(git: &Path, results: &Path, base: &str, answer: &Answer) -> i
 
 /// Whether `name` of `results` points at `commit`.
 async fn names(git: &Path, results: &Path, name: &str, commit: &str) -> io::Result<bool> {
-    let output = seed::host_git(git)
+    let mut command = seed::host_git(git);
+    limit_result_git(command.as_std_mut());
+    let output = command
         .arg("--git-dir")
         .arg(results)
         .args(["rev-parse", "--verify", "--quiet", name])

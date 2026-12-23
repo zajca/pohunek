@@ -6,14 +6,21 @@
 
 // Rust guideline compliant 2026-12-23
 
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::rc::Rc;
+use std::thread;
 
 use rustix::process::{setrlimit, Resource, Rlimit};
 
-use super::{is_object_id, measure, Answer, Header, Limits, Verdict, ANSWER, COMMITS, SNAPSHOT};
+use super::{
+    is_object_id, measure, Answer, Header, Limits, Verdict, ANSWER, COMMITS, MAX_LEFT_OUT,
+    MAX_TEXT_BYTES, SNAPSHOT,
+};
 
 /// Where the jail shows the transfers.
 pub const SPOOL: &str = "/spool";
@@ -23,8 +30,15 @@ pub const SEED: &str = "/seed";
 pub const OUT: &str = "/out";
 /// Room for the files git keeps of a repository beside its objects.
 const OWN_FILE_BYTES: u64 = 64 * 1024;
+/// Bytes of the names of all left-out folders an answer carries, so that the
+/// answer stays below the length the host reads.
+const MAX_LEFT_OUT_BYTES: usize = 128 * 1024;
+/// Deepest nesting of folders in a tree; git's own default bound.
+const MAX_TREE_DEPTH: u32 = 2048;
+/// The mode of a folder in a tree.
+const FOLDER_MODE: &[u8] = b"40000";
 /// Entry modes of a git tree.
-const MODES: [&[u8]; 5] = [b"100644", b"100755", b"120000", b"160000", b"40000"];
+const MODES: [&[u8]; 5] = [b"100644", b"100755", b"120000", b"160000", FOLDER_MODE];
 
 /// Why a transfer is not taken.
 struct Refusal(String);
@@ -65,6 +79,7 @@ pub fn run(task: &Task) -> io::Result<()> {
     let job = Job {
         git,
         limits,
+        base,
         repository: Path::new(OUT).join("work"),
     };
     if !is_object_id(base) || !known.iter().all(|id| is_object_id(id)) {
@@ -101,11 +116,36 @@ pub fn run(task: &Task) -> io::Result<()> {
             _ => snapshot,
         };
         if let Some(header) = header {
-            answer.left_out = header.left_out;
-            answer.left_out_omitted = header.left_out_omitted;
+            (answer.left_out, answer.left_out_omitted) =
+                bounded_names(header.left_out, header.left_out_omitted);
+        }
+    }
+    // The host takes no answer with a longer text, whatever a guest named.
+    for verdict in [&mut answer.commits, &mut answer.snapshot] {
+        if let Verdict::Refused { reason } | Verdict::Failed { reason } = verdict {
+            reason.truncate(reason.floor_char_boundary(MAX_TEXT_BYTES));
         }
     }
     fs::write(out.join(ANSWER), serde_json::to_vec(&answer)?)
+}
+
+/// The names the answer carries of `names`; the others are only counted.
+fn bounded_names(names: Vec<String>, omitted: u32) -> (Vec<String>, u32) {
+    let total = names.len();
+    let mut bytes = 0;
+    let kept: Vec<String> = names
+        .into_iter()
+        .filter(|name| {
+            let fits = name.len() <= MAX_TEXT_BYTES && bytes + name.len() <= MAX_LEFT_OUT_BYTES;
+            if fits {
+                bytes += name.len();
+            }
+            fits
+        })
+        .take(MAX_LEFT_OUT)
+        .collect();
+    let dropped = u32::try_from(total - kept.len()).unwrap_or(u32::MAX);
+    (kept, omitted.saturating_add(dropped))
 }
 
 fn limit(limits: &Limits) -> io::Result<()> {
@@ -129,6 +169,8 @@ fn limit(limits: &Limits) -> io::Result<()> {
 struct Job<'a> {
     git: &'a Path,
     limits: &'a Limits,
+    /// The commit the session started from.
+    base: &'a str,
     /// The work repository in the output directory.
     repository: PathBuf,
 }
@@ -162,33 +204,24 @@ impl Job<'_> {
         id_length: usize,
         excluded: &[String],
     ) -> (Verdict, Option<Header>) {
+        let refused = |reason: String| (Verdict::Refused { reason }, None);
         let path = Path::new(SPOOL).join(name);
         let file = match File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return (Verdict::Absent, None)
             }
-            Err(error) => {
-                return (
-                    Verdict::Refused {
-                        reason: error.to_string(),
-                    },
-                    None,
-                )
-            }
+            Err(error) => return refused(error.to_string()),
         };
         let mut reader = BufReader::new(file);
         let header = match Header::read(&mut reader) {
             Ok(header) => header,
-            Err(error) => {
-                return (
-                    Verdict::Refused {
-                        reason: error.to_string(),
-                    },
-                    None,
-                )
-            }
+            Err(error) => return refused(error.to_string()),
         };
+        let hex = |name: &String| name.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !header.left_out.iter().all(hex) {
+            return refused("a left-out folder is not named in hexadecimal".to_owned());
+        }
         let verdict = match (&header.tip, &header.failure) {
             (_, Some(reason)) => Verdict::Failed {
                 reason: reason.clone(),
@@ -228,7 +261,19 @@ impl Job<'_> {
         let start = std::io::Seek::stream_position(reader)?;
         measure::unpacked_bytes(reader, id_length / 2, self.limits)?;
         std::io::Seek::seek(reader, io::SeekFrom::Start(start))?;
+        self.index(reader)?;
 
+        let kind = self.output(&["cat-file", "-t", tip])?;
+        if kind.trim_ascii() != b"commit" {
+            return Err(Refusal("the tip is no commit".to_owned()));
+        }
+        let new = self.new_objects(tip, excluded)?;
+        self.check_trees(&new, id_length / 2)?;
+        self.write_pack(tip, excluded)
+    }
+
+    /// Takes the pack of `reader` into the work repository.
+    fn index(&self, reader: &mut BufReader<File>) -> Result<(), Refusal> {
         let mut index = self
             .command()
             .arg("--git-dir")
@@ -238,28 +283,23 @@ impl Job<'_> {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
-        let mut input = index
-            .stdin
-            .take()
-            .ok_or_else(|| Refusal("git was started without its input".to_owned()))?;
+        let (Some(mut input), Some(mut warnings)) = (index.stdin.take(), index.stderr.take())
+        else {
+            return Err(Refusal("git was started without its pipes".to_owned()));
+        };
+        // git warns while it still reads; warnings nobody reads would stop it.
+        let drain = thread::Builder::new().spawn(move || last_bytes(&mut warnings))?;
         let copied = io::copy(reader, &mut input);
         drop(input);
-        let indexed = index.wait_with_output()?;
-        if !indexed.status.success() {
-            return Err(Refusal(format!(
-                "git refuses the pack: {}",
-                said(&indexed.stderr)
-            )));
+        let indexed = index.wait()?;
+        let warned = drain
+            .join()
+            .map_err(|_panic| Refusal("git's output could not be read".to_owned()))??;
+        if !indexed.success() {
+            return Err(Refusal(format!("git refuses the pack: {}", said(&warned))));
         }
         copied?;
-
-        let kind = self.output(&["cat-file", "-t", tip])?;
-        if kind.trim_ascii() != b"commit" {
-            return Err(Refusal("the tip is no commit".to_owned()));
-        }
-        let new = self.new_objects(tip, excluded)?;
-        self.check_trees(&new)?;
-        self.write_pack(tip, excluded)
+        Ok(())
     }
 
     /// The objects `tip` reaches and no excluded commit does; every one of them,
@@ -281,8 +321,11 @@ impl Job<'_> {
         Ok(ids)
     }
 
-    /// Refuses the trees git takes but another system may misread.
-    fn check_trees(&self, objects: &[String]) -> Result<(), Refusal> {
+    /// Refuses the trees git takes but another system may misread, and those
+    /// that expand to more paths than a host can list. An entry the base
+    /// commit already has at the same path, with the same mode, is the owner's
+    /// own and is taken as it is.
+    fn check_trees(&self, new: &[String], id_bytes: usize) -> Result<(), Refusal> {
         let mut batch = self
             .command()
             .arg("--git-dir")
@@ -292,33 +335,44 @@ impl Job<'_> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let (Some(mut wanted), Some(found)) = (batch.stdin.take(), batch.stdout.take()) else {
+        let (Some(wanted), Some(found)) = (batch.stdin.take(), batch.stdout.take()) else {
             return Err(Refusal("git was started without its pipes".to_owned()));
         };
-        let mut found = BufReader::new(found);
-        let id_bytes = objects.first().map_or(0, |id| id.len() / 2);
-        for object in objects {
-            writeln!(wanted, "{object}")?;
-            wanted.flush()?;
-            let mut line = String::new();
-            found.read_line(&mut line)?;
-            let mut words = line.split_whitespace().skip(1);
-            let (kind, size) = (words.next(), words.next());
-            let size: u64 = size
-                .and_then(|size| size.parse().ok())
-                .ok_or_else(|| Refusal("an object is missing".to_owned()))?;
-            // The body and the newline after it.
-            let mut body = found.by_ref().take(size);
-            if kind == Some("tree") {
-                let mut tree = Vec::new();
-                body.read_to_end(&mut tree)?;
-                check_tree(&tree, id_bytes)?;
-            } else {
-                io::copy(&mut body, &mut io::sink())?;
+        let mut objects = Objects {
+            wanted,
+            found: BufReader::new(found),
+            id_bytes,
+            trees: HashMap::new(),
+        };
+        let mut new_trees = HashSet::new();
+        let mut roots = Vec::new();
+        for object in new {
+            match objects.read(object)? {
+                (kind, content) if kind == "tree" => {
+                    objects.keep(object, &content)?;
+                    new_trees.insert(object.clone());
+                }
+                (kind, content) if kind == "commit" => roots.push(root_of(&content)?),
+                _ => {}
             }
-            found.read_exact(&mut [0])?;
         }
-        drop(wanted);
+        let base_root = root_of(&objects.read(self.base)?.1)?;
+        let mut counted = HashMap::new();
+        let allowed = objects
+            .paths(&base_root, &mut counted)?
+            .saturating_add(self.limits.paths);
+        let mut pending = Vec::new();
+        for root in roots {
+            if objects.paths(&root, &mut counted)? > allowed {
+                return Err(Refusal(format!(
+                    "a commit holds more than {} files and folders beyond the base",
+                    self.limits.paths
+                )));
+            }
+            pending.push((root, Some(base_root.clone())));
+        }
+        check_names(&mut objects, &new_trees, pending)?;
+        drop(objects);
         batch.wait()?;
         Ok(())
     }
@@ -380,9 +434,162 @@ impl Job<'_> {
     }
 }
 
+/// Checks the names and modes of the new trees below `pending`: pairs of a
+/// tree and the tree of the base in whose place it stands.
+fn check_names(
+    objects: &mut Objects,
+    new_trees: &HashSet<String>,
+    mut pending: Vec<(String, Option<String>)>,
+) -> Result<(), Refusal> {
+    // Each tree once for each tree of the base it stands in the place of.
+    let mut seen = HashSet::new();
+    while let Some((tree, before)) = pending.pop() {
+        if !new_trees.contains(&tree) || !seen.insert((tree.clone(), before.clone())) {
+            continue;
+        }
+        let entries = objects.entries(&tree)?;
+        let before = match before {
+            Some(before) => objects.entries(&before)?,
+            None => Rc::from(Vec::new()),
+        };
+        let before: HashMap<&[u8], &Entry> = before
+            .iter()
+            .map(|entry| (entry.name.as_slice(), entry))
+            .collect();
+        for entry in entries.iter() {
+            let held = before.get(entry.name.as_slice());
+            if held.is_none_or(|held| held.mode != entry.mode) {
+                check_entry(entry)?;
+            }
+            if entry.mode == FOLDER_MODE {
+                let held = held
+                    .filter(|held| held.mode == FOLDER_MODE)
+                    .map(|held| held.id.clone());
+                pending.push((entry.id.clone(), held));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One entry of a tree.
+struct Entry {
+    mode: Vec<u8>,
+    name: Vec<u8>,
+    id: String,
+}
+
+/// The objects of the work repository, read through one `cat-file --batch`.
+struct Objects {
+    wanted: ChildStdin,
+    found: BufReader<ChildStdout>,
+    id_bytes: usize,
+    trees: HashMap<String, Rc<[Entry]>>,
+}
+
+impl Objects {
+    /// The type of `id`, and its content unless it is a blob.
+    fn read(&mut self, id: &str) -> Result<(String, Vec<u8>), Refusal> {
+        writeln!(self.wanted, "{id}")?;
+        self.wanted.flush()?;
+        let mut line = String::new();
+        self.found.read_line(&mut line)?;
+        let mut words = line.split_whitespace().skip(1);
+        let (kind, size) = (words.next(), words.next());
+        let (Some(kind), Some(size)) = (kind, size.and_then(|size| size.parse::<u64>().ok()))
+        else {
+            return Err(Refusal("an object is missing".to_owned()));
+        };
+        // The body and the newline after it.
+        let mut body = self.found.by_ref().take(size);
+        let mut content = Vec::new();
+        if kind == "blob" {
+            io::copy(&mut body, &mut io::sink())?;
+        } else {
+            body.read_to_end(&mut content)?;
+        }
+        self.found.read_exact(&mut [0])?;
+        Ok((kind.to_owned(), content))
+    }
+
+    /// Parses the content of the tree `id` and keeps it.
+    fn keep(&mut self, id: &str, content: &[u8]) -> Result<Rc<[Entry]>, Refusal> {
+        let entries: Rc<[Entry]> = parse_tree(content, self.id_bytes)?.into();
+        self.trees.insert(id.to_owned(), Rc::clone(&entries));
+        Ok(entries)
+    }
+
+    fn entries(&mut self, id: &str) -> Result<Rc<[Entry]>, Refusal> {
+        if let Some(entries) = self.trees.get(id) {
+            return Ok(Rc::clone(entries));
+        }
+        match self.read(id)? {
+            (kind, content) if kind == "tree" => self.keep(id, &content),
+            _ => Err(Refusal("a folder is no tree".to_owned())),
+        }
+    }
+
+    /// How many files and folders the tree `root` expands to, saturating, with
+    /// each tree counted once however often it is named. `counted` holds the
+    /// paths and the depth of the trees done so far.
+    fn paths(
+        &mut self,
+        root: &str,
+        counted: &mut HashMap<String, (u64, u32)>,
+    ) -> Result<u64, Refusal> {
+        let mut pending = vec![root.to_owned()];
+        while let Some(tree) = pending.last().cloned() {
+            if counted.contains_key(&tree) {
+                pending.pop();
+                continue;
+            }
+            let entries = self.entries(&tree)?;
+            let folders = || entries.iter().filter(|entry| entry.mode == FOLDER_MODE);
+            let before = pending.len();
+            pending.extend(
+                folders()
+                    .filter(|entry| !counted.contains_key(&entry.id))
+                    .map(|entry| entry.id.clone()),
+            );
+            // Counted after the folders in it.
+            if pending.len() > before {
+                continue;
+            }
+            let mut paths = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+            let mut depth = 1;
+            for folder in folders() {
+                let (below, deep) = counted.get(&folder.id).copied().unwrap_or_default();
+                paths = paths.saturating_add(below);
+                depth = depth.max(deep + 1);
+            }
+            if depth > MAX_TREE_DEPTH {
+                return Err(Refusal(format!(
+                    "folders are nested deeper than {MAX_TREE_DEPTH}"
+                )));
+            }
+            counted.insert(tree, (paths, depth));
+            pending.pop();
+        }
+        Ok(counted.get(root).map_or(0, |(paths, _depth)| *paths))
+    }
+}
+
+/// The tree a commit names.
+fn root_of(commit: &[u8]) -> Result<String, Refusal> {
+    commit
+        .split(|byte| *byte == b'\n')
+        .next()
+        .and_then(|line| line.strip_prefix(b"tree "))
+        .and_then(|id| std::str::from_utf8(id).ok())
+        .filter(|id| is_object_id(id))
+        .map(str::to_owned)
+        .ok_or_else(|| Refusal("a commit is malformed".to_owned()))
+}
+
 /// One raw tree: `<mode> <name>\0<id>` over and over.
-fn check_tree(mut tree: &[u8], id_bytes: usize) -> Result<(), Refusal> {
+fn parse_tree(mut tree: &[u8], id_bytes: usize) -> Result<Vec<Entry>, Refusal> {
     let malformed = || Refusal("a tree is malformed".to_owned());
+    let mut entries = Vec::new();
     while !tree.is_empty() {
         let space = tree
             .iter()
@@ -394,31 +601,51 @@ fn check_tree(mut tree: &[u8], id_bytes: usize) -> Result<(), Refusal> {
             .iter()
             .position(|byte| *byte == 0)
             .ok_or_else(malformed)?;
-        let name = &rest[..end];
-        let quoted = || String::from_utf8_lossy(name).escape_debug().to_string();
-        if !MODES.contains(&mode) {
-            return Err(Refusal(format!(
-                "\"{}\" has a mode that is none of git's",
-                quoted()
-            )));
-        }
-        if name.contains(&b'\\') {
-            return Err(Refusal(format!("\"{}\" holds a backslash", quoted())));
-        }
-        if name.contains(&b'/') || matches!(name, b"" | b"." | b"..") {
-            return Err(Refusal(format!("\"{}\" is no name of a file", quoted())));
-        }
-        let folded = folded(name);
-        if folded == ".git" || short_name_of(&folded, "git") {
-            return Err(Refusal(format!(
-                "\"{}\" is .git on another system",
-                quoted()
-            )));
-        }
-        if mode == b"120000" && is_git_file(&folded) {
-            return Err(Refusal(format!("\"{}\" is a link", quoted())));
-        }
-        tree = rest.get(end + 1 + id_bytes..).ok_or_else(malformed)?;
+        let id = rest
+            .get(end + 1..end + 1 + id_bytes)
+            .ok_or_else(malformed)?;
+        entries.push(Entry {
+            mode: mode.to_vec(),
+            name: rest[..end].to_vec(),
+            id: hex(id),
+        });
+        tree = &rest[end + 1 + id_bytes..];
+    }
+    Ok(entries)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        // Writing into a `String` cannot fail.
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+fn check_entry(entry: &Entry) -> Result<(), Refusal> {
+    let (mode, name) = (entry.mode.as_slice(), entry.name.as_slice());
+    let quoted = || String::from_utf8_lossy(name).escape_debug().to_string();
+    if !MODES.contains(&mode) {
+        return Err(Refusal(format!(
+            "\"{}\" has a mode that is none of git's",
+            quoted()
+        )));
+    }
+    if name.contains(&b'\\') {
+        return Err(Refusal(format!("\"{}\" holds a backslash", quoted())));
+    }
+    if name.contains(&b'/') || matches!(name, b"" | b"." | b"..") {
+        return Err(Refusal(format!("\"{}\" is no name of a file", quoted())));
+    }
+    let folded = folded(name);
+    if folded == ".git" || short_name_of(&folded, "git") {
+        return Err(Refusal(format!(
+            "\"{}\" is .git on another system",
+            quoted()
+        )));
+    }
+    if mode == b"120000" && is_git_file(&folded) {
+        return Err(Refusal(format!("\"{}\" is a link", quoted())));
     }
     Ok(())
 }
@@ -468,6 +695,21 @@ fn git_command(git: &Path) -> Command {
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("HOME", "/nonexistent");
     command
+}
+
+/// The end of what `stream` gives, read to its end.
+fn last_bytes(stream: &mut impl io::Read) -> io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    let mut chunk = [0; MAX_TEXT_BYTES];
+    loop {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(kept);
+        }
+        kept.extend_from_slice(&chunk[..read]);
+        let excess = kept.len().saturating_sub(MAX_TEXT_BYTES);
+        kept.drain(..excess);
+    }
 }
 
 /// The last line a program wrote to say why, without control characters.

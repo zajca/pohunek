@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 
 use nix::fcntl::OFlag;
 
-use super::{is_object_id, worker, Answer, GitProgram, Limits, Verdict, ANSWER, MAX_ANSWER_BYTES};
+use super::{
+    is_object_id, worker, Answer, GitProgram, Limits, Verdict, ANSWER, MAX_ANSWER_BYTES,
+    MAX_LEFT_OUT, MAX_TEXT_BYTES,
+};
 use crate::artifact::io_error;
 use crate::jail::{Access, Bubblewrap, Jail, JailKeeper, Mount, Network, Source};
 use crate::SandboxError;
@@ -23,10 +26,8 @@ use crate::SandboxError;
 const IMPORTER: &str = "/importer";
 /// Pause between two looks at the jail.
 const POLL: Duration = Duration::from_millis(20);
-/// Longest text of the answer the host passes on.
-const MAX_TEXT_BYTES: usize = 4096;
-/// Most left-out folders an answer names.
-const MAX_LEFT_OUT: usize = 256;
+/// The exit status from which on the jail says that a signal ended it.
+const SIGNALLED: i32 = 128;
 
 /// One import: where everything lies on the host.
 #[derive(Debug, Clone, Copy)]
@@ -55,12 +56,12 @@ pub struct Request<'a> {
 ///
 /// The spool is left as it is: the caller removes it once it recorded the
 /// outcome. A transfer the host takes nothing of is a [`Verdict::Refused`],
-/// not an error.
+/// not an error; so is one that ends the jail by a limit or makes it answer
+/// what cannot be believed, as it would do the same another time.
 ///
 /// # Errors
 ///
-/// Returns [`SandboxError`] when the jail cannot be run or its answer cannot
-/// be believed.
+/// Returns [`SandboxError`] when the jail cannot be run.
 pub fn import(request: &Request<'_>) -> Result<Answer, SandboxError> {
     if !request.spool.is_dir() {
         return Ok(Answer {
@@ -75,7 +76,10 @@ pub fn import(request: &Request<'_>) -> Result<Answer, SandboxError> {
     let failed = |source| io_error(out, source);
     remove_tree(out).map_err(failed)?;
     DirBuilder::new().mode(0o700).create(out).map_err(failed)?;
-    let outcome = run_importer(request).and_then(|()| take(out, request.packs, &request.limits));
+    let outcome = run_importer(request).and_then(|ended| match ended {
+        Some(reason) => Ok(refused(reason)),
+        None => take(out, request.packs, &request.limits),
+    });
     // What was not taken is of no use, whatever happened.
     let removed = remove_tree(out).map_err(failed);
     let answer = outcome?;
@@ -83,7 +87,20 @@ pub fn import(request: &Request<'_>) -> Result<Answer, SandboxError> {
     Ok(answer)
 }
 
-fn run_importer(request: &Request<'_>) -> Result<(), SandboxError> {
+/// The answer for an export of which nothing is taken.
+fn refused(mut reason: String) -> Answer {
+    reason.truncate(reason.floor_char_boundary(MAX_TEXT_BYTES));
+    Answer {
+        commits: Verdict::Refused { reason },
+        snapshot: Verdict::Absent,
+        left_out: Vec::new(),
+        left_out_omitted: 0,
+        unexported_refs: false,
+    }
+}
+
+/// Runs the jail. Returns why when a limit ended it.
+fn run_importer(request: &Request<'_>) -> Result<Option<String>, SandboxError> {
     let bubblewrap = Bubblewrap::discover().map_err(|error| SandboxError::Unavailable {
         what: error.to_string(),
         remedy: "Install bubblewrap 0.9 or newer".to_owned(),
@@ -137,8 +154,9 @@ fn run_importer(request: &Request<'_>) -> Result<(), SandboxError> {
     .map_err(run)
 }
 
-/// Waits for the jail, killing it after `patience`.
-fn finish(jail: &mut Child, patience: Duration) -> io::Result<()> {
+/// Waits for the jail, killing it after `patience`. Returns why when the time
+/// or another limit ended it.
+fn finish(jail: &mut Child, patience: Duration) -> io::Result<Option<String>> {
     let deadline = Instant::now() + patience;
     let status = loop {
         if let Some(status) = jail.try_wait()? {
@@ -147,12 +165,12 @@ fn finish(jail: &mut Child, patience: Duration) -> io::Result<()> {
         if Instant::now() >= deadline {
             jail.kill()?;
             jail.wait()?;
-            return Err(io::Error::other("the import took too long"));
+            return Ok(Some("the import took too long".to_owned()));
         }
         thread::sleep(POLL);
     };
     if status.success() {
-        return Ok(());
+        return Ok(None);
     }
     let mut said = String::new();
     if let Some(stderr) = jail.stderr.take() {
@@ -160,10 +178,14 @@ fn finish(jail: &mut Child, patience: Duration) -> io::Result<()> {
             .take(MAX_TEXT_BYTES as u64)
             .read_to_string(&mut said)?;
     }
-    Err(io::Error::other(format!(
+    let ended = format!(
         "the import jail ended with {status}: {}",
         said.trim().escape_debug()
-    )))
+    );
+    if status.code().is_none_or(|code| code > SIGNALLED) {
+        return Ok(Some(ended));
+    }
+    Err(io::Error::other(ended))
 }
 
 /// Reads the answer in `out` and moves the packs it names into `packs`.
@@ -173,24 +195,30 @@ fn finish(jail: &mut Child, patience: Duration) -> io::Result<()> {
 /// expected names move.
 fn take(out: &Path, packs: &Path, limits: &Limits) -> Result<Answer, SandboxError> {
     let path = out.join(ANSWER);
-    let unbelievable = |what: &str| io_error(&path, io::Error::other(what.to_owned()));
+    let unbelievable = |what: &str| {
+        Ok(refused(format!(
+            "the answer of the import cannot be believed: {what}"
+        )))
+    };
     let file = regular(&path).map_err(|source| io_error(&path, source))?;
     let mut text = Vec::new();
     file.take(MAX_ANSWER_BYTES + 1)
         .read_to_end(&mut text)
         .map_err(|source| io_error(&path, source))?;
     if u64::try_from(text.len()).map_or(true, |length| length > MAX_ANSWER_BYTES) {
-        return Err(unbelievable("the answer is too long"));
+        return unbelievable("it is too long");
     }
-    let answer: Answer =
-        serde_json::from_slice(&text).map_err(|error| unbelievable(&error.to_string()))?;
+    let answer: Answer = match serde_json::from_slice(&text) {
+        Ok(answer) => answer,
+        Err(error) => return unbelievable(&error.to_string()),
+    };
     if answer.left_out.len() > MAX_LEFT_OUT
         || answer
             .left_out
             .iter()
             .any(|name| name.len() > MAX_TEXT_BYTES || !name.bytes().all(|b| b.is_ascii_hexdigit()))
     {
-        return Err(unbelievable("the left-out folders are not hex names"));
+        return unbelievable("the left-out folders are not hex names");
     }
     let mut moves = Vec::new();
     for verdict in [&answer.commits, &answer.snapshot] {
@@ -198,7 +226,7 @@ fn take(out: &Path, packs: &Path, limits: &Limits) -> Result<Answer, SandboxErro
             Verdict::Accepted { tip, pack } => {
                 let named = pack.strip_prefix("pack-").is_some_and(is_object_id);
                 if !is_object_id(tip) || !named {
-                    return Err(unbelievable("an accepted pack is not named as one"));
+                    return unbelievable("an accepted pack is not named as one");
                 }
                 for extension in ["pack", "idx"] {
                     let name = format!("{pack}.{extension}");
@@ -208,14 +236,14 @@ fn take(out: &Path, packs: &Path, limits: &Limits) -> Result<Answer, SandboxErro
                         .map_err(|source| io_error(&from, source))?
                         .len();
                     if size > limits.transfer_bytes {
-                        return Err(unbelievable("an accepted pack is too large"));
+                        return unbelievable("an accepted pack is too large");
                     }
                     moves.push((from, packs.join(name)));
                 }
             }
             Verdict::Refused { reason } | Verdict::Failed { reason } => {
                 if reason.len() > MAX_TEXT_BYTES {
-                    return Err(unbelievable("a reason is too long"));
+                    return unbelievable("a reason is too long");
                 }
             }
             Verdict::Absent | Verdict::Unchanged => {}

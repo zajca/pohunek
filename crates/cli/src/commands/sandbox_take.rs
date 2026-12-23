@@ -6,7 +6,8 @@
 use std::process::ExitCode;
 
 use protocol::{
-    method, SandboxNames, SandboxTakeOutcome, SandboxTakeParams, SandboxTakeResult, SessionId,
+    method, ProtocolError, SandboxNames, SandboxTakeOutcome, SandboxTakeParams, SandboxTakeResult,
+    SandboxTakeState, SessionId, SANDBOX_IMPORT_REFUSED_CODE, SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
 };
 
 use super::{confirm_loss, may_ask, SETUP_RESPONSE_TIMEOUT};
@@ -32,6 +33,10 @@ pub(crate) struct Args {
     /// Take files that tools run by themselves.
     #[arg(long)]
     accept_auto_run_files: bool,
+    /// Take only if the session's work and the branch are still these, as a
+    /// refusal prints them.
+    #[arg(long, value_name = "COMMIT:SNAPSHOT:BRANCH_AT", value_parser = seen_state)]
+    expect: Option<SandboxTakeState>,
     /// Emit machine-readable JSON instead of human text.
     #[arg(long)]
     pub(super) json: bool,
@@ -49,27 +54,90 @@ pub(super) async fn run(host: &str, paths: &Paths, args: Args) -> Result<ExitCod
         uncommitted: args.uncommitted,
         accept_auto_run_files: args.accept_auto_run_files,
         preview: false,
-        expected: None,
+        expected: args.expect,
     };
     if may_ask(args.json) && !(params.uncommitted && params.accept_auto_run_files) {
         params.preview = true;
-        let seen = client.call::<method::SandboxTake>(params.clone()).await?;
+        let seen = client
+            .call::<method::SandboxTake>(params.clone())
+            .await
+            .map_err(|error| on_host(error, host, &params.session_id.0))?;
         params.preview = false;
         if seen.outcome == SandboxTakeOutcome::Preview {
             if !ask(&seen, &mut params) {
                 eprintln!("Nothing was taken.");
                 return Ok(ExitCode::FAILURE);
             }
-            params.expected = seen.state;
+            // What the owner named stays what the take is held to.
+            params.expected = params.expected.or(seen.state);
         }
     }
-    let result = client.call::<method::SandboxTake>(params).await?;
+    let result = client
+        .call::<method::SandboxTake>(params.clone())
+        .await
+        .map_err(|error| on_host(error, host, &params.session_id.0))?;
     if args.json {
         print!("{}", render_json(&result)?);
     } else {
         report(&result);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The state `--expect` names: the commit, the snapshot and where the branch
+/// stood, the last two empty when there is none.
+fn seen_state(text: &str) -> Result<SandboxTakeState, String> {
+    let is_id =
+        |id: &str| matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let parts: Vec<&str> = text.split(':').collect();
+    let [commit, snapshot, branch_at] = parts.as_slice() else {
+        return Err("give it as a refusal prints it".to_owned());
+    };
+    if !is_id(commit)
+        || [snapshot, branch_at]
+            .iter()
+            .any(|id| !id.is_empty() && !is_id(id))
+    {
+        return Err("give it as a refusal prints it".to_owned());
+    }
+    let optional = |id: &str| (!id.is_empty()).then(|| id.to_owned());
+    Ok(SandboxTakeState {
+        commit: (*commit).to_owned(),
+        snapshot: optional(snapshot),
+        branch_at: optional(branch_at),
+    })
+}
+
+/// A refusal of the daemon with the commands of its remedy naming the session
+/// as the owner reaches it from here.
+fn on_host(mut error: CliError, host: &str, id: &str) -> CliError {
+    if let CliError::Protocol(refusal) = &mut error {
+        remote_commands(refusal, host, id);
+    }
+    error
+}
+
+fn remote_commands(refusal: &mut ProtocolError, host: &str, id: &str) {
+    let named = [
+        SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
+        SANDBOX_IMPORT_REFUSED_CODE,
+    ];
+    if crate::target::is_local_host(host) || !named.contains(&refusal.code.as_str()) {
+        return;
+    }
+    if let Some(remedy) = &mut refusal.recover {
+        for command in [
+            "session diff",
+            "sandbox take",
+            "session resume",
+            "session stop",
+        ] {
+            *remedy = remedy.replace(
+                &format!("pohunek {command} {id}"),
+                &format!("pohunek {command} {host}/{id}"),
+            );
+        }
+    }
 }
 
 /// Asks what `params` leaves open. Returns whether the take goes on.
@@ -91,8 +159,11 @@ fn ask(seen: &SandboxTakeResult, params: &mut SandboxTakeParams) -> bool {
     };
     if flagged.total() > 0 && !params.accept_auto_run_files {
         list("Tools run these files by themselves", flagged);
-        params.accept_auto_run_files =
-            confirm_loss("Take them? Read them with `session diff` first. [y/N] ");
+        params.accept_auto_run_files = confirm_loss(if params.uncommitted {
+            "Take them? Read them under both parts of `session diff` first. [y/N] "
+        } else {
+            "Take them? Read them under \"Committed changes\" of `session diff` first. [y/N] "
+        });
         return params.accept_auto_run_files;
     }
     true
@@ -130,6 +201,21 @@ fn report(result: &SandboxTakeResult) {
             .state
             .as_ref()
             .is_some_and(|state| state.snapshot.is_some() && state.snapshot == result.tip);
+    let accepted = if took_them {
+        &result.auto_run_uncommitted
+    } else {
+        &result.auto_run
+    };
+    let written = matches!(
+        result.outcome,
+        SandboxTakeOutcome::Created | SandboxTakeOutcome::FastForwarded
+    );
+    if written && accepted.total() > 0 {
+        list(
+            "It holds these files that tools run by themselves",
+            accepted,
+        );
+    }
     if result.uncommitted.total() > 0 && !took_them {
         println!(
             "{} uncommitted files are only in the session; `--uncommitted` takes them.",

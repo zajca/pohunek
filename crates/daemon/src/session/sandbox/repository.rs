@@ -1,0 +1,474 @@
+//! Reading a session's result repository: every git that touches it runs with
+//! limits and without attributes, and what it lists is read as it comes.
+//!
+//! The guest wrote the trees, so how long a list gets is its choice.
+
+// Rust guideline compliant 2026-12-23
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{self, BufRead, BufReader, Read as _};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use crate::sandbox_host::limit_result_git;
+use crate::worktree::{run_output_bounded, GIT_COMMAND_TIMEOUT};
+
+/// Longest a git that lists or compares whole trees may take.
+const LIST_TIMEOUT: Duration = Duration::from_mins(2);
+/// Bytes of a failed git's message that are kept.
+const MESSAGE_BYTES: u64 = 4096;
+/// Most symlinks whose targets are read, among the changed ones and among
+/// those that tools follow; further ones count as leading anywhere.
+const MAX_LINKS_READ: usize = 256;
+/// Most bytes of file names a list of a result repository is kept of. A guest
+/// can make long names at any number of paths.
+const MAX_LISTED_BYTES: usize = 64 * 1024 * 1024;
+/// Most links followed one after another, as file systems bound them.
+const MAX_LINK_HOPS: usize = 40;
+
+const COMMIT_POINTER_MODE: &str = "160000";
+const SYMLINK_MODE: &str = "120000";
+
+/// Directories and files that a tool reads or runs by itself, matched against
+/// every component of a path whatever its case, as some systems ignore it.
+const AUTO_RUN_NAMES: &[&str] = &[
+    // Pohunek and agents: settings, hooks and instructions.
+    ".pohunek",
+    ".agents",
+    ".claude",
+    ".codex",
+    ".pi",
+    ".opencode",
+    ".gemini",
+    ".cursor",
+    ".windsurf",
+    ".muse",
+    ".cline",
+    ".mcp.json",
+    ".cursorrules",
+    ".windsurfrules",
+    ".clinerules",
+    ".aider.conf.yml",
+    "agents.md",
+    "agents.override.md",
+    "claude.md",
+    "claude.local.md",
+    "gemini.md",
+    "opencode.json",
+    "opencode.jsonc",
+    // Shell and editors.
+    ".envrc",
+    ".vscode",
+    ".idea",
+    ".zed",
+    ".devcontainer",
+    ".devcontainer.json",
+    // Hook managers.
+    ".husky",
+    ".githooks",
+    ".pre-commit-config.yaml",
+    ".pre-commit-config.yml",
+    "lefthook.yml",
+    "lefthook.yaml",
+    "lefthook.toml",
+    "lefthook-local.yml",
+    ".lefthook.yml",
+    ".lefthook.yaml",
+    ".lefthook.toml",
+    "lefthook-local.yaml",
+    // CI.
+    ".github",
+    ".gitlab",
+    ".gitea",
+    ".forgejo",
+    ".travis.yml",
+    ".gitlab-ci.yml",
+    ".circleci",
+    ".woodpecker",
+    ".woodpecker.yml",
+    ".woodpecker.yaml",
+    ".drone.yml",
+    ".drone.yaml",
+    ".buildkite",
+    "jenkinsfile",
+    "azure-pipelines.yml",
+    "azure-pipelines.yaml",
+    "bitbucket-pipelines.yml",
+    // What git itself acts on.
+    ".gitattributes",
+    ".gitmodules",
+];
+
+/// One file that differs between two trees.
+#[derive(Debug)]
+pub(super) struct Change {
+    old_mode: String,
+    new_mode: String,
+    new_id: String,
+    pub(super) path: Vec<u8>,
+}
+
+/// The result repository of one session.
+#[derive(Debug, Clone)]
+pub(super) struct ResultRepository {
+    /// The git to run.
+    pub(super) git: PathBuf,
+    /// The bare repository.
+    pub(super) directory: PathBuf,
+}
+
+impl ResultRepository {
+    /// A git on the repository, without its subcommand.
+    fn command(&self) -> Command {
+        let mut command = crate::git::command_of(&self.git);
+        limit_result_git(&mut command);
+        command
+            .arg("--git-dir")
+            .arg(&self.directory)
+            .args(["-c", "core.attributesFile=/dev/null"])
+            .env("GIT_ATTR_NOSYSTEM", "1");
+        command
+    }
+
+    /// Runs git for a short answer.
+    pub(super) fn run(&self, args: &[&str]) -> Result<Output, String> {
+        let mut command = self.command();
+        command.args(args);
+        run_output_bounded(command, GIT_COMMAND_TIMEOUT)
+    }
+
+    /// Runs git and hands its output to `consume` as it comes. An answer that
+    /// is cut or missing says nothing about what it would hold, so git has to
+    /// succeed.
+    pub(super) fn stream<T>(
+        &self,
+        args: &[&str],
+        consume: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
+    ) -> Result<T, String> {
+        let mut command = self.command();
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|error| error.to_string())?;
+        let (Some(output), Some(mut errors)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err("git was started without its pipes".to_owned());
+        };
+        let (done, finished) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            let message = scope.spawn(move || {
+                let mut text = Vec::new();
+                let read = errors.by_ref().take(MESSAGE_BYTES).read_to_end(&mut text);
+                // The rest is drained so that git is not stopped by it.
+                let drained = io::copy(&mut errors, &mut io::sink());
+                read.and(drained).map(|_bytes| text)
+            });
+            let watched = scope.spawn(move || {
+                let late =
+                    finished.recv_timeout(LIST_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout);
+                if late {
+                    child.kill()?;
+                }
+                child.wait().map(|status| (status, late))
+            });
+            let mut output = BufReader::new(output);
+            let consumed = consume(&mut output);
+            if consumed.is_ok() {
+                // Whatever is left unread must not stop git.
+                let _ = io::copy(&mut output, &mut io::sink());
+            }
+            drop(output);
+            drop(done);
+            let (status, late) = watched
+                .join()
+                .map_err(|_panic| "git could not be awaited".to_owned())?
+                .map_err(|error| error.to_string())?;
+            let message = message
+                .join()
+                .map_err(|_panic| "git's message could not be read".to_owned())?
+                .map_err(|error| error.to_string())?;
+            if late {
+                return Err("git took too long".to_owned());
+            }
+            let value = consumed.map_err(|error| error.to_string())?;
+            if !status.success() {
+                return Err(String::from_utf8_lossy(&message)
+                    .trim()
+                    .escape_debug()
+                    .to_string());
+            }
+            Ok(value)
+        })
+    }
+
+    /// The files that differ between two trees. A rename is a removal and an
+    /// addition, so a file moved somewhere is seen where it lands.
+    pub(super) fn changes(&self, from: &str, to: &str) -> Result<Vec<Change>, String> {
+        let args = [
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--no-commit-id",
+            "--full-index",
+            "--end-of-options",
+            from,
+            to,
+            "--",
+        ];
+        self.stream(&args, |output| {
+            let mut changes = Vec::new();
+            let mut listed = 0;
+            // `:old new oid oid status`, NUL, path, NUL.
+            while let Some(header) = field(output)? {
+                let path = field(output)?.ok_or_else(unreadable)?;
+                listed = bounded(listed, &path)?;
+                changes.push(parse_change(&header, path).ok_or_else(unreadable)?);
+            }
+            Ok(changes)
+        })
+    }
+
+    /// The paths of `changes`, which lead to the tree `to`, that something runs
+    /// or follows by itself.
+    pub(super) fn auto_run(&self, changes: &[Change], to: &str) -> Result<Vec<Vec<u8>>, String> {
+        let followed = self.followed(to)?;
+        let mut flagged = Vec::new();
+        let mut links_read = 0;
+        for change in changes {
+            let listed = is_listed(&change.path);
+            let pointer =
+                change.old_mode == COMMIT_POINTER_MODE || change.new_mode == COMMIT_POINTER_MODE;
+            let leaves = !listed && !pointer && change.new_mode == SYMLINK_MODE && {
+                links_read += 1;
+                links_read > MAX_LINKS_READ
+                    || leaves_tree(&change.path, &self.blob(&change.new_id)?)
+            };
+            if listed || pointer || leaves || followed.holds(&change.path) {
+                flagged.push(change.path.clone());
+            }
+        }
+        Ok(flagged)
+    }
+
+    fn blob(&self, id: &str) -> Result<Vec<u8>, String> {
+        let output = self.run(&["cat-file", "blob", id])?;
+        if !output.status.success() {
+            return Err("git cannot read a link".to_owned());
+        }
+        Ok(output.stdout)
+    }
+
+    /// What the links with a listed name in the tree `tree` lead to inside it:
+    /// a tool that follows `AGENTS.md` or `.githooks` reads those files.
+    fn followed(&self, tree: &str) -> Result<Followed, String> {
+        let args = [
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            "--end-of-options",
+            tree,
+        ];
+        let links = self.stream(&args, |output| {
+            let mut links = HashMap::new();
+            let mut listed = 0;
+            while let Some(record) = field(output)? {
+                // `mode type id`, tab, path.
+                let tab = record
+                    .iter()
+                    .position(|byte| *byte == b'\t')
+                    .ok_or_else(unreadable)?;
+                let (head, path) = record.split_at(tab);
+                let head = std::str::from_utf8(head).map_err(|_error| unreadable())?;
+                if let Some(rest) = head.strip_prefix(SYMLINK_MODE) {
+                    let id = rest.rsplit(' ').next().ok_or_else(unreadable)?;
+                    listed = bounded(listed, path)?;
+                    links.insert(path[1..].to_vec(), id.to_owned());
+                }
+            }
+            Ok(links)
+        })?;
+        let mut followed = Followed::default();
+        let listed: Vec<&Vec<u8>> = links.keys().filter(|path| is_listed(path)).collect();
+        if listed.len() > MAX_LINKS_READ {
+            followed.everything = true;
+            return Ok(followed);
+        }
+        let mut targets = HashMap::new();
+        for link in listed {
+            let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
+            let mut at: Vec<Vec<u8>> = components(link);
+            let first = at.pop();
+            pending.extend(first);
+            let mut hops = 0;
+            // What lies outside the tree is nothing a change could name.
+            let mut outside = false;
+            while let Some(name) = pending.pop_front() {
+                match name.as_slice() {
+                    b"" | b"." => continue,
+                    b".." => {
+                        if at.pop().is_none() {
+                            outside = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => at.push(name),
+                }
+                let path = at.join(&b'/');
+                let Some(id) = links.get(&path) else {
+                    continue;
+                };
+                hops += 1;
+                if hops > MAX_LINK_HOPS {
+                    outside = true;
+                    break;
+                }
+                followed.paths.insert(path);
+                if !targets.contains_key(id) {
+                    targets.insert(id.clone(), self.blob(id)?);
+                }
+                let target = &targets[id];
+                at.pop();
+                if target.starts_with(b"/") {
+                    outside = true;
+                    break;
+                }
+                for part in components(target).into_iter().rev() {
+                    pending.push_front(part);
+                }
+            }
+            if outside {
+                continue;
+            }
+            if !at.is_empty() {
+                followed.paths.insert(at.join(&b'/'));
+            } else if hops > 0 {
+                followed.everything = true;
+            }
+        }
+        Ok(followed)
+    }
+}
+
+/// The files and folders that listed links lead to.
+#[derive(Debug, Default)]
+struct Followed {
+    paths: HashSet<Vec<u8>>,
+    /// A link leads to the root, or there are too many to read.
+    everything: bool,
+}
+
+impl Followed {
+    /// Whether `path` is one of them or lies below one.
+    fn holds(&self, path: &[u8]) -> bool {
+        self.everything
+            || self.paths.contains(path)
+            || path
+                .iter()
+                .enumerate()
+                .any(|(at, byte)| *byte == b'/' && self.paths.contains(&path[..at]))
+    }
+}
+
+fn components(path: &[u8]) -> Vec<Vec<u8>> {
+    path.split(|byte| *byte == b'/')
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+fn is_listed(path: &[u8]) -> bool {
+    path.split(|byte| *byte == b'/').any(|component| {
+        AUTO_RUN_NAMES
+            .iter()
+            .any(|name| component.eq_ignore_ascii_case(name.as_bytes()))
+    })
+}
+
+/// `listed` bytes of names with those of `path`, within the bound.
+fn bounded(listed: usize, path: &[u8]) -> io::Result<usize> {
+    let listed = listed.saturating_add(path.len());
+    if listed > MAX_LISTED_BYTES {
+        return Err(io::Error::other(
+            "the file names are too long to list; resume the session, commit fewer files and stop it",
+        ));
+    }
+    Ok(listed)
+}
+
+fn unreadable() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "git listed a tree unreadably")
+}
+
+/// The next NUL-terminated field, `None` at the end.
+fn field(output: &mut dyn BufRead) -> io::Result<Option<Vec<u8>>> {
+    let mut field = Vec::new();
+    if output.read_until(0, &mut field)? == 0 {
+        return Ok(None);
+    }
+    if field.pop() != Some(0) {
+        return Err(unreadable());
+    }
+    Ok(Some(field))
+}
+
+fn parse_change(header: &[u8], path: Vec<u8>) -> Option<Change> {
+    let header = std::str::from_utf8(header).ok()?.strip_prefix(':')?;
+    let mut parts = header.split(' ');
+    let old_mode = parts.next()?.to_owned();
+    let new_mode = parts.next()?.to_owned();
+    let _old_id = parts.next()?;
+    let new_id = parts.next()?.to_owned();
+    Some(Change {
+        old_mode,
+        new_mode,
+        new_id,
+        path,
+    })
+}
+
+/// Whether the symlink at `path` pointing to `target` may lead out of the
+/// tree. A `..` after a name is one too: that name may itself be a link.
+fn leaves_tree(path: &[u8], target: &[u8]) -> bool {
+    if target.starts_with(b"/") {
+        return true;
+    }
+    let mut depth = path.split(|byte| *byte == b'/').count() - 1;
+    let mut named = false;
+    for component in target.split(|byte| *byte == b'/') {
+        match component {
+            b"" | b"." => {}
+            b".." => {
+                if named || depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            name => {
+                named = true;
+                if name.eq_ignore_ascii_case(b".git") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// `word` as one word of a command a person pastes into a shell.
+pub(super) fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._/-:@".contains(&byte));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}

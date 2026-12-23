@@ -31,6 +31,10 @@ pub const SNAPSHOT: &str = "snapshot";
 pub const ANSWER: &str = "answer.json";
 /// Longest answer the host reads.
 pub const MAX_ANSWER_BYTES: u64 = 256 * 1024;
+/// Longest reason or left-out folder an answer carries.
+const MAX_TEXT_BYTES: usize = 4096;
+/// Most left-out folders an answer names.
+const MAX_LEFT_OUT: usize = 256;
 
 /// What a transfer says about itself. The guest writes it: a claim.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +113,10 @@ pub struct Limits {
     pub processor_seconds: u64,
     /// Time the whole import may take, in seconds.
     pub wall_seconds: u64,
+    /// Files and folders a commit's tree may hold beyond those of the base
+    /// commit's tree. A few objects can name one another so often that they
+    /// expand to more paths than a host can list.
+    pub paths: u64,
 }
 
 /// The first byte of an export a guest makes once its program ended.
@@ -127,6 +135,7 @@ pub const LIMITS: Limits = Limits {
     memory_bytes: 2 * 1024 * 1024 * 1024,
     processor_seconds: 120,
     wall_seconds: 300,
+    paths: 1_000_000,
 };
 
 /// What the jail made of one transfer.

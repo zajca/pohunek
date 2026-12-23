@@ -405,14 +405,7 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     )
     .await;
     removal_deletes_the_disk_on_request(&mut local, directory.path(), &session).await;
-    crate::sandbox_take::takes_work_out(&mut local, &servers.socket, &repository).await;
-    crate::sandbox_take::takes_from_a_running_session(
-        &mut local,
-        &servers.socket,
-        directory.path(),
-        &repository,
-    )
-    .await;
+    takes_work_of_the_sessions(&mut local, &servers.socket, directory.path(), &repository).await;
 
     refuses_a_secret_folder(&mut local, directory.path(), &repository).await;
     takes_the_pinned_toolchain(&mut local, &servers.socket, directory.path(), &repository).await;
@@ -475,6 +468,20 @@ async fn a_submodule_with_its_own_work_is_kept(
         json!({"session_id": session.id}),
     )
     .await;
+}
+
+/// Work leaves the guest of a real session, and then what a guest could send
+/// is judged.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn takes_work_of_the_sessions(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    directory: &Path,
+    repository: &Path,
+) {
+    crate::sandbox_take::takes_work_out(local, socket, repository).await;
+    crate::sandbox_take::takes_from_a_running_session(local, socket, directory, repository).await;
+    crate::sandbox_judged::judges_exports(local, socket, directory, repository).await;
 }
 
 /// A repository that requires a sandbox gets one for a client that does not
@@ -1129,7 +1136,12 @@ async fn a_stop_of_the_job_ends_the_machine_first(
     .await;
     // Looked at the moment the worker is gone: the manager would kill the rest
     // of the job now.
-    let left = processes_naming(&session.id.0);
+    // The daemon may already be taking in the export, in a jail of its own that
+    // is no part of the worker's job.
+    let left: Vec<_> = processes_naming(&session.id.0)
+        .into_iter()
+        .filter(|(_, arguments)| !arguments.iter().any(|argument| argument == "/importer"))
+        .collect();
     assert!(
         left.is_empty(),
         "processes of the sandbox outlived the worker: {left:?}"

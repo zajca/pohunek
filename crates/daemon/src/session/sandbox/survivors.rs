@@ -57,8 +57,11 @@ impl SessionRegistry {
                 .map(|(id, _)| id.clone())
                 .collect()
         };
-        for id in &sandboxed {
-            self.take_in(id).await;
+        for id in sandboxed {
+            let sessions = self.clone();
+            // Beside each other and beside the reaping below, which an import
+            // of a large export must not delay.
+            tokio::spawn(async move { sessions.take_in(&id).await });
         }
         let unowned = match self.unowned_sandboxes().await {
             Ok(unowned) => unowned,

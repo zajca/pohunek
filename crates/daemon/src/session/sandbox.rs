@@ -24,6 +24,7 @@ mod diff;
 #[cfg(feature = "test-util")]
 mod follow;
 mod remove;
+mod repository;
 mod results;
 mod resume;
 mod survivors;

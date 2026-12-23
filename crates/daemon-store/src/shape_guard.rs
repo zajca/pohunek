@@ -472,6 +472,7 @@ fn assert_every_field_is_reviewed(
         ) = (provider, kind, network, attestation);
         if let Some(SandboxResult {
             commit: _,
+            commits_failure: _,
             snapshot_state,
             snapshot: _,
             snapshot_failure: _,

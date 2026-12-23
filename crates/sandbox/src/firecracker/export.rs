@@ -5,7 +5,11 @@
 //! guest makes once its program ended, `live` for one the host asked for. Only
 //! a `final` one says that nothing later can be on the disk. The importer
 //! claims a published export by renaming it, so a new one never changes under
-//! it.
+//! it, and whatever gives way to a newer one is renamed aside before it is
+//! deleted.
+//!
+//! An export above the size limit is published as a note that says so, and
+//! waits behind any export that is not taken in yet.
 
 // Rust guideline compliant 2026-12-23
 
@@ -21,7 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::import::{
-    stream, COMMITS, EXPORT_DEADLINE, EXPORT_FINAL, EXPORT_LIVE, LIMITS, SNAPSHOT,
+    stream, Header, COMMITS, EXPORT_DEADLINE, EXPORT_FINAL, EXPORT_LIVE, LIMITS, SNAPSHOT,
 };
 
 /// The spool, in the instance directory.
@@ -34,6 +38,14 @@ const FINAL: &str = "final";
 const LIVE: &str = "live";
 /// The export the importer holds.
 const CLAIMED: &str = "claimed";
+/// The note of an export that was too large to store.
+const OVERSIZED: &str = "oversized";
+/// Where a published export goes that gives way to a newer one.
+const RETIRED: &str = "retired";
+/// Where the claimed export waits while a newer one takes its place.
+const REPLACED: &str = "replaced";
+/// How often a claim looks again after a published export moved under it.
+const CLAIM_TRIES: u32 = 8;
 /// Marks an export that nothing on the disk is newer than.
 const COMPLETE: &str = "complete";
 /// What a client that asked for an export reads once it is published.
@@ -62,10 +74,14 @@ impl Receiver {
         // What an earlier launch left says nothing about the runs after it,
         // also not what an import was given and did not finish.
         remove(&spool.join(CLAIMED).join(COMPLETE))?;
+        for left in [RETIRED, REPLACED] {
+            remove_directory(&spool.join(left))?;
+        }
         if spool.join(FINAL).is_dir() {
-            remove_directory(&spool.join(LIVE))?;
+            retire(&spool, LIVE)?;
             remove(&spool.join(FINAL).join(COMPLETE))?;
-            fs::rename(spool.join(FINAL), spool.join(LIVE))?;
+            // An import may have claimed it since.
+            absent_is_done(fs::rename(spool.join(FINAL), spool.join(LIVE)))?;
         }
         let ended = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&ended);
@@ -145,18 +161,51 @@ fn store(mut guest: UnixStream, spool: &Path, target: &str) -> io::Result<()> {
     let staged = spool.join(INCOMING);
     remove_directory(&staged)?;
     create_directory(&staged)?;
-    receive_into(&mut guest, &staged.join(COMMITS))?;
+    if let Err(error) = receive_into(&mut guest, &staged.join(COMMITS)) {
+        if stream::is_too_large(&error) {
+            note(&staged.join(COMMITS))?;
+            publish(spool, OVERSIZED)?;
+        }
+        return Err(error);
+    }
     stream::confirm(&mut guest)?;
     // A snapshot that does not arrive never holds back the commits.
     let snapshot = receive_into(&mut guest, &staged.join(SNAPSHOT));
+    if snapshot.as_ref().is_err_and(stream::is_too_large) {
+        note(&staged.join(SNAPSHOT))?;
+    }
     if target == FINAL {
         File::create(staged.join(COMPLETE))?.sync_all()?;
     }
     publish(spool, target)?;
-    if snapshot.is_ok() {
-        stream::confirm(&mut guest)?;
+    match snapshot {
+        Ok(()) => stream::confirm(&mut guest),
+        // The commits are published, so who asked for them is told.
+        Err(error) => {
+            let _ = io::stderr().write_fmt(format_args!(
+                "the sandbox's snapshot was not stored: {error}\r\n"
+            ));
+            Ok(())
+        }
     }
-    Ok(())
+}
+
+/// Writes a transfer that only says it was too large.
+fn note(path: &Path) -> io::Result<()> {
+    let header = Header {
+        failure: Some(format!(
+            "it is larger than {} MiB",
+            LIMITS.transfer_bytes / (1024 * 1024)
+        )),
+        ..Header::default()
+    };
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    header.write(&mut file)?;
+    file.sync_all()
 }
 
 fn receive_into(guest: &mut UnixStream, path: &Path) -> io::Result<()> {
@@ -175,12 +224,25 @@ fn receive_into(guest: &mut UnixStream, path: &Path) -> io::Result<()> {
 }
 
 fn publish(spool: &Path, target: &str) -> io::Result<()> {
-    remove_directory(&spool.join(target))?;
+    retire(spool, target)?;
     fs::rename(spool.join(INCOMING), spool.join(target))?;
     if target == FINAL {
-        remove_directory(&spool.join(LIVE))?;
+        retire(spool, LIVE)?;
+    }
+    if target != OVERSIZED {
+        retire(spool, OVERSIZED)?;
     }
     File::open(spool)?.sync_all()
+}
+
+/// Deletes the published export `name` of `spool`, if it is there. It is
+/// renamed first, so an import that claims it at the same moment either has it
+/// whole or does not find it.
+fn retire(spool: &Path, name: &str) -> io::Result<()> {
+    let retired = spool.join(RETIRED);
+    remove_directory(&retired)?;
+    absent_is_done(fs::rename(spool.join(name), &retired))?;
+    remove_directory(&retired)
 }
 
 /// Takes the newest published export of `spool` for an import, or the one an
@@ -188,13 +250,28 @@ fn publish(spool: &Path, target: &str) -> io::Result<()> {
 /// nothing on the disk is newer than it, `None` when there is none.
 pub(super) fn claim(spool: &Path) -> io::Result<Option<(PathBuf, bool)>> {
     let claimed = spool.join(CLAIMED);
-    if let Some(published) = [FINAL, LIVE]
-        .iter()
-        .map(|name| spool.join(name))
-        .find(|directory| directory.is_dir())
-    {
-        remove_directory(&claimed)?;
-        fs::rename(published, &claimed)?;
+    let replaced = spool.join(REPLACED);
+    for _ in 0..CLAIM_TRIES {
+        let Some(published) = [FINAL, LIVE, OVERSIZED]
+            .iter()
+            .map(|name| spool.join(name))
+            .find(|directory| directory.is_dir())
+        else {
+            break;
+        };
+        // The one claimed before is kept until the newer one took its place.
+        remove_directory(&replaced)?;
+        absent_is_done(fs::rename(&claimed, &replaced))?;
+        match fs::rename(published, &claimed) {
+            Ok(()) => {
+                remove_directory(&replaced)?;
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                absent_is_done(fs::rename(&replaced, &claimed))?;
+            }
+            Err(error) => return Err(error),
+        }
     }
     if !claimed.is_dir() {
         return Ok(None);
@@ -210,16 +287,17 @@ fn create_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-fn remove_directory(path: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(path) {
+fn absent_is_done(result: io::Result<()>) -> io::Result<()> {
+    match result {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
 }
 
+fn remove_directory(path: &Path) -> io::Result<()> {
+    absent_is_done(fs::remove_dir_all(path))
+}
+
 fn remove(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
+    absent_is_done(fs::remove_file(path))
 }
