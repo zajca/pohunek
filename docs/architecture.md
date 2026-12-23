@@ -2712,6 +2712,12 @@ stops its agent and keeps its files. Work it did after the capture is not
 lost: both hosts say where it is, and removing that copy needs an explicit
 acknowledgement that the daemon itself enforces.
 
+A host whose copy was superseded or removed can receive the session again. The
+import puts the old conversation away as a step of its journal, so a failure or
+a take-back brings it back; a removal puts it away too. What is put away expires
+like that of a moved session, except the conversation of a copy that may hold
+newer work, which stays.
+
 ### Moving every session of a host
 
 `session move <host> --all` moves the running sessions of this host. Stopped

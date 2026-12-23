@@ -18,8 +18,8 @@ use super::{is_terminal, timestamp_now, SessionRegistry};
 use crate::agent::profile::OptionRequest;
 use crate::checkpoint::LeftBehind;
 use crate::checkpoint::{
-    export_conversation, inspect, locate_conversation, release_refs, sha256_hex, snapshot,
-    CodeSection, ContentError, Context, HostRef as ManifestHost, Manifest, ManifestParts,
+    export_conversation, held_conversation, inspect, locate_conversation, release_refs, sha256_hex,
+    snapshot, CodeSection, ContentError, Context, HostRef as ManifestHost, Manifest, ManifestParts,
     RuntimeSection, SnapshotRequest, Staging, TreeState, BUNDLE_PART,
 };
 use crate::runtime::environment::effective_variable;
@@ -369,6 +369,26 @@ impl SessionRegistry {
             )]
         })?;
         Ok((live, program_version, record, recovery))
+    }
+
+    /// The conversation this host holds of the session `id`; empty when it
+    /// cannot be told which files are its.
+    pub(super) async fn conversation_held(&self, id: &SessionId) -> Vec<PathBuf> {
+        let Ok((_, _, _, recovery)) = self.departing_record(id).await else {
+            return Vec::new();
+        };
+        let Ok((transfer, config_home, _)) = self.departing_store(&recovery, &recovery.cwd).await
+        else {
+            return Vec::new();
+        };
+        let Some(reference) = conversation_reference(&recovery) else {
+            return Vec::new();
+        };
+        tokio::task::spawn_blocking(move || {
+            held_conversation(&transfer, &config_home, &reference).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// What the session's agent declares for a move, its config home, and

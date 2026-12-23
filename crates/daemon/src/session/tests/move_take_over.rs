@@ -974,3 +974,149 @@ async fn a_take_over_while_the_source_is_releasing_leaves_one_owner() {
         pair.stop.cancel();
     }
 }
+
+/// The source after a take-over it has heard of: its copy is superseded.
+async fn superseded(tag: &str) -> Pair {
+    let pair = prepared(tag).await;
+    take(&pair, &silent(), true).await.expect("take over");
+    stop_taken(&pair).await;
+    let (_, back) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+    tell_the_source(&pair, back).await;
+    assert_eq!(custody(&pair.source), Some((CustodyState::Superseded, 2)));
+    pair
+}
+
+/// Moves the taken session from the target back to the source.
+async fn moves_home(pair: &Pair, halt: Option<Halt>) -> String {
+    // The served source reports an id of its own, which the send list names.
+    let (source_id, port) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+    private(
+        &pair.source.root.join("move.toml"),
+        &format!(
+            "[[receive]]\nhost_id = \"{}\"\npeer = \"netbird:peer-b\"\n",
+            pair.target_id
+        ),
+    );
+    let mut home = driver(&pair.target, &source_id, port);
+    private(
+        &pair.target.root.join("move.toml"),
+        &format!(
+            "[[send]]\nhost_id = \"{source_id}\"\npeer = \"netbird:peer-a\"\n\
+             projects = [\"github.com/acme/app\"]\n"
+        ),
+    );
+    home.peers = towards_source(port);
+    home.host_id.clone_from(&pair.target_id);
+    home.halt = halt;
+    resume_taken(pair).await;
+    idle(&pair.target).await;
+    let moved = home
+        .move_session(session(), &source_id, false, owner(false, false))
+        .await
+        .expect("move home")
+        .move_id
+        .expect("a move");
+    home.sessions.wait_for_driver(&moved).await;
+    moved
+}
+
+async fn resume_taken(pair: &Pair) {
+    pair.target
+        .registry
+        .resume(&session())
+        .await
+        .expect("resume the taken session");
+}
+
+/// The conversations `host` put away, below directories named `prefix`.
+fn put_away_on(host: &Target, prefix: &str) -> usize {
+    fs::read_dir(host.root.join("moves"))
+        .expect("move data")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+        .filter(|entry| fs::read_dir(entry.path()).is_ok_and(|held| held.count() > 0))
+        .count()
+}
+
+/// The session returns to a host whose copy was superseded: that copy's
+/// conversation is put away, and kept without an end when it may hold newer
+/// work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_copy_receives_the_session_again() {
+    for newer in [false, true] {
+        let pair = prepared(if newer { "home-newer" } else { "home" }).await;
+        if newer {
+            let left = worktree(&pair.source).await;
+            fs::write(left.join("later.txt"), "after the capture\n").expect("write");
+        }
+        take(&pair, &silent(), true).await.expect("take over");
+        stop_taken(&pair).await;
+        let (_, back) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+        tell_the_source(&pair, back).await;
+
+        let moved = moves_home(&pair, None).await;
+
+        assert_eq!(ended(&pair.target, &moved).await, MoveStep::Away, "{newer}");
+        assert_eq!(custody(&pair.source), Some((CustodyState::Owner, 3)));
+        let prefix = if newer { "kept-" } else { "archive-" };
+        assert_eq!(put_away_on(&pair.source, prefix), 1, "{newer}");
+        started(&pair.source, &moved).await;
+        pair.source.registry.stop(&session()).await.expect("stop");
+        pair.stop.cancel();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_superseded_copy_frees_the_way_back() {
+    let pair = superseded("removed").await;
+    pair.source
+        .registry
+        .remove_with_consent(&session(), UnconfirmedCleanup::Refuse, false)
+        .await
+        .expect("remove the superseded copy");
+    assert_eq!(put_away_on(&pair.source, "archive-"), 1);
+
+    let moved = moves_home(&pair, None).await;
+
+    assert_eq!(ended(&pair.target, &moved).await, MoveStep::Away);
+    assert_eq!(custody(&pair.source), Some((CustodyState::Owner, 3)));
+    started(&pair.source, &moved).await;
+    pair.source.registry.stop(&session()).await.expect("stop");
+    pair.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_back_of_a_copy_that_is_being_replaced_restores_its_conversation() {
+    let pair = superseded("replaced").await;
+    let moved = moves_home(&pair, Some(Halt::Staged)).await;
+    wait_until("the move to be staged here", || async {
+        (record_of(&pair.source, &moved).step == MoveStep::Staged).then_some(())
+    })
+    .await;
+    assert_eq!(put_away_on(&pair.source, "archive-"), 1);
+
+    pair.source
+        .registry
+        .take_back(
+            &protocol::SessionTakeBackParams {
+                session_id: session(),
+                confirm: true,
+            },
+            "h-a",
+        )
+        .await
+        .expect("take back");
+
+    assert_eq!(put_away_on(&pair.source, "archive-"), 0, "put back");
+    assert_eq!(
+        record_of(&pair.source, &moved).outcome,
+        Some(crate::store::MoveOutcome::Revoked)
+    );
+    pair.source
+        .registry
+        .resume(&session())
+        .await
+        .expect("the copy resumes its own conversation");
+    pair.source.registry.stop(&session()).await.expect("stop");
+    pair.stop.cancel();
+}

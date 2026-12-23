@@ -651,6 +651,9 @@ impl SessionRegistry {
             }
             _ => return Err(ProtocolError::session_take_back_refused("not_moved")),
         }
+        // What an owner still brings here is reverted first, so that the copy
+        // that is taken back is the whole one.
+        self.end_incoming_moves(id).await?;
         let session_id = id.0.clone();
         let owned = self
             .with_store(move |store| store.highest_owned_epoch(&session_id))
@@ -712,6 +715,36 @@ impl SessionRegistry {
         Ok(SessionTakeBackResult {
             session: self.inspect(id).await?,
         })
+    }
+
+    /// Revokes every move that brings `id` here and reverts its import. The
+    /// caller holds the lifecycle lock.
+    async fn end_incoming_moves(&self, id: &SessionId) -> Result<(), ProtocolError> {
+        let open: Vec<MoveRecord> = self
+            .session_moves(id)
+            .await?
+            .into_iter()
+            .filter(|record| record.role == MoveRole::Target && record.outcome.is_none())
+            .collect();
+        if open.is_empty() {
+            return Ok(());
+        }
+        for record in open {
+            let resolved = self
+                .resolve_incoming_locked(
+                    id,
+                    &record.move_id,
+                    record.epoch_from,
+                    record.epoch_to,
+                    record.peer,
+                )
+                .await?;
+            if resolved.is_none() {
+                return Err(not_durable_error("the move is not revoked yet"));
+            }
+        }
+        let root = self.move_root()?;
+        self.clear_revoked_imports(id, &root).await
     }
 
     /// Applies `claim`, which came from `from`, to what this host knows. The
@@ -808,6 +841,18 @@ impl SessionRegistry {
         )
     }
 
+    /// Whether the copy of `id` here may hold work its owner does not have.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error.
+    pub(crate) async fn may_hold_newer_work(&self, id: &SessionId) -> Result<bool, ProtocolError> {
+        Ok(self.session_moves(id).await?.iter().any(|record| {
+            record.role == MoveRole::Source
+                && record.reason.as_deref() == Some(protocol::MOVE_NEWER_WORK_HERE)
+        }))
+    }
+
     /// Whether `id` is `peer`'s here, at `epoch` or later.
     pub(crate) async fn is_taken_over(&self, id: &SessionId, peer: &HostRef, epoch: u64) -> bool {
         matches!(
@@ -837,11 +882,20 @@ impl SessionRegistry {
     ) -> Result<SessionRemoveResult, ProtocolError> {
         self.refuse_losing_sandbox_work(id).await?;
         let superseded = self.is_superseded(id).await;
+        let held = if superseded {
+            self.conversation_held(id).await
+        } else {
+            Vec::new()
+        };
         let removed = self
             .remove_with_unanswered(id, cleanup, UnansweredStop::Refuse, lose_newer_work)
             .await?;
         if superseded {
             self.note_newer_work_dropped(id).await;
+            // The removal stands; a later move here then finds the files.
+            if let Err(error) = self.put_away_removed(held).await {
+                warn!(session_id = %id.0, code = %error.code, "a removed conversation stays");
+            }
         }
         Ok(removed)
     }

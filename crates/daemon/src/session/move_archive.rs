@@ -27,6 +27,73 @@ const ARCHIVE_PREFIX: &str = "archive-";
 /// An archive on its way out: nothing restores from it, whatever is left.
 const EXPIRED_PREFIX: &str = "expired-";
 const COMPANIONS: &str = "companions";
+/// A put-away conversation of a copy that may hold newer work: it is the only
+/// place that work lies, so it does not expire.
+const KEPT_PREFIX: &str = "kept-";
+
+/// Where each file a move displaced was and where it was put.
+pub(super) type PutAway = Vec<(PathBuf, PathBuf)>;
+
+/// Where each of `held` goes below `archive`.
+pub(super) fn put_away_plan(held: Vec<PathBuf>, archive: &Path) -> PutAway {
+    held.into_iter()
+        .enumerate()
+        .filter_map(|(index, from)| {
+            let to = archive.join(index.to_string()).join(from.file_name()?);
+            Some((from, to))
+        })
+        .collect()
+}
+
+/// Puts away what `plan` names, on the disk before this returns.
+pub(super) fn put_away(plan: &PutAway) -> io::Result<()> {
+    for (from, to) in plan {
+        carry(from, to)?;
+    }
+    rustix::fs::sync();
+    Ok(())
+}
+
+/// Puts back what [`put_away`] took, also when it took only a part.
+pub(super) fn bring_back(plan: &PutAway) -> io::Result<()> {
+    for (from, to) in plan {
+        // Still in place: what was copied from it is dropped.
+        if from.try_exists()? {
+            remove_any(to)?;
+        } else {
+            carry(to, from)?;
+        }
+        remove_emptied(to)?;
+    }
+    rustix::fs::sync();
+    Ok(())
+}
+
+/// Removes the directories [`put_away_plan`] made for `to`, once they hold
+/// nothing.
+fn remove_emptied(to: &Path) -> io::Result<()> {
+    for directory in to.ancestors().skip(1).take(2) {
+        match std::fs::remove_dir(directory) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn remove_any(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(found) if found.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
 
 /// Whether the conversation `record` sent still has to leave the runtime's
 /// store, under the custody its session has now.
@@ -42,6 +109,36 @@ pub(super) fn awaits_archive(custody: Option<&Custody>, record: &MoveRecord) -> 
 }
 
 impl SessionRegistry {
+    /// The directory that receives what the incoming move `move_id` displaces.
+    pub(super) fn displaced_directory(
+        &self,
+        move_id: &str,
+        newer_work: bool,
+    ) -> Result<PathBuf, ProtocolError> {
+        let prefix = if newer_work {
+            KEPT_PREFIX
+        } else {
+            ARCHIVE_PREFIX
+        };
+        Ok(self.move_root()?.join(format!("{prefix}{move_id}")))
+    }
+
+    /// Puts `held`, the conversation of a copy that was removed, away for as
+    /// long as that of a copy that moved: the agent's store is free for a later
+    /// move to this host.
+    pub(super) async fn put_away_removed(&self, held: Vec<PathBuf>) -> Result<(), ProtocolError> {
+        if held.is_empty() {
+            return Ok(());
+        }
+        // No record names it, so its own age counts for the expiry.
+        let archive = self.archive_directory(&ulid::Ulid::new().to_string())?;
+        blocking(move || {
+            create_private(&archive)?;
+            put_away(&put_away_plan(held, &archive))
+        })
+        .await
+    }
+
     /// Takes the conversation of the move `move_id` out of the runtime's store,
     /// when the move still calls for it. Asked again after a failure, it
     /// finishes what is left.
@@ -158,10 +255,16 @@ impl SessionRegistry {
         };
         let changed = match self.find_move(move_id).await? {
             Some(record) => {
+                // An import that is not over may still put it back.
+                if record.role == MoveRole::Target && self.import_may_revert(&record)? {
+                    return Ok(());
+                }
                 // Still being put away: the next attempt finishes it. A take-back
-                // leaves the archive behind, without the mark.
+                // leaves the archive behind, without the mark. A removed session
+                // has no custody.
                 let id = SessionId(record.session_id.clone());
-                if awaits_archive(self.entry_custody(&id).await?.as_ref(), &record) {
+                let custody = self.entry_custody(&id).await.ok().flatten();
+                if awaits_archive(custody.as_ref(), &record) {
                     return Ok(());
                 }
                 OffsetDateTime::parse(&record.updated_at, &Rfc3339)

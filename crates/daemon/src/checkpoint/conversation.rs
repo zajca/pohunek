@@ -103,6 +103,29 @@ fn folders(tree: &Path, depth: usize, follow: bool) -> Result<Vec<PathBuf>, Cont
     Ok(level)
 }
 
+/// The conversation files and companion directories of `reference` this host
+/// holds.
+///
+/// # Errors
+///
+/// An I/O failure.
+pub fn held_conversation(
+    transfer: &Transfer,
+    config_home: &Path,
+    reference: &str,
+) -> Result<Vec<PathBuf>, ContentError> {
+    let tree = config_home.join(transfer.dir());
+    if !tree.is_dir() {
+        return Ok(Vec::new());
+    }
+    let (files, directories) = copies(transfer, &tree, reference, true)?;
+    Ok(files
+        .into_iter()
+        .chain(directories)
+        .map(|path| tree.join(path))
+        .collect())
+}
+
 /// Every copy of `reference` below `tree`: conversation files and, when the
 /// runtime has them, companion directories.
 fn copies(

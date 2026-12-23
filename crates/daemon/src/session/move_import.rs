@@ -32,6 +32,7 @@ use time::OffsetDateTime;
 
 use super::arrival_note::{asked_by_session, clear_move_directory, keep_note, MoveNote};
 use super::custody::same_host;
+use super::move_archive::{bring_back, put_away, put_away_plan, PutAway};
 use super::move_record::MovedRecord;
 use super::{
     input_rules_for_definition, timestamp_now, validate_session_metadata, validate_session_name,
@@ -42,8 +43,9 @@ use crate::agent::profile::rights::ProfileRights;
 use crate::agent::profile::{OptionRequest, ResolvedAgent};
 use crate::agent::{NativeReferenceProvenance, SessionRefKind};
 use crate::checkpoint::{
-    import_code_journaled, install_conversation_journaled, CodePlan, ContentError, Context,
-    Destination, ImportRequest, InstalledConversation, KeptWorktree, Manifest, Staging,
+    held_conversation, import_code_journaled, install_conversation_journaled, CodePlan,
+    ContentError, Context, Destination, ImportRequest, InstalledConversation, KeptWorktree,
+    Manifest, Staging,
 };
 use crate::runtime::environment::effective_variable;
 use crate::store::{
@@ -65,6 +67,9 @@ const FILE_MODE: u32 = 0o600;
 struct Journal {
     code: Option<CodePlan>,
     conversation: Option<InstalledConversation>,
+    /// The conversation of a superseded copy, out of the way of the new one.
+    #[serde(default)]
+    put_away: PutAway,
 }
 
 /// What a commit of a staged move writes.
@@ -145,9 +150,13 @@ fn undo_journal(context: &Context, directory: &Path) -> Result<(), ContentError>
         }
         _ => {}
     }
+    // The new conversation goes before the old one comes back to its place.
     let conversation = journal
         .conversation
-        .map_or(Ok(()), |conversation| conversation.undo());
+        .map_or(Ok(()), |conversation| conversation.undo())
+        .and_then(|()| {
+            bring_back(&journal.put_away).map_err(ContentError::io("put a conversation back"))
+        });
     let code = journal
         .code
         .map_or(Ok(()), |code| code.undo(context, directory));
@@ -171,6 +180,8 @@ struct Import {
     prepared: Option<String>,
     /// The code is in the repository already.
     from_kept: bool,
+    /// Where the conversation a superseded copy left here goes.
+    displaced: Option<PathBuf>,
 }
 
 /// Imports the code and the conversation; reverts both when either fails.
@@ -198,9 +209,21 @@ fn import(
         },
     };
     let mut journal = Journal::default();
-    let imported = import_code_journaled(&work.context, &request, &mut |plan| {
-        journal.code = Some(plan.clone());
-        write_durable(&work.directory, JOURNAL_FILE, &journal)
+    let cleared = work.displaced.as_ref().map_or(Ok(()), |into| {
+        let reference = &work.manifest.conversation.reference;
+        let held = held_conversation(&work.transfer, &work.config_home, reference)?;
+        if held.is_empty() {
+            return Ok(());
+        }
+        journal.put_away = put_away_plan(held, into);
+        write_durable(&work.directory, JOURNAL_FILE, &journal)?;
+        put_away(&journal.put_away).map_err(ContentError::io("put a conversation away"))
+    });
+    let imported = cleared.and_then(|()| {
+        import_code_journaled(&work.context, &request, &mut |plan| {
+            journal.code = Some(plan.clone());
+            write_durable(&work.directory, JOURNAL_FILE, &journal)
+        })
     });
     let installed = imported.and_then(|(imported, _keep)| {
         install_conversation_journaled(
@@ -476,6 +499,17 @@ impl SessionRegistry {
             .clone()
             .ok_or_else(|| refused("move_blocked", "this host makes no session worktrees"))?;
         let session_id = SessionId(record.session_id.clone());
+        let displaced = if self
+            .is_superseded(&SessionId(record.session_id.clone()))
+            .await
+        {
+            let newer_work = self
+                .may_hold_newer_work(&SessionId(record.session_id.clone()))
+                .await?;
+            Some(self.displaced_directory(&record.move_id, newer_work)?)
+        } else {
+            None
+        };
         let work = Import {
             from_kept: record.checkpoint_id.is_some(),
             context,
@@ -492,6 +526,7 @@ impl SessionRegistry {
                 .held_for_move(&session_id, &record.peer)
                 .await
                 .and_then(|slot| slot.prepared_commit),
+            displaced,
         };
         let staging = root.to_path_buf();
         let limits = self.inner.config.move_limits;
@@ -1327,7 +1362,7 @@ impl SessionRegistry {
 
     /// Reverts the imports earlier revoked moves of `session_id` left, which a
     /// new import would run into. The caller holds the lifecycle lock.
-    async fn clear_revoked_imports(
+    pub(super) async fn clear_revoked_imports(
         &self,
         session_id: &SessionId,
         root: &Path,
@@ -1367,4 +1402,20 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|_joined| refused("move_staging_failed", "the import task failed"))?
         .map_err(|error| content(&error))
+}
+
+impl SessionRegistry {
+    /// Whether the import of the incoming move `record` may still be reverted:
+    /// it has no outcome, or was revoked and is not undone yet.
+    pub(super) fn import_may_revert(&self, record: &MoveRecord) -> Result<bool, ProtocolError> {
+        Ok(match record.outcome {
+            None => true,
+            Some(MoveOutcome::Committed) => false,
+            Some(MoveOutcome::Revoked) => self
+                .move_root()?
+                .join(&record.move_id)
+                .join(JOURNAL_FILE)
+                .exists(),
+        })
+    }
 }
