@@ -73,6 +73,10 @@ static METHODS: &[MethodDescriptor] = &[
         description: "Check and install the files of sandboxed sessions on the daemon's host.",
     },
     MethodDescriptor {
+        wire_name: protocol::method::SANDBOX_TAKE,
+        description: "Create or fast-forward a branch with the work that came out of a sandboxed session.",
+    },
+    MethodDescriptor {
         wire_name: protocol::method::SANDBOX_STATUS,
         description: "Report whether this host can run sandboxed sessions and what a setup needs.",
     },

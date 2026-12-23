@@ -27,6 +27,10 @@ use crate::commands::plugin_index::{checked_url, redirect_policy};
 use crate::commands::render_json;
 use crate::error::CliError;
 use crate::paths::Paths;
+use crate::target::Target;
+
+#[path = "sandbox_take.rs"]
+mod take;
 
 /// How long the server may take to accept a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -61,6 +65,8 @@ pub(crate) enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Create or fast-forward a branch with the work of a sandboxed session.
+    Take(take::Args),
     /// Download the sandbox files and check this computer, once.
     Setup {
         /// Emit machine-readable JSON instead of human text.
@@ -73,6 +79,15 @@ impl Action {
     pub(crate) fn wants_json(&self) -> bool {
         match self {
             Self::Status { json } | Self::Setup { json } => *json,
+            Self::Take(args) => args.json,
+        }
+    }
+
+    /// The session the action names, whose host it then runs on.
+    pub(crate) fn target(&self) -> Option<&Target> {
+        match self {
+            Self::Status { .. } | Self::Setup { .. } => None,
+            Self::Take(args) => Some(&args.target),
         }
     }
 }
@@ -91,6 +106,7 @@ pub(crate) async fn run(host: &str, paths: &Paths, action: Action) -> Result<Exi
             let status = client.call::<method::SandboxStatusMethod>(()).await?;
             report(&status, json)
         }
+        Action::Take(args) => take::run(host, paths, args).await,
         Action::Setup { json } => {
             if !crate::target::is_local_host(host) {
                 return Err(unavailable(

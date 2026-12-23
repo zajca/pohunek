@@ -23,6 +23,7 @@ mod remove;
 mod results;
 mod resume;
 mod survivors;
+mod take;
 
 pub(super) use remove::holds_work;
 

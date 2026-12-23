@@ -563,6 +563,20 @@ async fn assert_bare_session_unlimited(fixture: &Fixture, id: &SessionId, packag
     )
     .await
     .expect("the session enables the package again");
+    // What a sandbox brought out is the owner's to judge, never a session's.
+    for method in [
+        protocol::method::SANDBOX_TAKE,
+        protocol::method::SANDBOX_SETUP,
+        protocol::method::SESSION_REMOVE_DISCARDING_WORK,
+    ] {
+        let answer = call_from(fixture, id, method, serde_json::json!(5)).await;
+        let error = answer.expect_err("refused");
+        assert_eq!(error.code, "session_right_denied", "{method}: {error:?}");
+        assert!(
+            error.msg.contains("reason=owner_only"),
+            "{method}: {error:?}"
+        );
+    }
 }
 
 /// A bare runtime has no profile, so disabling its package, which blocks fresh

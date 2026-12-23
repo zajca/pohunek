@@ -46,6 +46,7 @@ mod recovery_note;
 mod runtime_id;
 mod sandbox;
 mod sandbox_setup;
+mod sandbox_take;
 mod secret_env;
 mod session;
 mod session_diff;
@@ -232,6 +233,13 @@ pub use sandbox::{
 pub use sandbox_setup::{
     SandboxDownload, SandboxFile, SandboxPacking, SandboxSetupParams, SandboxSetupState,
     SandboxStatus,
+};
+#[doc(inline)]
+pub use sandbox_take::{
+    quoted_guest_name, SandboxName, SandboxNames, SandboxTakeOutcome, SandboxTakeParams,
+    SandboxTakeResult, SandboxTakeState, MAX_SANDBOX_TAKE_NAMES, SANDBOX_BRANCH_CHECKED_OUT_CODE,
+    SANDBOX_BRANCH_DIVERGED_CODE, SANDBOX_RESULT_CHANGED_CODE,
+    SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
 };
 #[doc(inline)]
 pub use secret_env::{

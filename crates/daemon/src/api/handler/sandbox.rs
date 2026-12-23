@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use protocol::{
     ErrorClass, ProtocolError, Request, Response, SandboxSetupParams, SandboxSetupState,
-    SandboxStatus,
+    SandboxStatus, SandboxTakeParams,
 };
 
 use super::integration::PROFILE_LOCAL_ONLY_CODE;
@@ -67,6 +67,18 @@ pub(super) async fn handle_setup(request: &Request, state: &DaemonState) -> Resp
     let source = params.source_directory.map(PathBuf::from);
     match host.setup(source.as_deref()).await {
         Ok(status) => ok_value(request, &status),
+        Err(error) => error_value(request, error),
+    }
+}
+
+/// `sandbox.take`: writes a session's work into a branch of its repository.
+pub(super) async fn handle_take(request: &Request, state: &DaemonState) -> Response {
+    let params = match parse_params::<SandboxTakeParams>(request) {
+        Ok(params) => params,
+        Err(error) => return error_value(request, error),
+    };
+    match state.sessions.sandbox_take(params).await {
+        Ok(result) => ok_value(request, &result),
         Err(error) => error_value(request, error),
     }
 }

@@ -287,19 +287,7 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
 
     offers_sandboxes(&mut local).await;
 
-    let repository = directory.path().join("repository");
-    std::fs::create_dir(&repository).expect("create the repository");
-    git(&repository, &["init", "-q", "-b", "main"]);
-    git(&repository, &["config", "user.name", "Owner"]);
-    git(
-        &repository,
-        &["config", "user.email", "owner@example.invalid"],
-    );
-    git(
-        &repository,
-        &["commit", "-q", "--allow-empty", "-m", "from the host"],
-    );
-    std::fs::write(repository.join("uncommitted"), "stays outside").expect("write a file");
+    let repository = host_repository(directory.path());
 
     refuses_a_host_profile(&mut local, &servers.agents, &repository).await;
 
@@ -352,9 +340,29 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     )
     .await;
     removal_deletes_the_disk_on_request(&mut local, directory.path(), &session).await;
+    crate::sandbox_take::takes_work_out(&mut local, &servers.socket, &repository).await;
 
     starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
     starts_from_what_origin_holds(&mut local, &servers.socket, directory.path(), &repository).await;
+}
+
+/// A repository of the host with one commit and one file that is not committed.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn host_repository(directory: &Path) -> PathBuf {
+    let repository = directory.join("repository");
+    std::fs::create_dir(&repository).expect("create the repository");
+    git(&repository, &["init", "-q", "-b", "main"]);
+    git(&repository, &["config", "user.name", "Owner"]);
+    git(
+        &repository,
+        &["config", "user.email", "owner@example.invalid"],
+    );
+    git(
+        &repository,
+        &["commit", "-q", "--allow-empty", "-m", "from the host"],
+    );
+    std::fs::write(repository.join("uncommitted"), "stays outside").expect("write a file");
+    repository
 }
 
 /// The commits of `origin` are fetched on the host and are inside: the head of
@@ -502,6 +510,8 @@ async fn the_result_holds_what_was_left(
     .await;
     assert_eq!(diff.base, sandbox.base_commit);
     assert!(diff.diff.contains("+last-words"), "{}", diff.diff);
+    let host = Path::new(session.repo.as_ref().expect("a session of a repository"));
+    git(host, &["commit", "-q", "--allow-empty", "-m", "moved on"]);
     let forked: protocol::SessionDiffResult = call(
         local,
         method::SESSION_DIFF,

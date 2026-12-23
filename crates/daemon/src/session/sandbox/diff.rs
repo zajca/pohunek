@@ -9,7 +9,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use protocol::{ProtocolError, SandboxSnapshotState, SessionDiffResult, SessionId, SessionSandbox};
+use protocol::{
+    ProtocolError, RuntimeState, SandboxSnapshotState, SessionDiffResult, SessionId, SessionSandbox,
+};
 
 use super::super::diff::{
     cap_to_budget, git_output, session_diff_base_unresolved, DIFF_OUTPUT_FLAGS,
@@ -35,19 +37,23 @@ impl SessionRegistry {
         repository: Option<PathBuf>,
         base: Option<String>,
     ) -> Result<SessionDiffResult, ProtocolError> {
-        self.take_in(id).await;
-        let sandbox = {
+        let unread = self.refresh_result(id).await.err();
+        let (sandbox, live) = {
             let sessions = self.inner.sessions.read().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
-            entry.info.sandbox.clone().ok_or_else(not_startable)?
+            let live = entry.info.runtime.as_ref().is_some_and(|runtime| {
+                !matches!(runtime.state, RuntimeState::Lost | RuntimeState::Terminal)
+            });
+            (entry.info.sandbox.clone().ok_or_else(not_startable)?, live)
         };
         let shown = base.clone().unwrap_or_else(|| sandbox.base_commit.clone());
+        let note = note(&sandbox, live, unread.as_ref());
         let Some(result) = &sandbox.result else {
             return Ok(SessionDiffResult {
                 diff: String::new(),
                 base: shown,
                 truncated: false,
-                note: Some("nothing has come out of the sandbox yet".to_owned()),
+                note,
             });
         };
         let host = self.sandbox_host().ok_or_else(not_startable)?;
@@ -78,7 +84,7 @@ impl SessionRegistry {
             diff,
             base: shown,
             truncated,
-            note: note(&sandbox),
+            note,
         })
     }
 }
@@ -111,11 +117,31 @@ fn fork_point(
         return Err(unresolved(&named));
     }
     let named = String::from_utf8_lossy(&named.stdout).trim().to_owned();
+    // A commit made on the host after the seed is only in the host's objects.
+    let objects = git_output(
+        repository,
+        scope,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+    )?;
+    if !objects.status.success() {
+        return Err(unresolved(&objects));
+    }
+    let objects = String::from_utf8_lossy(&objects.stdout);
+    let quoted = objects
+        .trim_end_matches('\n')
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     let mut command = crate::git::command_of(git);
     command
         .arg("--git-dir")
         .arg(results)
-        .args(["merge-base", &named, tip]);
+        .args(["merge-base", &named, tip])
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", format!("\"{quoted}\""));
     let merged = run_output_bounded(command, GIT_COMMAND_TIMEOUT).map_err(failed)?;
     if !merged.status.success() {
         return Err(unresolved(&merged));
@@ -145,10 +171,22 @@ fn trees(git: &Path, results: &Path, base: &str, tip: &str) -> Result<String, Pr
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// What the diff of `sandbox` does not show.
-fn note(sandbox: &SessionSandbox) -> Option<String> {
-    let result = sandbox.result.as_ref()?;
+/// What the diff of `sandbox` does not show, or why it may be old.
+fn note(sandbox: &SessionSandbox, live: bool, unread: Option<&ProtocolError>) -> Option<String> {
     let mut lines = Vec::new();
+    if let Some(error) = unread {
+        lines.push(format!(
+            "the last export is not taken in: {}",
+            error.msg.escape_debug()
+        ));
+    }
+    if live {
+        lines.push("the session is running: work of this run is not shown".to_owned());
+    }
+    let Some(result) = &sandbox.result else {
+        lines.push("nothing has come out of the sandbox yet".to_owned());
+        return Some(lines.join("\n"));
+    };
     if result.snapshot_state == SandboxSnapshotState::Failed {
         lines.push(format!(
             "uncommitted changes are missing: {}",
@@ -166,6 +204,12 @@ fn note(sandbox: &SessionSandbox) -> Option<String> {
     );
     if result.left_out_omitted > 0 {
         lines.push(format!("and {} more folders", result.left_out_omitted));
+    }
+    if lines.is_empty() && !sandbox.fully_exported {
+        lines.push(
+            "not everything on the session's disk came out, for example another branch or a stash"
+                .to_owned(),
+        );
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }

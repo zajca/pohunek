@@ -110,6 +110,9 @@ mod sandbox_refusal;
 mod sandbox_restart;
 #[path = "sandbox_setup.rs"]
 mod sandbox_setup;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "sandbox_take.rs"]
+mod sandbox_take;
 #[path = "sandbox_worker.rs"]
 mod sandbox_worker;
 #[path = "service_config_start.rs"]

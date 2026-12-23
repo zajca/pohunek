@@ -5,8 +5,8 @@
 
 use pohunek_sandbox::import::{Answer, Verdict};
 use protocol::{
-    event, ProtocolError, RuntimeState, SandboxResult, SandboxSnapshotState, SessionId,
-    SessionSandbox, MAX_SANDBOX_LEFT_OUT,
+    event, quoted_guest_name, ProtocolError, RuntimeState, SandboxResult, SandboxSnapshotState,
+    SandboxTaken, SessionId, SessionSandbox, MAX_SANDBOX_LEFT_OUT,
 };
 
 use super::super::{runtime_error, timestamp_now, SessionRegistry};
@@ -51,6 +51,17 @@ impl SessionRegistry {
         Ok(())
     }
 
+    /// Brings the recorded result of session `id` up to date, for a caller
+    /// that holds no lock and is about to show it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::import_result`].
+    pub(super) async fn refresh_result(&self, id: &SessionId) -> Result<(), ProtocolError> {
+        let _guard = self.lock_lifecycle(id).await;
+        self.import_result(id).await
+    }
+
     /// Takes in the export of session `id` under its lifecycle lock, for a
     /// caller that holds none. A failure is logged: the export stays, and
     /// whatever needs the result tries again.
@@ -62,6 +73,26 @@ impl SessionRegistry {
     }
 
     async fn record_result(&self, id: &SessionId, answer: &Answer) -> Result<(), ProtocolError> {
+        self.update_sandbox(id, |sandbox| apply(sandbox, answer, timestamp_now()))
+            .await
+    }
+
+    /// Records what a `sandbox.take` wrote to the owner's repository.
+    pub(super) async fn record_taken(
+        &self,
+        id: &SessionId,
+        taken: SandboxTaken,
+    ) -> Result<(), ProtocolError> {
+        self.update_sandbox(id, |sandbox| sandbox.taken = Some(taken))
+            .await
+    }
+
+    /// Changes the sandbox of session `id`, stored before it is published.
+    async fn update_sandbox(
+        &self,
+        id: &SessionId,
+        change: impl FnOnce(&mut SessionSandbox),
+    ) -> Result<(), ProtocolError> {
         let persist = self.inner.persist_lock.lock().await;
         let mut sessions = self.inner.sessions.write().await;
         let Some(entry) = sessions.get_mut(id) else {
@@ -71,7 +102,7 @@ impl SessionRegistry {
             return Ok(());
         };
         let mut updated = sandbox.clone();
-        apply(&mut updated, answer, timestamp_now());
+        change(&mut updated);
         let updated_at = timestamp_now();
         if let Some(store) = self.store_for_write()? {
             let session_id = id.0.clone();
@@ -80,7 +111,7 @@ impl SessionRegistry {
             let failed = |what: String| {
                 runtime_error(
                     "session_store_failed",
-                    format!("failed to record the sandbox result of {}: {what}", id.0),
+                    format!("failed to record the sandbox of {}: {what}", id.0),
                 )
             };
             self.inner
@@ -146,21 +177,16 @@ fn apply(sandbox: &mut SessionSandbox, answer: &Answer, now: String) {
         commit: commit.or(earlier).unwrap_or(base),
         snapshot_state,
         snapshot,
-        snapshot_failure: snapshot_failure.map(|text| quoted(text.as_bytes())),
+        snapshot_failure: snapshot_failure.map(|text| quoted_guest_name(text.as_bytes())),
         exported_at: now,
         left_out: answer
             .left_out
             .iter()
             .take(named)
-            .map(|hex| quoted(&bytes_of(hex)))
+            .map(|hex| quoted_guest_name(&bytes_of(hex)))
             .collect(),
         left_out_omitted: omitted,
     });
-}
-
-/// `text` with its control characters and whatever is no text quoted.
-fn quoted(text: &[u8]) -> String {
-    String::from_utf8_lossy(text).escape_debug().to_string()
 }
 
 fn bytes_of(hex: &str) -> Vec<u8> {

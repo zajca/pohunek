@@ -70,6 +70,8 @@ import type {
   ProjectShowResult,
   SandboxSetupParams,
   SandboxStatus,
+  SandboxTakeParams,
+  SandboxTakeResult,
   SessionAdoptParams,
   SessionAdoptResult,
   SessionAttachParams,
@@ -172,6 +174,7 @@ export interface Methods {
   "project.show": { params: ProjectShowParams; output: ProjectShowResult };
   "sandbox.setup": { params: SandboxSetupParams; output: SandboxStatus };
   "sandbox.status": { params: null; output: SandboxStatus };
+  "sandbox.take": { params: SandboxTakeParams; output: SandboxTakeResult };
   "session.adopt": { params: SessionAdoptParams; output: SessionAdoptResult };
   "session.attach": { params: SessionAttachParams; output: SessionAttachResult };
   "session.claim_ownership": { params: SessionClaimOwnershipParams; output: SessionClaimOwnershipResult };
@@ -249,6 +252,7 @@ export const METHOD_NAMES = [
   "project.show",
   "sandbox.setup",
   "sandbox.status",
+  "sandbox.take",
   "session.adopt",
   "session.attach",
   "session.claim_ownership",

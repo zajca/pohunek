@@ -100,6 +100,7 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         | method::PACKAGE_REMOVE_PROFILE
         | method::PACKAGE_SETUP_RESOLVE
         | method::SANDBOX_SETUP
+        | method::SANDBOX_TAKE
         | method::SESSION_REMOVE_DISCARDING_WORK
         | method::PROJECT_HOOK_SCRIPTS => CallerRule::OwnerOnly,
         method::PROJECT_ANSWER_HOOKS => CallerRule::OwnerTerminal,

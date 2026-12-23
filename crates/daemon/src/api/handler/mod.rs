@@ -730,6 +730,7 @@ async fn handle_negotiated(
         method::COMMAND_RUN => command::handle_command_run(request, state).await,
         method::SANDBOX_STATUS => sandbox::handle_status(request, &state.sessions).await,
         method::SANDBOX_SETUP => sandbox::handle_setup(request, state).await,
+        method::SANDBOX_TAKE => sandbox::handle_take(request, state).await,
         method::HOST_INSPECT => {
             host::handle_host_inspect(request, &state.health, &state.sessions).await
         }

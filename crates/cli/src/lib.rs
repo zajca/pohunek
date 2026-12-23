@@ -1890,7 +1890,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         }
         Commands::Sandbox { action } => {
             let paths = Paths::resolve()?;
-            commands::sandbox::run(&effective_host(&global_host, None), &paths, action).await
+            let host = effective_host(&global_host, action.target());
+            commands::sandbox::run(&host, &paths, action).await
         }
         Commands::Health { json } | Commands::Status { json } => {
             let paths = Paths::resolve()?;
