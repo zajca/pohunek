@@ -1790,7 +1790,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             let paths = Paths::resolve()?;
             let host = effective_host(&global_host, Some(&target));
             // Box the large attach future to keep this dispatch arm small.
-            Box::pin(commands::attach::run_attach(
+            Box::pin(commands::session_move::attach_following(
                 &host, &paths, &target, take, viewer,
             ))
             .await?;

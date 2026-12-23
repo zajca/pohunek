@@ -62,6 +62,10 @@ struct Script {
     wakes: bool,
     /// The `receive` list of this host.
     receive: Vec<Value>,
+    /// The refusal `session.attach` answers.
+    attach: Option<ProtocolError>,
+    /// `session.attach` hands out a stream that ends at once.
+    streams: bool,
 }
 
 /// The stable id the daemon of the target reports.
@@ -127,6 +131,17 @@ fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
     Ok(match request.method() {
         "session.list" => json!([session(&script.before)]),
         "host.governance.inspect" => governance(),
+        "session.attach" => {
+            script
+                .written
+                .lock()
+                .expect("written")
+                .push((request.method().to_owned(), request.params().clone()));
+            if script.streams {
+                return Ok(json!({"stream_id": "stream-1"}));
+            }
+            return Err(script.attach.clone().expect("a scripted attach"));
+        }
         "move.peers" => {
             let send: Vec<&Value> = Some(&script.held_entry)
                 .filter(|entry| !entry.is_null())
@@ -153,6 +168,10 @@ fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
             } else {
                 session(&script.after)
             };
+            // A session whose stream ended no longer runs here.
+            if script.streams && asked > 0 {
+                inspected["state"] = json!("stopped");
+            }
             if let Some(activity) = script.activities.get(asked).or(script.activities.last()) {
                 inspected["activity"] = json!(activity);
             }
@@ -187,7 +206,12 @@ fn serve_connection(connection: UnixStream, script: &Script) {
     let mut writer = connection.try_clone().expect("clone the connection");
     let mut lines = BufReader::new(connection).lines();
     while let Some(Ok(line)) = lines.next() {
-        let request: Request = serde_json::from_str(&line).expect("one request line");
+        let first: Value = serde_json::from_str(&line).expect("one line");
+        if first.get("attach").is_some() {
+            // The raw stream of an attach: it ends right away.
+            return;
+        }
+        let request: Request = serde_json::from_value(first).expect("one request line");
         let subscribes = request.method() == protocol::method::SUBSCRIBE;
         let response = if subscribes {
             Response::ok(PROTOCOL_VERSION, request.id(), json!({"subscribed": true}))
@@ -1038,4 +1062,152 @@ fn the_consent_of_the_target_is_waited_for_in_a_terminal() {
         )
     );
     assert!(succeeded);
+}
+
+fn refusal_of(code: &str) -> ProtocolError {
+    ProtocolError::new(ErrorClass::Runtime, code, "the daemon's own words", None)
+}
+
+/// What `pohunek attach` shows of a session of this machine.
+fn attach(machines: &Machines) -> (String, Option<i32>) {
+    let output = machines
+        .here
+        .command(pohunek_test_support::bin_exe("pohunek"))
+        .args(["attach", SESSION])
+        .env("PATH", machines.here.root().join("bin"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the CLI");
+    screen(&output)
+}
+
+#[test]
+fn an_attach_to_a_moved_session_goes_on_to_its_host() {
+    let reached = Arc::new(Mutex::new(Vec::new()));
+    let machines = Machines::new(
+        Script {
+            attach: Some(refusal_of("session_moved")),
+            before: custody("away", "away", None),
+            after: custody("away", "away", None),
+            ..Script::default()
+        },
+        Script {
+            attach: Some(refusal_of("target_reached")),
+            before: custody("owner", "running", None),
+            written: Arc::clone(&reached),
+            ..Script::default()
+        },
+    );
+    let (text, _code) = attach(&machines);
+    assert!(
+        text.starts_with("[pohunek] the session moved to mac-mini; attaching there\n"),
+        "{text}"
+    );
+    assert!(text.contains("target_reached"), "{text}");
+    assert_eq!(reached.lock().expect("reached")[0].0, "session.attach");
+}
+
+#[test]
+fn a_terminal_waits_out_a_running_move_and_follows_it() {
+    let machines = Machines::new(
+        Script {
+            attach: Some(refusal_of("session_moving")),
+            before: custody("fenced", "stopping", None),
+            after: custody("away", "away", None),
+            events: vec![custody("away", "away", None)],
+            ..Script::default()
+        },
+        Script {
+            attach: Some(refusal_of("target_reached")),
+            before: custody("owner", "running", None),
+            ..Script::default()
+        },
+    );
+    let (text, _code) = attach(&machines);
+    assert!(
+        text.starts_with(
+            "[pohunek] the session is moving to mac-mini; waiting\n\
+             [pohunek] the session moved to mac-mini; attaching there\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("target_reached"), "{text}");
+}
+
+#[test]
+fn a_host_that_cannot_take_the_terminal_gets_one_line_with_the_command() {
+    let machines = Machines::new(
+        Script {
+            attach: Some(refusal_of("session_moved")),
+            before: custody("away", "away", None),
+            after: custody("away", "away", None),
+            ..Script::default()
+        },
+        Script {
+            before: custody("owner", "start_failed", None),
+            ..Script::default()
+        },
+    );
+    let (text, code) = attach(&machines);
+    assert_eq!(
+        text,
+        format!(
+            "[pohunek] the session moved to mac-mini, which cannot be attached from here now\n\
+             \x20 run when it can: pohunek attach mac-mini/{SESSION}\n"
+        )
+    );
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn an_attached_terminal_follows_the_session_that_moves_away() {
+    let machines = Machines::new(
+        Script {
+            streams: true,
+            after: custody("away", "away", None),
+            ..Script::default()
+        },
+        Script {
+            attach: Some(refusal_of("target_reached")),
+            before: custody("owner", "running", None),
+            ..Script::default()
+        },
+    );
+    let prepared = machines
+        .here
+        .command(pohunek_test_support::bin_exe("pohunek"));
+    let mut command = CommandBuilder::new(prepared.get_program());
+    command.args(["attach", SESSION]);
+    command.env_clear();
+    for (name, value) in machines.here.command("true").get_envs() {
+        command.env(name, value.expect("a value"));
+    }
+    command.env("PATH", machines.here.root().join("bin"));
+    command.cwd(prepared.get_current_dir().expect("a directory"));
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 200,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("a terminal");
+    let mut attached = pty.slave.spawn_command(command).expect("run the CLI");
+    drop(pty.slave);
+    let mut output = pty
+        .master
+        .try_clone_reader()
+        .expect("the terminal's output");
+    let mut seen = Vec::new();
+    let mut bytes = [0_u8; 1024];
+    while let Ok(read @ 1..) = output.read(&mut bytes) {
+        seen.extend_from_slice(&bytes[..read]);
+    }
+    let _status = attached.wait().expect("the CLI ends");
+    let text = String::from_utf8_lossy(&seen).replace('\r', "");
+    assert!(
+        text.contains("[pohunek] the session moved to mac-mini; attaching there\n"),
+        "{text:?}"
+    );
+    assert!(text.contains("target_reached"), "{text:?}");
 }

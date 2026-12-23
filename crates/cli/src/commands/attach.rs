@@ -95,7 +95,7 @@ struct AttachControlContext {
     target: Target,
 }
 
-/// Run top-level `attach` against the daemon for `host`.
+/// Run top-level `attach` against `host`; `false` when the person left it.
 ///
 /// # Errors
 ///
@@ -108,7 +108,7 @@ pub(crate) async fn run_attach(
     target: &Target,
     take: bool,
     viewer: bool,
-) -> Result<(), CliError> {
+) -> Result<bool, CliError> {
     // The mode cleanup a stream that kept the terminal owes. It survives the
     // small-terminal reset of the resume memory below, so a window that shrank
     // during the outage still gets the cleanup, and every exit path of the
@@ -129,7 +129,7 @@ async fn run_attach_loop(
     take: bool,
     viewer: bool,
     cleanup_owed: &mut bool,
-) -> Result<(), CliError> {
+) -> Result<bool, CliError> {
     // Every connection of this attach, retries and menu actions included, goes
     // to the peer the name selects now.
     let host = &PinnedHost::resolve(host).await?;
@@ -233,7 +233,7 @@ async fn run_attach_loop(
                     let ended = confirm_session_ended(host, paths, target).await?;
                     if ended {
                         write_program_status_report(&program_status.lost_report());
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
                 AttachStreamEnd::StreamClosed
@@ -274,7 +274,7 @@ async fn run_attach_loop(
             &attach_config,
             resuming,
         ) else {
-            return Ok(());
+            return Ok(!end.left_by_person());
         };
         if !reconnect_or_finish(
             host,
@@ -286,7 +286,7 @@ async fn run_attach_loop(
         )
         .await?
         {
-            return Ok(());
+            return Ok(true);
         }
         reattaching = true;
     }

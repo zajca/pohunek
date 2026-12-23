@@ -27,6 +27,7 @@ use serde::Serialize;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::time::Instant;
 
+use super::attach::run_attach;
 use super::move_hosts;
 use super::plugin::sanitize;
 use super::session::{parse_turn_timeout, resolve_target_pinned};
@@ -49,6 +50,8 @@ const SESSION_ID_ENV: &str = "POHUNEK_SESSION_ID";
 const UNATTENDED_WAIT: Duration = Duration::from_mins(30);
 /// How often the target is asked whether it accepts this host now.
 const CONSENT_POLL: Duration = Duration::from_secs(2);
+/// How many moves in a row an attached terminal follows.
+const MAX_REDIRECTS: usize = 4;
 
 /// The `session` subcommands of a move.
 #[derive(Debug, clap::Subcommand)]
@@ -865,13 +868,18 @@ async fn inspect(
 }
 
 async fn subscribe(run: &Run<'_>) -> Result<Subscription, CliError> {
+    subscribe_to(run.host, run.paths).await
+}
+
+async fn subscribe_to(host: &str, paths: &Paths) -> Result<Subscription, CliError> {
     let request = Request::new(
         super::request_id(method::SUBSCRIBE),
         method::SUBSCRIBE,
         serde_json::Value::Null,
     )
     .map_err(pohunek_client::ClientError::from)?;
-    Ok(run.connect().await?.subscribe(&request).await?)
+    let client = Client::connect(host, paths).await?.into_sdk();
+    Ok(client.subscribe(&request).await?)
 }
 
 /// Sends `session.move`. A refusal the person can act on is its text.
@@ -1249,12 +1257,17 @@ async fn arrived(run: &Run<'_>, id: &SessionId, live: bool) -> Ending {
 
 /// The step the start of the session ends at on the target.
 async fn started_on(run: &Run<'_>, id: &SessionId) -> Result<Option<MoveStep>, CliError> {
-    let there = Run {
-        host: &run.args.to,
-        ..*run
-    };
-    let mut subscription = subscribe(&there).await?;
-    let mut client = there.connect().await?;
+    start_step(&run.args.to, run.paths, id).await
+}
+
+/// The step the start of the session `id` ends at on `host`.
+async fn start_step(
+    host: &str,
+    paths: &Paths,
+    id: &SessionId,
+) -> Result<Option<MoveStep>, CliError> {
+    let mut subscription = subscribe_to(host, paths).await?;
+    let mut client = Client::connect(host, paths).await?.into_sdk();
     let settled = |session: &SessionInfo| {
         session
             .custody
@@ -1280,4 +1293,159 @@ async fn started_on(run: &Run<'_>, id: &SessionId) -> Result<Option<MoveStep>, C
         }
     }
     Ok(settled(&inspect(&mut client, id).await?))
+}
+
+/// Where a session an attach was on has gone.
+enum Left {
+    /// Nowhere: no move explains the end of the attach.
+    Nowhere,
+    /// A move was running and ended with the session still here.
+    Stayed,
+    /// Another host owns it, under the name this host knows it by.
+    Moved { to: String, epoch: u64 },
+    /// Only the target knows who owns it.
+    Unknown { to: String },
+}
+
+/// Attaches to the session and follows it when it moves: the person ends up on
+/// the host that owns it, or reads the command that takes them there.
+pub(crate) async fn attach_following(
+    host: &str,
+    paths: &Paths,
+    target: &Target,
+    take: bool,
+    viewer: bool,
+) -> Result<(), CliError> {
+    let id = SessionId(target.session_id.clone());
+    let (mut host, mut target) = (host.to_owned(), target.clone());
+    let mut epoch = 0;
+    for _hop in 0..=MAX_REDIRECTS {
+        let attached = Box::pin(run_attach(&host, paths, &target, take, viewer)).await;
+        let refused = match &attached {
+            // The person left.
+            Ok(false) => return Ok(()),
+            // Only a terminal is taken along; a piped attach ends as it did.
+            Ok(true) if !std::io::stdout().is_terminal() => return Ok(()),
+            Ok(true) => None,
+            Err(error) => match error_code(error) {
+                Some("session_moved" | "session_moving" | "session_not_running") => Some(()),
+                _ => return attached.map(drop),
+            },
+        };
+        match whereabouts(&host, paths, &id).await? {
+            Left::Stayed if refused.is_none() => {
+                eprintln!("[pohunek] the move did not happen; attaching here again");
+            }
+            Left::Nowhere | Left::Stayed => return attached.map(drop),
+            Left::Unknown { to } => {
+                eprintln!(
+                    "[pohunek] not known yet whether {to} took the session\n  see: pohunek \
+                     session inspect {}",
+                    id.0
+                );
+                return Ok(());
+            }
+            Left::Moved { to, epoch: next } => {
+                // An epoch that does not grow is a loop of redirects.
+                if next <= epoch {
+                    return attached.map(drop);
+                }
+                epoch = next;
+                if !matches!(
+                    start_step(&to, paths, &id).await,
+                    Ok(Some(MoveStep::Running | MoveStep::NeedsAttention))
+                ) {
+                    eprintln!(
+                        "[pohunek] the session moved to {to}, which cannot be attached from here \
+                         now\n  run when it can: pohunek attach {to}/{}",
+                        id.0
+                    );
+                    return Ok(());
+                }
+                eprintln!("[pohunek] the session moved to {to}; attaching there");
+                target.host = Some(to.clone());
+                host = to;
+            }
+        }
+    }
+    eprintln!(
+        "[pohunek] the session moved too often to follow; see: pohunek session list --all-hosts"
+    );
+    Ok(())
+}
+
+fn error_code(error: &CliError) -> Option<&str> {
+    match error {
+        CliError::Protocol(source)
+        | CliError::Client(pohunek_client::ClientError::RemoteProtocol { source, .. }) => {
+            Some(source.code.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Asks `host` where the session went, waiting out a move that is running.
+async fn whereabouts(host: &str, paths: &Paths, id: &SessionId) -> Result<Left, CliError> {
+    // A host that cannot be asked explains nothing.
+    let Ok(mut events) = subscribe_to(host, paths).await else {
+        return Ok(Left::Nowhere);
+    };
+    let mut client = Client::connect(host, paths).await?.into_sdk();
+    let mut waited = false;
+    loop {
+        let session = match client.call::<method::SessionInspect>(id.clone()).await {
+            Ok(session) => session,
+            Err(error) => {
+                // Where it went outlives the session's record on this host.
+                let gone = map_client_error(error);
+                return Ok(match &gone {
+                    CliError::Protocol(refused) if refused.code == "session_moved" => refused
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.owner_host.as_ref())
+                        .map_or(Left::Nowhere, |owner| Left::Moved {
+                            to: sanitize(&owner.label),
+                            epoch: u64::MAX,
+                        }),
+                    _ => Left::Nowhere,
+                });
+            }
+        };
+        let Some(custody) = session.custody else {
+            return Ok(Left::Nowhere);
+        };
+        let to = custody
+            .peer
+            .as_ref()
+            .map_or_else(String::new, |peer| sanitize(&peer.label));
+        match custody.state {
+            CustodyState::Away => {
+                return Ok(Left::Moved {
+                    to,
+                    epoch: custody.epoch,
+                })
+            }
+            CustodyState::Releasing
+                if custody.reason.as_deref() == Some(MOVE_COMMIT_UNANSWERED) =>
+            {
+                return Ok(Left::Unknown { to })
+            }
+            CustodyState::Fenced | CustodyState::Releasing => {
+                if !waited {
+                    eprintln!("[pohunek] the session is moving to {to}; waiting");
+                    waited = true;
+                }
+            }
+            _ if waited => return Ok(Left::Stayed),
+            _ => return Ok(Left::Nowhere),
+        }
+        loop {
+            let Some(received) = events.next_event().await? else {
+                return Ok(Left::Unknown { to });
+            };
+            if may_have_missed(&received) || updated(&received, id).is_some() {
+                break;
+            }
+        }
+    }
 }

@@ -229,6 +229,13 @@ pub(super) enum AttachStreamEnd {
     LivenessLost(AttachTransportLoss),
 }
 
+impl AttachStreamEnd {
+    /// Whether the person ended the attach, not the session or its stream.
+    pub(super) fn left_by_person(self) -> bool {
+        matches!(self, Self::Detached | Self::InputClosed)
+    }
+}
+
 /// What the transport reported when the attach stream went away (#2539).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AttachTransportLoss {
