@@ -364,18 +364,19 @@ async fn an_added_folder_that_does_not_go_never_costs_the_tool() {
         .prefix("ph-tools-")
         .tempdir_in("/dev/shm")
         .expect("a fixture directory in memory");
-    let space = rustix::fs::statvfs(directory.path()).expect("the free space");
+    let room = rustix::fs::statvfs(directory.path()).expect("the free space");
     // Whatever the size of the host, a tool disk has at most the room of one
     // nearly full folder: too little to hold that folder twice, as a build does,
     // and enough for the tool.
-    let spare = (space.f_bavail * space.f_frsize).saturating_sub(NEARLY_A_FOLDER);
+    let spare = (room.f_bavail * room.f_frsize).saturating_sub(NEARLY_A_FOLDER);
     let home = directory.path().join("home");
     write(&home.join(".cargo/bin/tool"), "tool-arrived");
     let registry = home.join(".cargo/registry");
     write(&registry.join("good/note"), "good-arrived");
     let shared = directory.path().join("shared");
     write(&shared.join("fine/note"), "fine-arrived");
-    let mut added = vec![shared.join("deep")];
+    // Each fits and cannot be copied: one of its own, one below the tool.
+    let mut added = vec![shared.join("deep"), registry.join("deep")];
     for number in 0..2 {
         let folder = registry.join(format!("big-{number:02}"));
         sparse(&folder.join("zz-huge"), NEARLY_A_FOLDER);

@@ -268,6 +268,13 @@ fn no_partial_seed(directory: &Path) {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// Adds the file of that name to the last commit, whose subject stays.
+fn add_a_name_outside_ascii(repository: &Path) {
+    std::fs::write(repository.join(OUTSIDE_ASCII), "held-under-that-name").expect("write a file");
+    git(repository, &["add", OUTSIDE_ASCII]);
+    git(repository, &["commit", "-q", "--amend", "--no-edit"]);
+}
+
 /// The seed holds the file under its own name, and the clone of it is clean.
 /// The name is not typed: the guest's shell finds it.
 async fn holds_the_name_outside_ascii(
@@ -367,9 +374,7 @@ async fn a_shallow_clone_without_an_author_is_worked_on_and_taken() {
     .await;
     let origin = directory.path().join("origin");
     repository_with_history(&origin);
-    std::fs::write(origin.join(OUTSIDE_ASCII), "held-under-that-name").expect("write a file");
-    git(&origin, &["add", OUTSIDE_ASCII]);
-    git(&origin, &["commit", "-q", "--amend", "--no-edit"]);
+    add_a_name_outside_ascii(&origin);
     let shallow = directory.path().join("shallow");
     clone_of(&origin, &shallow, &["--depth", "2"]);
     // Empty values here win over whatever the account that runs this has.
