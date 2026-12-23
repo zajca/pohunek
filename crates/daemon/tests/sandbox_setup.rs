@@ -21,6 +21,10 @@ use crate::package_methods::{call, connect_unix, refused, spawn_servers_over};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::package_methods::{connect_tcp, spawn_servers_configured};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/official_runtimes.rs"]
+mod official_runtimes;
+
 /// The outcome of the `sandbox` check of `daemon.doctor`, when it has one.
 pub(crate) async fn doctor_sandbox(
     local: &mut Framed<UnixStream, LinesCodec>,
@@ -277,13 +281,17 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     };
     let directory = pohunek_test_support::tempdir().expect("fixture directory");
     let worktrees = directory.path().join("worktrees");
+    // With an agent runtime installed, a sandbox can be asked for one.
+    let catalog = official_runtimes::OfficialCatalog::new();
     let servers = spawn_servers_configured("sandbox-run", Some(""), |config| {
+        config.catalog_trust = catalog.trust();
         config.worktree_root = Some(worktrees);
         // Far too short for a machine to stop in: a sandboxed session does
         // not take the stop bound of a host one.
         config.stop_grace = std::time::Duration::from_millis(1);
     })
     .await;
+    catalog.install(&servers.registry, directory.path()).await;
     let mut local = connect_unix(&servers.socket).await;
     servers
         .registry
@@ -314,24 +322,8 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     assert_eq!(sandbox.branch, "sandbox/scenario");
     assert!(session.worktree_path.is_none(), "{session:?}");
     assert!(!session.cwd.exists(), "the directory is in the guest");
-    assert!(
-        session
-            .warnings
-            .iter()
-            .any(|warning| warning.kind == protocol::SessionWarningKind::UncommittedOutside),
-        "{:?}",
-        session.warnings
-    );
-
     let home = directory.path().join("home");
-    assert!(
-        session.warnings.iter().any(|warning| {
-            warning.kind == protocol::SessionWarningKind::SandboxToolLeftOut
-                && warning.message.contains("shared/key")
-        }),
-        "{:?}",
-        session.warnings
-    );
+    says_what_it_left_out(&session);
     the_guest_answers(&mut local, &servers.socket, &home, &session).await;
     the_refused_connections_are_listed(&mut local, &servers.socket, &session).await;
     // What the host has now is not what the session was created with.
@@ -717,25 +709,61 @@ fn head_of(repository: &Path) -> String {
     String::from_utf8_lossy(&head.stdout).trim().to_owned()
 }
 
-/// A profile that sets a host variable is for a session on the host.
+/// The create names the uncommitted files that stay outside and the tool
+/// entry it left out.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn says_what_it_left_out(session: &protocol::SessionInfo) {
+    assert!(
+        session
+            .warnings
+            .iter()
+            .any(|warning| warning.kind == protocol::SessionWarningKind::UncommittedOutside),
+        "{:?}",
+        session.warnings
+    );
+
+    assert!(
+        session.warnings.iter().any(|warning| {
+            warning.kind == protocol::SessionWarningKind::SandboxToolLeftOut
+                && warning.message.contains("shared/key")
+        }),
+        "{:?}",
+        session.warnings
+    );
+}
+
+/// An agent runtime, and a profile that sets a host variable, a program or its
+/// arguments, are for a session on the host.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 async fn refuses_a_host_profile(
     local: &mut Framed<UnixStream, LinesCodec>,
     agents: &Path,
     repository: &Path,
 ) {
-    std::fs::write(
-        agents.join("tuned.toml"),
-        "base = \"shell\"\n\n[env]\nMARK = \"from-the-host\"\n",
-    )
-    .expect("write the profile");
-    let refusal = refused(
-        local,
-        method::SESSION_NEW,
-        json!({"agent": "tuned", "cols": 100, "rows": 30, "sandbox": true, "repo": repository}),
-    )
-    .await;
-    assert_eq!(refusal.code, "sandbox_agent_unsupported", "{refusal:?}");
+    for (name, setting, named) in [
+        (
+            "tuned",
+            "[env]\nMARK = \"from-the-host\"",
+            "the profile's env",
+        ),
+        ("another", "program = \"/bin/sh\"", "the profile's program"),
+        ("argued", "args = [\"-c\", \"true\"]", "the profile's args"),
+        ("claude", "", "an agent runtime"),
+    ] {
+        if !setting.is_empty() {
+            let profile = format!("base = \"shell\"\n{setting}\n");
+            std::fs::write(agents.join(format!("{name}.toml")), profile)
+                .expect("write the profile");
+        }
+        let request = json!({"agent": name, "cols": 100, "rows": 30, "sandbox": true,
+                             "repo": repository});
+        let refusal = refused(local, method::SESSION_NEW, request).await;
+        assert_eq!(
+            refusal.code, "sandbox_agent_unsupported",
+            "{name}: {refusal:?}"
+        );
+        assert!(refusal.msg.ends_with(named), "{name}: {refusal:?}");
+    }
 }
 
 /// What the last run of `id` brought out, once the daemon recorded it.
@@ -819,6 +847,9 @@ async fn resume_runs_on_the_same_disk(
     before: &protocol::SessionInfo,
 ) {
     assert!(before.capabilities.resume, "a sandboxed shell can resume");
+    let listed: protocol::SessionInfo =
+        call(local, method::SESSION_INSPECT, json!(before.id)).await;
+    assert!(listed.capabilities.resume, "{listed:?}");
     let answer: protocol::SessionResumeResult =
         call(local, method::SESSION_RESUME, json!(before.id)).await;
     let resumed = answer.session;
@@ -1010,6 +1041,10 @@ async fn stop_keeps_the_last_writes(
         read_screen(socket, &session.id, &["\nwr-ote"])
     })
     .await;
+    let refusal = refused(local, method::SESSION_REMOVE, json!(session.id)).await;
+    assert_eq!(refusal.code, "sandbox_work_not_taken", "{refusal:?}");
+    let step = refusal.recover.expect("a step");
+    assert!(step.contains("pohunek session stop"), "{step}");
     let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session.id)).await;
 
     assert_eq!(file_on_disk(directory, session, "kept"), "last-words");

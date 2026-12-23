@@ -8,7 +8,7 @@ use protocol::{
     SessionSandbox, SANDBOX_WORK_NOT_TAKEN_CODE,
 };
 
-use super::super::{SessionRegistry, UnansweredStop, UnconfirmedCleanup};
+use super::super::{is_terminal, SessionRegistry, UnansweredStop, UnconfirmedCleanup};
 use super::{not_startable, unavailable};
 
 /// Whether removing a session would lose work of its sandbox. Only a record
@@ -26,6 +26,40 @@ pub(in crate::session) fn holds_work(sandbox: &SessionSandbox) -> bool {
         .as_ref()
         .is_some_and(|taken| taken.commit == result.commit && taken.snapshot == result.snapshot);
     started && !nothing_new && !taken_out
+}
+
+/// Why the sandbox of session `id` holds work, and the step that helps.
+fn why_held(id: &str, sandbox: &SessionSandbox, running: bool) -> (String, String) {
+    let discard = format!("delete it with `pohunek session rm --discard-work {id}`");
+    if running {
+        return (
+            "its machine runs, and what it holds comes out when it ends".to_owned(),
+            format!("run `pohunek session stop {id}` first"),
+        );
+    }
+    let take = format!("take it with `pohunek sandbox take {id}`, or {discard}");
+    let Some(result) = sandbox.result.as_ref() else {
+        return ("nothing came out of it".to_owned(), discard);
+    };
+    if sandbox.fully_exported {
+        return ("what came out was not taken".to_owned(), take);
+    }
+    let why = if result.snapshot_state == SandboxSnapshotState::Failed {
+        "the snapshot of its uncommitted files failed".to_owned()
+    } else if !result.left_out.is_empty() {
+        format!(
+            "these folders did not come out: {}",
+            result.left_out.join(", ")
+        )
+    } else {
+        "it has more than what came out, such as another branch or a stash, or its last \
+         run did not finish its export"
+            .to_owned()
+    };
+    let inside = format!(
+        "bring it into the checkout inside with `pohunek session resume {id}`, or {discard}"
+    );
+    (why, inside)
 }
 
 impl SessionRegistry {
@@ -134,22 +168,22 @@ impl SessionRegistry {
         }
         // What the last run brought out decides, so it is taken in first.
         self.take_in(id).await;
-        if !self
-            .sandbox_of(id)
-            .await?
-            .is_some_and(|sandbox| holds_work(&sandbox))
-        {
+        let Some(sandbox) = self.sandbox_of(id).await?.filter(holds_work) else {
             return Ok(());
-        }
+        };
+        let running = self
+            .inner
+            .sessions
+            .read()
+            .await
+            .get(id)
+            .is_some_and(|entry| !is_terminal(entry.info.state));
+        let (why, step) = why_held(&id.0, &sandbox, running);
         Err(ProtocolError::new(
             ErrorClass::Daemon,
             SANDBOX_WORK_NOT_TAKEN_CODE,
-            "the sandbox of this session holds work that was not taken out",
-            Some(format!(
-                "take it with `pohunek sandbox take {id}`, or delete it with \
-                 `pohunek session rm --discard-work {id}`",
-                id = id.0
-            )),
+            format!("the sandbox of this session holds work that was not taken out: {why}"),
+            Some(step),
         ))
     }
 
@@ -180,14 +214,27 @@ impl SessionRegistry {
         let sandbox = match (listed, &self.inner.store) {
             (Some(sandbox), _) => sandbox,
             (None, None) => None,
-            (None, Some(store)) => store
-                .load_sessions()
-                .map_err(|error| {
-                    unavailable(format!("the record of the session cannot be read: {error}"))
-                })?
-                .into_iter()
-                .find(|record| record.session_id == id.0)
-                .and_then(|record| record.info.sandbox),
+            (None, Some(store)) => {
+                let store = std::sync::Arc::clone(store);
+                let id = id.0.clone();
+                self.inner
+                    .background
+                    .spawn_blocking("sandbox_record", move || {
+                        store.load_sessions().map(|records| {
+                            records
+                                .into_iter()
+                                .find(|record| record.session_id == id)
+                                .and_then(|record| record.info.sandbox)
+                        })
+                    })
+                    .await
+                    .map_err(|_join_error| {
+                        unavailable("reading the record of the session panicked".to_owned())
+                    })?
+                    .map_err(|error| {
+                        unavailable(format!("the record of the session cannot be read: {error}"))
+                    })?
+            }
         };
         Ok(sandbox.map(|sandbox| *sandbox))
     }

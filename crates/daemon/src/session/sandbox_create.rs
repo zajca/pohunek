@@ -134,7 +134,16 @@ pub(super) fn check_agent_of(
     secret_env: bool,
 ) -> Result<(), ProtocolError> {
     let profile = resolved.profile.as_ref();
-    let key = profile.and_then(|profile| (!profile.env.is_empty()).then_some("env"));
+    let key = profile.and_then(|profile| {
+        // The guest runs its own shell, so none of these would take effect.
+        if !profile.env.is_empty() {
+            Some("env")
+        } else if profile.program != resolved.definition.program().as_str() {
+            Some("program")
+        } else {
+            (!profile.args.is_empty()).then_some("args")
+        }
+    });
     check_agent(resolved.base.as_str() == SHELL_RUNTIME, secret_env, key)
 }
 
