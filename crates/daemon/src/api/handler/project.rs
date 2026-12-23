@@ -396,7 +396,11 @@ pub(super) async fn handle_project_set_sandbox(
                 protocol::ErrorClass::Daemon,
                 protocol::SANDBOX_UNAVAILABLE_CODE,
                 "this daemon runs no sandboxed sessions, so no project can require one",
-                None,
+                Some(
+                    "require it on a host whose daemon runs sandboxed sessions, with \
+                     `pohunek --host <host> project set`"
+                        .to_owned(),
+                ),
             ),
         );
     }

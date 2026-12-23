@@ -176,7 +176,9 @@ routes:
 the `audit.session_change` tracing target of the daemon log: `session.new`,
 `session.stop`, `session.resume`, `session.remove`,
 `session.remove_accepting_unconfirmed`, `session.remove_tree`, `session.input`, `session.detach`,
-`session.set_metadata`, `session.rename`, `session.retention.sweep`, and the
+`session.set_metadata`, `session.rename`, `session.retention.sweep`,
+`session.remove_discarding_work`, `sandbox.take`, `sandbox.setup`,
+`project.set_sandbox` (a waiver included), and the
 opening of an attach stream (the entry `kind=attach.stream`, written when the
 stream is redeemed; the keys typed on it are not logged one by one), and a refused
 attach redeem (`kind=attach.stream`, `outcome=refused` with the denial `reason`; the
@@ -371,7 +373,7 @@ process that leaves the session tree has owner rights.
 | Session target | the `session.*` lifecycle, input and attach methods listed above | the target rule above |
 | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with `prune_worktrees` | reaches its own descendants only |
 | Spawn | `session.new` | parent attested, `spawn_profiles` applied |
-| Owner only | `session.adopt`, `project.hook_scripts`, `project.set_sandbox` and the profile-file package methods listed above, and `project.remove` of a project set to require a sandbox | `owner_only` |
+| Owner only | `session.adopt`, `sandbox.take`, `sandbox.setup`, `session.remove_discarding_work`, `project.hook_scripts`, `project.set_sandbox` and the profile-file package methods listed above, and `project.remove` of a project set to require a sandbox | `owner_only` |
 | Owner terminal | `project.answer_hooks` | `owner_terminal_only`, also for an owner's shell; a remote connection gets `local_only_method` |
 | Host-mutating | the methods listed below | `profile_limited` when the session's profile limits its rights |
 | Open by design | `session.report_native_id`, `session.report_agent`, `session.release_agent`, `notification.create` | allowed, because session hooks run inside the tree |

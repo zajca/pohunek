@@ -295,6 +295,11 @@ fn completion_scripts_cover_active_commands_for_each_shell() {
             !script.contains("workflow"),
             "{shell} offers the removed workflow group"
         );
+        // Hidden while no release runs sandboxed sessions.
+        assert!(
+            !script.contains("sandbox take") && !script.contains("sandbox__"),
+            "{shell} offers the hidden sandbox group"
+        );
     }
 }
 
