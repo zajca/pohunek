@@ -15,15 +15,15 @@ use protocol::{
     AttachHeader, DoctorReport, Event, HostGovernanceStatus, Method, ProtocolError,
     ProtocolVersion, ProtocolVersionRange, Request, Response, SessionDetectionParams,
     SessionDetectionResult, SessionId, SessionInputParams, SessionInputResult, SessionListParams,
-    SessionNewParams, SessionNewResult, SessionOutputParams, SessionOutputResult,
-    SessionReadParams, SessionReadResult, SessionRemoveParams, SessionRemoveResult,
-    SessionRemoveTreeParams, SessionRemoveTreeResult, SessionResizeParams, SessionResizeResult,
-    SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams,
-    SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams,
-    SessionSetMetadataResult, SessionStopResult, SessionTakeOverParams, SessionTakeOverResult,
-    SessionWaitParams, SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult,
-    ATTENTION_CHILDREN_METADATA_KEY, ENV_DAEMON_ID, ENV_SESSION_ID, MAX_CONTROL_LINE_BYTES,
-    PROTOCOL_VERSION,
+    SessionMoveParams, SessionNewParams, SessionNewResult, SessionOutputParams,
+    SessionOutputResult, SessionReadParams, SessionReadResult, SessionRemoveParams,
+    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionResizeParams,
+    SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
+    SessionScreenParams, SessionScreenResult, SessionSearchParams, SessionSearchResult,
+    SessionSetMetadataParams, SessionSetMetadataResult, SessionStopResult, SessionTakeBackParams,
+    SessionTakeOverParams, SessionWaitParams, SessionWaitResult, SessionWaitTurnParams,
+    SessionWaitTurnResult, ATTENTION_CHILDREN_METADATA_KEY, ENV_DAEMON_ID, ENV_SESSION_ID,
+    MAX_CONTROL_LINE_BYTES, PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -987,6 +987,18 @@ impl Client {
             let result = self.session_stop(session_id).await?;
             return Ok(CallGate::Routed(serde_json::to_value(result)?));
         }
+        if name == protocol::method::SESSION_MOVE {
+            let params =
+                serde_json::from_value::<SessionMoveParams>(serde_json::to_value(params)?)?;
+            let result = self.session_move(params).await?;
+            return Ok(CallGate::Routed(serde_json::to_value(result)?));
+        }
+        if name == protocol::method::SESSION_TAKE_BACK {
+            let params =
+                serde_json::from_value::<SessionTakeBackParams>(serde_json::to_value(params)?)?;
+            let result = self.session_take_back(params).await?;
+            return Ok(CallGate::Routed(serde_json::to_value(result)?));
+        }
         if name == protocol::method::SESSION_TAKE_OVER {
             let params =
                 serde_json::from_value::<SessionTakeOverParams>(serde_json::to_value(params)?)?;
@@ -1561,32 +1573,6 @@ impl Client {
         .await
     }
 
-    /// Start a session here from what its host sent ahead, or, without
-    /// `confirm`, answer what that would start from.
-    ///
-    /// Runs on a dedicated connection whose response budget is that of a
-    /// creation; an explicit request timeout overrides it. An elapsed deadline
-    /// of a confirmed take-over returns
-    /// [`ClientError::SessionTakeOverOutcomeUnknown`]: the session may still be
-    /// starting.
-    pub async fn session_take_over(
-        &mut self,
-        params: SessionTakeOverParams,
-    ) -> Result<SessionTakeOverResult, ClientError> {
-        // A plan changes nothing, so its deadline leaves nothing unknown.
-        let unanswered: fn(Option<String>, Duration) -> ClientError = if params.confirm {
-            |host, timeout| ClientError::SessionTakeOverOutcomeUnknown { host, timeout }
-        } else {
-            |host, timeout| ClientError::RequestTimeout { host, timeout }
-        };
-        self.call_lifecycle::<protocol::method::SessionTakeOver>(
-            params,
-            SESSION_TAKE_OVER_REQUEST_BUDGET_MS,
-            unanswered,
-        )
-        .await
-    }
-
     /// Remove one session from the daemon's registry, stopping it first when
     /// it is live.
     ///
@@ -1651,7 +1637,7 @@ impl Client {
     /// Run one lifecycle request on a dedicated connection whose response
     /// budget is `budget_ms`; an elapsed deadline becomes the method's
     /// outcome-unknown error.
-    async fn call_lifecycle<M>(
+    pub(crate) async fn call_lifecycle<M>(
         &mut self,
         params: M::Params,
         budget_ms: u32,

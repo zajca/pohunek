@@ -1226,6 +1226,65 @@ async fn a_take_over_through_the_generic_call_outlasts_the_default_deadline() {
     fixture.finish().await;
 }
 
+fn move_of(plan_only: bool) -> protocol::SessionMoveParams {
+    protocol::SessionMoveParams {
+        session_id: source_session(),
+        to: "h-target".to_owned(),
+        plan_only,
+        end_background: false,
+        unattended: false,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_through_the_generic_call_outlasts_the_default_deadline() {
+    let answer = serde_json::json!({"blockers": [], "warnings": []});
+    let (mut client, mut fixture) = LifecycleFixture::start(answer, no_origin_options()).await;
+    let moved = tokio::spawn(async move {
+        client
+            .call::<protocol::method::SessionMove>(move_of(false))
+            .await
+    });
+    let (request, dedicated) = fixture.request().await;
+    assert_eq!(request.method(), protocol::method::SESSION_MOVE);
+    assert!(dedicated, "a move runs on a dedicated connection");
+    tokio::time::advance(SLOW_LIFECYCLE).await;
+    fixture.release();
+    moved
+        .await
+        .expect("move task completed")
+        .expect("the client waits for the daemon's reply instead of timing out");
+    fixture.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_move_past_its_deadline_has_an_unknown_outcome_and_a_plan_does_not() {
+    let explicit = Duration::from_millis(200);
+    for (plan_only, code) in [
+        (false, "session_move_outcome_unknown"),
+        (true, "request_timeout"),
+    ] {
+        let answer = serde_json::json!({"blockers": [], "warnings": []});
+        let (mut client, mut fixture) =
+            LifecycleFixture::start(answer, explicit_options(explicit)).await;
+        let moved = tokio::spawn(async move { client.session_move(move_of(plan_only)).await });
+        fixture.request().await;
+        tokio::time::advance(explicit + TIMER_TICK).await;
+
+        let error = moved
+            .await
+            .expect("move task completed")
+            .expect_err("the explicit deadline elapses before the daemon answers");
+        assert_eq!(
+            error.to_protocol_error().code,
+            code,
+            "plan_only={plan_only}"
+        );
+        fixture.release();
+        fixture.finish().await;
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_a_confirmed_take_over_past_its_deadline_has_an_unknown_outcome() {
     let explicit = Duration::from_millis(200);

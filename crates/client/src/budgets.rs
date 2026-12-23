@@ -67,3 +67,10 @@ pub const SESSION_TAKE_OVER_REQUEST_BUDGET_MS: u32 = SESSION_NEW_REQUEST_BUDGET_
 #[allow(clippy::cast_possible_truncation, reason = "the tree cap fits u32")]
 pub const SESSION_REMOVE_TREE_REQUEST_BUDGET_MS: u32 =
     protocol::MAX_SESSION_REMOVE_TREE_SESSIONS as u32 * SESSION_REMOVE_REQUEST_BUDGET_MS;
+/// A move is answered once the target was asked what stands in its way, and each
+/// step the daemon waits for there is bounded by a move's own limits, so it is
+/// given as long as creating a session is.
+pub const SESSION_MOVE_REQUEST_BUDGET_MS: u32 = SESSION_NEW_REQUEST_BUDGET_MS;
+/// Taking a session back waits for its lifecycle lock, like a stop, and then
+/// puts the archived conversation back.
+pub const SESSION_TAKE_BACK_REQUEST_BUDGET_MS: u32 = SESSION_STOP_REQUEST_BUDGET_MS;

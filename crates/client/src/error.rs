@@ -323,6 +323,26 @@ pub enum ClientError {
         timeout: Duration,
     },
 
+    /// A `session.move` that is not a plan exceeded its response deadline, so
+    /// the daemon may still start the move.
+    #[error("timed out after {timeout:?} waiting for the result of a session move")]
+    SessionMoveOutcomeUnknown {
+        /// Remote host involved in the request, or `None` for the local daemon.
+        host: Option<String>,
+        /// Configured response deadline that elapsed.
+        timeout: Duration,
+    },
+
+    /// A `session.take_back` exceeded its response deadline, so the daemon may
+    /// still complete it.
+    #[error("timed out after {timeout:?} waiting for the result of a session take-back")]
+    SessionTakeBackOutcomeUnknown {
+        /// Remote host involved in the request, or `None` for the local daemon.
+        host: Option<String>,
+        /// Configured response deadline that elapsed.
+        timeout: Duration,
+    },
+
     /// A confirmed `session.take_over` exceeded its response deadline, so the
     /// daemon may still start the session.
     #[error("timed out after {timeout:?} waiting for the result of a session take-over")]
@@ -700,6 +720,24 @@ impl ClientError {
                 lifecycle_timeout_message(host.as_deref(), *timeout, "remove the session"),
                 Some(
                     "the removal may still complete: run `pohunek session list` to see whether the session is gone before retrying"
+                        .to_owned(),
+                ),
+            ),
+            ClientError::SessionMoveOutcomeUnknown { host, timeout } => ProtocolError::new(
+                ErrorClass::Transport,
+                "session_move_outcome_unknown",
+                lifecycle_timeout_message(host.as_deref(), *timeout, "move the session"),
+                Some(
+                    "the move may still complete: run `pohunek session inspect <session>` and read its custody before retrying"
+                        .to_owned(),
+                ),
+            ),
+            ClientError::SessionTakeBackOutcomeUnknown { host, timeout } => ProtocolError::new(
+                ErrorClass::Transport,
+                "session_take_back_outcome_unknown",
+                lifecycle_timeout_message(host.as_deref(), *timeout, "take the session back"),
+                Some(
+                    "the take-back may still complete: run `pohunek session inspect <session>` and read its custody before retrying"
                         .to_owned(),
                 ),
             ),

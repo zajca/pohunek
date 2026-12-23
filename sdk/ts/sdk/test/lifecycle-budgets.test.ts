@@ -9,12 +9,13 @@ import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   LIFECYCLE_STEP_BOUND_MS,
   RESUME_SWEEP_PASSES,
-  SANDBOX_TAKE_REQUEST_BUDGET_MS,
+  SANDBOX_TAKE_REQUEST_BUDGET_MS, SESSION_MOVE_REQUEST_BUDGET_MS,
   SESSION_NEW_REQUEST_BUDGET_MS,
   SESSION_REMOVE_REQUEST_BUDGET_MS,
   SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
   SESSION_RESUME_REQUEST_BUDGET_MS,
   SESSION_STOP_REQUEST_BUDGET_MS,
+  SESSION_TAKE_BACK_REQUEST_BUDGET_MS,
   SESSION_TAKE_OVER_REQUEST_BUDGET_MS,
   WORKTREE_HOOK_TIMEOUT_MS,
   connectLocal,
@@ -50,7 +51,9 @@ interface LifecycleCase {
     | "session.remove_accepting_unconfirmed"
     | "session.remove_discarding_work"
     | "session.remove_tree"
-    | "session.take_over";
+    | "session.take_over"
+    | "session.move"
+    | "session.take_back";
   readonly params: unknown;
   readonly result: unknown;
   readonly kind: ClientErrorKind;
@@ -111,6 +114,20 @@ const LIFECYCLE_CASES: readonly LifecycleCase[] = [
     result: takeOverResult(),
     kind: "sessionTakeOverOutcomeUnknown",
     code: "session_take_over_outcome_unknown",
+  },
+  {
+    method: "session.move",
+    params: { session_id: "s-target", to: "h-target" },
+    result: { blockers: [], warnings: [] },
+    kind: "sessionMoveOutcomeUnknown",
+    code: "session_move_outcome_unknown",
+  },
+  {
+    method: "session.take_back",
+    params: { session_id: "s-target", confirm: true },
+    result: { session: minimalSessionInfo() },
+    kind: "sessionTakeBackOutcomeUnknown",
+    code: "session_take_back_outcome_unknown",
   },
 ];
 
@@ -211,6 +228,8 @@ describe("lifecycle response budgets", () => {
       session_remove_request_budget_ms: SESSION_REMOVE_REQUEST_BUDGET_MS,
       session_remove_tree_request_budget_ms: SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
       session_take_over_request_budget_ms: SESSION_TAKE_OVER_REQUEST_BUDGET_MS,
+      session_move_request_budget_ms: SESSION_MOVE_REQUEST_BUDGET_MS,
+      session_take_back_request_budget_ms: SESSION_TAKE_BACK_REQUEST_BUDGET_MS,
     }).toEqual(fixture);
     expect(SESSION_REMOVE_REQUEST_BUDGET_MS).toBe(
       SESSION_STOP_REQUEST_BUDGET_MS + 4 * WORKTREE_HOOK_TIMEOUT_MS,

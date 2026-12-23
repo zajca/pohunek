@@ -38,6 +38,8 @@ export const ClientErrorCode = {
   SessionRemoveOutcomeUnknown: "session_remove_outcome_unknown",
   SessionRemoveTreeOutcomeUnknown: "session_remove_tree_outcome_unknown",
   SessionTakeOverOutcomeUnknown: "session_take_over_outcome_unknown",
+  SessionMoveOutcomeUnknown: "session_move_outcome_unknown",
+  SessionTakeBackOutcomeUnknown: "session_take_back_outcome_unknown",
   Io: "io_error",
   Json: "json_error",
   InputWaitContract: "session_input_wait_contract_mismatch",
@@ -74,6 +76,8 @@ export type ClientErrorKind =
   | "sessionRemoveOutcomeUnknown"
   | "sessionRemoveTreeOutcomeUnknown"
   | "sessionTakeOverOutcomeUnknown"
+  | "sessionMoveOutcomeUnknown"
+  | "sessionTakeBackOutcomeUnknown"
   | "remoteProtocol"
   | "io"
   | "json"
@@ -646,7 +650,7 @@ export class ClientError extends Error {
 }
 
 /** Lifecycle requests whose elapsed deadline leaves the outcome unknown. */
-export type LifecycleOperation = "resume" | "stop" | "remove" | "remove_tree" | "take_over";
+export type LifecycleOperation = "resume" | "stop" | "remove" | "remove_tree" | "take_over" | "move" | "take_back";
 
 const LIFECYCLE_OUTCOME_UNKNOWN: Record<
   LifecycleOperation,
@@ -675,6 +679,18 @@ const LIFECYCLE_OUTCOME_UNKNOWN: Record<
     code: ClientErrorCode.SessionRemoveTreeOutcomeUnknown,
     action: "remove the session tree",
     recover: "the cascade may still complete: run `pohunek session list` to see which sessions are gone before retrying",
+  },
+  move: {
+    kind: "sessionMoveOutcomeUnknown",
+    code: ClientErrorCode.SessionMoveOutcomeUnknown,
+    action: "move the session",
+    recover: "the move may still complete: run `pohunek session inspect <session>` and read its custody before retrying",
+  },
+  take_back: {
+    kind: "sessionTakeBackOutcomeUnknown",
+    code: ClientErrorCode.SessionTakeBackOutcomeUnknown,
+    action: "take the session back",
+    recover: "the take-back may still complete: run `pohunek session inspect <session>` and read its custody before retrying",
   },
   take_over: {
     kind: "sessionTakeOverOutcomeUnknown",
