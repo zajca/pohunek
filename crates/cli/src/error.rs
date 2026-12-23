@@ -1039,28 +1039,55 @@ pub(crate) fn human_error_text(err: &CliError) -> String {
     text
 }
 
-/// `err` of a command that reached `host`, with the host in the commands a
-/// sandbox requirement says to run, without which they would change this
-/// machine's projects, and in the setup, which runs on that computer.
+/// The daemon's code for a path git opens no repository at.
+const NOT_A_GIT_REPO_CODE: &str = "not_a_git_repo";
+
+/// `err` of a command that reached `host`, with the host in what its step says
+/// to run: without it the command would change this machine.
 pub(crate) fn for_host(err: CliError, host: &str) -> CliError {
     let mut protocol = err.to_protocol_error();
-    let (from, to) = match protocol.code.as_str() {
-        SANDBOX_REQUIRED_CODE => ("`pohunek ", format!("`pohunek --host {host} ")),
-        SANDBOX_UNAVAILABLE_CODE => (
-            "`pohunek sandbox setup`",
-            format!("`pohunek sandbox setup` on {host}"),
-        ),
-        _ => return err,
-    };
-    let named = format!("`pohunek sandbox setup` on {host}");
-    protocol.recover = protocol.recover.map(|step| {
-        if step.contains(&named) {
-            step
-        } else {
-            step.replace(from, &to)
-        }
-    });
+    if !matches!(
+        protocol.code.as_str(),
+        SANDBOX_REQUIRED_CODE | SANDBOX_UNAVAILABLE_CODE | NOT_A_GIT_REPO_CODE
+    ) {
+        return err;
+    }
+    protocol.recover = protocol.recover.map(|step| step_for_host(&step, host));
     CliError::Protocol(protocol)
+}
+
+/// `step` with `host` at each command between backticks. A `pohunek` command
+/// reaches the host with `--host`; the setup, and a command of another
+/// program, have to be run on it, which the words beside them say.
+fn step_for_host(step: &str, host: &str) -> String {
+    let setup_there = format!(" on {host}");
+    let other_there = format!("(on {host}) ");
+    let parts: Vec<&str> = step.split('`').collect();
+    let mut shown = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        // The text between an odd and an even backtick is a command.
+        if index % 2 == 0 {
+            shown.push_str(part);
+        } else if *part == "pohunek sandbox setup" {
+            let _ = write!(shown, "`{part}`");
+            if !parts
+                .get(index + 1)
+                .is_some_and(|after| after.starts_with(&setup_there))
+            {
+                shown.push_str(&setup_there);
+            }
+        } else if let Some(command) = part.strip_prefix("pohunek ") {
+            let _ = write!(shown, "`pohunek --host {host} {command}`");
+        } else if part.starts_with("git ") || part.starts_with("rm ") {
+            if !shown.ends_with(&other_there) {
+                shown.push_str(&other_there);
+            }
+            let _ = write!(shown, "`{part}`");
+        } else {
+            let _ = write!(shown, "`{part}`");
+        }
+    }
+    shown
 }
 
 /// Render a CLI error for the user.

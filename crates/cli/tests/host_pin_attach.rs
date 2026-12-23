@@ -326,7 +326,9 @@ fn refusal_of(method: &str) -> Option<protocol::ProtocolError> {
             protocol::ErrorClass::Daemon,
             protocol::SANDBOX_REQUIRED_CODE,
             "this repository requires a sandbox",
-            "run `pohunek project set p --sandbox off`".to_owned(),
+            "run `rm /w/.pohunek/sandbox.toml`, or `git -C /w show HEAD:p` to fetch it, or \
+             run `pohunek project set p --sandbox off` after `pohunek sandbox status`"
+                .to_owned(),
         ),
         _ => return None,
     };
@@ -611,10 +613,14 @@ fn a_sandbox_refusal_of_a_remote_host_names_the_host_in_its_step() {
             .output()
             .expect("run pohunek session resume");
         let shown = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            shown.contains("`pohunek --host peer-a project set p --sandbox off`"),
-            "{args:?}: {shown}"
-        );
+        for step in [
+            "run (on peer-a) `rm /w/.pohunek/sandbox.toml`",
+            "or (on peer-a) `git -C /w show HEAD:p`",
+            "`pohunek --host peer-a project set p --sandbox off`",
+            "`pohunek --host peer-a sandbox status`",
+        ] {
+            assert!(shown.contains(step), "{args:?}: {shown}");
+        }
     }
 }
 
