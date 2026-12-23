@@ -8,8 +8,10 @@
 //!
 //! In use, oldest first because a full list drops its oldest entry: the latest
 //! script changes in the history of the base branches and their tips, then every
-//! worktree and session directory, then the main checkout. A directory only
-//! sessions that skip the in-repo layer used is left out.
+//! worktree and session directory, then the main checkout. A checkout, the main
+//! one included, is left out when it has stored sessions and all of them skip
+//! the in-repo layer. The history of a main checkout left out is that of the
+//! project's base and the remote's default only, not of its `HEAD`.
 
 // Rust guideline compliant 2026-06-26
 
@@ -50,6 +52,46 @@ const HISTORY_COMMITS: &str = "64";
 /// The paths a repository keeps hook scripts at, as `git log` limits to them.
 const HOOK_PATHSPECS: [&str; 2] = [".pohunek/hooks", ".pohunek/setup"];
 
+/// Test seam (`test-util`): the repository whose project has no bound of its
+/// own, with the takeover's raised to match, so a scenario that holds other
+/// repositories stuck does not race a slow host.
+#[cfg(any(test, feature = "test-util"))]
+const UNBOUNDED_ENV: &str = "POHUNEK_TEST_TAKEOVER_UNBOUNDED_REPOSITORY";
+
+#[cfg(any(test, feature = "test-util"))]
+const UNBOUNDED: Duration = Duration::from_secs(600);
+
+/// The time bounds of one takeover.
+#[derive(Debug)]
+struct Limits {
+    takeover: Duration,
+    unbounded: Option<PathBuf>,
+}
+
+impl Limits {
+    fn current() -> Self {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(repository) = std::env::var_os(UNBOUNDED_ENV) {
+            return Self {
+                takeover: UNBOUNDED,
+                unbounded: Some(PathBuf::from(repository)),
+            };
+        }
+        Self {
+            takeover: TAKEOVER_BOUND,
+            unbounded: None,
+        }
+    }
+
+    fn project(&self, project: &ProjectRecord) -> Duration {
+        if self.unbounded.as_ref() == Some(&project.repo_root) {
+            self.takeover
+        } else {
+            PROJECT_BOUND
+        }
+    }
+}
+
 /// Takes over the scripts of every marked project of `sessions`.
 ///
 /// Returns once every project is taken over or given up. The caller awaits it
@@ -87,11 +129,19 @@ impl Records {
     /// session skips the in-repo hook layer.
     fn directories(&self, project: &str) -> Vec<(&Path, bool)> {
         let ours = |id: Option<&String>| id.is_some_and(|id| id == project);
+        // A worktree session that runs the layer also runs the `pre-create` and
+        // `post-remove` scripts of the repository it was made from.
         let bound = self
             .worktrees
             .iter()
             .filter(|binding| ours(binding.project_id.as_ref()))
-            .map(|binding| (binding.path.as_path(), binding.skip_repo_hooks));
+            .flat_map(|binding| {
+                let skip = binding.skip_repo_hooks;
+                let source = (!skip).then_some(binding.repository.as_path());
+                std::iter::once(binding.path.as_path())
+                    .chain(source)
+                    .map(move |directory| (directory, skip))
+            });
         let sessions = self
             .sessions
             .iter()
@@ -151,7 +201,8 @@ fn take_over(projects: &ProjectManager, search_path: &SearchPath) {
             return;
         }
     };
-    let deadline = Instant::now() + TAKEOVER_BOUND;
+    let limits = Limits::current();
+    let deadline = Instant::now() + limits.takeover;
     // At most `READERS` readers at a time, each with its own end. Readers never
     // write the store; one past its end is left behind and what it sends is
     // dropped.
@@ -163,7 +214,7 @@ fn take_over(projects: &ProjectManager, search_path: &SearchPath) {
         while running.len() < READERS && next < marked.len() && Instant::now() < deadline {
             let index = next;
             next += 1;
-            let end = deadline.min(Instant::now() + PROJECT_BOUND);
+            let end = deadline.min(Instant::now() + limits.project(&marked[index]));
             let (project, records) = (marked[index].clone(), Arc::clone(&records));
             let (search_path, sender) = (search_path.clone(), sender.clone());
             let spawned = std::thread::Builder::new()
@@ -267,23 +318,25 @@ fn read_project(
 ) -> Result<(), String> {
     let main = canonical_or_original(&project.repo_root);
 
-    // Directory -> whether any session used it with the in-repo layer on.
+    // Checkout root -> whether any session in it runs the in-repo layer.
     let mut used: HashMap<PathBuf, bool> = HashMap::new();
-    let mut stored = Vec::new();
+    let mut stored: Vec<PathBuf> = Vec::new();
     for (directory, skip) in records.directories(&project.id()) {
         let directory = canonical_or_original(directory);
-        if let Some(runs) = used.get_mut(&directory) {
-            *runs |= !skip;
-        } else {
-            used.insert(directory.clone(), !skip);
+        *used.entry(checkout_root(&directory)).or_default() |= !skip;
+        if !stored.contains(&directory) {
             stored.push(directory);
         }
     }
-    stored.retain(|directory| *directory != main && used[directory]);
+    let left_out = |directory: &Path| used.get(&checkout_root(directory)) == Some(&false);
+    stored.retain(|directory| *directory != main && !left_out(directory));
     for directory in &stored {
         found(Source::Worktree, directory_scripts(directory));
     }
-    found(Source::MainCheckout, directory_scripts(&project.repo_root));
+    let main_left_out = left_out(&main);
+    if !main_left_out {
+        found(Source::MainCheckout, directory_scripts(&project.repo_root));
+    }
 
     let reader = RepositoryReader::new(&project.repo_root, search_path, end, LazyFetch::Never);
     let listed = reader.run(&["worktree", "list", "--porcelain", "-z"], None)?;
@@ -291,15 +344,24 @@ fn read_project(
     let mut directories = stored;
     for worktree in listed.iter().filter(|worktree| !worktree.bare) {
         let directory = canonical_or_original(&worktree.path);
-        // A directory a session record names is already decided.
-        if directory != main && !used.contains_key(&directory) {
+        if directory != main && !directories.contains(&directory) && !left_out(&directory) {
             found(Source::Worktree, directory_scripts(&directory));
             directories.push(directory);
         }
     }
-    let history = read_history(&reader, project, &directories)?;
+    let history = read_history(&reader, project, &directories, main_left_out)?;
     found(Source::History, history);
     Ok(())
+}
+
+/// The root of the checkout `directory` lies in: its nearest ancestor with a
+/// `.git` entry, which needs no git to answer; `directory` itself without one.
+fn checkout_root(directory: &Path) -> PathBuf {
+    directory
+        .ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .unwrap_or(directory)
+        .to_path_buf()
 }
 
 /// The scripts the files of `directory` hold.
@@ -322,8 +384,9 @@ fn read_history(
     reader: &RepositoryReader,
     project: &ProjectRecord,
     directories: &[PathBuf],
+    main_left_out: bool,
 ) -> Result<Vec<RepoHookScript>, String> {
-    let tips = base_tips(reader, project)?;
+    let tips = base_tips(reader, project, main_left_out)?;
     if tips.is_empty() {
         return Ok(Vec::new());
     }
@@ -383,16 +446,23 @@ fn read_history(
         .collect())
 }
 
-/// The commits of the base branches: the main checkout's `HEAD`, the remote's
-/// default branch and the project's base, local and of `origin`.
-fn base_tips(reader: &RepositoryReader, project: &ProjectRecord) -> Result<Vec<String>, String> {
-    let mut branches = vec!["HEAD".to_owned()];
-    // A detached HEAD names no branch.
-    let head = reader
-        .run(&["symbolic-ref", "--quiet", "--short", "HEAD"], None)
-        .map(|output| String::from_utf8_lossy(&output).trim().to_owned());
-    branches.extend(head.ok().map(|branch| format!("origin/{branch}")));
-    branches.push("origin/HEAD".to_owned());
+/// The commits of the base branches: the main checkout's `HEAD` unless that
+/// checkout is left out, the remote's default branch and the project's base,
+/// local and of `origin`.
+fn base_tips(
+    reader: &RepositoryReader,
+    project: &ProjectRecord,
+    main_left_out: bool,
+) -> Result<Vec<String>, String> {
+    let mut branches = vec!["origin/HEAD".to_owned()];
+    if !main_left_out {
+        branches.push("HEAD".to_owned());
+        // A detached HEAD names no branch.
+        let head = reader
+            .run(&["symbolic-ref", "--quiet", "--short", "HEAD"], None)
+            .map(|output| String::from_utf8_lossy(&output).trim().to_owned());
+        branches.extend(head.ok().map(|branch| format!("origin/{branch}")));
+    }
     if let Some(base) = &project.default_base_branch {
         branches.push(base.clone());
         branches.push(format!("origin/{base}"));

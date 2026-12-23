@@ -244,6 +244,8 @@ async fn a_repository_git_hangs_on_costs_only_its_own_project() {
 
     let mut command = daemon_command(&env, &layout);
     command.env("PATH", stuck_git(&env));
+    // The healthy project races no bound; only the stuck ones are cut.
+    command.env("POHUNEK_TEST_TAKEOVER_UNBOUNDED_REPOSITORY", &healthy.path);
     start_and_stop(command, &layout).await;
 
     assert_eq!(
@@ -295,4 +297,32 @@ async fn an_interrupted_takeover_is_repeated_and_an_unmarked_project_is_left_alo
         allowed(&layout, &unmarked.path),
         [script("pre-remove", "echo recorded\n")]
     );
+}
+
+/// A binding of an in-place or worktree session of `project` in `directory`
+/// that skips the in-repo layer.
+fn skipping_in(project: &Value, repository: &Path, directory: &Path, id: &str) -> Value {
+    let mut binding = skipping_binding(project, repository, directory, id);
+    binding["path"] = serde_json::json!(directory);
+    binding
+}
+
+/// A checkout whose every stored session skips the in-repo layer is left out,
+/// the main one included, wherever in it the session stood.
+#[tokio::test]
+async fn a_checkout_only_skipping_sessions_used_is_left_out() {
+    let env = TestEnv::new().expect("create short test environment");
+    let repository = Repository::init(&env, "repo");
+    repository.commit("post-create", "echo main\n");
+    let linked = repository.worktree("linked", "pre-remove", "echo linked\n");
+    let below = linked.join("sub");
+    fs::create_dir_all(&below).expect("create a subdirectory");
+    let project = project_line(&repository.path, 24, false);
+    let main = skipping_in(&project, &repository.path, &repository.path, "s-main");
+    let sub = skipping_in(&project, &repository.path, &below, "s-sub");
+    let layout = Layout::new(&env, &store_text(&[project, main, sub]));
+
+    start_once(&env, &layout).await;
+
+    assert_eq!(allowed(&layout, &repository.path), Vec::<String>::new());
 }
