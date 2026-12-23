@@ -561,6 +561,21 @@ fn a_take_over_that_cannot_be_chosen_says_why_to_a_program() {
 
     let printed: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
     assert_eq!(printed["ok"]["reason"], "not_prepared", "{printed}");
+
+    let twice = Machines::new(
+        Script {
+            prepared: vec![held(SESSION, "fix-login"), held("s-other", "fix-login")],
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    netbird(&twice);
+    let output = take_over(&twice, &["--json", "fix-login"])
+        .output()
+        .expect("run the CLI");
+
+    let printed: Value = serde_json::from_slice(&output.stdout).expect("one JSON result");
+    assert_eq!(printed["ok"]["reason"], "ambiguous_name", "{printed}");
 }
 
 #[test]
