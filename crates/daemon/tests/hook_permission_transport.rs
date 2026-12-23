@@ -1,18 +1,22 @@
-//! The transports that may change the repository hook permission.
+//! The transports that may answer for repository hook scripts.
 
 // Rust guideline compliant 2026-06-26
 
 use protocol::method;
 use serde_json::json;
 
+use pohunek_daemon::catalog_anchor::CatalogTrust;
+
 use crate::package_methods::{
-    call, connect_tcp, connect_unix, refused, spawn_servers_over, DaemonLog,
+    call, checkout, connect_tcp, connect_unix, host_trusting, install_trusting_runtime, refused,
+    spawn_servers_over, spawn_servers_trusting_repositories, start_named_session, DaemonLog,
+    RUNTIME,
 };
 
 /// Error code of a method the remote transport does not serve.
 const LOCAL_ONLY: &str = "local_only_method";
 
-/// The repository hook permission is given and cleared on the local control
+/// The answer on repository hook scripts is recorded from the local control
 /// socket only; a remote connection is refused before anything changes.
 #[tokio::test]
 async fn the_hook_permission_is_changed_on_the_local_socket_only() {
@@ -29,44 +33,38 @@ async fn the_hook_permission_is_changed_on_the_local_socket_only() {
     let mut local = connect_unix(&servers.socket).await;
     let mut remote = connect_tcp(servers.addr).await;
 
-    for (name, params) in [
-        (
-            method::PROJECT_ALLOW_HOOKS,
-            json!({ "reference": "p", "hooks": [] }),
-        ),
-        (method::PROJECT_REVOKE_HOOKS, json!({ "reference": "p" })),
-    ] {
-        assert_eq!(
-            refusal(&mut remote, name, params.clone()).await,
-            LOCAL_ONLY,
-            "{name}"
-        );
-        // The local socket reaches the handler, which knows no such project.
-        assert_eq!(
-            refusal(&mut local, name, params).await,
-            "project_not_found",
-            "{name}"
-        );
-    }
+    let answer = json!({ "reference": "p", "hooks": [], "allow": false });
+    assert_eq!(
+        refusal(&mut remote, method::PROJECT_ANSWER_HOOKS, answer.clone()).await,
+        LOCAL_ONLY
+    );
+    // The local socket reaches the handler, which knows no such project.
+    assert_eq!(
+        refusal(&mut local, method::PROJECT_ANSWER_HOOKS, answer).await,
+        "project_not_found"
+    );
+    let allowed = json!([{ "event": "post-create", "sha256": "a".repeat(64) }]);
     assert_eq!(
         refusal(
             &mut remote,
-            method::PROJECT_REVOKE_HOOKS,
-            json!({ "reference": "repo" })
+            method::PROJECT_ANSWER_HOOKS,
+            json!({ "reference": "repo", "hooks": allowed, "allow": false })
         )
         .await,
         LOCAL_ONLY
     );
-    let shown: protocol::ProjectShowResult = call(
+    let shown: protocol::HookReview = call(
         &mut local,
-        method::PROJECT_SHOW,
-        json!({ "reference": "repo" }),
+        method::PROJECT_HOOK_SCRIPTS,
+        json!({ "reference": "repo", "checkout": "/" }),
     )
     .await;
-    assert_eq!(
-        shown.project.allowed_hooks.len(),
-        1,
-        "the record is unchanged"
+    assert!(shown.answerable, "the owner on the local socket");
+    let store = servers.store.as_ref().expect("a metadata store");
+    let stored = std::fs::read_to_string(store).expect("read the store");
+    assert!(
+        stored.contains(&"a".repeat(64)) && !stored.contains("declined_hooks"),
+        "the record is unchanged: {stored}"
     );
     let audited: String = std::fs::read_dir(log.path())
         .expect("read the log directory")
@@ -77,13 +75,108 @@ async fn the_hook_permission_is_changed_on_the_local_socket_only() {
     assert!(
         audited.lines().any(|line| {
             line.contains("audit.session_change")
-                && line.contains("project.revoke_hooks")
+                && line.contains("project.answer_hooks")
                 && line.contains(LOCAL_ONLY)
         }),
         "no audit line of the refusal"
     );
 
     drop(remote);
+    drop(local);
+    servers.stop().await;
+}
+
+/// A start that asks for the question is refused for an answer on the local
+/// socket only; over a remote connection the flag has no effect and nothing is
+/// recorded.
+#[tokio::test]
+async fn a_remote_start_is_never_refused_for_an_answer() {
+    let repository = pohunek_test_support::tempdir().expect("create the repository");
+    let hooks = repository.path().join(".pohunek/hooks");
+    std::fs::create_dir_all(&hooks).expect("create the hook directory");
+    std::fs::write(hooks.join("session-start"), "#!/bin/sh\ntrue\n").expect("write the hook");
+    let initialized = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repository.path())
+        .status()
+        .expect("run git init");
+    assert!(initialized.success(), "git init");
+    let servers = spawn_servers_over("hooks-ask", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let mut remote = connect_tcp(servers.addr).await;
+    let asking = json!({
+        "agent": "shell",
+        "cwd": repository.path(),
+        "cols": 80,
+        "rows": 24,
+        "ask_repo_hooks": true,
+    });
+
+    assert_eq!(
+        refusal(&mut local, method::SESSION_NEW, asking.clone()).await,
+        protocol::HOOK_ANSWER_NEEDED_CODE
+    );
+    let started: protocol::SessionNewResult = call(&mut remote, method::SESSION_NEW, asking).await;
+    assert!(
+        started.session.warnings.iter().any(|warning| warning
+            .message
+            .contains("Repository scripts are off until you allow them: session-start.")),
+        "{:?}",
+        started.session.warnings
+    );
+    let _removed: serde_json::Value = call(
+        &mut local,
+        method::SESSION_REMOVE,
+        json!(started.session.id.0),
+    )
+    .await;
+    let store = servers.store.as_ref().expect("a metadata store");
+    let stored = std::fs::read_to_string(store).expect("read the store");
+    assert!(
+        !stored.contains("allowed_hooks") && !stored.contains("declined_hooks"),
+        "nothing was recorded: {stored}"
+    );
+
+    drop(remote);
+    drop(local);
+    servers.stop().await;
+}
+
+/// A resume that cannot ask records its line with the session, so a later
+/// inspect shows it too.
+#[tokio::test]
+async fn a_resume_records_the_line_about_scripts_that_are_off() {
+    let servers = spawn_servers_trusting_repositories(
+        "hooks-resume",
+        Some(""),
+        CatalogTrust::Absent,
+        host_trusting(&[]),
+    )
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    install_trusting_runtime(&servers, &mut local).await;
+    let root = servers.plugins.parent().expect("the socket directory");
+    let directory = checkout(root, "resumed", "https://github.com/acme/widgets.git");
+    let session = start_named_session(&mut local, RUNTIME, &directory, None).await;
+    let hooks = directory.join(".pohunek/hooks");
+    std::fs::create_dir_all(&hooks).expect("create the hook directory");
+    std::fs::write(hooks.join("session-start"), "true\n").expect("write the hook");
+
+    let _: protocol::SessionStopResult =
+        call(&mut local, method::SESSION_STOP, json!(session)).await;
+    let _: protocol::SessionResumeResult =
+        call(&mut local, method::SESSION_RESUME, json!(session)).await;
+    let inspected: protocol::SessionInfo =
+        call(&mut local, method::SESSION_INSPECT, json!(session)).await;
+    assert!(
+        inspected.warnings.iter().any(|warning| warning
+            .message
+            .contains("Repository scripts are off until you allow them: session-start.")),
+        "{:?}",
+        inspected.warnings
+    );
+    let _: serde_json::Value = call(&mut local, method::SESSION_REMOVE, json!(session)).await;
+
     drop(local);
     servers.stop().await;
 }

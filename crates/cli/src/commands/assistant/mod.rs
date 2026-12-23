@@ -25,6 +25,8 @@ use pohunek_assistant::launch as core_assistant;
 use pohunek_assistant::{AssistantError, ConnectionOptions, HostConfig};
 use serde::Serialize;
 
+use crate::client::Client;
+use crate::commands::hooks_question;
 use crate::commands::session::{confirmation_decision, ConfirmDecision};
 use crate::error::CliError;
 use crate::paths::Paths;
@@ -479,9 +481,35 @@ async fn run_prepared(
             .map(|timeout_ms| Duration::from_millis(u64::from(timeout_ms))),
         ..ConnectionOptions::default()
     };
-    let launched = core_assistant::start_prepared_with_options(&host, prepared, options)
-        .await
-        .map_err(core_error)?;
+    let mut ask = hooks_question::can_ask(&opts.host, opts.json);
+    let launched = loop {
+        let started =
+            core_assistant::start_prepared_asking(&host, prepared.clone(), options, ask).await;
+        match started.map_err(core_error) {
+            Ok(launched) => break launched,
+            Err(
+                CliError::Protocol(error)
+                | CliError::Client(pohunek_client::ClientError::Protocol(error)),
+            ) => {
+                let Some(review) = hooks_question::asked(&error) else {
+                    return Err(CliError::Protocol(error));
+                };
+                let mut client = Client::connect_with_request_timeout(
+                    &opts.host,
+                    paths,
+                    crate::commands::setup_host::SETUP_RESPONSE_TIMEOUT,
+                )
+                .await?;
+                ask = hooks_question::settle(
+                    &mut client,
+                    review,
+                    "Cancelled. No session was started.",
+                )
+                .await?;
+            }
+            Err(other) => return Err(other),
+        }
+    };
     if launched.applied_input != Some(true) && !launched.replayed {
         eprintln!(
             "pohunek: warning: host '{}' did not confirm the assistant opening prompt was \

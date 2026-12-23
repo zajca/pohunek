@@ -129,6 +129,8 @@ mod session_new_attention_isolation;
 mod session_new_cwd;
 #[path = "session_new_fetch_ref.rs"]
 mod session_new_fetch_ref;
+#[path = "session_new_hook_question.rs"]
+mod session_new_hook_question;
 #[path = "session_new_input_ack.rs"]
 mod session_new_input_ack;
 #[path = "session_new_no_repo_hooks_gate.rs"]

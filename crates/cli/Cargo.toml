@@ -56,7 +56,7 @@ futures = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 libc = { workspace = true }
-nix = { workspace = true, features = ["process", "signal", "term"] }
+nix = { workspace = true, features = ["poll", "process", "signal", "term"] }
 # Kernel keepalive of the remote attach stream (#2539).
 socket2 = { workspace = true }
 tracing = { workspace = true }

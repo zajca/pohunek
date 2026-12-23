@@ -1294,7 +1294,7 @@ const HOST_MUTATING_METHODS: &[&str] = &[
 ];
 
 /// Methods only the owner calls, from a terminal outside every session.
-const OWNER_TERMINAL_METHODS: &[&str] = &["project.allow_hooks", "project.revoke_hooks"];
+const OWNER_TERMINAL_METHODS: &[&str] = &["project.answer_hooks"];
 /// Methods a session calls for itself alone, limited or not: a request that
 /// names no session, or another one, is refused.
 const OWN_SESSION_METHODS: &[&str] = &["session.move", "session.move_cancel"];
@@ -1309,6 +1309,7 @@ const OWNER_ONLY_METHODS: &[&str] = &[
     "session.take_back",
     "move.allow_target",
     "move.allow_source",
+    "project.hook_scripts",
 ];
 
 /// Methods the caller's profile limits do not refuse: reads, methods bound to
@@ -1406,18 +1407,32 @@ fn call_from_inside(
     session: &str,
     methods: &[&str],
 ) -> Vec<(String, String, String)> {
+    let calls: Vec<(&str, Value)> = methods
+        .iter()
+        .map(|method| (*method, Value::from(5)))
+        .collect();
+    send_from_inside(scenario, session, &calls)
+}
+
+/// Sends every call from inside `session`, in order, and returns each method
+/// with the error code and message of its reply, empty when it succeeded.
+fn send_from_inside(
+    scenario: &Scenario,
+    session: &str,
+    calls: &[(&str, Value)],
+) -> Vec<(String, String, String)> {
     let driver = scenario.results.join("batch-driver.py");
     fs::write(&driver, BATCH_DRIVER).expect("write the batch driver");
     let number = scenario.next_result.get();
     scenario.next_result.set(number + 1);
-    let requests: Vec<String> = methods
+    let requests: Vec<String> = calls
         .iter()
-        .map(|method| {
+        .map(|(method, params)| {
             serde_json::json!({
                 "v": version_range(),
                 "id": "rights-batch",
                 "method": method,
-                "params": 5,
+                "params": params,
             })
             .to_string()
         })
@@ -1437,11 +1452,11 @@ fn call_from_inside(
     let (code, output) = read_result(&result);
     assert_eq!(code, 0, "the batch driver failed: {output}");
     let replies: Vec<&str> = output.lines().collect();
-    assert_eq!(replies.len(), methods.len(), "{output}");
-    methods
+    assert_eq!(replies.len(), calls.len(), "{output}");
+    calls
         .iter()
         .zip(replies)
-        .map(|(method, reply)| {
+        .map(|((method, _), reply)| {
             let reply: Value = serde_json::from_str(reply)
                 .unwrap_or_else(|err| panic!("{method}: not JSON ({err}): {reply}"));
             let text = |key: &str| reply["err"][key].as_str().unwrap_or_default().to_owned();
@@ -1521,7 +1536,7 @@ fn a_limited_session_is_refused_every_host_mutating_method() {
 
 /// No session, limited or not and owner's shell included, gives or clears the
 /// repository hook permission; the record stays and every refusal is audited. A
-/// create by a session neither shows the hook notice nor uses it up.
+/// create by a session and one by the owner both say which scripts are off.
 #[test]
 fn only_the_owner_outside_every_session_changes_the_hook_permission() {
     let scenario = Scenario::start();
@@ -1546,21 +1561,32 @@ fn only_the_owner_outside_every_session_changes_the_hook_permission() {
         &plain,
         &format!("session new --agent {AGENT_PROFILE} --cwd {repo} --json"),
     );
+    let line = "Repository scripts are off until you allow them: session-start.";
     assert_eq!(by_session.0, 0, "{}", by_session.1);
-    assert!(
-        !by_session.1.contains("Repository hooks"),
-        "{}",
-        by_session.1
-    );
+    assert!(by_session.1.contains(line), "{}", by_session.1);
     let by_owner = scenario
         .host
         .ok(&["session", "new", "--agent", AGENT_PROFILE, "--cwd", &repo]);
-    assert!(
-        by_owner
-            .to_string()
-            .contains("Repository hooks of this project are off"),
-        "{by_owner}"
-    );
+    assert!(by_owner.to_string().contains(line), "{by_owner}");
+
+    // Sessions, an owner-equivalent one among them, and an owner's shell that
+    // ask for the question by hand are not refused for an answer, and nothing
+    // is recorded for them.
+    let asking = serde_json::json!({
+        "agent": AGENT_PROFILE,
+        "cwd": repo,
+        "cols": 80,
+        "rows": 24,
+        "ask_repo_hooks": true,
+    });
+    let shown = || scenario.host.ok(&["project", "hooks", &project])["scripts"].clone();
+    let unanswered = shown();
+    assert_eq!(unanswered[0]["state"], "new", "{unanswered}");
+    for session in [&plain, &manager, &shell] {
+        let replies = send_from_inside(&scenario, session, &[("session.new", asking.clone())]);
+        assert_eq!(replies[0].1, "", "{replies:?}");
+    }
+    assert_eq!(shown(), unanswered);
 
     // A folder outside every project logs why its script stays off.
     let folder = scenario.host.env.root().join("plain-folder");
@@ -1587,21 +1613,19 @@ fn only_the_owner_outside_every_session_changes_the_hook_permission() {
             .then_some(())
     });
 
-    scenario
-        .host
-        .ok(&["project", "hooks", "allow", &project, "--yes"]);
-    let allowed = || scenario.host.ok(&["project", "show", &project])["project"].clone();
-    let before = allowed()["allowed_hooks"].clone();
-    assert_eq!(before.as_array().map(Vec::len), Some(1), "{before}");
-    for session in [&plain, &manager, &shell] {
-        for command in [
-            format!("project hooks allow {project} --yes --json"),
-            format!("project hooks revoke {project} --json"),
-        ] {
-            let refused = scenario.inside(session, &command);
-            assert_denied(&refused, "owner_terminal_only");
-        }
-        assert_eq!(allowed()["allowed_hooks"], before);
+    scenario.host.ok(&["project", "hooks", &project, "--yes"]);
+    let before = shown();
+    assert_eq!(before[0]["state"], "allowed", "{before}");
+    // An owner's shell and an owner-equivalent session read the scripts and may
+    // not answer; another session is refused the read already.
+    for (session, reason) in [
+        (&plain, "owner_only"),
+        (&manager, "owner_terminal_only"),
+        (&shell, "owner_terminal_only"),
+    ] {
+        let refused = scenario.inside(session, &format!("project hooks {project} --yes --json"));
+        assert_denied(&refused, reason);
+        assert_eq!(shown(), before);
     }
     let audit = scenario.refusals();
     for method in OWNER_TERMINAL_METHODS {

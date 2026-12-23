@@ -338,14 +338,6 @@ pub struct HostCapabilities {
     /// this flag. `false` is likewise omitted on the wire.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_screen_links_supported: bool,
-    /// Whether repository hook scripts run only after the owner allows them
-    /// (`project.allow_hooks`, `project.revoke_hooks`).
-    ///
-    /// A daemon that predates the field omits it, which decodes as `false`;
-    /// it runs every repository script. `false` is likewise omitted on the
-    /// wire.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub project_hooks_supported: bool,
     /// The `heartbeat_ms` bounds `subscribe` accepts, when the daemon serves
     /// heartbeats.
     ///

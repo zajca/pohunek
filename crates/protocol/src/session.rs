@@ -641,6 +641,24 @@ pub struct SessionNewParams {
     pub skip_repo_hooks: bool,
 }
 
+/// The key a caller that can ask the owner adds to the params of `session.new`,
+/// beside [`SessionNewParams`].
+///
+/// With `ask_repo_hooks` a repository hook script without an answer fails the
+/// create with `hook_answer_needed` before anything is made. It is honored for
+/// the owner on the local control socket outside every session, and dropped
+/// for every other caller, whose create starts without such scripts. It is not
+/// part of the request fingerprint. A caller that never asks omits it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "SessionNewHookQuestion.ts"))]
+pub struct SessionNewHookQuestion {
+    /// The caller shows unanswered scripts and takes the answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+    pub ask_repo_hooks: bool,
+}
+
 /// Most bytes a [`SessionNewParams::client_request_id`] may hold.
 pub const MAX_CLIENT_REQUEST_ID_BYTES: usize = 128;
 
@@ -699,10 +717,47 @@ pub enum SessionResumeParams {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "ts", ts(optional))]
         recovery_note: Option<bool>,
+        /// As [`SessionNewParams::ask_repo_hooks`], for the relaunch.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+        ask_repo_hooks: bool,
     },
 }
 
 impl SessionResumeParams {
+    /// These parameters with the hook question set to `ask`.
+    #[must_use]
+    pub fn asking_repo_hooks(self, ask: bool) -> Self {
+        let (session_id, accept_profile_change, recovery_note) = match self {
+            Self::Id(session_id) if !ask => return Self::Id(session_id),
+            Self::Id(session_id) => (session_id, false, None),
+            Self::Options {
+                session_id,
+                accept_profile_change,
+                recovery_note,
+                ..
+            } => (session_id, accept_profile_change, recovery_note),
+        };
+        Self::Options {
+            session_id,
+            accept_profile_change,
+            recovery_note,
+            ask_repo_hooks: ask,
+        }
+    }
+
+    /// Whether the caller can take the answer on a hook script.
+    #[must_use]
+    pub fn ask_repo_hooks(&self) -> bool {
+        matches!(
+            self,
+            Self::Options {
+                ask_repo_hooks: true,
+                ..
+            }
+        )
+    }
+
     /// Parameters resuming `session_id`, in the shortest wire shape that
     /// carries `accept_profile_change`.
     #[must_use]
@@ -724,6 +779,7 @@ impl SessionResumeParams {
                 session_id,
                 accept_profile_change,
                 recovery_note,
+                ask_repo_hooks: false,
             }
         } else {
             Self::Id(session_id)

@@ -85,12 +85,16 @@ static METHODS: &[MethodDescriptor] = &[
         description: "Register (or re-add) a project by host-local path.",
     },
     MethodDescriptor {
-        wire_name: "project.allow_hooks",
-        description: "Allow repository hook scripts of a project.",
+        wire_name: "project.answer_hooks",
+        description: "Record the owner's answer on repository hook scripts.",
     },
     MethodDescriptor {
         wire_name: "project.candidates",
         description: "Propose repositories from pohunek sessions and, on request, agent history metadata.",
+    },
+    MethodDescriptor {
+        wire_name: "project.hook_scripts",
+        description: "Show repository hook scripts with the answers on record.",
     },
     MethodDescriptor {
         wire_name: "project.list",
@@ -107,10 +111,6 @@ static METHODS: &[MethodDescriptor] = &[
     MethodDescriptor {
         wire_name: "project.rename",
         description: "Set a project's custom display name.",
-    },
-    MethodDescriptor {
-        wire_name: "project.revoke_hooks",
-        description: "Clear a project's repository hook permission.",
     },
     MethodDescriptor {
         wire_name: "project.show",

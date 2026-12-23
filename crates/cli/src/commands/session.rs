@@ -34,6 +34,7 @@ use protocol::{
 
 use serde::Serialize;
 
+use super::hooks_question;
 use super::host_fanout;
 use super::plugin::sanitize;
 pub(crate) use super::session_detection::run_detection;
@@ -858,6 +859,36 @@ fn requested_fetched_ref(
     Ok(result.fetched_ref.clone())
 }
 
+/// Sends `session.new`, asking about repository scripts where the terminal
+/// allows it and repeating the same request once the question is answered.
+async fn start_answering(
+    client: &mut Client,
+    host: &str,
+    args: &NewArgs,
+    json: bool,
+) -> Result<protocol::SessionNewResult, CliError> {
+    let mut ask = !args.skip_repo_hooks && hooks_question::can_ask(host, json);
+    loop {
+        match client.session_new_asking(new_params(args)?, ask).await {
+            Ok(result) => return Ok(result),
+            Err(CliError::Protocol(error)) => {
+                let Some(review) = hooks_question::asked(&error) else {
+                    return Err(CliError::Protocol(error));
+                };
+                ask = hooks_question::settle(client, review, "Cancelled. No session was started.")
+                    .await?;
+            }
+            Err(CliError::Client(source @ pohunek_client::ClientError::RequestTimeout { .. })) => {
+                return Err(CliError::SessionNewOutcomeUnknown {
+                    source: Box::new(source),
+                    request_id: args.request_id.clone(),
+                });
+            }
+            Err(other) => return Err(other),
+        }
+    }
+}
+
 /// Run `session new` on `host`.
 ///
 /// Remote starts pass through the confirmation gate ([`confirmation_decision`])
@@ -904,18 +935,7 @@ pub(crate) async fn run_new(
         None => Client::connect(host, paths).await?,
     };
     check_new_capabilities(&mut client, host, cwd_requested, &args).await?;
-    let result = client
-        .call::<method::SessionNew>(new_params(&args)?)
-        .await
-        .map_err(|error| match error {
-            CliError::Client(source @ pohunek_client::ClientError::RequestTimeout { .. }) => {
-                CliError::SessionNewOutcomeUnknown {
-                    source: Box::new(source),
-                    request_id: args.request_id.clone(),
-                }
-            }
-            other => other,
-        })?;
+    let result = start_answering(&mut client, host, &args, json).await?;
     let info = &result.session;
 
     // We asked the daemon to inject an initial prompt but it did not confirm
@@ -2121,25 +2141,40 @@ pub(crate) async fn run_resume(
     json: bool,
 ) -> Result<(), CliError> {
     let mut sdk = Client::connect_pinned(host, paths).await?.into_sdk();
-    let result = with_wait_notice(
-        sdk.session_resume_with(resume_params(
-            target,
-            accept_profile_change,
-            no_recovery_note,
-        )),
-        json,
-        || {
+    let mut ask = hooks_question::can_ask(host.label(), json);
+    let result = loop {
+        let params =
+            resume_params(target, accept_profile_change, no_recovery_note).asking_repo_hooks(ask);
+        let resumed = with_wait_notice(sdk.session_resume_with(params), json, || {
             format!(
                 "waiting for the daemon to resume {}: it first proves the previous runtime ended",
                 target.session_id
             )
-        },
-    )
-    .await?;
+        })
+        .await;
+        match resumed {
+            Ok(result) => break result,
+            Err(CliError::Protocol(error)) => {
+                let Some(review) = hooks_question::asked(&error) else {
+                    return Err(CliError::Protocol(error));
+                };
+                let mut client = Client::connect_pinned(host, paths).await?;
+                ask = hooks_question::settle(
+                    &mut client,
+                    review,
+                    "Cancelled. The session was not resumed.",
+                )
+                .await?;
+            }
+            Err(other) => return Err(other),
+        }
+    };
     if json {
         print!("{}", crate::commands::render_json(&result)?);
     } else {
-        println!("resumed {}", result.session.id.0);
+        let mut output = format!("resumed {}\n", result.session.id.0);
+        write_warnings(&mut output, &result.session.warnings);
+        print!("{output}");
     }
     Ok(())
 }

@@ -107,35 +107,150 @@ impl RepoHookKind {
     }
 }
 
-/// One repository hook script the owner allowed to run.
+/// One repository hook script the owner answered for: its event and content.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "AllowedHook.ts"))]
-pub struct AllowedHook {
-    /// The event the script is allowed to run for.
+#[cfg_attr(feature = "ts", ts(export, export_to = "RepoHookScript.ts"))]
+pub struct RepoHookScript {
+    /// The event the script runs for.
     pub event: RepoHookKind,
     /// SHA-256 of the script's bytes, 64 lowercase hex digits.
     pub sha256: String,
 }
 
-/// Parameters for `project.allow_hooks`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What the owner answered for one repository hook script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "ProjectAllowHooksParams.ts"))]
-pub struct ProjectAllowHooksParams {
-    /// The `<id|label>` reference to resolve.
-    pub reference: String,
-    /// The scripts to add to the project's permission.
-    pub hooks: Vec<AllowedHook>,
+#[cfg_attr(feature = "ts", ts(export, export_to = "RepoHookState.ts"))]
+#[serde(rename_all = "snake_case", remote = "Self")]
+pub enum RepoHookState {
+    /// The script runs.
+    Allowed,
+    /// The owner declined it; it does not run and is not asked about.
+    Declined,
+    /// No answer yet.
+    New,
+    /// No answer yet, and another content of this event is allowed.
+    Changed,
+    /// The script can never run.
+    Unusable,
+    /// Git rewrites the script on checkout, so a commit does not show what
+    /// would run.
+    CheckoutOnly,
+    /// A value a newer daemon sent that this build does not know. Only the
+    /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
+    /// rejects the value and the daemon never holds or emits one.
+    #[doc(hidden)]
+    #[serde(rename = "unknown", skip_deserializing)]
+    #[cfg_attr(feature = "ts", ts(skip))]
+    Unknown,
 }
 
-/// Parameters for `project.revoke_hooks`.
+crate::tolerant_enum!(RepoHookState);
+
+/// One hook script of a repository, as the owner reads it before answering.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "HookReviewScript.ts"))]
+pub struct HookReviewScript {
+    /// The event the script runs for.
+    pub event: RepoHookKind,
+    /// Its path below the checkout or commit it was read from.
+    pub path: PathBuf,
+    /// The answer on record for this content.
+    pub state: RepoHookState,
+    /// SHA-256 of the content; absent for a script that can never run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub sha256: Option<String>,
+    /// The content, base64; absent for a script that can never run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub content_base64: Option<String>,
+    /// Why the script can never run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub reason: Option<String>,
+    /// Whether the host's `hooks.required` names the event.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+    pub required: bool,
+}
+
+/// Never prints a script's content.
+impl std::fmt::Debug for HookReviewScript {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookReviewScript")
+            .field("event", &self.event)
+            .field("path", &self.path)
+            .field("state", &self.state)
+            .field("sha256", &self.sha256)
+            .field("reason", &self.reason)
+            .field("required", &self.required)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The hook scripts of a project's repository: the answer of
+/// `project.hook_scripts` and the details of `hook_answer_needed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "ProjectRevokeHooksParams.ts"))]
-pub struct ProjectRevokeHooksParams {
+#[cfg_attr(feature = "ts", ts(export, export_to = "HookReview.ts"))]
+pub struct HookReview {
+    /// The project the answers belong to.
+    pub project_id: String,
+    /// The scripts, in the order a session meets their events.
+    pub scripts: Vec<HookReviewScript>,
+    /// Whether this caller may answer: the owner on the local control socket,
+    /// outside every session.
+    #[serde(default)]
+    pub answerable: bool,
+    /// The new branch a refused create leaves behind, when its checkout was
+    /// already made for the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub kept_branch: Option<String>,
+    /// The ref that keeps the previous head of a branch a refused create had
+    /// already reset to the remote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub backup_ref: Option<String>,
+    /// Whether this start cannot go without a script it asks about: the host's
+    /// `hooks.required` names `post-create` and the start runs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+    pub requires_post_create: bool,
+}
+
+/// Parameters for `project.hook_scripts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ProjectHookScriptsParams.ts"))]
+pub struct ProjectHookScriptsParams {
     /// The `<id|label>` reference to resolve.
     pub reference: String,
+    /// The directory to read; the main checkout when neither this nor
+    /// `commit` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub checkout: Option<PathBuf>,
+    /// The revision to read instead of a directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub commit: Option<String>,
+}
+
+/// Parameters for `project.answer_hooks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ProjectAnswerHooksParams.ts"))]
+pub struct ProjectAnswerHooksParams {
+    /// The `<id|label>` reference to resolve.
+    pub reference: String,
+    /// The scripts the answer is for.
+    pub hooks: Vec<RepoHookScript>,
+    /// Whether they may run.
+    pub allow: bool,
 }
 
 /// Summary of one project, the wire/list shape returned by `project.*` methods
@@ -169,10 +284,6 @@ pub struct ProjectInfo {
     pub added_at: String,
     /// Last-used timestamp (RFC3339).
     pub last_used_at: String,
-    /// The repository hook scripts the owner allowed; absent when none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<AllowedHook>>"))]
-    pub allowed_hooks: Vec<AllowedHook>,
 }
 
 /// Parameters for `project.list`.

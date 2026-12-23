@@ -148,6 +148,8 @@ impl WorktreeManager {
                     reason,
                     binding.project_id.as_deref(),
                     &binding.branch,
+                    // Only the checkout is known to hold the content.
+                    false,
                 )
             }
             RequiredHookFailure::Failed { .. } => required_hook_error(

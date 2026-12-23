@@ -131,6 +131,12 @@ fn read_at(path: PathBuf) -> Script {
             reason: Unusable::Unreadable(error.kind()),
         };
     }
+    classify(path, bytes)
+}
+
+/// Judges the whole content of the script at `path`, however it was read.
+#[must_use]
+pub fn classify(path: PathBuf, bytes: Vec<u8>) -> Script {
     let reason = if bytes.len() > MAX_SCRIPT_BYTES {
         Some(Unusable::TooLarge)
     } else if bytes.contains(&0) {

@@ -11,8 +11,8 @@ use crate::agent::host::{
 use crate::detect::generic_shell_manifest;
 use pohunek_service_config::RequiredHook;
 use protocol::{
-    AllowedHook, HandoverCheckParams, HandoverCheckResult, HandoverHookScript, MoveRequestedBy,
-    PackageDigest, RepoHookKind,
+    HandoverCheckParams, HandoverCheckResult, HandoverHookScript, MoveRequestedBy, PackageDigest,
+    RepoHookKind, RepoHookScript,
 };
 
 #[derive(Debug)]
@@ -687,12 +687,14 @@ async fn hook_scripts_of_the_moved_worktree_follow_this_hosts_permission() {
     let projects = target.registry.projects().expect("projects");
     let project = projects.list(&[]).expect("list").remove(0);
     projects
-        .allow_hooks(
+        .answer_hooks(
             &project.id,
-            vec![AllowedHook {
+            vec![RepoHookScript {
                 event: RepoHookKind::PostCreate,
                 sha256: script.clone(),
             }],
+            true,
+            false,
         )
         .expect("allow the script");
     let allowed = target.check(moved(&script)).await;

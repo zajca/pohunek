@@ -617,13 +617,22 @@ Daemon, sessions, integrations, and project state:
 - `crates/daemon/src/worktree/mod.rs`
 - `crates/daemon/src/worktree/repo_hook_permission.rs` — whether a repository
   hook script runs.
+- `crates/daemon/src/worktree/hook_gate.rs` — what a start does about
+  unanswered scripts: the refusal that carries the question, and the line of a
+  start that cannot ask.
+- `crates/daemon/src/worktree/hook_review.rs` — reads repository scripts from
+  a checkout or a commit, within a deadline.
+- `crates/daemon/src/project/hook_takeover.rs` — allows the scripts in use at
+  the first start over an older store.
 - `crates/daemon/src/worktree/submodules.rs` — unsaved work of submodules for a
   session that skips its checkout's hooks.
-- `crates/daemon/src/api/handler/project_hooks.rs` — the permission methods and
-  the notice of off scripts.
+- `crates/daemon/src/api/handler/project_hooks.rs` — the methods that show
+  repository scripts and record the answers, and the check before a resume.
 - `crates/service-config/src/repo_hooks.rs` — the reader of repository hook
   scripts shared by daemon and CLI.
 - `crates/cli/src/commands/project_hooks.rs` — `project hooks`.
+- `crates/cli/src/commands/hooks_question.rs` — the one-key question about
+  repository scripts on a terminal.
 - `crates/daemon/src/worktree/repo_hooks.rs` — hook layer selection for
   `skip_repo_hooks`, the `hook_required_skipped` check, the host-global
   script presence `host.inspect` reports as `host_hooks`, and git's own hooks

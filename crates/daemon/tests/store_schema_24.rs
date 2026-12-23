@@ -1,12 +1,13 @@
 //! Schema-24 store migration through the public daemon store boundary.
 //!
 //! A schema-24 project record holds no repository hook permission, so the
-//! migrated project allows no script, and a rewrite keeps a recorded one.
+//! migrated project is marked for the takeover of the scripts it uses, and a
+//! rewrite keeps a recorded permission.
 
 // Rust guideline compliant 2026-06-26
 
 use pohunek_daemon::store::{SchemaMigration, Store, STORE_SCHEMA_VERSION};
-use protocol::{AllowedHook, RepoHookKind};
+use protocol::{RepoHookKind, RepoHookScript};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
@@ -19,7 +20,7 @@ const SCHEMA_24: &str = concat!(
 );
 
 #[test]
-fn a_project_of_the_previous_schema_allows_no_script() {
+fn a_project_of_the_previous_schema_is_marked_for_takeover() {
     let root = pohunek_test_support::tempdir().expect("private fixture root");
     let path = root.path().join("metadata.jsonl");
     std::fs::OpenOptions::new()
@@ -49,9 +50,10 @@ fn a_project_of_the_previous_schema_allows_no_script() {
     );
     let project = store.load_projects().expect("load projects").remove(0);
     assert!(project.allowed_hooks.is_empty());
-    assert!(project.hooks_notice.is_none());
+    assert!(project.declined_hooks.is_empty());
+    assert!(project.hooks_takeover);
 
-    let allowed = AllowedHook {
+    let allowed = RepoHookScript {
         event: RepoHookKind::PostCreate,
         sha256: "a".repeat(64),
     };

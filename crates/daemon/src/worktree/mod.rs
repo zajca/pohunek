@@ -57,6 +57,8 @@ use crate::time::now_rfc3339;
 mod fetch;
 mod fetch_ref;
 mod git_output;
+mod hook_gate;
+mod hook_review;
 mod moved_hooks;
 pub(crate) use moved_hooks::latest_incoming;
 pub(crate) use moved_hooks::worktree_scripts;
@@ -73,10 +75,16 @@ mod test_permission;
 use fetch::{fetch_origin, FetchedBase};
 pub(crate) use fetch_ref::check_session_fetch_request;
 use fetch_ref::delete_session_fetched_ref;
+pub(crate) use hook_gate::{
+    check_directory, commit_id, file_candidates, read_commit, Gate, IN_PLACE_EVENTS,
+    RESUMED_WORKTREE_EVENTS,
+};
+pub(crate) use hook_review::{
+    hook_places, LazyFetch, Object as RepositoryObject, RepositoryReader,
+};
 pub(crate) use remote::note_backup;
 use remote::{create_remote_worktree, plan_remote_branch, verify_start, RemotePlan};
 pub(crate) use removal::{PruneRequest, RemovalLimit, RemoveOne};
-pub(crate) use repo_hook_permission::shell_word;
 use repo_hook_permission::RepoHook;
 use repo_hooks::{check_required_layer, host_hook_script};
 pub(crate) use repo_hooks::{
@@ -154,6 +162,8 @@ pub struct WorktreeRequest {
     /// Whether the session skips the in-repo hook layer; recorded on the
     /// binding so every remove hook of the worktree skips it too.
     pub skip_repo_hooks: bool,
+    /// Whether the caller can ask the owner about a script without an answer.
+    pub ask_repo_hooks: bool,
 }
 
 /// Result of a successful [`WorktreeManager::bind`].
@@ -577,6 +587,17 @@ impl WorktreeManager {
             Some(fetch) => Some(fetch_ref::fetch_session_temp(&repository, git, fetch)?),
             None => None,
         };
+        let gate = self.create_gate(req);
+        let existed = branch_exists(&repository, git, &req.branch);
+        let new_branch = matches!(existed, Ok(false)).then_some(req.branch.as_str());
+        if let Some(gate) = &gate {
+            let revision = match &remote {
+                Some(plan) => plan.source(&req.branch).commit,
+                None if matches!(existed, Ok(true)) => format!("refs/heads/{}", req.branch),
+                None => start_point.clone(),
+            };
+            gate.before_checkout(&repository, &revision, git)?;
+        }
         // Pre-create hook: fires only on the fresh-create path (the reuse / recreate
         // / foreign-conflict branches above all returned before here). The worktree
         // does not exist yet, so it runs IN THE REPOSITORY — `POHUNEK_BASE_BRANCH`
@@ -678,15 +699,14 @@ impl WorktreeManager {
             git.layer,
             self.config_dir.as_deref(),
         )
-        .map_err(|err| {
-            match source
+        .map_err(|err| noting_backup(err, req, source.as_ref()))?;
+        if let Some(gate) = &gate {
+            let backup = source
                 .as_ref()
-                .and_then(|source| source.backup_ref.as_deref())
-            {
-                Some(backup) => note_backup(err, &req.branch, backup),
-                None => err,
-            }
-        })?;
+                .and_then(|source| source.backup_ref.as_deref());
+            gate.after_checkout(&path, &repository, new_branch, backup, &mut warnings)
+                .map_err(|err| noting_backup(err, req, source.as_ref()))?;
+        }
         // Post-create hook (replaces the legacy `.pohunek/setup` script, which it
         // still falls back to): runs IN the freshly created worktree.
         if let Some(failure) = self.run_worktree_hook(
@@ -700,8 +720,10 @@ impl WorktreeManager {
             &mut warnings,
             &mut stderr_tails,
         ) {
+            let held = hook_gate::held_by_branch(&repository, &req.branch, &path, &git.search_path);
             return Err(post_create_error(
                 &failure,
+                held,
                 &warnings,
                 &stderr_tails,
                 req,
@@ -2162,6 +2184,10 @@ fn run_hook_layers(
             });
         }
     }
+    warnings.extend(
+        repo_hook_permission::removal_off_detail(event, &repo_hook)
+            .map(|detail| hook_warning(event, detail)),
+    );
     // Host-global layer first (composed, not overridden).
     if let Some(host_script) = host_hook_script(config_dir, event) {
         let outcome = match host_git_hooks_off(ctx.repo_layer, &ctx.search_path, cwd, &env) {
@@ -2232,6 +2258,18 @@ fn last_warning_detail(warnings: &[SessionWarning], outcome: HookRunOutcome) -> 
         .unwrap_or_else(|| format!("the hook {}", outcome.as_str()))
 }
 
+/// `err`, naming the ref that keeps the head a remote-sourced create reset.
+fn noting_backup(
+    err: ProtocolError,
+    req: &WorktreeRequest,
+    source: Option<&WorktreeSource>,
+) -> ProtocolError {
+    match source.and_then(|source| source.backup_ref.as_deref()) {
+        Some(backup) => note_backup(err, &req.branch, backup),
+        None => err,
+    }
+}
+
 /// The `hook_required_failed` error of a required `post-create` hook, with the
 /// stderr tail of the script that failed (the last warning's).
 ///
@@ -2239,6 +2277,7 @@ fn last_warning_detail(warnings: &[SessionWarning], outcome: HookRunOutcome) -> 
 /// and runs the remove hooks.
 fn post_create_error(
     failure: &RequiredHookFailure,
+    held: bool,
     warnings: &[SessionWarning],
     stderr_tails: &[HookStderrTail],
     req: &WorktreeRequest,
@@ -2252,11 +2291,9 @@ fn post_create_error(
             reason,
             req.project_id.as_deref(),
             &req.branch,
+            held,
         );
-        return match backup {
-            Some(backup) => note_backup(err, &req.branch, backup),
-            None => err,
-        };
+        return noting_backup(err, req, source);
     }
     let tail = stderr_tails
         .iter()

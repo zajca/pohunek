@@ -196,12 +196,22 @@ where
 }
 
 #[derive(Debug)]
-pub(super) struct RawTerminal {
+pub(crate) struct RawTerminal {
     fd: RawFd,
     original: libc::termios,
 }
 
 impl RawTerminal {
+    /// Raw mode that drops the input typed ahead of it, restored on drop. A
+    /// descriptor that is no terminal is left alone.
+    pub(crate) fn enable_discarding_input(fd: RawFd) -> Result<Option<Self>, CliError> {
+        let raw = Self::enable(fd)?;
+        if raw.is_some() {
+            discard_input(fd)?;
+        }
+        Ok(raw)
+    }
+
     fn enable(fd: RawFd) -> Result<Option<Self>, CliError> {
         if !is_tty(fd) {
             return Ok(None);
@@ -305,6 +315,16 @@ fn tcsetattr(fd: RawFd, termios: &libc::termios) -> Result<(), CliError> {
     // SAFETY: `termios` points to valid initialized memory for the duration of
     // the call, and `fd` is checked by libc.
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, termios) } == -1 {
+        Err(CliError::Io(std::io::Error::last_os_error()))
+    } else {
+        Ok(())
+    }
+}
+
+#[expect(unsafe_code, reason = "calls libc::tcflush to drop unread input")]
+fn discard_input(fd: RawFd) -> Result<(), CliError> {
+    // SAFETY: `tcflush` takes a descriptor libc checks and no memory.
+    if unsafe { libc::tcflush(fd, libc::TCIFLUSH) } == -1 {
         Err(CliError::Io(std::io::Error::last_os_error()))
     } else {
         Ok(())

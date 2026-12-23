@@ -31,7 +31,7 @@ use crate::store::LaunchCheckout;
 use package::PackageDigest;
 use pohunek_worker_protocol::BaseEnv;
 use protocol::{BindingProvenance, LaunchBinding, PackageId, RuntimeRef};
-use protocol::{ErrorClass, AGENT_OPTION_CHOICE_MISSING_CODE};
+use protocol::{ErrorClass, SessionWarning, AGENT_OPTION_CHOICE_MISSING_CODE};
 
 /// Frozen structural relaunch snapshot for a session (Part C, C.4).
 ///
@@ -158,7 +158,9 @@ pub(super) struct RecoveryProfile {
     pub(super) recovery_note: crate::agent::profile::RecoveryNoteOverride,
 }
 
-/// What a resume knows about the crash-recovery note before the runtime exists.
+/// What a resume knows before the runtime exists: of the crash-recovery note,
+/// and the line about repository scripts it starts without.
+///
 ///
 /// The caller's decision and the loss the note reports travel together, because
 /// both are decided before the relaunch and neither depends on the new runtime:
@@ -169,6 +171,8 @@ pub(super) struct RecoveryNoteRequest {
     pub(super) caller: Option<bool>,
     /// The record of the lost runtime, `None` when the resume recovers no crash.
     pub(super) lost: Option<SessionInfo>,
+    /// Recorded with the session, so `session inspect` shows it too.
+    pub(super) hooks_off: Option<SessionWarning>,
 }
 
 impl RecoveryProfile {
@@ -578,12 +582,29 @@ impl SessionRegistry {
         change: ProfileChange,
         recovery_note: Option<bool>,
     ) -> Result<SessionInfo, ProtocolError> {
+        self.resume_noting_scripts(id, change, recovery_note, None)
+            .await
+    }
+
+    /// [`Self::resume_configured`] with the line about repository scripts the
+    /// resumed session starts without.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`Self::resume`] errors.
+    pub(crate) async fn resume_noting_scripts(
+        &self,
+        id: &SessionId,
+        change: ProfileChange,
+        recovery_note: Option<bool>,
+        hooks_off: Option<SessionWarning>,
+    ) -> Result<SessionInfo, ProtocolError> {
         self.ensure_not_external(id).await?;
         // A moved session whose worktree still owes its `post-create` runs it
         // before its agent starts.
         let prepared = self.run_moved_post_create(id).await?;
         let move_id = prepared.move_id.clone();
-        match Box::pin(self.resume_launch(id, change, recovery_note)).await {
+        match Box::pin(self.resume_launch(id, change, recovery_note, hooks_off)).await {
             Ok(info) => Ok(self.note_moved_post_create(info, prepared).await),
             Err(error) => {
                 if let Some(move_id) = &move_id {
@@ -594,12 +615,13 @@ impl SessionRegistry {
         }
     }
 
-    /// The launch of [`Self::resume_configured`].
+    /// The launch of [`Self::resume_noting_scripts`].
     async fn resume_launch(
         &self,
         id: &SessionId,
         change: ProfileChange,
         recovery_note: Option<bool>,
+        hooks_off: Option<SessionWarning>,
     ) -> Result<SessionInfo, ProtocolError> {
         // The resume resolves and launches on the `PATH` the manager holds now,
         // and every step of it runs on this one snapshot.
@@ -645,6 +667,7 @@ impl SessionRegistry {
                 RecoveryNoteRequest {
                     caller: recovery_note,
                     lost: previous_loss,
+                    hooks_off,
                 },
             )
             .await
@@ -1134,6 +1157,7 @@ impl SessionRegistry {
             RecoveryNoteRequest {
                 caller: recovery_note,
                 lost: previous_loss,
+                hooks_off: None,
             },
         )
         .await
@@ -1165,6 +1189,8 @@ impl SessionRegistry {
         {
             outdated_hooks.push(warning);
         }
+
+        outdated_hooks.extend(note.hooks_off.clone());
 
         // A legacy binding carries no snapshot program; fall back to the base kind's
         // default so it still relaunches. `program`/`input_rules` are frozen

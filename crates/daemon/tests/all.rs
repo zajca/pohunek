@@ -41,6 +41,8 @@ mod frozen_worker_stop;
 mod health_socket;
 #[path = "hook_permission_transport.rs"]
 mod hook_permission_transport;
+#[path = "hook_takeover.rs"]
+mod hook_takeover;
 #[path = "host_discover_bounds.rs"]
 mod host_discover_bounds;
 #[path = "host_lock_readiness.rs"]
