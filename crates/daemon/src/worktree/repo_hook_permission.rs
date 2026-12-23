@@ -17,6 +17,7 @@ use protocol::{
 };
 use tracing::{debug, info, warn};
 
+use super::hook_gate::held_by_branch;
 use super::{error, HookContext, HookEvent, RepoHookLayer};
 
 /// The in-repo layer of one hook firing.
@@ -161,7 +162,7 @@ pub(super) fn removal_off_warning(
     event: HookEvent,
     hook: &RepoHook,
     directory: &Path,
-    project_id: Option<&str>,
+    ctx: &HookContext,
 ) -> Option<SessionWarning> {
     if !matches!(event, HookEvent::PreRemove | HookEvent::PostRemove) {
         return None;
@@ -169,18 +170,36 @@ pub(super) fn removal_off_warning(
     let RepoHook::Off { path, reason } = hook else {
         return None;
     };
-    let next = match (reason, project_id) {
+    let next = match (reason, ctx.project_id.as_deref()) {
         (Off::Declined, _) => return None,
         (Off::Unusable(_), _) => {
             Some("Fix the script so that later removals can run it.".to_owned())
         }
-        // The checkout of a `pre-remove` script is removed with the session, so
-        // no command can name it.
-        (Off::NotAllowed, Some(_)) if event == HookEvent::PreRemove => Some(
-            "To answer for it, start a session on a branch that holds it in a terminal on this \
-             host, outside pohunek sessions."
-                .to_owned(),
-        ),
+        // The checkout of a `pre-remove` script is removed with the session.
+        // The branch stays, and names the script only when it holds it.
+        (Off::NotAllowed, Some(project_id)) if event == HookEvent::PreRemove => {
+            let branch = ctx.branch.as_deref().filter(|branch| {
+                ctx.repo.as_deref().is_some_and(|repository| {
+                    held_by_branch(
+                        repository,
+                        branch,
+                        directory,
+                        &ctx.search_path,
+                        event.repo_event(),
+                    )
+                })
+            });
+            Some(match branch {
+                Some(branch) => format!(
+                    "To answer for it, run in a terminal on this host, outside pohunek \
+                     sessions: pohunek project hooks {project_id} --commit {}",
+                    shell_word(branch)
+                ),
+                None => "To answer for it, start a session on a branch that holds it in a \
+                         terminal on this host, outside pohunek sessions."
+                    .to_owned(),
+            })
+        }
         (Off::NotAllowed, Some(project_id)) => Some(format!(
             "To answer for it, run in a terminal on this host, outside pohunek sessions: \
              pohunek project hooks {project_id} --checkout {}",

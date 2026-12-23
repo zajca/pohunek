@@ -719,7 +719,9 @@ impl WorktreeManager {
             &mut warnings,
             &mut stderr_tails,
         ) {
-            let held = hook_gate::held_by_branch(&repository, &req.branch, &path, &git.search_path);
+            let event = HookEvent::PostCreate.repo_event();
+            let held =
+                hook_gate::held_by_branch(&repository, &req.branch, &path, &git.search_path, event);
             return Err(post_create_error(
                 &failure,
                 held,
@@ -2180,7 +2182,7 @@ fn run_hook_layers(
         event,
         &repo_hook,
         in_repo_dir,
-        ctx.project_id.as_deref(),
+        ctx,
     ));
     // Host-global layer first (composed, not overridden).
     if let Some(host_script) = host_hook_script(config_dir, event) {

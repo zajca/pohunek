@@ -253,13 +253,15 @@ impl SessionRegistry {
     }
 
     /// The refusal `session.resume` of `id` would answer with, decided without
-    /// a launch.
+    /// a launch. Waits, as the resume does, for a lifecycle step of the session
+    /// that is under way.
     pub(crate) async fn resume_refusal(
         &self,
         id: &SessionId,
         change: ProfileChange,
     ) -> Option<ProtocolError> {
         let search_path = self.refreshed_search_path().await;
+        let _guard = self.lock_lifecycle(id).await;
         self.would_resume(id, change, &search_path, &ProbeMemo::default())
             .await
             .err()

@@ -255,7 +255,22 @@ async fn an_answer_is_kept_per_script_until_the_script_changes() {
     scene.stop_all().await;
 }
 
-/// A start on a branch another worktree holds is refused without a question.
+/// Runs `git rebase` in `worktree` onto `main`, stopped after its first commit.
+fn stop_rebase(scene: &Scene, worktree: &str, extra: &[&str]) {
+    let output = pohunek_test_support::git::command()
+        .args(["-C", worktree, "rebase", "--exec", "false"])
+        .args(extra)
+        .arg("main")
+        .current_dir(&scene.repo)
+        .output()
+        .expect("run git rebase");
+    assert!(!output.status.success(), "the rebase did not stop");
+}
+
+/// A start on a branch another worktree holds is refused without a question. A
+/// branch that git still adds is asked about and starts: one a stopped rebase
+/// only lists to update, and one named by the rebase state of a worktree that
+/// is on another branch.
 #[tokio::test]
 async fn a_start_on_a_held_branch_asks_nothing() {
     let scene = Scene::start(Vec::new(), &["post-create"]).await;
@@ -266,6 +281,34 @@ async fn a_start_on_a_held_branch_asks_nothing() {
     assert_ne!(status, 0, "{shown}");
     assert!(shown.contains("worktree_branch_in_use"), "{shown}");
     assert_eq!(scene.ran("post-create"), Vec::<String>::new());
+
+    scene.git(&["checkout", "-q", "-b", "lower"]);
+    scene.commit(&[post_create(&scene, "lower")], "lower");
+    scene.git(&["checkout", "-q", "-b", "upper"]);
+    scene.commit(&[("upper".to_owned(), "upper\n".to_owned())], "upper");
+    scene.git(&["checkout", "-q", "-b", "stale", "main"]);
+    scene.commit(&[post_create(&scene, "stale")], "stale");
+    scene.git(&["checkout", "-q", "main"]);
+    let stacked = scene.env().root().join("stacked");
+    let stacked = path_str(&stacked);
+    scene.git(&["worktree", "add", "-q", stacked, "upper"]);
+    stop_rebase(&scene, stacked, &["--update-refs"]);
+    let left = scene.env().root().join("left");
+    let left = path_str(&left);
+    scene.git(&["worktree", "add", "-q", left, "stale"]);
+    stop_rebase(&scene, left, &[]);
+    scene.git(&["-C", left, "checkout", "-q", "-b", "elsewhere"]);
+
+    // Git does not add the branch under the running rebase.
+    let (status, shown) = start_on(&scene, "upper", &[], None);
+    assert_ne!(status, 0, "{shown}");
+    assert!(shown.contains("worktree_branch_in_use"), "{shown}");
+
+    for branch in ["lower", "stale"] {
+        let (status, shown) = start_on(&scene, branch, &[], Some(b"y"));
+        assert_eq!(status, 0, "{shown}");
+    }
+    assert_eq!(scene.ran("post-create"), ["lower", "stale"]);
     scene.stop_all().await;
 }
 
@@ -637,6 +680,9 @@ async fn a_changed_script_is_reported_by_the_removal_and_a_refused_resume_asks_n
         )
         .expect("change the script");
     }
+    // The first worktree's branch holds its change; the second's does not.
+    let committed = scene.worktree_of(&ids[0]).await;
+    scene.git(&["-C", &committed, "commit", "-q", "-a", "-m", "changed"]);
     fs::write(
         scene.repo.join(".pohunek/hooks/post-remove"),
         scene.script("post-remove", "changed"),
@@ -648,9 +694,9 @@ async fn a_changed_script_is_reported_by_the_removal_and_a_refused_resume_asks_n
     let warnings = removed["warnings"].to_string();
     for text in [
         "The repository pre-remove script did not run.",
-        "start a session on a branch that holds it",
+        " --commit ",
         "The repository post-remove script did not run.",
-        "pohunek project hooks ",
+        " --checkout ",
     ] {
         assert!(warnings.contains(text), "{text}: {removed}");
     }
@@ -662,6 +708,15 @@ async fn a_changed_script_is_reported_by_the_removal_and_a_refused_resume_asks_n
     let (status, shown) = answer(&scene, &["session", "resume", &ids[1]], None);
     assert_ne!(status, 0, "{shown}");
     assert!(shown.contains("agent_not_resumable"), "{shown}");
+
+    scene.ok(&["session", "stop", &ids[1]]).await;
+    let removed = scene.ok(&["session", "rm", &ids[1]]).await;
+    let warnings = removed["warnings"].to_string();
+    assert!(
+        warnings.contains("start a session on a branch that holds it"),
+        "{removed}"
+    );
+    assert!(!warnings.contains(" --commit "), "{removed}");
 
     scene.stop_all().await;
 }

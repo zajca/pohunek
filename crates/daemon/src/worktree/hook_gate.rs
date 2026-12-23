@@ -584,25 +584,25 @@ pub(crate) fn required_refusal(review: &HookReview, revision: &str) -> Option<Pr
     ))
 }
 
-/// Whether the commit of `branch` holds the `post-create` script that
-/// `checkout` holds, so `project hooks --commit` can answer it.
+/// Whether the commit of `branch` holds the script of `event` that `checkout`
+/// holds, so `project hooks --commit` can answer it.
 pub(super) fn held_by_branch(
     repository: &Path,
     branch: &str,
     checkout: &Path,
     search_path: &SearchPath,
+    event: RepoHookKind,
 ) -> bool {
     let digest = |script: &Script| match script {
         Script::Ready { sha256, .. } => Some(sha256.clone()),
         Script::Absent | Script::Unusable { .. } => None,
     };
-    let Some(run) = digest(&repo_hooks::read(checkout, RepoHookKind::PostCreate)) else {
+    let Some(run) = digest(&repo_hooks::read(checkout, event)) else {
         return false;
     };
     commit_candidates(repository, branch, search_path).is_ok_and(|candidates| {
         candidates.iter().any(|candidate| {
-            candidate.event == RepoHookKind::PostCreate
-                && digest(&candidate.script).as_ref() == Some(&run)
+            candidate.event == event && digest(&candidate.script).as_ref() == Some(&run)
         })
     })
 }
