@@ -183,6 +183,10 @@ pub struct MoveRecord {
     /// answer no longer names where to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forgotten: bool,
+    /// On both ends of a take-over, the checkpoint the session was taken over
+    /// from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
     /// On a target whose import made a new worktree, where its `post-create`
     /// stands; absent when it has none to run.
     #[serde(default, skip_serializing_if = "Option::is_none")]

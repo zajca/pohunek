@@ -15,7 +15,7 @@ use super::move_import::{
 };
 use super::move_preflight::{Target, JSON_TRUST};
 use crate::checkpoint::sha256_hex;
-use crate::session::{TurnActivity, TurnOwner};
+use crate::session::{OwnerClaim, TurnActivity, TurnOwner};
 use crate::session_move::prepare::Preparer;
 use crate::store::{CheckpointRecord, MoveRole, Store};
 use protocol::{HandoverPrepareCompleteParams, HandoverPrepareParams};
@@ -767,6 +767,151 @@ async fn a_silent_target_leaves_a_trace_that_lasts_as_long_as_the_session() {
     source.registry.remove(&session()).await.expect("remove");
     preparer.pass().await;
     assert_eq!(traced(&source), Vec::<String>::new());
+    stop.cancel();
+}
+
+/// The host `source` traces its capture to, and the checkpoint.
+fn sent_to(source: &Target) -> (protocol::HostRef, String) {
+    let record = Store::new(source.root.join("metadata.jsonl"))
+        .load_checkpoints()
+        .expect("checkpoints")
+        .remove(0);
+    (record.peer.clone(), record.sent[0].checkpoint_id.clone())
+}
+
+/// The epoch a take-over of what `source` sent starts at: one above the
+/// capture.
+fn taken_epoch(source: &Target) -> u64 {
+    Store::new(source.root.join("metadata.jsonl"))
+        .load_checkpoints()
+        .expect("checkpoints")
+        .remove(0)
+        .complete
+        .expect("a capture")
+        .epoch
+        + 1
+}
+
+/// The claim `peer` makes on `source` after it started from `checkpoint_id`.
+async fn claim(
+    source: &Target,
+    peer: &protocol::HostRef,
+    checkpoint_id: &str,
+    epoch: u64,
+) -> Result<protocol::SupersedeEffect, String> {
+    source
+        .registry
+        .supersede_from_peer(
+            &session(),
+            "01TAKEOVER000000000000001",
+            OwnerClaim {
+                epoch,
+                owner: peer.clone(),
+            },
+            peer.clone(),
+            "h-a",
+            Some(checkpoint_id),
+        )
+        .await
+        .map(|answer| answer.effect)
+        .map_err(|error| error.code)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_over_of_a_sent_capture_supersedes_the_copy_and_keeps_what_it_holds() {
+    let stop = CancellationToken::new();
+    let (source, _target, mut preparer, ..) = paired("claimed", true, &stop).await;
+    preparer.pass().await;
+    let (peer, checkpoint_id) = sent_to(&source);
+    let epoch = taken_epoch(&source);
+    let worktree = source
+        .registry
+        .inspect(&session())
+        .await
+        .expect("session")
+        .cwd;
+    let later = Path::new(&worktree).join("later.txt");
+    fs::write(&later, "after the capture\n").expect("write");
+
+    // Only the traced host, and only for a capture it was sent.
+    assert_eq!(
+        claim(&source, &peer, "01NEVERSENT00000000000001", epoch).await,
+        Err("move_peer_not_allowed".to_owned())
+    );
+    let mut other = peer.clone();
+    other.host_id = "h-other".to_owned();
+    assert_eq!(
+        claim(&source, &other, &checkpoint_id, epoch).await,
+        Err("move_peer_not_allowed".to_owned())
+    );
+
+    assert_eq!(
+        claim(&source, &peer, &checkpoint_id, epoch).await,
+        Ok(protocol::SupersedeEffect::Superseded)
+    );
+    // Told again, the claim changes nothing.
+    claim(&source, &peer, &checkpoint_id, epoch)
+        .await
+        .expect("repeated");
+
+    let superseded = source.registry.inspect(&session()).await.expect("session");
+    let custody = superseded.custody.expect("custody");
+    assert_eq!(custody.state, protocol::CustodyState::Superseded);
+    assert_eq!(custody.epoch, epoch);
+    assert_eq!(custody.move_step, Some(protocol::MoveStep::NeedsAttention));
+    assert_eq!(
+        custody.reason.as_deref(),
+        Some(protocol::MOVE_NEWER_WORK_HERE)
+    );
+    assert_ne!(superseded.state, protocol::SessionState::Running);
+    assert_eq!(
+        fs::read_to_string(&later).expect("kept"),
+        "after the capture\n"
+    );
+
+    let taken = source
+        .registry
+        .take_back(
+            &protocol::SessionTakeBackParams {
+                session_id: session(),
+                confirm: true,
+            },
+            "h-a",
+        )
+        .await
+        .expect("take back")
+        .session;
+    let custody = taken.custody.expect("custody");
+    assert_eq!(custody.state, protocol::CustodyState::Owner);
+    assert_eq!(custody.epoch, epoch + 1);
+    let owed = source.registry.pending_notices().await.expect("notices");
+    // The host that took it over is owed the word, with the others it knows.
+    assert!(owed.iter().any(|notice| notice.peer == peer), "{owed:?}");
+    stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_over_of_an_unchanged_session_asks_for_nobody() {
+    let stop = CancellationToken::new();
+    let (source, _target, mut preparer, ..) = paired("unchanged", true, &stop).await;
+    preparer.pass().await;
+    let (peer, checkpoint_id) = sent_to(&source);
+    let epoch = taken_epoch(&source);
+
+    assert_eq!(
+        claim(&source, &peer, &checkpoint_id, epoch).await,
+        Ok(protocol::SupersedeEffect::Superseded)
+    );
+
+    let custody = source
+        .registry
+        .inspect(&session())
+        .await
+        .expect("session")
+        .custody
+        .expect("custody");
+    assert_eq!(custody.move_step, Some(protocol::MoveStep::Away));
+    assert_eq!(custody.reason, None);
     stop.cancel();
 }
 

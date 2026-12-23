@@ -24,9 +24,10 @@ use protocol::{
 use tracing::{info, warn};
 
 use super::{move_error, not_durable_error, same_host};
+use crate::session::move_source::TurnState;
 use crate::session::{timestamp_now, SessionRegistry};
 use crate::store::{
-    Custody, MoveOutcome, MoveRecord, MoveRequester, MoveRole, Store, StoreMutation,
+    Custody, MoveOutcome, MoveRecord, MoveRequester, MoveRole, SentCheckpoint, Store, StoreMutation,
 };
 
 /// Who owns a session and since which epoch, as one host says it.
@@ -60,6 +61,17 @@ pub struct PendingNotice {
     pub session_id: SessionId,
     /// What to tell it.
     pub claim: OwnerClaim,
+    /// The checkpoint the session was taken over from, for a take-over.
+    pub checkpoint_id: Option<String>,
+}
+
+/// A take-over a peer claims of a checkpoint this host sent it.
+#[derive(Debug, Clone)]
+struct TakeOverClaim<'a> {
+    /// The checkpoint it says it started from.
+    checkpoint_id: &'a str,
+    /// Whether this copy holds work that checkpoint does not have.
+    newer_work_here: bool,
 }
 
 /// This host, as a claim names it. The overlay is the one the peer is reached
@@ -94,6 +106,51 @@ fn with_recorded_owner(claim: OwnerClaim, caller: &HostRef, moves: &[MoveRecord]
     OwnerClaim {
         epoch: claim.epoch,
         owner,
+    }
+}
+
+/// The record of a take-over `source` made of a checkpoint sent from here:
+/// the move that connects the two from now on. Nothing is left to deliver.
+fn taken_over_record(
+    session_id: &SessionId,
+    move_id: &str,
+    claim: &OwnerClaim,
+    source: &HostRef,
+    taken: &TakeOverClaim<'_>,
+) -> MoveRecord {
+    let now = timestamp_now();
+    MoveRecord {
+        schema_version: crate::store::STORE_SCHEMA_VERSION,
+        move_id: move_id.to_owned(),
+        session_id: session_id.0.clone(),
+        role: MoveRole::Source,
+        epoch_from: claim.epoch.saturating_sub(1),
+        epoch_to: claim.epoch,
+        peer: source.clone(),
+        step: if taken.newer_work_here {
+            MoveStep::NeedsAttention
+        } else {
+            MoveStep::Away
+        },
+        manifest_digest: None,
+        reason: taken
+            .newer_work_here
+            .then(|| protocol::MOVE_NEWER_WORK_HERE.to_owned()),
+        requested_by: MoveRequester::Owner,
+        outcome: Some(MoveOutcome::Committed),
+        restart_on_rollback: false,
+        interrupted: false,
+        request: None,
+        sent: None,
+        notice_epoch: None,
+        notice_owner: None,
+        created_at: now.clone(),
+        updated_at: now,
+        peer_acknowledged: true,
+        archived: false,
+        post_create: None,
+        forgotten: false,
+        checkpoint_id: Some(taken.checkpoint_id.to_owned()),
     }
 }
 
@@ -181,7 +238,8 @@ impl SessionRegistry {
     /// Applies the claim the peer `source` sent over the move `move_id`.
     ///
     /// Only a host that is the other end of a recorded move of the session may
-    /// send one. A move of the caller that this host has not committed is
+    /// send one, or one this host traces as holding the checkpoint it names in
+    /// `taken_over`. A move of the caller that this host has not committed is
     /// revoked first, so it cannot commit after the claim.
     ///
     /// # Errors
@@ -196,14 +254,58 @@ impl SessionRegistry {
         claim: OwnerClaim,
         source: HostRef,
         own_host_id: &str,
+        taken_over: Option<&str>,
     ) -> Result<ClaimAnswer, ProtocolError> {
         let epoch_from = super::checked_move_ids(session_id, move_id, claim.epoch)?;
         let own = own_host(own_host_id, &source.overlay);
+        // Read before the lock and before the copy is stopped.
+        let taken_over = match taken_over {
+            Some(checkpoint_id) => Some(TakeOverClaim {
+                checkpoint_id,
+                newer_work_here: Box::pin(self.holds_newer_work(
+                    session_id,
+                    &source,
+                    checkpoint_id,
+                ))
+                .await?,
+            }),
+            None => None,
+        };
         // One lock over the check, the revocation and the claim: a commit of
         // the move cannot land between them.
         let _guard = self.lock_lifecycle(session_id).await;
         let moves = self.session_moves(session_id).await?;
-        if !moves.iter().any(|record| same_host(&record.peer, &source)) {
+        if moves
+            .iter()
+            .any(|record| record.move_id == move_id && !same_host(&record.peer, &source))
+        {
+            return Err(ProtocolError::move_peer_not_allowed(
+                "no_move_with_this_host",
+            ));
+        }
+        // The first claim of a take-over; a repeated one finds its record.
+        let arriving = match taken_over {
+            Some(taken)
+                if !moves.iter().any(|record| record.move_id == move_id)
+                    && self.entry_custody(session_id).await.is_ok() =>
+            {
+                if claim.owner.host_id != source.host_id
+                    || self
+                        .traced(session_id, &source, taken.checkpoint_id)
+                        .await?
+                        .is_none()
+                {
+                    return Err(ProtocolError::move_peer_not_allowed(
+                        "no_move_with_this_host",
+                    ));
+                }
+                Some(taken_over_record(
+                    session_id, move_id, &claim, &source, &taken,
+                ))
+            }
+            _ => None,
+        };
+        if arriving.is_none() && !moves.iter().any(|record| same_host(&record.peer, &source)) {
             if self.entry_custody(session_id).await.is_ok() {
                 return Err(ProtocolError::move_peer_not_allowed(
                     "no_move_with_this_host",
@@ -216,9 +318,10 @@ impl SessionRegistry {
         }
         // Also a move already settled is resolved, which makes its answer
         // durable.
-        let sent_from_here = moves
-            .iter()
-            .any(|record| record.move_id == move_id && record.role == MoveRole::Source);
+        let sent_from_here = arriving.is_some()
+            || moves
+                .iter()
+                .any(|record| record.move_id == move_id && record.role == MoveRole::Source);
         if !sent_from_here
             && self
                 .resolve_incoming_locked(
@@ -234,8 +337,76 @@ impl SessionRegistry {
             return Err(not_durable_error("the move is not revoked yet"));
         }
         let claim = with_recorded_owner(claim, &source, &moves);
-        self.apply_claim_locked(session_id, claim, Some(&source), &own)
+        self.apply_claim_locked(session_id, claim, Some(&source), &own, arriving)
             .await
+    }
+
+    /// What this host traces of the checkpoint `checkpoint_id` it sent `peer`.
+    async fn traced(
+        &self,
+        session_id: &SessionId,
+        peer: &HostRef,
+        checkpoint_id: &str,
+    ) -> Result<Option<SentCheckpoint>, ProtocolError> {
+        Ok(self
+            .prepared_record(session_id, MoveRole::Source, peer)
+            .await?
+            .and_then(|record| {
+                record
+                    .sent
+                    .into_iter()
+                    .find(|sent| sent.checkpoint_id == checkpoint_id)
+            }))
+    }
+
+    /// The host this one traces the checkpoint `checkpoint_id` of `session_id`
+    /// to, when the caller is it by `host_id` and overlay peer id. Such a
+    /// caller is admitted for its claim without the allow-list.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store error.
+    pub async fn traced_peer(
+        &self,
+        session_id: &SessionId,
+        checkpoint_id: &str,
+        host_id: &str,
+        overlay: &str,
+        peer_id: &str,
+    ) -> Result<Option<HostRef>, ProtocolError> {
+        Ok(self
+            .checkpoint_records()
+            .await?
+            .into_iter()
+            .find(|record| {
+                record.same_key(&session_id.0, MoveRole::Source, host_id)
+                    && record.peer.overlay == overlay
+                    && record.peer.peer_id == peer_id
+                    && record
+                        .sent
+                        .iter()
+                        .any(|sent| sent.checkpoint_id == checkpoint_id)
+            })
+            .map(|record| record.peer))
+    }
+
+    /// Whether this copy has gone on since the checkpoint `checkpoint_id` was
+    /// captured for `peer`. What cannot be read counts as gone on.
+    async fn holds_newer_work(
+        &self,
+        session_id: &SessionId,
+        peer: &HostRef,
+        checkpoint_id: &str,
+    ) -> Result<bool, ProtocolError> {
+        let Some(sent) = self.traced(session_id, peer, checkpoint_id).await? else {
+            return Ok(false);
+        };
+        let Ok(now) = self.departure(session_id, true).await else {
+            return Ok(true);
+        };
+        Ok(now.state.digest() != sent.tree_digest
+            || now.conversation_bytes != sent.conversation_bytes
+            || self.turn_state(session_id).await == TurnState::Busy)
     }
 
     /// The claims this host still has to deliver.
@@ -251,6 +422,7 @@ impl SessionRegistry {
             .filter(|record| !record.peer_acknowledged)
             .filter_map(|record| {
                 Some(PendingNotice {
+                    checkpoint_id: record.checkpoint_id,
                     claim: OwnerClaim {
                         epoch: record.notice_epoch?,
                         owner: record.notice_owner?,
@@ -281,7 +453,7 @@ impl SessionRegistry {
         let _guard = self.lock_lifecycle(id).await;
         let moves = self.session_moves(id).await?;
         let answer = with_recorded_owner(answer, &notice.peer, &moves);
-        self.apply_claim_locked(id, answer, Some(&notice.peer), &own)
+        self.apply_claim_locked(id, answer, Some(&notice.peer), &own, None)
             .await?;
         let Some(mut record) = self.find_move(&notice.move_id).await? else {
             return Ok(());
@@ -376,6 +548,7 @@ impl SessionRegistry {
                 archived: false,
                 post_create: None,
                 forgotten: false,
+                checkpoint_id: None,
             }),
         }
         // The conversation is back before the session can be resumed.
@@ -420,6 +593,7 @@ impl SessionRegistry {
         claim: OwnerClaim,
         from: Option<&HostRef>,
         own: &HostRef,
+        arriving: Option<MoveRecord>,
     ) -> Result<ClaimAnswer, ProtocolError> {
         // `None` when the session has no record here.
         let registered = self.entry_custody(id).await.ok();
@@ -452,7 +626,13 @@ impl SessionRegistry {
         let changed = |state, peer: HostRef| Custody {
             epoch: claim.epoch,
             state,
-            move_id: custody.as_ref().and_then(|custody| custody.move_id.clone()),
+            // A take-over is the move with the host it names.
+            move_id: arriving
+                .as_ref()
+                .filter(|record| record.peer.host_id == peer.host_id)
+                .map(|record| record.move_id.clone())
+                .or_else(|| custody.as_ref().and_then(|custody| custody.move_id.clone()))
+                .or_else(|| arriving.as_ref().map(|record| record.move_id.clone())),
             peer: Some(peer),
             since: timestamp_now(),
         };
@@ -476,7 +656,7 @@ impl SessionRegistry {
             None
         };
 
-        let records = next
+        let mut records = next
             .as_ref()
             .map(|_| notices(&moves, &claim, from, own))
             .unwrap_or_default();
@@ -494,9 +674,12 @@ impl SessionRegistry {
             (Some(_), Some(CustodyState::Conflict)) => SupersedeEffect::Conflict,
             _ => SupersedeEffect::Unchanged,
         };
-        let durable = match &write {
-            Some(custody) => self.write_claim(id, Some(custody), &records).await,
-            None => Ok(()),
+        let recorded = arriving.is_some();
+        records.extend(arriving);
+        let durable = if write.is_some() || recorded {
+            self.write_claim(id, write.as_ref(), &records).await
+        } else {
+            Ok(())
         };
         // The copy is stopped even when the record may not be on disk.
         if effect == SupersedeEffect::Superseded {
@@ -533,6 +716,14 @@ impl SessionRegistry {
         custody: Option<&Custody>,
         records: &[MoveRecord],
     ) -> Result<(), ProtocolError> {
+        // The view shows the step of the move the custody names, also when
+        // this write does not carry its record.
+        let shown = match custody.and_then(|custody| custody.move_id.as_deref()) {
+            Some(move_id) if !records.iter().any(|record| record.move_id == move_id) => {
+                self.find_move(move_id).await?
+            }
+            _ => None,
+        };
         let persist = self.inner.persist_lock.lock().await;
         let mut written = self.write_ownership(id, custody, records).await?;
         if matches!(written, StoreMutation::CommittedDurabilityUncertain { .. }) {
@@ -547,6 +738,7 @@ impl SessionRegistry {
             Some(custody) => {
                 let named = records
                     .iter()
+                    .chain(&shown)
                     .find(|record| custody.move_id.as_deref() == Some(&record.move_id));
                 let mut sessions = self.inner.sessions.write().await;
                 sessions.get_mut(id).map(|entry| {

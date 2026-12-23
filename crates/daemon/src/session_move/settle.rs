@@ -268,6 +268,7 @@ impl Settler {
                     source_host_id: self.host_id.clone(),
                     epoch: notice.claim.epoch,
                     owner: notice.claim.owner.clone(),
+                    checkpoint_id: notice.checkpoint_id.clone(),
                 })
                 .await
                 .map_err(call_error)?;

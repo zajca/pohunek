@@ -333,7 +333,7 @@ pub(super) async fn handle_handover_resolve(request: &Request, state: &DaemonSta
 pub(super) async fn handle_handover_supersede(request: &Request, state: &DaemonState) -> Response {
     let superseded = async {
         let params = parse_params::<HandoverSupersedeParams>(request)?;
-        let source = move_peer(state, &params.move_id, &params.source_host_id, None).await?;
+        let source = claimant(state, &params).await?;
         let own = own_host_id(state)?;
         let claim = OwnerClaim {
             epoch: params.epoch,
@@ -341,7 +341,14 @@ pub(super) async fn handle_handover_supersede(request: &Request, state: &DaemonS
         };
         let answer = state
             .sessions
-            .supersede_from_peer(&params.session_id, &params.move_id, claim, source, &own)
+            .supersede_from_peer(
+                &params.session_id,
+                &params.move_id,
+                claim,
+                source,
+                &own,
+                params.checkpoint_id.as_deref(),
+            )
             .await?;
         Ok(HandoverSupersedeResult {
             effect: answer.effect,
@@ -350,6 +357,33 @@ pub(super) async fn handle_handover_supersede(request: &Request, state: &DaemonS
         })
     };
     respond(request, superseded.await)
+}
+
+/// Who is making the claim `params`: the host this one traces its checkpoint
+/// to, or whoever may speak about its move.
+async fn claimant(
+    state: &DaemonState,
+    params: &HandoverSupersedeParams,
+) -> Result<HostRef, ProtocolError> {
+    if let (Some(checkpoint_id), ControlTransport::Remote, Some(address)) =
+        (&params.checkpoint_id, state.transport, state.remote_peer)
+    {
+        let identity = admission::identify(state.discovery.registry(), address.ip()).await?;
+        let traced = state
+            .sessions
+            .traced_peer(
+                &params.session_id,
+                checkpoint_id,
+                &params.source_host_id,
+                &identity.overlay,
+                &identity.peer_id,
+            )
+            .await?;
+        if let Some(peer) = traced {
+            return Ok(peer);
+        }
+    }
+    move_peer(state, &params.move_id, &params.source_host_id, None).await
 }
 
 /// Who is calling about the move `move_id`: the peer its record names, or a

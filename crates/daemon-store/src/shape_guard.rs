@@ -390,6 +390,7 @@ fn move_json() -> Value {
         "peer_acknowledged": true,
         "archived": true,
         "forgotten": true,
+        "checkpoint_id": "c-1",
         "post_create": "pending",
         "schema_version": STORE_SCHEMA_VERSION
     })
@@ -494,6 +495,7 @@ fn assert_every_move_field_is_reviewed(record: &MoveRecord) {
         peer_acknowledged: _,
         archived: _,
         forgotten: _,
+        checkpoint_id: _,
         post_create,
     } = record;
     let _: &MoveRole = role;
@@ -1343,6 +1345,7 @@ const ABSOLUTE_FREE: &[&str] = &[
     "checkpoint.pending.kept_in",
     "checkpoint.pending.kept[]",
     "checkpoint.paused",
+    "move.checkpoint_id",
     "checkpoint.sent[].checkpoint_id",
     "checkpoint.sent[].tree_digest",
     "checkpoint.updated_at",

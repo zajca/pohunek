@@ -687,7 +687,9 @@ async fn handle_negotiated(
         method::HANDOVER_STAGE => handover::handle_handover_stage(request, state).await,
         method::HANDOVER_COMMIT => handover::handle_handover_commit(request, state).await,
         method::HANDOVER_RESOLVE => handover::handle_handover_resolve(request, state).await,
-        method::HANDOVER_SUPERSEDE => handover::handle_handover_supersede(request, state).await,
+        method::HANDOVER_SUPERSEDE => {
+            Box::pin(handover::handle_handover_supersede(request, state)).await
+        }
         method::SESSION_LIST => session::handle_session_list(request, &state.sessions).await,
         method::SESSION_INSPECT => session::handle_session_inspect(request, &state.sessions).await,
         method::SESSION_STOP => session::handle_session_stop(request, &state.sessions).await,

@@ -448,6 +448,7 @@ impl SessionRegistry {
             archived: false,
             post_create: None,
             forgotten: false,
+            checkpoint_id: None,
         };
         self.write_incoming(record.clone()).await?;
         Ok(record)

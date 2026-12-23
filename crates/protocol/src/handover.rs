@@ -168,6 +168,11 @@ pub struct HandoverSupersedeParams {
     pub epoch: u64,
     /// The host that owns the session at that epoch; compared by `host_id`.
     pub owner: HostRef,
+    /// The checkpoint of the receiver the caller took the session over from,
+    /// when no move of the receiver connects the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub checkpoint_id: Option<String>,
 }
 
 /// What a claim did to the receiver's copy.

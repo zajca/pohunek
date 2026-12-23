@@ -495,6 +495,7 @@ impl SessionRegistry {
             archived: false,
             post_create: None,
             forgotten: false,
+            checkpoint_id: None,
         };
         self.commit_move_step(None, &record).await?;
         Ok(record)
@@ -791,6 +792,7 @@ impl SessionRegistry {
             archived: false,
             post_create: None,
             forgotten: false,
+            checkpoint_id: None,
         };
         let resolved = {
             let _persist = self.inner.persist_lock.lock().await;

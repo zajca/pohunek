@@ -39,6 +39,7 @@ async fn claim(rig: &Rig, epoch: u64, owner: &str, from: &str) -> ClaimAnswer {
             owned_by(epoch, owner),
             host(from),
             "h-a",
+            None,
         )
         .await
         .expect("the claim is applied")
@@ -73,6 +74,7 @@ async fn arrived(rig: &mut Rig, move_id: &str, from: &str, epoch: u64) {
         archived: false,
         post_create: None,
         forgotten: false,
+        checkpoint_id: None,
     };
     let custody = Custody {
         epoch,
@@ -104,6 +106,7 @@ async fn deliver(from: (&Rig, &str), to: (&Rig, &str)) {
                 notice.claim.clone(),
                 host(sender_name),
                 &format!("h-{receiver_name}"),
+                notice.checkpoint_id.as_deref(),
             )
             .await
             .expect("the peer applies the claim");
@@ -420,7 +423,7 @@ async fn only_the_host_of_a_recorded_move_can_supersede_a_session() {
     assert_eq!(
         code(
             rig.registry
-                .supersede_from_peer(&id, "m-1", owned_by(7, "c"), host("c"), "h-a")
+                .supersede_from_peer(&id, "m-1", owned_by(7, "c"), host("c"), "h-a", None)
                 .await
         ),
         "move_peer_not_allowed"
@@ -429,7 +432,7 @@ async fn only_the_host_of_a_recorded_move_can_supersede_a_session() {
 
     assert_eq!(
         rig.registry
-            .supersede_from_peer(&id, "m-1", owned_by(2, "b"), host("b"), "h-a")
+            .supersede_from_peer(&id, "m-1", owned_by(2, "b"), host("b"), "h-a", None)
             .await
             .expect("the recorded host took the session back")
             .effect,
@@ -465,7 +468,7 @@ async fn a_supersede_notice_is_answered_only_once_it_is_durable() {
     assert_eq!(
         code(
             rig.registry
-                .supersede_from_peer(&id, "m-1", owned_by(3, "b"), host("b"), "h-a")
+                .supersede_from_peer(&id, "m-1", owned_by(3, "b"), host("b"), "h-a", None)
                 .await
         ),
         "session_store_failed"
@@ -475,7 +478,7 @@ async fn a_supersede_notice_is_answered_only_once_it_is_durable() {
 
     assert_eq!(
         rig.registry
-            .supersede_from_peer(&id, "m-1", owned_by(3, "b"), host("b"), "h-a")
+            .supersede_from_peer(&id, "m-1", owned_by(3, "b"), host("b"), "h-a", None)
             .await
             .expect("the repeated notice")
             .effect,
@@ -668,7 +671,7 @@ async fn a_claim_stores_the_owner_identity_this_host_recorded_not_the_one_sent()
     };
 
     rig.registry
-        .supersede_from_peer(&id, "m-1", sent, host("b"), "h-a")
+        .supersede_from_peer(&id, "m-1", sent, host("b"), "h-a", None)
         .await
         .expect("the claim is applied");
 

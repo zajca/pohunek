@@ -28,4 +28,9 @@ export type HandoverSupersedeParams = {
    * The host that owns the session at that epoch; compared by `host_id`.
    */
   owner: HostRef;
+  /**
+   * The checkpoint of the receiver the caller took the session over from,
+   * when no move of the receiver connects the two.
+   */
+  checkpoint_id?: string;
 };

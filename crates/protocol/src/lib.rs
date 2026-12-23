@@ -95,7 +95,7 @@ pub use custody::{
     CustodyState, HostRef, MoveAwaits, MoveStep, SessionCustody, SessionMoveCancelParams,
     SessionMoveCancelResult, SessionMoveParams, SessionMoveResult, SessionPreparation,
     SessionTakeBackParams, SessionTakeBackResult, MOVE_COMMIT_UNANSWERED,
-    MOVE_CONVERSATION_EXPIRED,
+    MOVE_CONVERSATION_EXPIRED, MOVE_NEWER_WORK_HERE,
 };
 #[doc(inline)]
 pub use decimal::{

@@ -155,6 +155,10 @@ pub const MOVE_COMMIT_UNANSWERED: &str = "commit_unanswered";
 /// conversation had expired: it is owned here again and cannot be resumed.
 pub const MOVE_CONVERSATION_EXPIRED: &str = "conversation_expired";
 
+/// Why a superseded copy asks for a person: it holds work that is newer than
+/// what the other host took the session over from.
+pub const MOVE_NEWER_WORK_HERE: &str = "newer_work_here";
+
 /// Parameters of `session.take_back`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

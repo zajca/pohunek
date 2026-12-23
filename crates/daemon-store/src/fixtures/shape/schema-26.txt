@@ -41,6 +41,7 @@ checkpoint.session_id
 checkpoint.updated_at
 move
 move.archived
+move.checkpoint_id
 move.created_at
 move.epoch_from
 move.epoch_to
