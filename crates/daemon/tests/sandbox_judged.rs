@@ -282,6 +282,20 @@ pub(crate) async fn judges_exports(
     std::os::unix::fs::symlink("docs/ai.md", repository.join("AGENTS.md")).expect("link");
     // And one that leads out of the tree, which makes no file of it run.
     std::os::unix::fs::symlink("/nonexistent/notes", repository.join("GEMINI.md")).expect("link");
+    // A followed folder that itself holds a link, to a file outside it.
+    std::fs::create_dir_all(repository.join("scripts/hooks")).expect("create the hooks");
+    std::fs::create_dir_all(repository.join("tools")).expect("create tools");
+    std::fs::write(repository.join("tools/check.sh"), "true\n").expect("write a file");
+    std::os::unix::fs::symlink("scripts/hooks", repository.join(".githooks")).expect("link");
+    std::os::unix::fs::symlink(
+        "../../tools/check.sh",
+        repository.join("scripts/hooks/pre-commit"),
+    )
+    .expect("link");
+    git(
+        repository,
+        &["add", ".githooks", "scripts/hooks", "tools/check.sh"],
+    );
     git(repository, &["add", "AGENTS.md", "GEMINI.md", "docs/ai.md"]);
     git(repository, &["commit", "-q", "-m", "instructions"]);
 
@@ -327,6 +341,12 @@ pub(crate) async fn judges_exports(
     lists_more_names_than_one_answer_of_git_holds(&mut asked).await;
     refuses_a_branch_that_cannot_be_written(&mut asked).await;
     takes_nothing_the_guest_says_about_showing(&mut asked).await;
+    names_what_links_hide_behind_a_nul(&mut asked).await;
+    says_when_not_every_link_was_followed(&mut asked).await;
+    asks_once_about_a_file_that_runs(&mut asked).await;
+    answers_within_one_line(&mut asked).await;
+    compares_with_the_commit_below_a_taken_snapshot(&mut asked).await;
+    diffs_without_the_owners_repository(&mut asked).await;
     holds_up_nothing_else_while_it_imports(&mut asked, socket).await;
 
     let _: protocol::SessionRemoveResult = call(
@@ -529,6 +549,15 @@ async fn shows_both_parts_and_pins_what_was_seen(asked: &mut Asked<'_>) {
         remedy.contains(&format!("sandbox take {} ", asked.id.0)),
         "{remedy}"
     );
+    // For another branch the refusal names its own command alone: the one the
+    // diff ends with writes the session's branch.
+    let elsewhere = asked.refusal(json!({"branch": "for-the-refusal"})).await;
+    let other_branch = elsewhere.recover.expect("a remedy");
+    assert!(
+        other_branch.contains("--branch for-the-refusal --expect"),
+        "{other_branch}"
+    );
+    assert!(!other_branch.contains("ends with"), "{other_branch}");
 
     // The work moves after it was seen: the pinned command writes nothing.
     asked.guest.reset();
@@ -592,6 +621,8 @@ async fn names_what_runs_from_history_and_through_links(asked: &mut Asked<'_>) {
     guest.write("opencode.jsonc", "{}\n");
     guest.write(".husky/post-commit", "x\n");
     guest.write("ordinary", "x\n");
+    // Run through `.githooks`, the folder it leads to and the link in that.
+    guest.write("tools/check.sh", "echo changed\n");
     let commit = guest.commit();
     // Gone from the working tree, and still in the commit that lands.
     std::fs::remove_file(guest.work().join(".husky/post-commit")).expect("remove the hook");
@@ -608,6 +639,7 @@ async fn names_what_runs_from_history_and_through_links(asked: &mut Asked<'_>) {
             "AGENTS.override.md",
             "docs/ai.md",
             "opencode.jsonc",
+            "tools/check.sh",
         ] {
             assert!(names.contains(&wanted), "{wanted}: {names:?}");
         }
@@ -715,4 +747,215 @@ async fn takes_nothing_the_guest_says_about_showing(asked: &mut Asked<'_>) {
     let plain = diff.diff.find("+content").expect("the file");
     assert!(pointer < plain, "{}", diff.diff);
     assert!(!mark.exists(), "a program showed a file of the guest");
+}
+
+/// The names a list of a take holds.
+fn listed(names: &protocol::SandboxNames) -> Vec<&str> {
+    names.names.iter().map(|name| name.name.as_str()).collect()
+}
+
+impl Guest {
+    /// Puts a link with exactly `target` into the index, which the working
+    /// tree cannot hold.
+    fn index_link(&self, path: &str, target: &[u8]) {
+        let id = self.run(&["hash-object", "-w", "--stdin"], target);
+        let entry = format!("120000,{},{path}", String::from_utf8_lossy(&id).trim());
+        self.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    }
+
+    /// A commit of the index as it is.
+    fn commit_index(&self) -> String {
+        let tree = self.git(&["write-tree"]);
+        let head = self.git(&["rev-parse", "HEAD"]);
+        let commit = self.git(&["commit-tree", &tree, "-p", &head, "-m", "index"]);
+        self.git(&["reset", "-q", "--soft", &commit]);
+        commit
+    }
+}
+
+/// The system ends a link's target at a NUL: what stands before it is where the
+/// link leads.
+async fn names_what_links_hide_behind_a_nul(asked: &mut Asked<'_>) {
+    let guest = &asked.guest;
+    guest.reset();
+    guest.write("hidden/run", "x\n");
+    guest.git(&["add", "-A"]);
+    guest.index_link("sneaky", b".git\0x");
+    guest.index_link("plain", b"..\0x");
+    guest.index_link(".claude", b"hidden\0x");
+    let commit = guest.commit_index();
+    guest.export(&commit, None, SystemTime::now());
+
+    let seen = asked.take(json!({"preview": true, "branch": "nul"})).await;
+    let names = listed(&seen.auto_run);
+    for wanted in ["sneaky", "plain", ".claude", "hidden/run"] {
+        assert!(names.contains(&wanted), "{wanted}: {names:?}");
+    }
+}
+
+/// Past the bound on links every change is named, and that is said.
+async fn says_when_not_every_link_was_followed(asked: &mut Asked<'_>) {
+    let guest = &asked.guest;
+    guest.reset();
+    std::fs::create_dir_all(guest.work().join(".husky")).expect("create a folder");
+    for number in 0..300 {
+        std::os::unix::fs::symlink("../x", guest.work().join(format!(".husky/{number:03}")))
+            .expect("link");
+    }
+    guest.write("ordinary", "x\n");
+    let commit = guest.commit();
+    guest.export(&commit, None, SystemTime::now());
+
+    let diff = asked.diff().await;
+    let note = diff.note.expect("a note");
+    assert!(note.contains("not every link was followed"), "{note}");
+    let seen = asked
+        .take(json!({"preview": true, "branch": "many-links"}))
+        .await;
+    assert!(
+        seen.notes
+            .iter()
+            .any(|note| note.contains("not every link was followed")),
+        "{:?}",
+        seen.notes
+    );
+}
+
+/// A file the branch holds already, run by itself there too, is asked about
+/// again only when its content or mode changes.
+async fn asks_once_about_a_file_that_runs(asked: &mut Asked<'_>) {
+    let guest = &asked.guest;
+    guest.reset();
+    guest.write(".envrc", "export ONCE=1\n");
+    guest.write("plain-script", "true\n");
+    let commit = guest.commit();
+    guest.export(&commit, None, SystemTime::now());
+    let taken = asked
+        .take(json!({"branch": "kept", "accept_auto_run_files": true}))
+        .await;
+    assert_eq!(taken.outcome, SandboxTakeOutcome::Created, "{taken:?}");
+
+    let guest = &asked.guest;
+    guest.write("ordinary", "x\n");
+    let commit = guest.commit();
+    guest.export(&commit, None, SystemTime::now());
+    let taken = asked.take(json!({"branch": "kept"})).await;
+    assert_eq!(
+        taken.outcome,
+        SandboxTakeOutcome::FastForwarded,
+        "{taken:?}"
+    );
+    assert_eq!(taken.auto_run.total(), 0, "{taken:?}");
+
+    // A link makes a file run that the branch holds as an ordinary one.
+    let guest = &asked.guest;
+    std::fs::create_dir_all(guest.work().join(".husky")).expect("create a folder");
+    std::os::unix::fs::symlink("../plain-script", guest.work().join(".husky/run")).expect("link");
+    let commit = guest.commit();
+    guest.export(&commit, None, SystemTime::now());
+    let seen = asked.take(json!({"preview": true, "branch": "kept"})).await;
+    let names = listed(&seen.auto_run);
+    assert_eq!(names, [".husky/run", "plain-script"], "{names:?}");
+
+    // Its mode alone is a change.
+    let guest = &asked.guest;
+    guest.git(&["update-index", "--chmod=+x", ".envrc"]);
+    let commit = guest.commit_index();
+    guest.export(&commit, None, SystemTime::now());
+    let refused = asked.refusal(json!({"branch": "kept"})).await;
+    assert_eq!(
+        refused.code, "sandbox_take_needs_confirmation",
+        "{refused:?}"
+    );
+    assert!(refused.msg.contains("`.envrc`"), "{refused:?}");
+}
+
+/// Long names of many files: the answer of a take stays within one line of the
+/// protocol and says how many it does not name.
+async fn answers_within_one_line(asked: &mut Asked<'_>) {
+    const FILES: usize = 250;
+    let guest = &asked.guest;
+    guest.reset();
+    let long = "n".repeat(200);
+    let folder = format!(".husky/{long}/{long}/{long}");
+    for number in 0..FILES {
+        guest.write(&format!("{folder}/{number:03}"), "committed\n");
+    }
+    let commit = guest.commit();
+    for number in 0..FILES {
+        guest.write(&format!("{folder}/{number:03}"), "loose\n");
+    }
+    let snapshot = guest.snapshot(&commit);
+    guest.export(&commit, Some(&snapshot), SystemTime::now());
+
+    let taken = asked
+        .take(json!({"branch": "long-names", "uncommitted": true,
+                     "accept_auto_run_files": true}))
+        .await;
+    assert_eq!(taken.outcome, SandboxTakeOutcome::Created, "{taken:?}");
+    let bytes = serde_json::to_string(&taken).expect("serialize").len();
+    assert!(bytes < protocol::MAX_CONTROL_LINE_BYTES, "{bytes} bytes");
+    for names in [
+        &taken.uncommitted,
+        &taken.auto_run,
+        &taken.auto_run_uncommitted,
+    ] {
+        assert!(names.omitted > 0, "{} names", names.names.len());
+        assert_eq!(names.total(), FILES as u64);
+    }
+}
+
+/// Against a branch that holds the taken snapshot, the uncommitted files are
+/// still shown as added by the snapshot.
+async fn compares_with_the_commit_below_a_taken_snapshot(asked: &mut Asked<'_>) {
+    let guest = &asked.guest;
+    guest.reset();
+    guest.write("done", "committed\n");
+    let commit = guest.commit();
+    guest.write("loose", "uncommitted-line\n");
+    let snapshot = guest.snapshot(&commit);
+    guest.export(&commit, Some(&snapshot), SystemTime::now());
+    let taken = asked
+        .take(json!({"branch": "with-loose", "uncommitted": true}))
+        .await;
+    assert_eq!(taken.outcome, SandboxTakeOutcome::Created, "{taken:?}");
+
+    let diff: SessionDiffResult = call(
+        asked.local,
+        method::SESSION_DIFF,
+        json!({"session_id": asked.id, "base": "with-loose"}),
+    )
+    .await;
+    assert!(
+        diff.diff.starts_with("# Committed changes: none."),
+        "{}",
+        diff.diff
+    );
+    assert!(diff.diff.contains("+uncommitted-line"), "{}", diff.diff);
+    assert!(!diff.diff.contains("-uncommitted-line"), "{}", diff.diff);
+}
+
+/// A diff is read from the result repository: a repository of the owner that
+/// was moved away costs it only the command that names its branch.
+async fn diffs_without_the_owners_repository(asked: &mut Asked<'_>) {
+    let away = asked.repository.with_extension("away");
+    for (file, content) in [
+        ("ordinary-file", "plain-line\n"),
+        (".envrc", "flagged-line\n"),
+    ] {
+        let guest = &asked.guest;
+        guest.reset();
+        guest.write(file, content);
+        let commit = guest.commit();
+        guest.export(&commit, None, SystemTime::now());
+
+        std::fs::rename(asked.repository, &away).expect("move the repository away");
+        let mut answered: Value = Value::Null;
+        answered["session_id"] = json!(asked.id);
+        let diff: SessionDiffResult = call(asked.local, method::SESSION_DIFF, answered).await;
+        std::fs::rename(&away, asked.repository).expect("move the repository back");
+        assert!(diff.diff.contains(content.trim()), "{}", diff.diff);
+        let note = diff.note.unwrap_or_default();
+        assert!(!note.contains("--expect"), "{note}");
+    }
 }
