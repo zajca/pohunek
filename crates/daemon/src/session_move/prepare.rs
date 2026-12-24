@@ -472,11 +472,11 @@ impl Preparer {
     /// made it a mixture.
     async fn unchanged_since(&self, departure: &crate::session::Departure) -> bool {
         let id = &departure.session_id;
+        let after = self.sessions.departure(id, true).await;
         #[cfg(test)]
         if self.meanwhile == Some(Meanwhile::Prompt) {
             self.sessions.prompt_arrives(id).await;
         }
-        let after = self.sessions.departure(id, true).await;
         self.sessions.turn_state(id).await == TurnState::Idle
             && after.is_ok_and(|after| {
                 after.state == departure.state
