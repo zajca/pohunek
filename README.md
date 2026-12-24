@@ -110,6 +110,10 @@ handles it once, for every agent CLI:
   or a `buildbox/<session-id>` target is all it takes, and a machine's own
   overlay name selects its local daemon, so one host name works everywhere
   ([resolution order](docs/cli.md#commands)).
+- **A session is not tied to the machine it started on.**
+  `pohunek session move buildbox` takes it there with its conversation, branch
+  and uncommitted work, and only one of the two hosts ever runs it
+  ([CLI](docs/cli.md#moving-a-session-between-hosts)).
 - **Driven by agents, not only by people.** Every automation command returns
   one versioned JSON envelope with typed errors. `pohunek agent-skill` prints
   the complete operating skill an agent needs, and `pohunek assistant` starts

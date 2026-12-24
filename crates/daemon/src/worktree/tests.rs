@@ -3341,3 +3341,29 @@ fn a_remote_branch_fetch_that_times_out_is_a_fetch_failure_and_skips_ls_remote()
     );
     assert_eq!(leftover_fetch_refs(&downstream), "");
 }
+
+/// A session that moved back can bind a second checkout: removing one by its
+/// path leaves the other one bound.
+#[test]
+fn removing_one_of_two_checkouts_of_a_session_keeps_the_other_bound() {
+    let mgr = manager("two-checkouts");
+    let repo = init_repo("two-checkouts-repo");
+    let search = crate::runtime::SearchPath::process();
+    let first = mgr
+        .bind(&request("s-1", &repo, "feat/first"), &search)
+        .expect("bind");
+    let second = mgr
+        .bind(&request("s-1", &repo, "feat/second"), &search)
+        .expect("bind");
+
+    mgr.remove_one(&first.path, None, &search, &mut Vec::new())
+        .expect("remove");
+
+    assert!(!first.path.exists());
+    assert!(second.path.exists());
+    assert!(mgr
+        .store()
+        .find_worktree("s-1", &second.repository, &branch_slug("feat/second"))
+        .expect("load store")
+        .is_some());
+}

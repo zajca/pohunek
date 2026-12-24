@@ -43,18 +43,21 @@ use persisted_shape::{
     string_values, unit_values, EnumEntry, Leaves, SnapshotGuard,
 };
 use protocol::{
-    AgentActivity, BackgroundKind, BackgroundStatus, BindingProvenance, CwdSource, ProjectSource,
-    RepoHookKind, RepoHookScript, RuntimeState, SandboxAttestation, SandboxKind, SandboxNetwork,
-    SandboxProvider, SandboxResult, SandboxSnapshotState, SessionInfo, SessionSandbox,
-    SessionState, SessionWarningKind, StateSource, SubagentLifecycle,
+    AgentActivity, BackgroundKind, BackgroundStatus, BindingProvenance, CustodyState, CwdSource,
+    HostRef, MoveStep, ProjectSource, RepoHookKind, RepoHookScript, RuntimeState,
+    SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider, SandboxResult,
+    SandboxSnapshotState, SessionInfo, SessionSandbox, SessionState, SessionWarningKind,
+    StateSource, SubagentLifecycle,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::schema::{MIGRATIONS, STORE_SCHEMA_VERSION};
 use super::{
-    ActiveAgentOrigin, CreateRequest, DesiredState, LaunchRights, NativeIdentityOrdering,
-    ProjectRecord, Record, ResumeBinding, RuntimeRecord, SessionRecord, SessionTransaction,
+    ActiveAgentOrigin, BackgroundPolicy, CheckpointRecord, CheckpointSlot, CreateRequest, Custody,
+    DesiredState, LaunchRights, MoveOutcome, MoveRecord, MoveRequest, MoveRequester, MoveRole,
+    MoveWhen, NativeIdentityOrdering, PostCreate, ProjectRecord, Record, ResumeBinding,
+    RuntimeRecord, SentCheckpoint, SentContent, SessionRecord, SessionTransaction,
     StoredInputRules, TransactionKind, WorkerProcess, WorktreeBinding, WorktreeStatus,
 };
 use pohunek_native_session::{
@@ -89,6 +92,7 @@ const SHAPE_SNAPSHOTS: &[(u32, &str)] = &[
     (24, include_str!("fixtures/shape/schema-24.txt")),
     (25, include_str!("fixtures/shape/schema-25.txt")),
     (26, include_str!("fixtures/shape/schema-26.txt")),
+    (27, include_str!("fixtures/shape/schema-27.txt")),
 ];
 
 /// A profile revision: 64 lowercase hex digits.
@@ -331,7 +335,11 @@ fn session_json_with(recovery: &Value) -> Value {
         "active_agent_origin": "reported",
         "create_request": {"id": "req-1", "fingerprint": "v1:0123456789abcdef"},
         "launch_rights": {"owner_equivalent": true, "spawn_profiles": ["worker"]},
-        "worker_process": {"pid": 4242, "start_identity": 987_654_321, "boot_identity": "boot-a"}
+        "worker_process": {"pid": 4242, "start_identity": 987_654_321, "boot_identity": "boot-a"},
+        "custody": {
+            "epoch": 3, "state": "releasing", "move_id": "m-1",
+            "peer": host_json(), "since": "2026-01-01T00:00:01Z"
+        }
     });
     record["info"]["background"] = background_json();
     record["info"]["output_force_closed"] = json!(true);
@@ -340,6 +348,185 @@ fn session_json_with(recovery: &Value) -> Value {
     record["info"]["skip_repo_hooks"] = json!(true);
     record["info"]["sandbox"] = sandbox_json();
     record
+}
+
+fn host_json() -> Value {
+    json!({"host_id": "h-1", "overlay": "netbird", "peer_id": "peer-1", "label": "desk"})
+}
+
+fn move_json() -> Value {
+    json!({
+        "move_id": "m-1",
+        "session_id": "s-1",
+        "role": "source",
+        "epoch_from": 2,
+        "epoch_to": 3,
+        "peer": host_json(),
+        "step": "releasing",
+        "manifest_digest": DIGEST,
+        "reason": "peer unreachable",
+        "requested_by": "owner",
+        "outcome": "committed",
+        "restart_on_rollback": true,
+        "interrupted": true,
+        "request": {
+            "when": "wait_turn",
+            "on_background": "end",
+            "deadline_at": "2026-01-01T00:00:20Z"
+        },
+        "sent": {
+            "tree_digest": DIGEST,
+            "conversation": "/home/u/.agent/projects/p/r.jsonl",
+            "companions": "/home/u/.agent/projects/p/r"
+        },
+        "notice_epoch": 4,
+        "notice_owner": {
+            "host_id": "host-a",
+            "overlay": "netbird",
+            "peer_id": "peer-a",
+            "label": "laptop"
+        },
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:01Z",
+        "peer_acknowledged": true,
+        "archived": true,
+        "forgotten": true,
+        "checkpoint_id": "c-1",
+        "post_create": "pending",
+        "schema_version": STORE_SCHEMA_VERSION
+    })
+}
+
+/// A checkpoint record with every field set.
+fn checkpoint_json() -> Value {
+    let slot = |id: &str| {
+        json!({
+            "checkpoint_id": id,
+            "epoch": 2,
+            "captured_at": "2026-12-23T00:00:00Z",
+            "manifest_digest": "digest",
+            "prepared_commit": "commit",
+            "repository": "github.com/acme/app",
+            "kept_in": "/srv/app",
+            "kept": [id],
+            "bytes": 10,
+            "chain_bytes": 20,
+            "full_bytes": 10,
+            "credential_files": [".env"],
+        })
+    };
+    json!({
+        "schema_version": STORE_SCHEMA_VERSION,
+        "session_id": "s-1",
+        "role": "source",
+        "peer": {"host_id": "h-1", "overlay": "netbird", "peer_id": "p-1", "label": "desk"},
+        "complete": slot("c-1"),
+        "pending": slot("c-2"),
+        "paused": "disk",
+        "sent": [{"checkpoint_id": "c-2", "tree_digest": "tree", "conversation_bytes": 30}],
+        "updated_at": "2026-12-23T00:00:00Z",
+    })
+}
+
+#[expect(
+    clippy::unneeded_field_pattern,
+    reason = "naming every field with `_` is what makes a field change a compile error"
+)]
+fn assert_every_checkpoint_field_is_reviewed(record: &CheckpointRecord) {
+    let CheckpointRecord {
+        schema_version: _,
+        session_id: _,
+        role,
+        peer,
+        complete,
+        pending: _,
+        paused: _,
+        sent,
+        updated_at: _,
+    } = record;
+    for SentCheckpoint {
+        checkpoint_id: _,
+        tree_digest: _,
+        conversation_bytes: _,
+    } in sent
+    {}
+    let _: &MoveRole = role;
+    let _: &HostRef = peer;
+    if let Some(CheckpointSlot {
+        checkpoint_id: _,
+        epoch: _,
+        captured_at: _,
+        manifest_digest: _,
+        prepared_commit: _,
+        repository: _,
+        kept_in: _,
+        kept: _,
+        bytes: _,
+        chain_bytes: _,
+        full_bytes: _,
+        credential_files: _,
+    }) = complete
+    {}
+}
+
+#[expect(
+    clippy::unneeded_field_pattern,
+    reason = "naming every field with `_` is what makes a field change a compile error"
+)]
+fn assert_every_move_field_is_reviewed(record: &MoveRecord) {
+    let MoveRecord {
+        schema_version: _,
+        move_id: _,
+        session_id: _,
+        role,
+        epoch_from: _,
+        epoch_to: _,
+        peer,
+        step,
+        manifest_digest: _,
+        reason: _,
+        requested_by,
+        outcome,
+        restart_on_rollback: _,
+        interrupted: _,
+        request,
+        sent,
+        notice_epoch: _,
+        notice_owner: _,
+        created_at: _,
+        updated_at: _,
+        peer_acknowledged: _,
+        archived: _,
+        forgotten: _,
+        checkpoint_id: _,
+        post_create,
+        peer_newer_work: _,
+    } = record;
+    let _: &MoveRole = role;
+    let _: &MoveStep = step;
+    let _: &MoveRequester = requested_by;
+    let _: &Option<MoveOutcome> = outcome;
+    let _: &Option<PostCreate> = post_create;
+    if let Some(MoveRequest {
+        when,
+        on_background,
+        deadline_at: _,
+    }) = request
+    {
+        let _: (&MoveWhen, &BackgroundPolicy) = (when, on_background);
+    }
+    if let Some(SentContent {
+        tree_digest: _,
+        conversation: _,
+        companions: _,
+    }) = sent
+    {}
+    let HostRef {
+        host_id: _,
+        overlay: _,
+        peer_id: _,
+        label: _,
+    } = peer;
 }
 
 /// A sandbox with every field set.
@@ -499,7 +686,19 @@ fn assert_every_field_is_reviewed(
         create_request,
         launch_rights,
         worker_process,
+        custody,
     } = session;
+    if let Some(custody) = custody {
+        let Custody {
+            epoch: _,
+            state,
+            move_id: _,
+            peer: _,
+            since: _,
+            may_hold_newer_work: _,
+        } = &**custody;
+        let _: &CustodyState = state;
+    }
     let _: &DesiredState = desired_state;
     let _: &Option<ActiveAgentOrigin> = active_agent_origin;
     if let Some(LaunchRights {
@@ -595,6 +794,9 @@ fn assert_every_field_is_reviewed(
         children: _,
         placement: _,
         output_force_closed: _,
+        // Never stored: the daemon publishes both from other records.
+        custody: _,
+        preparation: _,
         metadata: _,
         spawned_by: _,
         skip_repo_hooks: _,
@@ -756,6 +958,12 @@ fn record_kind_values() -> Vec<String> {
         Record::Resume(..) => Record::Resume(Box::new(resume())),
         Record::Worktree(..) => Record::Worktree(worktree()),
         Record::Project(..) => Record::Project(project()),
+        Record::Move(..) => Record::Move(Box::new(
+            serde_json::from_value::<MoveRecord>(move_json()).expect("move")
+        )),
+        Record::Checkpoint(..) => Record::Checkpoint(Box::new(
+            serde_json::from_value::<CheckpointRecord>(checkpoint_json()).expect("checkpoint")
+        )),
     )
 }
 
@@ -939,6 +1147,43 @@ fn persisted_enums() -> Vec<EnumEntry> {
         under(RESUME_ROOTS, "native_reference_provenance"),
         unit_values!(NativeReferenceProvenance: Reported, Assigned),
     );
+    let custody_state = unit_values!(
+        CustodyState: Owner, Fenced, Releasing, Away, Superseded, Conflict; skip Unknown
+    );
+    add(own("session.custody.state"), custody_state);
+    add(own("move.role"), unit_values!(MoveRole: Source, Target));
+    add(
+        own("checkpoint.role"),
+        unit_values!(MoveRole: Source, Target),
+    );
+    add(
+        own("move.step"),
+        unit_values!(
+            MoveStep: Requested, Waiting, Fenced, Stopping, Captured, Staged, Releasing, Away,
+            RolledBack, TakenBack, Staging, Committed, Starting, Running, NeedsAttention,
+            StartFailed, Revoked; skip Unknown
+        ),
+    );
+    add(
+        own("move.request.when"),
+        unit_values!(MoveWhen: Idle, WaitTurn, Now),
+    );
+    add(
+        own("move.request.on_background"),
+        unit_values!(BackgroundPolicy: Refuse, End),
+    );
+    add(
+        own("move.requested_by"),
+        unit_values!(MoveRequester: Owner, Session, Lid),
+    );
+    add(
+        own("move.outcome"),
+        unit_values!(MoveOutcome: Committed, Revoked),
+    );
+    add(
+        own("move.post_create"),
+        unit_values!(PostCreate: Pending, Started, Failed, Done),
+    );
     registry
 }
 
@@ -1079,6 +1324,56 @@ const ABSOLUTE_FREE: &[&str] = &[
     "session.runtime.generation",
     "session.runtime.executable",
     "session.runtime.reason",
+    "session.custody.move_id",
+    "session.custody.since",
+    "session.custody.peer.host_id",
+    "session.custody.peer.overlay",
+    "session.custody.peer.peer_id",
+    "session.custody.peer.label",
+    "checkpoint.session_id",
+    "checkpoint.peer.host_id",
+    "checkpoint.peer.overlay",
+    "checkpoint.peer.peer_id",
+    "checkpoint.peer.label",
+    "checkpoint.complete.checkpoint_id",
+    "checkpoint.complete.captured_at",
+    "checkpoint.complete.manifest_digest",
+    "checkpoint.complete.prepared_commit",
+    "checkpoint.complete.repository",
+    "checkpoint.complete.kept_in",
+    "checkpoint.complete.kept[]",
+    "checkpoint.complete.credential_files[]",
+    "checkpoint.pending.checkpoint_id",
+    "checkpoint.pending.captured_at",
+    "checkpoint.pending.manifest_digest",
+    "checkpoint.pending.prepared_commit",
+    "checkpoint.pending.repository",
+    "checkpoint.pending.kept_in",
+    "checkpoint.pending.kept[]",
+    "checkpoint.pending.credential_files[]",
+    "checkpoint.paused",
+    "move.checkpoint_id",
+    "checkpoint.sent[].checkpoint_id",
+    "checkpoint.sent[].tree_digest",
+    "checkpoint.updated_at",
+    "move.move_id",
+    "move.session_id",
+    "move.peer.host_id",
+    "move.peer.overlay",
+    "move.peer.peer_id",
+    "move.peer.label",
+    "move.notice_owner.host_id",
+    "move.notice_owner.overlay",
+    "move.notice_owner.peer_id",
+    "move.notice_owner.label",
+    "move.manifest_digest",
+    "move.request.deadline_at",
+    "move.sent.tree_digest",
+    "move.sent.conversation",
+    "move.sent.companions",
+    "move.reason",
+    "move.created_at",
+    "move.updated_at",
 ];
 
 /// String-valued leaves that are not a closed enum: ids, paths, timestamps,
@@ -1155,6 +1450,15 @@ fn sampled_shape() -> (BTreeSet<String>, Leaves) {
     label("worktree", paths, found);
     let (project, paths, found) = typed::<ProjectRecord>(&project_json(), Record::Project);
     label("project", paths, found);
+    let (moved, paths, found) =
+        typed::<MoveRecord>(&move_json(), |record| Record::Move(Box::new(record)));
+    label("move", paths, found);
+    assert_every_move_field_is_reviewed(&moved);
+    let (checkpoint, paths, found) = typed::<CheckpointRecord>(&checkpoint_json(), |record| {
+        Record::Checkpoint(Box::new(record))
+    });
+    label("checkpoint", paths, found);
+    assert_every_checkpoint_field_is_reviewed(&checkpoint);
     let wrap = |record| Record::Session(Box::new(record));
     let (session, session_paths, mut session_leaves) =
         typed::<SessionRecord>(&session_json(), wrap);

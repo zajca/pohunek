@@ -1,5 +1,6 @@
 //! User/initial input framing and PTY delivery.
 
+use super::custody::{admit, CustodyUse};
 use std::sync::Arc;
 
 use pohunek_worker_protocol::{InputFragment as WorkerInputFragment, SecretBytes};
@@ -189,6 +190,8 @@ impl SessionRegistry {
         let deadline_ms = wait.timeout_ms.unwrap_or(protocol::MAX_SESSION_WAIT_MS);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(u64::from(deadline_ms));
         self.ensure_not_external(&params.session_id).await?;
+        self.ensure_custody(&params.session_id, CustodyUse::Input)
+            .await?;
         let mut events = self.subscribe();
         let _waiter_permit = self.acquire_waiter(&params.session_id)?;
         let _evidence_watch = self.watch_activity_evidence(&params.session_id);
@@ -351,6 +354,7 @@ impl SessionRegistry {
             let entry = sessions
                 .get(session_id)
                 .ok_or_else(|| session_not_found(&session_id.0))?;
+            admit(entry.custody.as_deref(), CustodyUse::Input)?;
             input_runtime_identity(entry, session_id)?;
             // A caller that bound its write to one runtime must not type into
             // the runtime that replaced it: the wait between the decision and
@@ -611,6 +615,7 @@ impl SessionRegistry {
             let entry = sessions
                 .get(session_id)
                 .ok_or_else(|| session_not_found(&session_id.0))?;
+            admit(entry.custody.as_deref(), CustodyUse::Input)?;
             let runtime = input_runtime_identity(entry, session_id)?;
             reject_blocked_wait(entry.info.activity)?;
             let worker = match &entry.runtime {
@@ -849,7 +854,7 @@ impl SessionRegistry {
         }
     }
 
-    async fn input_gate(
+    pub(super) async fn input_gate(
         &self,
         session_id: &SessionId,
     ) -> Result<std::sync::Arc<tokio::sync::Mutex<()>>, ProtocolError> {

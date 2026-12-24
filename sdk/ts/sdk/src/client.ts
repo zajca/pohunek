@@ -49,12 +49,15 @@ import type { ConnectOptions, ControlChannel, ResolvedConnectOptions, Transport 
 import {
   resolveConnectOptions,
   SESSION_LOSS_GROUPS_REQUEST_BUDGET_MS,
+  SESSION_MOVE_REQUEST_BUDGET_MS,
   SESSION_NEW_REQUEST_BUDGET_MS,
   SANDBOX_TAKE_REQUEST_BUDGET_MS,
   SESSION_REMOVE_REQUEST_BUDGET_MS,
   SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
   SESSION_RESUME_REQUEST_BUDGET_MS,
   SESSION_STOP_REQUEST_BUDGET_MS,
+  SESSION_TAKE_BACK_REQUEST_BUDGET_MS,
+  SESSION_TAKE_OVER_REQUEST_BUDGET_MS,
 } from "./transport";
 import { WsTransport } from "./transport-ws";
 
@@ -183,6 +186,27 @@ export class Client {
         "session.stop",
         params as Methods["session.stop"]["params"],
         SESSION_STOP_REQUEST_BUDGET_MS,
+      );
+    }
+    if (method === "session.move") {
+      return this.callDedicated(
+        "session.move",
+        params as Methods["session.move"]["params"],
+        SESSION_MOVE_REQUEST_BUDGET_MS,
+      );
+    }
+    if (method === "session.take_back") {
+      return this.callDedicated(
+        "session.take_back",
+        params as Methods["session.take_back"]["params"],
+        SESSION_TAKE_BACK_REQUEST_BUDGET_MS,
+      );
+    }
+    if (method === "session.take_over") {
+      return this.callDedicated(
+        "session.take_over",
+        params as Methods["session.take_over"]["params"],
+        SESSION_TAKE_OVER_REQUEST_BUDGET_MS,
       );
     }
     if (
@@ -923,6 +947,9 @@ export class Client {
       | "session.remove_tree"
       | "sandbox.take"
       | "session.diff"
+      | "session.take_over"
+      | "session.move"
+      | "session.take_back"
       | "session.input"
       | "session.output"
       | "session.search"
@@ -945,6 +972,8 @@ export class Client {
     const inherited = shared.poisoned === undefined ? shared.selectedVersion : undefined;
     const lifecycle = LIFECYCLE_OPERATIONS.get(method);
     const chosenWins = isLifecycleMethod(method) || method === "sandbox.take" || method === "session.diff";
+    // A plan changes nothing, so its deadline leaves nothing unknown.
+    const changes = !isPlan(method, snapshot);
     const requestTimeoutMs = chosenWins && this.options.explicitRequestTimeoutMs !== undefined
       ? this.options.explicitRequestTimeoutMs
       : Math.max(this.options.requestTimeoutMs, wireTimeoutMs + DEDICATED_REQUEST_HEADROOM_MS);
@@ -959,7 +988,7 @@ export class Client {
       this.ensureOpen();
       return await client.callDirect(method, snapshot);
     } catch (error: unknown) {
-      if (lifecycle !== undefined && error instanceof ClientError && error.kind === "requestTimeout") {
+      if (lifecycle !== undefined && changes && error instanceof ClientError && error.kind === "requestTimeout") {
         throw ClientError.lifecycleOutcomeUnknown(lifecycle, this.remoteHost, requestTimeoutMs);
       }
       throw error;
@@ -1037,7 +1066,19 @@ const LIFECYCLE_OPERATIONS: ReadonlyMap<string, LifecycleOperation> = new Map([
   ["session.remove_accepting_unconfirmed", "remove"],
   ["session.remove_discarding_work", "remove"],
   ["session.remove_tree", "remove_tree"],
+  ["session.take_over", "take_over"],
+  ["session.move", "move"],
+  ["session.take_back", "take_back"],
 ]);
+
+/** Whether the request only asks what a move or a take-over would meet. */
+function isPlan(method: string, params: unknown): boolean {
+  if (method === "session.move") {
+    return (params as Methods["session.move"]["params"]).plan_only === true;
+  }
+  return method === "session.take_over"
+    && (params as Methods["session.take_over"]["params"]).confirm !== true;
+}
 
 /** Whether an explicit request timeout replaces the method's dedicated budget. */
 function isLifecycleMethod(method: string): boolean {

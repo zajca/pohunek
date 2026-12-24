@@ -73,6 +73,20 @@ fn changes_session(method: &str) -> bool {
         method,
         method::SESSION_NEW
             | method::SESSION_ADOPT
+            | method::SESSION_MOVE
+            | method::SESSION_MOVE_CANCEL
+            | method::SESSION_TAKE_BACK
+            | method::SESSION_KEEP
+            | method::SESSION_TAKE_OVER
+            | method::MOVE_ALLOW_TARGET
+            | method::MOVE_ALLOW_SOURCE
+            | method::HANDOVER_CHECK
+            | method::HANDOVER_STAGE
+            | method::HANDOVER_COMMIT
+            | method::HANDOVER_PREPARE_COMPLETE
+            | method::HANDOVER_PREPARE_DROP
+            | method::HANDOVER_RESOLVE
+            | method::HANDOVER_SUPERSEDE
             | method::SESSION_STOP
             | method::SESSION_RESUME
             | method::SESSION_REMOVE
@@ -187,6 +201,12 @@ pub(crate) fn record_attach_refusal(
         reason = %reason,
         "session right refused"
     );
+}
+
+/// Writes the audit entry of a part stream of a move. The bytes are session
+/// content and are never logged.
+pub(crate) fn record_move_stream(caller: Caller, session: Option<&str>, error_code: Option<&str>) {
+    emit(caller, "handover.stream", session, error_code, (None, None));
 }
 
 /// Writes the audit entry of an attach stream redemption.

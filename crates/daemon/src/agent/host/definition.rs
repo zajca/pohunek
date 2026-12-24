@@ -32,6 +32,7 @@ use super::launch_env::DescriptorLaunchEnv;
 use super::naming::{NamingLaunchArgs, SESSION_NAME_PLACEHOLDER};
 use super::placement::{Placement, RawPlacement};
 use super::transcripts::Transcripts;
+use super::transfer::{RawTransfer, Transfer};
 use crate::agent::{
     AssignedPrefix, AssignedReference, ExistenceDecl, InputRules, InputTextPolicy, NativeArgs,
     NativeLaunchError, NativeReferenceError, NativeReferenceStrategy, NativeSessionLaunch,
@@ -464,6 +465,9 @@ pub struct RuntimeDefinition {
     /// Where below the config home the agent writes transcripts and which
     /// compiled parser reads them; `None` for a runtime that declares none.
     transcripts: Option<Transcripts>,
+    /// What a session move carries of one conversation; `None` for a runtime
+    /// whose sessions cannot move.
+    transfer: Option<Transfer>,
     /// The existence check recovery runs on a hook runtime's id-kind
     /// reference, as declared by `[native_reference.existence]`; `None` for a
     /// hook runtime that leaves the check undeclared.
@@ -620,6 +624,7 @@ impl RuntimeDefinition {
             config_home: None,
             agent_skill: None,
             transcripts: None,
+            transfer: None,
             hook_existence: None,
             assigned_prefix,
             startup_grace: None,
@@ -710,6 +715,23 @@ impl RuntimeDefinition {
             });
         }
         self.transcripts = Some(transcripts);
+        Ok(self)
+    }
+
+    /// This definition declaring `transfer` as what a session move carries.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DefinitionError::Field`] when the definition declares no
+    /// config home, which the conversation tree is relative to.
+    pub fn with_transfer(mut self, transfer: Transfer) -> Result<Self, DefinitionError> {
+        if self.config_home.is_none() {
+            return Err(DefinitionError::Field {
+                field: "transfer",
+                reason: "requires a [config_home] table",
+            });
+        }
+        self.transfer = Some(transfer);
         Ok(self)
     }
 
@@ -835,7 +857,13 @@ impl RuntimeDefinition {
             None => definition,
         };
         let definition = with_declared_startup_grace(definition, raw.input.startup_grace_ms)?;
-        with_declared_files(definition, config_home, transcripts, raw.agent_skill)
+        with_declared_files(
+            definition,
+            config_home,
+            transcripts,
+            raw.transfer.as_ref(),
+            raw.agent_skill,
+        )
     }
 
     /// The `[placement]` declaration, `None` for a runtime that declares none.
@@ -1017,6 +1045,13 @@ impl RuntimeDefinition {
         self.transcripts.as_ref()
     }
 
+    /// What a session move carries of one conversation, when the descriptor
+    /// declares it.
+    #[must_use]
+    pub fn transfer(&self) -> Option<&Transfer> {
+        self.transfer.as_ref()
+    }
+
     /// The existence check recovery runs on a hook runtime's id-kind
     /// reference, when the descriptor declares one under
     /// `[native_reference.existence]`.
@@ -1044,6 +1079,7 @@ fn with_declared_files(
     definition: RuntimeDefinition,
     config_home: Option<ConfigHome>,
     transcripts: Option<Transcripts>,
+    transfer: Option<&RawTransfer>,
     agent_skill: Option<RawAgentSkill>,
 ) -> Result<RuntimeDefinition, DefinitionError> {
     let definition = match config_home {
@@ -1052,6 +1088,10 @@ fn with_declared_files(
     };
     let definition = match transcripts {
         Some(transcripts) => definition.with_transcripts(transcripts)?,
+        None => definition,
+    };
+    let definition = match transfer {
+        Some(transfer) => definition.with_transfer(transfer.validated()?)?,
         None => definition,
     };
     match agent_skill {
@@ -1483,6 +1523,8 @@ pub(super) struct RawDefinition {
     transcripts: Option<RawTranscripts>,
     #[serde(default)]
     agent_skill: Option<RawAgentSkill>,
+    #[serde(default)]
+    transfer: Option<RawTransfer>,
 }
 
 #[derive(Debug, Deserialize)]

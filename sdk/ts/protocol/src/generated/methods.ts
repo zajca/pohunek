@@ -7,6 +7,21 @@ import type {
   CommandRunResult,
   DaemonDoctorResult,
   DaemonHealthResult,
+  HandoverCheckParams,
+  HandoverCheckResult,
+  HandoverOpenParams,
+  HandoverOpenResult,
+  HandoverPrepareCompleteParams,
+  HandoverPrepareCompleteResult,
+  HandoverPrepareDropParams,
+  HandoverPrepareDropResult,
+  HandoverPrepareParams,
+  HandoverResolveParams,
+  HandoverResolveResult,
+  HandoverStageParams,
+  HandoverStageResult,
+  HandoverSupersedeParams,
+  HandoverSupersedeResult,
   HookReview,
   HostCapabilities,
   HostDiscoverParams,
@@ -24,6 +39,9 @@ import type {
   IntegrationUninstallParams,
   IntegrationUninstallResult,
   JsonValue,
+  MoveAllowSourceParams,
+  MoveAllowTargetParams,
+  MovePeersResult,
   NotificationCreateParams,
   NotificationCreateResult,
   NotificationListParams,
@@ -89,18 +107,25 @@ import type {
   SessionInfo,
   SessionInputParams,
   SessionInputResult,
+  SessionKeepResult,
   SessionListParams,
   SessionLossGroupsParams,
   SessionLossGroupsResult,
+  SessionMoveCancelParams,
+  SessionMoveCancelResult,
+  SessionMoveParams,
+  SessionMoveResult,
   SessionNewParams,
   SessionNewResult,
   SessionOutputParams,
   SessionOutputResult,
+  SessionPreparedResult,
   SessionReadParams,
   SessionReadResult,
   SessionReleaseAgentParams,
   SessionReleaseAgentResult,
   SessionRemoveDiscardingWorkParams,
+  SessionRemoveParams,
   SessionRemoveResult,
   SessionRemoveTreeParams,
   SessionRemoveTreeResult,
@@ -123,6 +148,10 @@ import type {
   SessionSetMetadataParams,
   SessionSetMetadataResult,
   SessionStopResult,
+  SessionTakeBackParams,
+  SessionTakeBackResult,
+  SessionTakeOverParams,
+  SessionTakeOverResult,
   SessionWaitParams,
   SessionWaitResult,
   SessionWaitTurnParams,
@@ -138,6 +167,15 @@ export interface Methods {
   "command.run": { params: CommandRunParams; output: CommandRunResult };
   "daemon.doctor": { params: null; output: DaemonDoctorResult };
   "daemon.health": { params: null; output: DaemonHealthResult };
+  "handover.check": { params: HandoverCheckParams; output: HandoverCheckResult };
+  "handover.commit": { params: HandoverStageParams; output: HandoverResolveResult };
+  "handover.open": { params: HandoverOpenParams; output: HandoverOpenResult };
+  "handover.prepare": { params: HandoverPrepareParams; output: HandoverOpenResult };
+  "handover.prepare_complete": { params: HandoverPrepareCompleteParams; output: HandoverPrepareCompleteResult };
+  "handover.prepare_drop": { params: HandoverPrepareDropParams; output: HandoverPrepareDropResult };
+  "handover.resolve": { params: HandoverResolveParams; output: HandoverResolveResult };
+  "handover.stage": { params: HandoverStageParams; output: HandoverStageResult };
+  "handover.supersede": { params: HandoverSupersedeParams; output: HandoverSupersedeResult };
   "host.discover": { params: HostDiscoverParams; output: HostRecord[] };
   "host.governance.inspect": { params: null; output: HostGovernanceStatus };
   "host.inspect": { params: HostInspectParams | null; output: HostCapabilities };
@@ -146,6 +184,9 @@ export interface Methods {
   "integration.install": { params: IntegrationInstallParams; output: IntegrationInstallResult };
   "integration.status": { params: IntegrationStatusParams; output: IntegrationStatusResult };
   "integration.uninstall": { params: IntegrationUninstallParams; output: IntegrationUninstallResult };
+  "move.allow_source": { params: MoveAllowSourceParams; output: MovePeersResult };
+  "move.allow_target": { params: MoveAllowTargetParams; output: MovePeersResult };
+  "move.peers": { params: null; output: MovePeersResult };
   "notification.create": { params: NotificationCreateParams; output: NotificationCreateResult };
   "notification.list": { params: NotificationListParams; output: NotificationListResult };
   "package.bind_profile": { params: PackageBindProfileParams; output: PackageBindProfileResult };
@@ -185,14 +226,18 @@ export interface Methods {
   "session.diff": { params: SessionDiffParams; output: SessionDiffResult };
   "session.input": { params: SessionInputParams; output: SessionInputResult };
   "session.inspect": { params: SessionId; output: SessionInfo };
+  "session.keep": { params: SessionId; output: SessionKeepResult };
   "session.list": { params: SessionListParams; output: SessionInfo[] };
   "session.loss_groups": { params: SessionLossGroupsParams; output: SessionLossGroupsResult };
+  "session.move": { params: SessionMoveParams; output: SessionMoveResult };
+  "session.move_cancel": { params: SessionMoveCancelParams; output: SessionMoveCancelResult };
   "session.new": { params: SessionNewParams; output: SessionNewResult };
   "session.output": { params: SessionOutputParams; output: SessionOutputResult };
+  "session.prepared": { params: null; output: SessionPreparedResult };
   "session.read": { params: SessionReadParams; output: SessionReadResult };
   "session.release_agent": { params: SessionReleaseAgentParams; output: SessionReleaseAgentResult };
-  "session.remove": { params: SessionId; output: SessionRemoveResult };
-  "session.remove_accepting_unconfirmed": { params: SessionId; output: SessionRemoveResult };
+  "session.remove": { params: SessionRemoveParams; output: SessionRemoveResult };
+  "session.remove_accepting_unconfirmed": { params: SessionRemoveParams; output: SessionRemoveResult };
   "session.remove_discarding_work": { params: SessionRemoveDiscardingWorkParams; output: SessionRemoveResult };
   "session.remove_tree": { params: SessionRemoveTreeParams; output: SessionRemoveTreeResult };
   "session.rename": { params: SessionRenameParams; output: SessionRenameResult };
@@ -205,6 +250,8 @@ export interface Methods {
   "session.search": { params: SessionSearchParams; output: SessionSearchResult };
   "session.set_metadata": { params: SessionSetMetadataParams; output: SessionSetMetadataResult };
   "session.stop": { params: SessionId; output: SessionStopResult };
+  "session.take_back": { params: SessionTakeBackParams; output: SessionTakeBackResult };
+  "session.take_over": { params: SessionTakeOverParams; output: SessionTakeOverResult };
   "session.wait": { params: SessionWaitParams; output: SessionWaitResult };
   "session.wait_turn": { params: SessionWaitTurnParams; output: SessionWaitTurnResult };
   "subscribe": { params: null; output: JsonValue };
@@ -217,6 +264,15 @@ export const METHOD_NAMES = [
   "command.run",
   "daemon.doctor",
   "daemon.health",
+  "handover.check",
+  "handover.commit",
+  "handover.open",
+  "handover.prepare",
+  "handover.prepare_complete",
+  "handover.prepare_drop",
+  "handover.resolve",
+  "handover.stage",
+  "handover.supersede",
   "host.discover",
   "host.governance.inspect",
   "host.inspect",
@@ -225,6 +281,9 @@ export const METHOD_NAMES = [
   "integration.install",
   "integration.status",
   "integration.uninstall",
+  "move.allow_source",
+  "move.allow_target",
+  "move.peers",
   "notification.create",
   "notification.list",
   "package.bind_profile",
@@ -264,10 +323,14 @@ export const METHOD_NAMES = [
   "session.diff",
   "session.input",
   "session.inspect",
+  "session.keep",
   "session.list",
   "session.loss_groups",
+  "session.move",
+  "session.move_cancel",
   "session.new",
   "session.output",
+  "session.prepared",
   "session.read",
   "session.release_agent",
   "session.remove",
@@ -284,6 +347,8 @@ export const METHOD_NAMES = [
   "session.search",
   "session.set_metadata",
   "session.stop",
+  "session.take_back",
+  "session.take_over",
   "session.wait",
   "session.wait_turn",
   "subscribe",

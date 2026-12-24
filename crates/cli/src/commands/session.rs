@@ -43,6 +43,10 @@ pub(crate) use remove::run_remove;
 use super::hooks_question;
 use super::plugin::sanitize;
 pub(crate) use super::session_detection::run_detection;
+use super::session_labels::{
+    attach_ownership_label, preparation_label, prepared_credentials_label, print_inspect_note,
+    print_list_notes, removal_elsewhere, render_remove_tree_human, runs_here,
+};
 use super::{host_fanout, sandbox};
 use crate::client::{Client, PinnedHost};
 #[cfg(test)]
@@ -1070,6 +1074,9 @@ pub(crate) async fn run_list(
     let sessions = client.session_list(params).await?;
 
     print!("{}", render_list_output(&sessions, filters, output_mode)?);
+    if matches!(output_mode, ListOutputMode::Human | ListOutputMode::Tree) {
+        print_list_notes(&mut client, host, &sessions, !filters.is_empty()).await?;
+    }
 
     Ok(())
 }
@@ -1261,6 +1268,7 @@ pub(crate) async fn run_inspect(
         print!("{}", crate::commands::render_json(&info)?);
     } else {
         print!("{}", render_inspect_human(&info));
+        print_inspect_note(&mut client, host.label(), &info).await?;
     }
 
     Ok(())
@@ -1372,44 +1380,14 @@ pub(crate) async fn run_remove_tree(
             session_id: SessionId(target.session_id.clone()),
             accept_unconfirmed_cleanup,
         })
-        .await?;
+        .await
+        .map_err(|error| removal_elsewhere(error, host, target))?;
     if json {
         print!("{}", crate::commands::render_json(&result)?);
     } else {
         print!("{}", render_remove_tree_human(&result));
     }
     Ok(remove_tree_succeeded(&result, &target.session_id))
-}
-
-/// Renders one `session.remove_tree` node: the session, its outcome and the
-/// reason that kept or refused it, indented by depth.
-fn render_remove_tree_human(result: &SessionRemoveTreeResult) -> String {
-    let mut output = String::new();
-    for node in &result.sessions {
-        let indent = "  ".repeat(node.depth as usize);
-        let status = match node.outcome {
-            SessionTreeOutcome::Removed => "removed".to_owned(),
-            SessionTreeOutcome::Kept => match node.keep_reason {
-                Some(reason) => match node.hold {
-                    Some(hold) => format!("kept ({}: {})", reason.as_str(), hold.as_str()),
-                    None => format!("kept ({})", reason.as_str()),
-                },
-                None => "kept".to_owned(),
-            },
-            SessionTreeOutcome::Refused => match &node.error {
-                Some(error) => format!("refused ({}: {})", error.code, error.msg),
-                None => "refused".to_owned(),
-            },
-            SessionTreeOutcome::Unknown => "unknown".to_owned(),
-        };
-        let _ = writeln!(output, "{indent}{} {status}", node.session_id.0);
-    }
-    let _ = writeln!(
-        output,
-        "removed={} kept={} refused={}",
-        result.removed, result.kept, result.refused
-    );
-    output
 }
 
 /// Run `session input` against the daemon for `host`.
@@ -2704,16 +2682,29 @@ fn render_list_table(sessions: &[(&SessionInfo, u32)]) -> String {
         .max()
         .unwrap_or(0)
         .max("ACTIVITY".len());
+
+    // The column appears only when some listed session is prepared.
+    let now = now_ms();
+    let prepared_width = sessions
+        .iter()
+        .filter(|(session, _)| session.preparation.is_some())
+        .map(|(session, _)| preparation_label(session, now).len())
+        .max()
+        .map(|width| width.max("PREPARED".len()));
+    let prepared_cell =
+        |label: &str| prepared_width.map_or_else(String::new, |width| format!("{label:<width$}  "));
+
     let mut output = String::new();
     let _ = writeln!(
         output,
-        "{:<id_width$}  {:<name_width$}  {:<agent_width$}  {:<8}  {:<12}  {:<activity_width$}  {:<12}  {:<4}  {:<6}  {:<project_width$}  {:<branch_width$}  {:<4}  {:<9}  {:<background_width$}  CWD",
+        "{:<id_width$}  {:<name_width$}  {:<agent_width$}  {:<8}  {:<12}  {:<activity_width$}  {:<12}  {:<4}  {:<6}  {:<project_width$}  {:<branch_width$}  {:<4}  {:<9}  {:<background_width$}  {}CWD",
         "ID", "NAME", "AGENT", "ORIGIN", "STATE", "ACTIVITY", "SOURCE", "PID", "SIZE", "PROJECT", "BRANCH", "WARN", "SUBAGENTS", "BACKGROUND",
+        prepared_cell("PREPARED"),
     );
     for (session, depth) in sessions {
         let _ = writeln!(
             output,
-            "{:<id_width$}  {:<name_width$}  {:<agent_width$}  {:<8}  {:<12}  {:<activity_width$}  {:<12}  {:<4}  {:<6}  {:<project_width$}  {:<branch_width$}  {:<4}  {:<9}  {:<background_width$}  {}",
+            "{:<id_width$}  {:<name_width$}  {:<agent_width$}  {:<8}  {:<12}  {:<activity_width$}  {:<12}  {:<4}  {:<6}  {:<project_width$}  {:<branch_width$}  {:<4}  {:<9}  {:<background_width$}  {}{}",
             tree_id_label(&session.id.0, *depth),
             name_label(session),
             session_agent_label(session),
@@ -2728,6 +2719,7 @@ fn render_list_table(sessions: &[(&SessionInfo, u32)]) -> String {
             warn_count_label(session),
             subagent_count_label(session),
             background_count_label(session),
+            prepared_cell(&preparation_label(session, now)),
             session.cwd.display(),
         );
     }
@@ -2773,10 +2765,12 @@ fn render_list_footer(output: &mut String, sessions: &[&SessionInfo]) {
     // The WARN column only counts; a lost native recovery record needs its
     // recovery hint where the operator looks for the session.
     for session in sessions {
+        // A session another host runs is not recovered here; its note says so.
         if let Some(target) = session
             .native_session_id
             .as_deref()
             .or(session.native_session_path.as_deref())
+            .filter(|_| runs_here(session))
         {
             let _ = writeln!(
                 output,
@@ -3012,22 +3006,6 @@ fn has_worktree_drift(info: &SessionInfo) -> bool {
         .is_some_and(|worktree_path| !info.cwd.starts_with(worktree_path))
 }
 
-/// The ownership row: the current owner's label and how many clients are
-/// attached to the session, as the daemon reported the view.
-fn attach_ownership_label(ownership: Option<&protocol::SessionAttachOwnership>) -> String {
-    let Some(ownership) = ownership else {
-        return "<none>".to_owned();
-    };
-    let clients = ownership.clients.len();
-    match ownership.owner.as_ref() {
-        Some(owner) => format!(
-            "{} ({clients} attached)",
-            owner.client_label.as_deref().unwrap_or("<unlabelled>")
-        ),
-        None => format!("none ({clients} attached)"),
-    }
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "one row per inspect field keeps the listing order readable"
@@ -3047,6 +3025,8 @@ fn render_inspect_human(info: &SessionInfo) -> String {
         ("rows", info.rows.to_string()),
         ("state", state_label(info.state).to_owned()),
         ("condition", info.condition().as_str().to_owned()),
+        ("prepared", preparation_label(info, now_ms())),
+        ("prepared_credentials", prepared_credentials_label(info)),
         (
             "attach_ownership",
             attach_ownership_label(info.attach_ownership.as_ref()),
@@ -3318,7 +3298,7 @@ const SECONDS_PER_DAY: u64 = 86_400;
 
 /// Compact age of an elapsed duration in milliseconds, such as `45s`, `3m`,
 /// `2h` or `1d`.
-fn format_age(age_ms: u64) -> String {
+pub(super) fn format_age(age_ms: u64) -> String {
     let seconds = age_ms / MS_PER_SECOND;
     if seconds < SECONDS_PER_MINUTE {
         format!("{seconds}s")
@@ -3661,6 +3641,8 @@ mod tests {
             children: None,
             placement: None,
             output_force_closed: false,
+            preparation: None,
+            custody: None,
             created_at: "2026-06-17T10:00:00Z".to_owned(),
             updated_at: "2026-06-17T10:01:00Z".to_owned(),
             ended_at: None,
@@ -4567,6 +4549,7 @@ mod tests {
                     accept_unconfirmed_cleanup,
                     false,
                     false,
+                    false,
                     true,
                 )
                 .await
@@ -4632,6 +4615,7 @@ mod tests {
                             &PinnedHost::local(),
                             paths,
                             target,
+                            false,
                             false,
                             false,
                             false,

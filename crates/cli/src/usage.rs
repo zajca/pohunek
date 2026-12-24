@@ -143,7 +143,8 @@ pub(crate) fn command_line_hosts(cli: &Cli) -> Vec<&str> {
         | Commands::Integration { .. }
         | Commands::Notifications { .. }
         | Commands::Project { .. }
-        | Commands::Assistant { .. } => vec![global],
+        | Commands::Assistant { .. }
+        | Commands::Move { .. } => vec![global],
     }
 }
 
@@ -165,6 +166,7 @@ fn session_action_hosts<'a>(action: &'a SessionAction, global: &'a str) -> Vec<&
         | SessionAction::Rename { target, .. }
         | SessionAction::Adopt { target, .. }
         | SessionAction::Diff { target, .. } => vec![target_host(target, global)],
+        SessionAction::Moving(action) => action.hosts(global),
         SessionAction::Recovery(action) => action.hosts(global),
         SessionAction::Wait { target, .. } if !target.is_empty() => target
             .iter()

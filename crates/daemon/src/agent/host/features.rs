@@ -245,6 +245,10 @@ pub(super) const RUNTIME_FEATURES: &[RuntimeFeature] = &[
         id: "version-probe-deny-list-v1",
         since: "0.48.0",
     },
+    RuntimeFeature {
+        id: "transfer-v1",
+        since: "0.50.0",
+    },
 ];
 
 /// The ids of [`RUNTIME_FEATURES`], in registry order: what `host.inspect`
@@ -383,6 +387,10 @@ pub(super) const FEATURE_GATES: &[FeatureGate] = &[
     FeatureGate {
         feature: "version-probe-deny-list-v1",
         rule: GateRule::Key("runtime.version_probe.deny"),
+    },
+    FeatureGate {
+        feature: "transfer-v1",
+        rule: GateRule::Key("transfer"),
     },
 ];
 

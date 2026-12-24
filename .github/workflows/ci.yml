@@ -270,9 +270,9 @@ jobs:
     permissions:
       contents: read
       actions: write
-    # The test phase takes about 450 s on macos-15; the rest covers toolchain, cache
-    # restore and a cold build.
-    timeout-minutes: 45
+    # The test phase takes up to about 35 minutes on macos-15 and a cold build about
+    # 11 minutes; the rest covers toolchain and cache restore.
+    timeout-minutes: 75
     env:
       # Compile against the oldest supported macOS, 14.0; acceptance runs on 15 only.
       MACOSX_DEPLOYMENT_TARGET: "14.0"

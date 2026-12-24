@@ -1405,10 +1405,14 @@ impl Escalation {
             );
             (worker, expected, previous_desired_state, intent)
         };
-        let committed = match registry
-            .commit_intent(&id, intent, "its stop intent", "session_stop_intent_busy")
-            .await
-            .expect("commit the stop intent")
+        let committed = match Box::pin(registry.commit_intent(
+            &id,
+            intent,
+            "its stop intent",
+            "session_stop_intent_busy",
+        ))
+        .await
+        .expect("commit the stop intent")
         {
             crate::session::IntentCommit::Committed { intent, previous } => {
                 Box::new(crate::session::conflict_stop::CommittedStop {

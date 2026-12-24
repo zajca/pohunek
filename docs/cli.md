@@ -10,7 +10,7 @@ agent-facing operating guide for the same commands.
 Every command accepts `--host <name>` (default `local`), and nearly all of
 them `--json` for machine-readable output.
 
-The commands without `--json` are `attach`, `bridge`, `completions`, `daemon start`, `plugin run`, `prompt render` and `service lock`.
+The commands without `--json` are `attach`, `bridge`, `completions`, `daemon start`, `move allow-from`, `move allow-to`, `plugin run`, `prompt render`, `service lock`, `session keep` and `session take-back`.
 
 Session targets are `<session-id>` or
 `<host>/<session-id>`. A discovered route uses
@@ -221,6 +221,35 @@ static peers. Errors and output keep the name you typed.
 | `pohunek bridge` | Forward this process's standard streams to the owner-only daemon socket of the machine it runs on. It is the remote half of an SSH host — the CLI runs `ssh -o BatchMode=yes <host> pohunek bridge` — so the daemon sees an ordinary local owner connection. Purely local: a remote `--host` is refused with `local_only_command`. Nothing is parsed or rewritten: one byte pipe carries the control protocol and an attach stream alike, and a missing or refused socket fails with the existing `daemon_unreachable`. |
 
 `--preflight-budget <SECONDS>` (1 to 300, default 20) sets the probe and reference-check budget of this release's upgrade preflight only. A rollback judges with the previous release's daemon, which does not take the flag, so the rollback's preflight always uses the default budget.
+
+### Moving a session between hosts
+
+A session can move to another of your hosts with its conversation, branch and
+uncommitted work. The two hosts are set up once: run `pohunek session move <host>`
+and follow what it prints (it asks to allow the repository here and names the
+`pohunek move allow-from` command to run on `<host>`). A daemon that predates
+moves answers `session_move_unsupported`. A session that runs in a sandbox stays on its
+host, and a project that requires a sandbox takes no moved session.
+
+| Command | What it does |
+|---|---|
+| `pohunek session move <host> [<session>] [--all] [--dry-run] [--end-background] [--no-wait] [--wait-limit <duration>] [--json] [--cancel]` | Moves a session to `<host>`, named as `pohunek host list` names it. Without `<session>` it is the session the command runs inside, else the one whose worktree holds the current directory; none or several is a refusal that lists them. Every question comes first, and only to a person at a terminal: whether sessions of the repository may move there, when this host does not allow it yet, and whether work the agent left running may end. Then it waits for what passes by itself: a `<host>` that does not accept this host yet (the command to run there is printed), and a working agent, until the end of its turn. Ctrl-C while it waits changes nothing. Without a terminal and with `--json` it asks nothing, waits for the agent at most 30 minutes or `--wait-limit`, and a missing folder trust on the target blocks the move; `--no-wait` refuses a working agent. After the move started, Ctrl-C stops the watching, not the move. A refusal says what to do next and changes nothing. A session that runs it for itself is asked nothing and gets its answer at once: the move follows its turn, after the owner's approval unless the host is allowed with `--session-may-move allow`. The owner approves by running the same command for that session, which names the background work the move would end; `--no-wait` with a working agent approves nothing, and when `--wait-limit` or the 30 minutes pass the request stays approved and the result is `still_waiting`. `--cancel` withdraws a move that has not started. `--json` prints one result with `outcome` (`moved`, `planned`, `refused`, `stayed`, `unknown`, `interrupted`, `start_failed`, `lost`, `requested`, `cancelled`, `still_waiting`). `--all` moves every running session of this host, one result each; stopped sessions stay and are counted. The result also carries `commands`, each next step as `command`, a stable `effect` (`move`, `move_ending_background`, `move_waiting_longer`, `approve_move`, `cancel_request`, `resume`, `inspect`, `open`, `allow_target`, `allow_source`; the notes about moved sessions and `take-over` also give `keep_this_copy`, `keep_other_copy`, `delete_newer_work` (the one that destroys work), `dismiss_note`, `plan_take_over`, `take_over`, `move_here`, `allow_prepare`) and a `description`. A command names its host with `--host` when that is not this machine and quotes its arguments for a shell. A command that a host takes only from itself (`take-back`, `take-over`, `move allow-to`, `move allow-from`) is printed without `--host` and carries the host to run it on in `host`; the text reads `on <host>, run: <command>`. `pohunek attach` takes the name of a moved session as well as its id. |
+| `pohunek session rm <target> --yes` | The daemon refuses to remove a moved session whose copy here alone holds newer work (`session_remove_newer_work`). At a terminal the command asks, default no; `--yes` answers it, and without a terminal and with `--json` the flag is needed. |
+| `pohunek session keep <target>` | Stops showing that another host has newer work of this session. Nothing is deleted on either host; newer work brought again shows it again. |
+| `pohunek session inspect <target>` | For a session that is sent ahead, `prepared` says how old the state the other host holds is, and `prepared_credentials` names the untracked files among it that look like credentials. |
+| `pohunek session list --moved` | One entry for every session another host has a part in, with the commands for what is open. |
+| `pohunek session take-over [<session>] [--yes] [--json]` | Starts a session here from what its host sent ahead, while that host does not answer. The daemon takes this from its own machine only: with a `--host` reached over an overlay it is refused. Without `<session>` the only one that can be started is meant, and several are listed. The question says how old that state is; anything done there later is not included and stays on that host. A host that answers is offered a move instead, which brings everything. `--json` prints one result with `outcome` (`listed`, `confirm_needed`, `taken_over`, `conflict`, `refused`). |
+| `pohunek session take-back <session> [--yes]` | Owns a moved session on this host again when the other host is gone. The daemon takes this from its own machine only: with a `--host` reached over an overlay it is refused, and the command to run on that host is printed. A copy there may keep running until that host is reached, and work done there is not included. |
+| `pohunek move allow-to <host> [--project <repository>]... [--session-may-move ask\|allow]` | Lets sessions of a repository, or of the one in this directory, move to `<host>`. Repositories already allowed stay. An entry recorded for the same daemon or the same overlay peer under another identity, as after a reinstall, is replaced, and what it allowed is named and not carried over. |
+| `pohunek move allow-to <host> --prepare` / `--no-prepare` | Also sends the sessions of the repository to `<host>` after each finished turn, so that they can be taken over there while this host is off; or stops doing so. |
+| `pohunek move allow-from <host>` | Accepts sessions `<host>` moves here. Run it on the target once; it replaces an earlier entry of the same host. |
+
+The uncommitted files of a moved session stay where they were: the worktree on
+the old host is not touched, and `pohunek session inspect <id>` there shows it
+as `cwd`. They travel with the move as well, so the copy on the target has them.
+The conversation put away on the old host is removed after `[move]
+max_age_days`, whatever the worktree holds. A terminal attached to a session
+that moves follows it.
 
 ### Working across hosts
 

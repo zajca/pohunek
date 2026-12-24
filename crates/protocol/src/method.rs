@@ -10,11 +10,16 @@ use serde::Serialize;
 
 use crate::{
     AssistantMaterializeParams, AssistantMaterializeResult, CommandRunParams, CommandRunResult,
-    DaemonDoctorResult, DaemonHealthResult, HookReview, HostCapabilities, HostDiscoverParams,
-    HostGovernanceStatus, HostRecord, HostResolution, HostResolveParams, IntegrationDoctorParams,
-    IntegrationDoctorResult, IntegrationInstallParams, IntegrationInstallResult,
-    IntegrationStatusParams, IntegrationStatusResult, IntegrationUninstallParams,
-    IntegrationUninstallResult, NotificationCreateParams, NotificationCreateResult,
+    DaemonDoctorResult, DaemonHealthResult, HandoverCheckParams, HandoverCheckResult,
+    HandoverOpenParams, HandoverOpenResult, HandoverPrepareCompleteParams,
+    HandoverPrepareCompleteResult, HandoverPrepareDropParams, HandoverPrepareDropResult,
+    HandoverPrepareParams, HandoverResolveParams, HandoverResolveResult, HandoverStageParams,
+    HandoverStageResult, HandoverSupersedeParams, HandoverSupersedeResult, HookReview,
+    HostCapabilities, HostDiscoverParams, HostGovernanceStatus, HostRecord, HostResolution,
+    HostResolveParams, IntegrationDoctorParams, IntegrationDoctorResult, IntegrationInstallParams,
+    IntegrationInstallResult, IntegrationStatusParams, IntegrationStatusResult,
+    IntegrationUninstallParams, IntegrationUninstallResult, MoveAllowSourceParams,
+    MoveAllowTargetParams, MovePeersResult, NotificationCreateParams, NotificationCreateResult,
     NotificationListParams, NotificationListResult, PackageBindProfileParams,
     PackageBindProfileResult, PackageChangeResult, PackageCreatePresetParams,
     PackageCreateProfileParams, PackageCreateProfileResult, PackageDoctorParams,
@@ -31,16 +36,19 @@ use crate::{
     SessionAttachParams, SessionAttachResult, SessionClaimOwnershipParams,
     SessionClaimOwnershipResult, SessionDetachParams, SessionDetachResult, SessionDetectionParams,
     SessionDetectionResult, SessionDiffParams, SessionDiffResult, SessionId, SessionInfo,
-    SessionInputParams, SessionInputResult, SessionListParams, SessionLossGroupsParams,
-    SessionLossGroupsResult, SessionNewParams, SessionNewResult, SessionOutputParams,
-    SessionOutputResult, SessionReadParams, SessionReadResult, SessionReleaseAgentParams,
-    SessionReleaseAgentResult, SessionRemoveDiscardingWorkParams, SessionRemoveResult,
+    SessionInputParams, SessionInputResult, SessionKeepResult, SessionListParams,
+    SessionLossGroupsParams, SessionLossGroupsResult, SessionMoveCancelParams,
+    SessionMoveCancelResult, SessionMoveParams, SessionMoveResult, SessionNewParams,
+    SessionNewResult, SessionOutputParams, SessionOutputResult, SessionPreparedResult,
+    SessionReadParams, SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult,
+    SessionRemoveDiscardingWorkParams, SessionRemoveParams, SessionRemoveResult,
     SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult,
     SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
     SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
     SessionResumeResult, SessionRetentionParams, SessionRetentionResult, SessionScreenParams,
     SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams,
-    SessionSetMetadataResult, SessionStopResult, SessionWaitParams, SessionWaitResult,
+    SessionSetMetadataResult, SessionStopResult, SessionTakeBackParams, SessionTakeBackResult,
+    SessionTakeOverParams, SessionTakeOverResult, SessionWaitParams, SessionWaitResult,
     SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams, SetupResolveResult,
     WorktreeRemoveParams, WorktreeRemoveResult,
 };
@@ -203,9 +211,9 @@ method_table!(
     SessionRemove,
     SESSION_REMOVE,
     "session.remove",
-    SessionId,
+    SessionRemoveParams,
     SessionRemoveResult,
-    "SessionId",
+    "SessionRemoveParams",
     "SessionRemoveResult";
 
     /// Evict a session like `session.remove`, but accept the unreadable-marker
@@ -215,9 +223,9 @@ method_table!(
     SessionRemoveAcceptingUnconfirmed,
     SESSION_REMOVE_ACCEPTING_UNCONFIRMED,
     "session.remove_accepting_unconfirmed",
-    SessionId,
+    SessionRemoveParams,
     SessionRemoveResult,
-    "SessionId",
+    "SessionRemoveParams",
     "SessionRemoveResult";
 
     /// [`SessionRemove`] that also deletes work of the session's sandbox that
@@ -256,6 +264,168 @@ method_table!(
     SessionAdoptResult,
     "SessionAdoptParams",
     "SessionAdoptResult";
+
+    /// Move a session to another host.
+    SessionMove,
+    SESSION_MOVE,
+    "session.move",
+    SessionMoveParams,
+    SessionMoveResult,
+    "SessionMoveParams",
+    "SessionMoveResult";
+
+    /// Withdraw a move that has not started yet.
+    SessionMoveCancel,
+    SESSION_MOVE_CANCEL,
+    "session.move_cancel",
+    SessionMoveCancelParams,
+    SessionMoveCancelResult,
+    "SessionMoveCancelParams",
+    "SessionMoveCancelResult";
+
+    /// Return the ownership of a moved session to this host.
+    SessionTakeBack,
+    SESSION_TAKE_BACK,
+    "session.take_back",
+    SessionTakeBackParams,
+    SessionTakeBackResult,
+    "SessionTakeBackParams",
+    "SessionTakeBackResult";
+
+    /// Stop saying that another host has newer work of a session.
+    SessionKeep,
+    SESSION_KEEP,
+    "session.keep",
+    SessionId,
+    SessionKeepResult,
+    "SessionId",
+    "SessionKeepResult";
+
+    /// Start a session here from what the host that owns it sent ahead.
+    SessionTakeOver,
+    SESSION_TAKE_OVER,
+    "session.take_over",
+    SessionTakeOverParams,
+    SessionTakeOverResult,
+    "SessionTakeOverParams",
+    "SessionTakeOverResult";
+
+    /// Read which sessions of other hosts can be taken over here.
+    SessionPrepared,
+    SESSION_PREPARED,
+    "session.prepared",
+    (),
+    SessionPreparedResult,
+    "null",
+    "SessionPreparedResult";
+
+    /// Read which hosts sessions may move to and are accepted from.
+    MovePeers,
+    MOVE_PEERS,
+    "move.peers",
+    (),
+    MovePeersResult,
+    "null",
+    "MovePeersResult";
+
+    /// Admit a host as a move target, owner only and local only.
+    MoveAllowTarget,
+    MOVE_ALLOW_TARGET,
+    "move.allow_target",
+    MoveAllowTargetParams,
+    MovePeersResult,
+    "MoveAllowTargetParams",
+    "MovePeersResult";
+
+    /// Admit a host as a move source, owner only and local only.
+    MoveAllowSource,
+    MOVE_ALLOW_SOURCE,
+    "move.allow_source",
+    MoveAllowSourceParams,
+    MovePeersResult,
+    "MoveAllowSourceParams",
+    "MovePeersResult";
+
+    /// Ask a target what stands in the way of a move, admitted peers only.
+    HandoverCheck,
+    HANDOVER_CHECK,
+    "handover.check",
+    HandoverCheckParams,
+    HandoverCheckResult,
+    "HandoverCheckParams",
+    "HandoverCheckResult";
+
+    /// Ask the target of a move for its durable answer, peer daemons only.
+    HandoverResolve,
+    HANDOVER_RESOLVE,
+    "handover.resolve",
+    HandoverResolveParams,
+    HandoverResolveResult,
+    "HandoverResolveParams",
+    "HandoverResolveResult";
+
+    /// Open one part of a move for a stream to carry, peer daemons only.
+    HandoverOpen,
+    HANDOVER_OPEN,
+    "handover.open",
+    HandoverOpenParams,
+    HandoverOpenResult,
+    "HandoverOpenParams",
+    "HandoverOpenResult";
+
+    /// Open one part of a capture sent ahead of a move, peer daemons only.
+    HandoverPrepare,
+    HANDOVER_PREPARE,
+    "handover.prepare",
+    HandoverPrepareParams,
+    HandoverOpenResult,
+    "HandoverPrepareParams",
+    "HandoverOpenResult";
+
+    /// Keep a capture whose parts all arrived, peer daemons only.
+    HandoverPrepareComplete,
+    HANDOVER_PREPARE_COMPLETE,
+    "handover.prepare_complete",
+    HandoverPrepareCompleteParams,
+    HandoverPrepareCompleteResult,
+    "HandoverPrepareCompleteParams",
+    "HandoverPrepareCompleteResult";
+
+    /// Drop what the target holds ahead of a move, peer daemons only.
+    HandoverPrepareDrop,
+    HANDOVER_PREPARE_DROP,
+    "handover.prepare_drop",
+    HandoverPrepareDropParams,
+    HandoverPrepareDropResult,
+    "HandoverPrepareDropParams",
+    "HandoverPrepareDropResult";
+
+    /// Import what a move sent, peer daemons only.
+    HandoverStage,
+    HANDOVER_STAGE,
+    "handover.stage",
+    HandoverStageParams,
+    HandoverStageResult,
+    "HandoverStageParams",
+    "HandoverStageResult";
+
+    /// Make the target the owner of the session, peer daemons only.
+    HandoverCommit,
+    HANDOVER_COMMIT,
+    "handover.commit",
+    HandoverStageParams,
+    HandoverResolveResult,
+    "HandoverStageParams",
+    "HandoverResolveResult";
+
+    /// Tell a host that the caller took a moved session back, peer daemons only.
+    HandoverSupersede,
+    HANDOVER_SUPERSEDE,
+    "handover.supersede",
+    HandoverSupersedeParams,
+    HandoverSupersedeResult,
+    "HandoverSupersedeParams",
+    "HandoverSupersedeResult";
 
     /// Create an attach stream for a session.
     SessionAttach,

@@ -377,6 +377,31 @@ impl SessionRegistry {
         ))
     }
 
+    /// Why no moved session can start in the project at `repo_root`: it would
+    /// run on the host, which the project or its repository does not allow.
+    /// `None` when nothing requires a sandbox there.
+    pub(super) async fn arrival_refusal(&self, project: &str, repo_root: &Path) -> Option<String> {
+        let search_path = self.refreshed_search_path().await;
+        let verdict = self
+            .policy_requires(
+                repo_root.to_path_buf(),
+                Some(project.to_owned()),
+                Vec::new(),
+                false,
+                &search_path,
+            )
+            .await;
+        match verdict {
+            Ok(None) => None,
+            Ok(Some(requirer)) => Some(format!(
+                "that repository requires a sandbox there, and a moved session runs on the \
+                 host; {}",
+                crate::sandbox_policy::way_out(&requirer)
+            )),
+            Err(error) => Some(error.msg),
+        }
+    }
+
     async fn policy_requires(
         &self,
         directory: PathBuf,

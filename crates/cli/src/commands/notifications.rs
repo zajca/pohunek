@@ -20,6 +20,99 @@ use crate::commands::host_fanout::{
 use crate::error::CliError;
 use crate::paths::Paths;
 
+/// The `notifications` subcommands.
+#[derive(Debug, clap::Subcommand)]
+pub(crate) enum NotificationsAction {
+    /// List attention notifications (`agent_blocked`, `approval_required`) on one
+    /// host or across reachable hosts.
+    ///
+    /// Turn ends are not notifications: wait for them with `pohunek session wait`.
+    List {
+        /// Include local plus all reachable hosts discovered by the local daemon.
+        #[arg(long, conflicts_with = "host")]
+        all_hosts: bool,
+        /// Alias for `--status unread`.
+        #[arg(long, conflicts_with = "status")]
+        unread: bool,
+        /// Filter by lifecycle status.
+        #[arg(long, value_parser = parse_notification_status)]
+        status: Option<protocol::NotificationStatus>,
+        /// Filter by notification kind.
+        #[arg(long, value_parser = parse_notification_kind)]
+        kind: Option<protocol::NotificationKind>,
+        /// Filter by severity.
+        #[arg(long, value_parser = parse_notification_severity)]
+        severity: Option<protocol::NotificationSeverity>,
+        /// Filter by agent kind. Applied client-side.
+        #[arg(long, value_parser = parse_agent_kind)]
+        agent: Option<protocol::RuntimeRef>,
+        /// Filter by notification producer provider.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Filter by linked session id.
+        #[arg(long)]
+        session: Option<String>,
+        /// Maximum number of records to return.
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Pagination cursor returned by a previous list call.
+        #[arg(long)]
+        cursor: Option<String>,
+        /// Emit machine-readable JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Watch notification create/update/delete events.
+    ///
+    /// Filters apply client-side to each record in a create or update event.
+    /// While any filter is set, delete events are dropped: they carry only the
+    /// notification id, so they cannot be matched.
+    Watch {
+        /// Include local plus all reachable hosts discovered by the local daemon.
+        #[arg(long, conflicts_with = "host")]
+        all_hosts: bool,
+        /// Alias for `--status unread`.
+        #[arg(long, conflicts_with = "status")]
+        unread: bool,
+        /// Only records whose status in the event is this lifecycle status
+        /// (`deleted` is refused: deletions carry no record to match).
+        #[arg(long, value_parser = parse_watch_status)]
+        status: Option<protocol::NotificationStatus>,
+        /// Only records of this notification kind.
+        #[arg(long, value_parser = parse_notification_kind)]
+        kind: Option<protocol::NotificationKind>,
+        /// Only records linked to this session id.
+        #[arg(long)]
+        session: Option<String>,
+        /// Emit machine-readable JSON event lines instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl NotificationsAction {
+    pub(crate) fn wants_json(&self) -> bool {
+        match self {
+            NotificationsAction::List { json, .. } | NotificationsAction::Watch { json, .. } => {
+                *json
+            }
+        }
+    }
+
+    pub(crate) fn uses_all_hosts(&self) -> bool {
+        match self {
+            NotificationsAction::List { all_hosts, .. }
+            | NotificationsAction::Watch { all_hosts, .. } => *all_hosts,
+        }
+    }
+
+    /// Whether the command is a single-shot read.
+    pub(crate) fn uses_read_budget(&self) -> bool {
+        matches!(self, NotificationsAction::List { .. })
+    }
+}
+
 /// Filters accepted by `notifications list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ListFilters {

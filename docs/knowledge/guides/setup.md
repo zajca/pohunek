@@ -220,6 +220,29 @@ template overrides the host one for its sessions. A session's profile overrides
 `mode` and
 `template` key by key. The installer omits the table while every value equals
 its default, so a previous release still reads the file.
+The optional `[move]` table bounds what a session move stages under the
+daemon's state directory: `max_part_bytes = 1073741824` (one bundle or
+conversation file), `max_move_bytes = 4294967296` (one move),
+`max_staging_bytes = 17179869184` (all moves together), `max_age_days = 7`
+(`1..=365`, after which staged data expires), `max_prepared_bytes = 8589934592`
+(what one end holds of captures sent ahead of moves; at the limit preparation
+pauses and moves send in full), `prepared_max_age_days = 7` (`1..=365`, after
+which a host drops what was sent ahead to it), `git_timeout_ms = 600000`
+(one git command of a move), `retry_initial_ms = 5000` and
+`retry_max_ms = 300000` (`100..=86400000`, the waits between asking the other
+host of a move for an answer it owes, doubling from the first to the second) and
+`stream_idle_timeout_ms = 30000` (`1000..=3600000`, silence that ends a part
+stream), `record_max_age_days = 90` (`1..=3650`, how long a settled move stays
+recorded once the other host is known to hold its outcome; an unacknowledged one
+is never forgotten) `take_over_probes = 3` (`2..=20`; how often the owner of a session is asked, `retry_initial_ms` apart, before `session take-over` counts it silent) `max_records = 1000` (`10..=100000`; above it the oldest
+revoked and rolled back moves are forgotten early), `turn_settle_ms = 10000`, `first_screen_wait_ms = 15000` (longest
+wait for a moved agent's first screen)
+(`100..=600000`, how long an agent that asked to move itself has to stay idle
+before its turn counts as ended) and `request_max_age_ms = 86400000`
+(`1000..=604800000`, after which such a request that was not approved or whose
+turn did not end lapses). A byte limit is `1048576..=1099511627776`, and
+each of the three is at least the one before it. The writer omits a key while
+it equals its default, so a previous release still reads the file.
 The optional `[worker_journals]` table holds `max_age_days = 7` (`1..=365`): how
 long the journal directory `<state>/workers/<session>/` of a session that no
 longer exists must be untouched before the daemon's startup collection may

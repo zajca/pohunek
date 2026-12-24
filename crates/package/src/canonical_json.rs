@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 
 /// Why a JSON document was rejected. Carries no document content.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum JsonError {
+pub enum JsonError {
     /// The bytes are not a single well-formed JSON value.
     Syntax,
     /// An object has the same key twice.
@@ -31,7 +31,11 @@ const DUPLICATE_KEY_MARKER: &str = "duplicate-key";
 const UNSUPPORTED_NUMBER_MARKER: &str = "unsupported-number";
 
 /// Parses `bytes` as exactly one JSON value under the strict subset.
-pub(crate) fn parse_strict(bytes: &[u8]) -> Result<Value, JsonError> {
+///
+/// # Errors
+///
+/// The first rule the document breaks.
+pub fn parse_strict(bytes: &[u8]) -> Result<Value, JsonError> {
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let value = StrictValue::deserialize(&mut deserializer).map_err(|error| {
         let text = error.to_string();
@@ -49,7 +53,8 @@ pub(crate) fn parse_strict(bytes: &[u8]) -> Result<Value, JsonError> {
 
 /// Serializes `value` canonically: object keys in ascending byte order, no
 /// insignificant whitespace, strings escaped by `serde_json`.
-pub(crate) fn canonical_bytes(value: &Value) -> Vec<u8> {
+#[must_use]
+pub fn canonical_bytes(value: &Value) -> Vec<u8> {
     let mut out = Vec::new();
     write_canonical(value, &mut out);
     out

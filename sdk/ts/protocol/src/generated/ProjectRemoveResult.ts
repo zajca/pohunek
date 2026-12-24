@@ -18,4 +18,11 @@ export type ProjectRemoveResult = {
    * unless `prune_worktrees` and a session was live in an owned worktree.
    */
   skipped_worktrees?: Array<string>;
+  /**
+   * Ids of sessions whose worktrees were skipped because another host owns
+   * the session and this copy may hold work that host does not have;
+   * `session.remove` with `lose_newer_work` removes one. Empty unless
+   * `prune_worktrees`.
+   */
+  newer_work_worktrees?: Array<string>;
 };

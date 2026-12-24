@@ -19,6 +19,7 @@ mod descriptor_keys;
 mod features;
 #[cfg(test)]
 pub(crate) mod fixture;
+mod folder_trust;
 mod handle;
 mod launch;
 mod launch_env;
@@ -29,6 +30,7 @@ mod registry;
 mod setup;
 mod source;
 mod transcripts;
+mod transfer;
 
 pub use ::package::version_probe::{
     is_data_driven, LineTemplate, LineTemplateError, ProbeVersion, VersionAssessment,
@@ -50,6 +52,7 @@ pub use definition::{
     SUPPORTED_SCHEMA,
 };
 pub(crate) use features::runtime_feature_ids;
+pub use folder_trust::{FolderTrust, TrustState, FOLDER_PLACEHOLDER};
 pub use handle::{PackageReport, ReloadError, RuntimeHost};
 #[cfg(test)]
 pub(crate) use launch::check_pin;
@@ -81,6 +84,10 @@ pub use transcripts::{
     HeadKeyPath, HeadPaths, TranscriptParser, Transcripts, CLINE_SESSION_PARSER_ID,
     JSONL_HEAD_V1_PARSER_ID, MAX_HEAD_PATH_KEYS, MAX_HEAD_PATH_KEY_BYTES, MAX_TRANSCRIPT_DEPTH,
     MAX_TRANSCRIPT_DIR_BYTES, MAX_TRANSCRIPT_DIR_COMPONENTS, MUSE_SESSION_PARSER_ID,
+};
+pub use transfer::{
+    FolderLayout, Transfer, CWD_PLACEHOLDER, JSONL_FILE_V1_HANDLER_ID, REFERENCE_PLACEHOLDER,
+    TIMESTAMP_PLACEHOLDER,
 };
 
 #[cfg(test)]

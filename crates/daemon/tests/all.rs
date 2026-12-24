@@ -65,6 +65,8 @@ mod manifest_diagnostics;
 mod manifest_skip_state;
 #[path = "memory_pressure.rs"]
 mod memory_pressure;
+#[path = "move_content.rs"]
+mod move_content;
 #[path = "notification_store_format3.rs"]
 mod notification_store_format3;
 #[path = "notifications_unavailable.rs"]
@@ -180,6 +182,8 @@ mod store_schema_23;
 mod store_schema_24;
 #[path = "store_schema_25.rs"]
 mod store_schema_25;
+#[path = "store_schema_26.rs"]
+mod store_schema_26;
 #[path = "store_schema_5.rs"]
 mod store_schema_5;
 #[path = "store_schema_6.rs"]

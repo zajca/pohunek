@@ -22,6 +22,8 @@ mod caller_rule;
 mod command;
 mod daemon;
 mod governance;
+mod handover;
+pub(super) use handover::admitted_move_source;
 mod host;
 mod integration;
 mod notification;
@@ -111,6 +113,8 @@ pub struct DaemonState {
     ///
     /// Set per accepted remote connection; `None` on every other state.
     pub remote_peer: Option<SocketAddr>,
+    /// Directory of the move allow-list; `None` serves no move method.
+    pub(crate) move_config_dir: Option<Arc<std::path::Path>>,
     /// The rights class of this connection's caller, computed on the first
     /// rights-checked request and kept for the connection.
     pub(crate) rights_class: Arc<tokio::sync::OnceCell<CallerClass>>,
@@ -191,6 +195,7 @@ impl DaemonState {
             transport: ControlTransport::default(),
             control_peer: None,
             remote_peer: None,
+            move_config_dir: None,
             rights_class: Arc::default(),
             socket_unattested: false,
             package_commands,
@@ -216,6 +221,13 @@ impl DaemonState {
         self.remote_peer = None;
         self.rights_class = Arc::default();
         self.socket_unattested = false;
+        self
+    }
+
+    /// Serve the move allow-list from `dir`.
+    #[must_use]
+    pub fn with_move_config_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.move_config_dir = Some(dir.into());
         self
     }
 
@@ -439,6 +451,38 @@ pub(crate) async fn dispatch_control_line(
 /// dispatch without a live socket.
 #[must_use]
 pub async fn handle_request(request: &Request, state: &DaemonState) -> Response {
+    let response = route(request, state).await;
+    redirected(request, response, state).await
+}
+
+/// A request for a session this host has no record of, because it moved away,
+/// is answered with where it went.
+async fn redirected(request: &Request, response: Response, state: &DaemonState) -> Response {
+    if !matches!(response.result(), Err(error) if error.code == "session_not_found") {
+        return response;
+    }
+    // A session method names its session as the parameters or as `session_id`.
+    let params = request.params();
+    let Some(id) = params.as_str().or_else(|| params["session_id"].as_str()) else {
+        return response;
+    };
+    match state
+        .sessions
+        .departed_to(&protocol::SessionId(id.to_owned()))
+        .await
+    {
+        Ok(Some(moved)) => Response::err(response.version(), response.id(), moved)
+            .expect("the id of a response is valid for another"),
+        Ok(None) => response,
+        Err(error) => {
+            warn!(code = %error.code, "where a session went cannot be read");
+            response
+        }
+    }
+}
+
+/// The handler of the request's method, behind what every method shares.
+async fn route(request: &Request, state: &DaemonState) -> Response {
     debug!(id = %request.id(), method = %request.method(), "control request");
 
     // Version negotiation first: an incompatible client gets a typed error
@@ -625,6 +669,32 @@ async fn handle_negotiated(
                 .expect("deserialized request ids satisfy response validation"),
         },
         method::SESSION_ADOPT => session::handle_session_adopt(request, &state.sessions).await,
+        method::SESSION_MOVE => Box::pin(handover::handle_session_move(request, state)).await,
+        method::SESSION_MOVE_CANCEL => handover::handle_session_move_cancel(request, state).await,
+        method::SESSION_TAKE_BACK => session::handle_session_take_back(request, state).await,
+        method::SESSION_KEEP => session::handle_session_keep(request, &state.sessions).await,
+        method::SESSION_TAKE_OVER => {
+            Box::pin(session::handle_session_take_over(request, state)).await
+        }
+        method::MOVE_PEERS => handover::handle_move_peers(request, state).await,
+        method::SESSION_PREPARED => session::handle_session_prepared(request, state).await,
+        method::MOVE_ALLOW_TARGET => handover::handle_move_allow_target(request, state).await,
+        method::MOVE_ALLOW_SOURCE => handover::handle_move_allow_source(request, state).await,
+        method::HANDOVER_CHECK => handover::handle_handover_check(request, state).await,
+        method::HANDOVER_OPEN => handover::handle_handover_open(request, state).await,
+        method::HANDOVER_PREPARE => handover::handle_handover_prepare(request, state).await,
+        method::HANDOVER_PREPARE_COMPLETE => {
+            handover::handle_handover_prepare_complete(request, state).await
+        }
+        method::HANDOVER_PREPARE_DROP => {
+            handover::handle_handover_prepare_drop(request, state).await
+        }
+        method::HANDOVER_STAGE => handover::handle_handover_stage(request, state).await,
+        method::HANDOVER_COMMIT => handover::handle_handover_commit(request, state).await,
+        method::HANDOVER_RESOLVE => handover::handle_handover_resolve(request, state).await,
+        method::HANDOVER_SUPERSEDE => {
+            Box::pin(handover::handle_handover_supersede(request, state)).await
+        }
         method::SESSION_LIST => session::handle_session_list(request, &state.sessions).await,
         method::SESSION_INSPECT => session::handle_session_inspect(request, &state.sessions).await,
         method::SESSION_STOP => session::handle_session_stop(request, &state.sessions).await,
@@ -988,13 +1058,12 @@ async fn caller_class(state: &DaemonState) -> CallerClass {
 fn mutation_target(request: &Request) -> Option<&str> {
     let direct = matches!(
         request.method(),
-        method::SESSION_STOP
-            | method::SESSION_REMOVE
-            | method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED
+        method::SESSION_STOP | method::SESSION_KEEP
     );
     let nested = matches!(
         request.method(),
         method::SESSION_REMOVE_TREE
+            | method::SESSION_TAKE_BACK
             | method::SESSION_REMOVE_DISCARDING_WORK
             | method::SESSION_RESIZE
             | method::SESSION_SET_METADATA
@@ -1011,8 +1080,13 @@ fn mutation_target(request: &Request) -> Option<&str> {
         request.params().as_str()
     } else if nested {
         nested_session_id()
-    } else if request.method() == method::SESSION_RESUME {
-        // A bare id, or the object form that adds the profile-change decision.
+    } else if matches!(
+        request.method(),
+        method::SESSION_RESUME
+            | method::SESSION_REMOVE
+            | method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED
+    ) {
+        // A bare id, or the object form that adds the owner's decision.
         request.params().as_str().or_else(nested_session_id)
     } else {
         None
@@ -1033,6 +1107,9 @@ pub(crate) fn serialize_response(resp: &Response) -> String {
         )
     })
 }
+
+#[cfg(test)]
+mod move_rights_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1102,6 +1179,8 @@ mod tests {
             children: None,
             placement: None,
             output_force_closed: false,
+            preparation: None,
+            custody: None,
             created_at: "2026-06-23T00:00:00Z".to_owned(),
             updated_at: "2026-06-23T00:00:00Z".to_owned(),
             ended_at: None,

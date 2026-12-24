@@ -332,6 +332,38 @@ you see and let the owner decide. Treat the diff as bounded evidence: when
 `ok.truncated` is `true` the remaining files are omitted, and git-ignored
 files are never listed even though removing the worktree deletes them too.
 
+## Moving sessions between hosts
+
+`pohunek session move <host> --json` moves a session to another of the owner's
+hosts with its conversation, branch and uncommitted work. Run it only when the
+owner asked for the move.
+
+Run inside your own session without a target, it asks about that session and
+returns at once with `outcome: requested`: the move follows the end of your
+turn, after the owner approves it unless the owner allowed that host for
+requests of sessions. Finish your answer and do not start new work. You cannot
+move another session from inside one (`owner_only`), and you cannot change
+which hosts are allowed.
+
+```sh
+pohunek session move <host> --dry-run --json
+pohunek session move <host> --json
+pohunek session move <host> --cancel --json
+```
+
+The result of `session move` and `session take-over` carries `commands`, each
+with `command`, `effect` and `description`. Branch on `effect`, never on the
+text of `message`. `inspect` and `open` change nothing. Everything else changes
+who runs a session or what exists, and is the owner's decision: report the
+command to the owner and do not run it. `delete_newer_work` destroys work that
+exists nowhere else.
+
+A session that answers `session_moving` is in the middle of a move: wait and
+inspect it. `session_moved` means another host owns it; its details name
+`owner_host`, so address it there. `pohunek session take-over`, `session
+take-back`, `session keep`, `session rm --yes`, `move allow-to` and `move
+allow-from` are the owner's alone.
+
 ## Destructive operations
 
 `session stop` and `session rm` change or destroy session

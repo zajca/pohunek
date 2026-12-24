@@ -189,7 +189,7 @@ inherits = "ci"
 junit.path = "junit.xml"
 # Many lane tests wait on timeouts rather than use CPU, so 5 slots on the
 # 3-vCPU hosted runner fill those waits. Measured on macos-15, 5 threads match
-# 6 in wall time (~450 s).
+# 6 in wall time.
 test-threads = 5
 # A FLAKY result is classified and still fails the run (flaky-result =
 # "fail", inherited from profile.default). The retries only tell a failure

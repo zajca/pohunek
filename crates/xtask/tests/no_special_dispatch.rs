@@ -127,6 +127,14 @@ const ALLOW_LIST: &[Entry] = &[
         "the runtime feature that gates the Claude launch-hook handler id in a descriptor, and that id as the gate's value",
     ),
     (
+        "crates/daemon/src/agent/host/transfer.rs",
+        Approved::Lines(&[
+    "Self::CwdSlugV1 => \"claude-cwd-v1\",",
+]),
+        Owner::Handlers,
+        "the folder layout id a descriptor names for the compiled conversation handler",
+    ),
+    (
         "crates/daemon/src/agent/host/registry.rs",
         Approved::Lines(&[
     "pub const RESERVED_RUNTIME_IDS: [&str; 4] = [\"shell\", \"codex\", \"claude\", \"hermes\"];",

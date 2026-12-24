@@ -841,20 +841,7 @@ impl Installation {
             cwd: self.home(),
             cwd_source: Some(CwdSource::Launch),
             pid: 0,
-            runtime: Some(SessionRuntime {
-                state: runtime.state,
-                runtime_generation: protocol::RuntimeGeneration::new(1),
-                worker_id: runtime.worker_id.clone(),
-                worker_instance_id: runtime.worker_instance_id.clone(),
-                started_at: Some(now.clone()),
-                last_connected_at: Some(now.clone()),
-                loss_reason: runtime.reason.clone(),
-                exit: None,
-                loss_cause: None,
-                loss_detected_at: None,
-                loss_group: None,
-                generation_recorded: None,
-            }),
+            runtime: Some(seeded_runtime(&runtime, &now)),
             cols: 80,
             rows: 24,
             state: if live {
@@ -885,6 +872,8 @@ impl Installation {
             children: None,
             placement: None,
             output_force_closed: false,
+            preparation: None,
+            custody: None,
             metadata: BTreeMap::new(),
             created_at: now.clone(),
             updated_at: now,
@@ -900,6 +889,7 @@ impl Installation {
                 create_request: None,
                 launch_rights: None,
                 worker_process: None,
+                custody: None,
                 schema_version: 1,
                 session_id: session_id.to_owned(),
                 desired_state: DesiredState::Running,
@@ -1273,6 +1263,7 @@ fn service_config(
         loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
         attach_ownership: pohunek_service_config::DEFAULT_ATTACH_OWNERSHIP,
         recovery_note: pohunek_service_config::DEFAULT_RECOVERY_NOTE,
+        move_limits: pohunek_service_config::DEFAULT_MOVE_LIMITS,
         open_files: OPEN_FILES,
     })
     .expect("valid service configuration")
@@ -1351,4 +1342,22 @@ fn toml_string(value: &str) -> String {
     }
     encoded.push('"');
     encoded
+}
+
+/// The public runtime view of a seeded record.
+fn seeded_runtime(runtime: &RuntimeRecord, now: &str) -> SessionRuntime {
+    SessionRuntime {
+        state: runtime.state,
+        runtime_generation: protocol::RuntimeGeneration::new(1),
+        worker_id: runtime.worker_id.clone(),
+        worker_instance_id: runtime.worker_instance_id.clone(),
+        started_at: Some(now.to_owned()),
+        last_connected_at: Some(now.to_owned()),
+        loss_reason: runtime.reason.clone(),
+        exit: None,
+        loss_cause: None,
+        loss_detected_at: None,
+        loss_group: None,
+        generation_recorded: None,
+    }
 }

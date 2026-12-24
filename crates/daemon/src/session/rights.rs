@@ -271,7 +271,9 @@ impl SessionRegistry {
             (
                 info.agent.clone(),
                 bare,
-                bare && entry.snapshot.launch_checkout.is_some(),
+                // A session another host moved here may have run a profile
+                // that is only a runtime name on this host.
+                bare && entry.snapshot.launch_checkout.is_some() && entry.custody.is_none(),
             )
         };
         let live = self.profile_rights_of_launch(&agent, bare).await;

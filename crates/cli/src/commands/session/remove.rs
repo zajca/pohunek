@@ -2,11 +2,14 @@
 
 // Rust guideline compliant 2026-12-23
 
-use protocol::{SessionId, SessionRemoveDiscardingWorkParams, SANDBOX_WORK_NOT_TAKEN_CODE};
+use protocol::{
+    SessionId, SessionRemoveDiscardingWorkParams, SessionRemoveParams, SANDBOX_WORK_NOT_TAKEN_CODE,
+};
 
 use super::{missing_consent_method_hint, render_remove_human, run_remove_tree, with_wait_notice};
 use crate::client::{Client, PinnedHost};
 use crate::commands::sandbox;
+use crate::commands::session_labels::{accept_loss, newer_work_refusal};
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::target::Target;
@@ -44,7 +47,11 @@ fn would_lose_work(error: &CliError, session: &str, json: bool) -> bool {
 /// Returns [`CliError`] if the daemon is unreachable, the host cannot be
 /// resolved, the daemon rejects the request, or the payload does not match the
 /// contract.
-#[expect(clippy::fn_params_excessive_bools, reason = "one per command flag")]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    reason = "one per command flag"
+)]
 pub(crate) async fn run_remove(
     host: &PinnedHost,
     paths: &Paths,
@@ -52,6 +59,7 @@ pub(crate) async fn run_remove(
     accept_unconfirmed_cleanup: bool,
     with_children: bool,
     discard_work: bool,
+    yes: bool,
     json: bool,
 ) -> Result<bool, CliError> {
     if with_children {
@@ -72,23 +80,40 @@ pub(crate) async fn run_remove(
     let removed = if discard_work {
         with_wait_notice(sdk.session_remove_discarding_work(discard), json, notice).await?
     } else {
-        let asked: Result<_, CliError> = if accept_unconfirmed_cleanup {
-            with_wait_notice(
-                sdk.session_remove_accepting_unconfirmed(session_id),
-                json,
-                notice,
-            )
-            .await
-            .map_err(missing_consent_method_hint)
-        } else {
-            with_wait_notice(sdk.session_remove(session_id), json, notice).await
-        };
-        match asked {
-            Ok(removed) => removed,
-            Err(error) if would_lose_work(&error, &target.session_id, json) => {
-                with_wait_notice(sdk.session_remove_discarding_work(discard), json, notice).await?
+        let mut params = SessionRemoveParams::Id(session_id.clone());
+        loop {
+            let asked: Result<_, CliError> = if accept_unconfirmed_cleanup {
+                with_wait_notice(
+                    sdk.session_remove_accepting_unconfirmed(params.clone()),
+                    json,
+                    notice,
+                )
+                .await
+                .map_err(missing_consent_method_hint)
+            } else {
+                with_wait_notice(sdk.session_remove(params.clone()), json, notice).await
+            };
+            match asked {
+                Ok(removed) => break removed,
+                Err(error) if would_lose_work(&error, &target.session_id, json) => {
+                    break with_wait_notice(
+                        sdk.session_remove_discarding_work(discard),
+                        json,
+                        notice,
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    let Some(refused) = newer_work_refusal(&error) else {
+                        return Err(sandbox::on_host(error, host.label(), &target.session_id));
+                    };
+                    // The daemon judges; this only carries the person's answer.
+                    if !accept_loss(refused, host, target, yes, json)? {
+                        return Ok(false);
+                    }
+                    params = SessionRemoveParams::losing_newer_work(session_id.clone());
+                }
             }
-            Err(error) => return Err(sandbox::on_host(error, host.label(), &target.session_id)),
         }
     };
 

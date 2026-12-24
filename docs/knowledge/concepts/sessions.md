@@ -1521,6 +1521,49 @@ with `session_tmpdir_unsafe`, and one whose `session_tmp_root` is missing with
 and the daemon keeps serving other sessions. The daemon logs one warning
 (`session.tmp_root_unusable`) at start when the root is missing or unsafe.
 
+## Custody
+
+A session that was part of a move between hosts shows `custody` in `session
+list` and `inspect` JSON: the owning host's epoch and a state. Only `owner` may
+run here. While a move runs (`fenced`, `releasing`) resume, input and attach
+answer `session_moving`; once another host owns the session (`away`,
+`superseded`) or two hosts claim it (`conflict`) they answer `session_moved`.
+`releasing` ends only with the other host's answer or its word that it took the
+session over: nothing times out. A person
+may call `session.take_back` on the local control socket when that host cannot
+answer (over an overlay it is refused, so for another host the person runs
+`pohunek session take-back` there); the other copy may run until it learns of it (`pohunek session
+take-back`). `pohunek session move <host>` moves a session
+([Remote hosts](../guides/remote-hosts.md#moving-a-session-to-another-host)).
+
+Once the other host owns a session, the daemon moves its conversation file and
+companion directory out of the agent's store into `archive-<move_id>` below the
+daemon's move data (`$XDG_STATE_HOME/pohunek/moves`, else
+`~/.local/state/pohunek/moves`), so the agent cannot continue it here by hand.
+When the session comes back to a host whose copy may hold newer work, that
+copy's conversation goes to `kept-<move_id>` in the same directory instead. It
+does not expire, because nothing else holds that work: read it or delete it by
+hand.
+
+The plan of a move (`--dry-run`) names what keeps the content from moving, one
+line for each reason, what stays on the source (ignored files, stashes, other
+unpushed branches, submodules, unchanged LFS files), and untracked files whose
+name is that of a credential: those travel unless the repository's
+`info/exclude` lists them (`git rev-parse --git-path info/exclude` names the
+file, also from a session's worktree). A git filter the worktree uses, such as git-crypt, has to be set up in the
+repository of the target first. File permissions of changed and untracked files
+that others cannot read are kept.
+`session.take_back` puts them back before the session can be resumed.
+
+A host told to send sessions ahead (`move.allow_target` with `prepare`) gives
+the receiver a capture after each finished turn. While the owner does not
+answer, a person on the receiver can start the session from it
+(`session.take_over`); the state is as old as the capture. When the owner is
+back, its copy is stopped and kept. If it holds work newer than the capture,
+both hosts report it (`custody.situation`): the person can move the session
+back to the newer copy, keep the new one (`session.keep`), or remove the old
+one, which the daemon allows only with `lose_newer_work`.
+
 ## Retention
 
 A host that runs agents for weeks accumulates logical records for sessions that

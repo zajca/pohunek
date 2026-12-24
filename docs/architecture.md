@@ -1042,10 +1042,10 @@ release-notes line for each one that changed.
 
 ### Persisted state schemas
 
-`metadata.jsonl` holds four record kinds: session, resume, worktree and project.
+`metadata.jsonl` holds five record kinds: session, resume, worktree, project and move.
 Each line carries `schema_version`; a line without it is schema 1. The current
 value is `STORE_SCHEMA_VERSION` (`crates/service-config/src/lib.rs`, currently
-26), and `SessionRecord.info` embeds the protocol type `SessionInfo`, so a
+27), and `SessionRecord.info` embeds the protocol type `SessionInfo`, so a
 protocol field that reaches `info` is a persisted-shape change too.
 
 Startup order in `crates/daemon/src/main.rs`:
@@ -2616,6 +2616,115 @@ selects `off`, `prefill` or `submit` with an optional template, a profile
 overrides either key, and `session resume --no-recovery-note` opts out per call.
 A session resumed after a clean exit recovers no crash and gets no note.
 
+### Move admission
+
+Who a daemon moves sessions to and accepts them from is the owner-private file
+`~/.config/pohunek/move.toml` (mode `0600`), read again for every decision. An
+absent file admits nobody. A `handover.*` method is served on an overlay
+connection only, to a caller whose claimed `HostId` and whose overlay peer id
+are one `receive` entry. The `HostId` is self-reported; the peer id comes from
+the connection's address, which exactly one peer across all configured
+overlays must list. An overlay that cannot be read refuses the call. The
+allow-list is written on the local control socket only, because every overlay
+caller carries owner rights.
+
+A move's content travels on its own connections (`handover.open`), not in
+control lines. The target records the move before it stores a byte, takes the
+manifest first, and accepts only the parts the manifest names, so it refuses a
+move above the `[move]` limits before the upload. The stream ids are apart from
+attach ids, and redeeming one checks the caller's overlay identity and the live
+list again. A part that stops arriving stays for a resume.
+
+`handover.stage` imports what arrived, and `handover.commit` writes the session,
+its worktree binding and the outcome in one rewrite of the store and then starts
+the agent once. Every change of an import is named in a journal in the move
+directory before it is made. A revoked move, also one a restart finds, is
+reverted from that journal; a committed one never is. A target revokes a move
+that got no answer for `[move] max_age_days`, durably before it reverts
+anything; a source never gives up on its own.
+
+An import that made a new worktree owes its `post-create`: the host hook, and
+the repository hook only when the project allows it, by the rules of a create.
+It runs after the commit and before the agent first starts, never at
+`handover.stage`, and holds no lock. The move record says whether it is
+`pending`, `started`, `done` or `failed`. A required hook that fails leaves the
+move `start_failed` and the session on the target, and the next resume runs it
+again; one a daemon restart interrupted runs again on that resume and the
+session warns of it. A hook that is not required only warns. A kept worktree
+owes none. Removing a worktree whose `post-create` never ran runs no remove
+hook.
+
+`handover.resolve` and `handover.supersede` are also served, without a listing,
+to the peer the record of that move names, with equal `HostId` and overlay peer
+id: removing a host does not strand the moves already made with it.
+
+An ownership claim (an epoch and its owner, compared by `HostId`) travels hop
+by hop between hosts that moved the session to each other. A claim that changes
+what a host knows leaves a durable notice for every other recorded peer of the
+session, in both directions; one that changes nothing is not forwarded, which
+ends loops. While a host of the chain is unreachable, the hosts behind it do
+not learn of the claim.
+
+### Session custody
+
+A session has one owning host. A record may carry `custody`: an ownership
+epoch, which grows at each commit of a move and each take-back, and what this
+host may do with its copy. `owner` (also the meaning of an absent field) may
+start the session and give it input; `fenced`, `releasing`, `away`,
+`superseded` and `conflict` may not. One guard in the session registry
+(`crates/daemon/src/session/custody.rs`) is asked by resume, input, attach,
+adopt, tree removal, removal, worktree removal and retention.
+
+Custody is not a lifecycle state: a transaction is dropped when it ends or
+rolls back, custody lasts until ownership changes. General record writes keep
+the stored custody; only the ownership writes of the store change it.
+
+A move is a record of its own kind in `metadata.jsonl`, because its outcome
+(`committed` or `revoked`, written once) must outlive the session record. A
+change of ownership replaces the session record and the move record in one
+rewrite. Each step is durable before the action it names. At startup the daemon
+stops the agent of a `releasing`, `away` or `superseded` copy, rolls back a
+move that sent no commit, and leaves a `releasing` one alone: it ends only with
+the target's answer, its claim of a take-over, or a person's
+`session.take_back`. A custody state this
+build does not know refuses the whole line, so the session is not loaded and
+nothing can start it.
+
+### Sending ahead and take-over
+
+A `send` entry names in `prepare` the repositories whose sessions are sent to
+that host after each finished turn. What is sent is a capture without a ref: it
+makes no branch, file or session on the receiver, holds at most
+`[move] max_prepared_bytes` on each end, and expires
+`[move] prepared_max_age_days` after the receiver last wrote it. A new full
+chain is sent once the captures grow past twice the first bundle. A later move
+to that host sends only what changed.
+
+A take-over starts a session on the receiver from the newest state it holds: a
+move of the owner that was staged completely and never committed, else the last
+capture. Only a
+person on that host asks for it: never a timer, never all sessions at once, and
+not while the owner answers, because a move then carries everything. The new
+copy gets an epoch above every one known, and a move of the owner that was open
+on the receiver is ended. A source that still waits for the answer to its commit
+is superseded by the claim of the take-over. When the old owner is reached it
+stops its agent and keeps its files. Work it did after the capture is not
+lost: both hosts say where it is, and removing that copy needs an explicit
+acknowledgement that the daemon itself enforces.
+
+A host whose copy was superseded or removed can receive the session again. The
+import puts the old conversation away as a step of its journal, so a failure or
+a take-back brings it back; a removal puts it away too. The old checkout of a
+copy that may hold newer work stops belonging to the session when it arrives
+again, so no later removal deletes it. What is put away expires
+like that of a moved session, except the conversation of a copy that may hold
+newer work, which stays.
+
+### Moving every session of a host
+
+`session move <host> --all` moves the running sessions of this host. Stopped
+sessions stay and are counted in the result.
+
 ## Configuration, State, and Log Storage
 
 Configuration under the user config directory:
@@ -2868,9 +2977,11 @@ that remain are cheap, free-by-default, or inherited:
   | Session target | session lifecycle, input, resize, metadata and attach methods | descendants, plus input to the parent |
   | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with pruning | the sweep: X's descendants; worktrees: those of X and its descendants |
   | Spawn | `session.new` | parent attested as X, `spawn_profiles` applied |
-  | Owner only | `session.adopt`, the profile-file package methods, `package.setup_resolve`, `project.hook_scripts` | `owner_only` |
+  | Owner only | `session.adopt`, `session.take_back`, `session.keep`, `session.take_over`, `move.allow_target`, `move.allow_source`, the profile-file package methods, `package.setup_resolve`, `project.hook_scripts` | `owner_only` |
+  | Owner or itself | `session.move`, `session.move_cancel` | `owner_only` for any other session |
   | Owner terminal | `project.answer_hooks` | `owner_terminal_only`, `OwnerShell` included; a remote connection is refused with `local_only_method` |
   | Host-mutating | `package.install`/`link`/`set_enabled`/`select`/`uninstall`, `plugin.index.apply`, `integration.install`/`uninstall`, `command.run`, `project.add`/`rename`/`remove`, `assistant.materialize` | `profile_limited` when X's profile sets `spawn_profiles` or cannot be read |
+  | Peer | `handover.*` | refused as `move_peer_not_allowed` by the handler: only a peer daemon over an overlay is served |
   | Open by design | `session.report_*`, `session.release_agent`, `notification.create` | allowed |
 
   `Unknown` and `Unattributed` callers are refused by every rule that checks the

@@ -625,6 +625,12 @@ pub struct ProjectRemoveResult {
     /// unless `prune_worktrees` and a session was live in an owned worktree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_worktrees: Vec<String>,
+    /// Ids of sessions whose worktrees were skipped because another host owns
+    /// the session and this copy may hold work that host does not have;
+    /// `session.remove` with `lose_newer_work` removes one. Empty unless
+    /// `prune_worktrees`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub newer_work_worktrees: Vec<String>,
 }
 
 /// Parameters for `worktree.remove`.

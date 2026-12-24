@@ -305,7 +305,7 @@ impl Rig {
             .expect("durable Codex record")
     }
 
-    async fn detach_daemon(&mut self) {
+    pub(super) async fn detach_daemon(&mut self) {
         let report = self.registry.shutdown().await;
         assert!(report.is_quiescent(), "{report:?}");
         let entry = self
@@ -320,7 +320,7 @@ impl Rig {
         drop(entry);
     }
 
-    async fn adopt_daemon(&mut self) {
+    pub(super) async fn adopt_daemon(&mut self) {
         let next = Self::registry(&self.config, &self.host, &self.launcher);
         next.reconcile_workers()
             .await
@@ -328,9 +328,40 @@ impl Rig {
         self.registry = next;
     }
 
-    async fn restart(&mut self) {
+    pub(super) async fn restart(&mut self) {
         self.detach_daemon().await;
         self.adopt_daemon().await;
+    }
+
+    /// The metadata store the daemon writes.
+    pub(super) fn store_path(&self) -> PathBuf {
+        self.store_path.clone()
+    }
+
+    /// How many times the fixture agent was launched.
+    pub(super) fn launch_count(&self) -> usize {
+        fs::read_to_string(&self.launches)
+            .expect("launch marker")
+            .lines()
+            .filter(|line| line.starts_with("env="))
+            .count()
+    }
+
+    /// Waits until the fixture agent was launched `count` times.
+    pub(super) async fn wait_for_launches(&self, count: usize) {
+        wait_until("the fixture agent to be launched", || async {
+            (self.launch_count() >= count).then_some(())
+        })
+        .await;
+        assert_eq!(self.launch_count(), count);
+    }
+
+    /// Stops the session if it runs and removes it, whatever its custody
+    /// allows: a session this host does not own stays for the test to drop.
+    pub(super) async fn remove_any(&self) {
+        let _ = self.registry.stop(&self.session.id).await;
+        self.registry.settle_transactions().await;
+        let _ = self.registry.remove(&self.session.id).await;
     }
 
     /// The journal file of the session's current worker generation.
@@ -399,8 +430,14 @@ impl Rig {
     }
 
     pub(super) async fn remove(&self) {
+        // A copy another host claimed may hold newer work; a scenario is done
+        // with it all the same.
         self.registry
-            .remove(&self.session.id)
+            .remove_with_consent(
+                &self.session.id,
+                crate::session::UnconfirmedCleanup::Refuse,
+                true,
+            )
             .await
             .expect("retire fixture worker");
     }

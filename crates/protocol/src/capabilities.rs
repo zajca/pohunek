@@ -333,6 +333,12 @@ pub struct HostCapabilities {
     /// the wire.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_adopt_supported: bool,
+    /// Whether the daemon moves sessions to and from other hosts.
+    ///
+    /// A daemon that predates moves omits it, which decodes as `false`.
+    /// `false` is likewise omitted on the wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_move_supported: bool,
     /// Whether `session.screen` reports `links`.
     ///
     /// A daemon that predates the field omits the flag, which decodes as

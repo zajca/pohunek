@@ -1,6 +1,6 @@
 //! End-to-end contracts of the production catalog trust anchor.
 //!
-//! Every test starts a real `pohunekd` copied into a clean directory beside
+//! Every test starts a real `pohunekd` placed in a clean directory beside
 //! the anchor file the scenario gives it, in a hermetic XDG/HOME environment,
 //! and drives the real `pohunek plugin install --catalog` against it. The
 //! daemon reads its anchor the way a release install does (from the directory
@@ -13,6 +13,7 @@
 
 #![cfg(unix)]
 
+use std::cell::OnceCell;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ use pohunek_test_support::env::TestEnv;
 use pohunek_test_support::fs::{write_executable, write_file};
 use pohunek_test_support::spawned_daemon::{use_test_core_version_tokio, use_test_host_view_tokio};
 use pohunek_test_support::wait::{guard, wait_until, HANG_GUARD};
-use pohunek_test_support::{bin_exe, worker_binary};
+use pohunek_test_support::{bin_exe, thread_scoped_tempdir, worker_binary};
 use protocol::{PackageId, PackageVersion, RuntimeId};
 use serde_json::{json, Value};
 use tokio::net::UnixStream;
@@ -145,6 +146,29 @@ const DAEMON_LOG_NAME: &str = "daemon.log";
 /// test-host process view.
 const TEST_HOST_VIEW_LOG_LINE: &str = "observing the host through the test-host process view";
 
+/// Puts the daemon executable at `daemon` as a hard link to the one copy of
+/// `source` this test thread holds under the temporary root.
+///
+/// The binary is hundreds of megabytes and every installation needs it beside
+/// its own anchor file, so a copy per installation makes a scenario with many
+/// of them slow. The build output itself may be on another filesystem, and the
+/// installations share an inode: a scenario must not write to the daemon or
+/// change its mode.
+fn place_daemon(source: &Path, daemon: &Path) {
+    thread_local! {
+        static STAGED: OnceCell<PathBuf> = const { OnceCell::new() };
+    }
+    STAGED.with(|staged| {
+        let staged = staged.get_or_init(|| {
+            let copy = thread_scoped_tempdir("daemon").join(DAEMON_NAME);
+            write_executable(&copy, fs::read(source).expect("read the daemon binary"))
+                .expect("copy the daemon binary");
+            copy
+        });
+        fs::hard_link(staged, daemon).expect("link the daemon binary");
+    });
+}
+
 /// A clean installation: a real daemon in a hermetic environment, with the
 /// `pohunek` CLI pointed at it.
 pub(crate) struct Install {
@@ -192,8 +216,7 @@ impl Install {
             "{} is missing; build it with `cargo build -p pohunek-daemon --bins`",
             source.display()
         );
-        write_executable(&daemon, fs::read(&source).expect("read the daemon binary"))
-            .expect("install the daemon binary");
+        place_daemon(&source, &daemon);
         let anchor_path = release.join(ANCHOR_FILE_NAME);
         match anchor {
             Anchor::None => {}

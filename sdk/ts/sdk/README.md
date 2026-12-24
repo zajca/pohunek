@@ -102,6 +102,11 @@ deadline of resume, stop or remove rejects with `ClientError.kind`
 `sessionRemoveOutcomeUnknown`: the daemon may still complete the call. Code that
 switches exhaustively on `ClientError.kind` must handle these kinds.
 
+`session.move`, `session.take_back` and `session.take_over` work the same way,
+with `sessionMoveOutcomeUnknown`, `sessionTakeBackOutcomeUnknown` and
+`sessionTakeOverOutcomeUnknown`. A move or take-over plan changes nothing and
+times out as `requestTimeout`.
+
 ## Timeouts and reconnecting
 
 A request that times out (or is answered with another request's id, or an

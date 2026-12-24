@@ -50,6 +50,22 @@
       },
       "cols": 120,
       "created_at": "2026-07-08T00:00:00Z",
+      "custody": {
+        "epoch": 2,
+        "move_step": "away",
+        "newer_work_here": true,
+        "newer_work_on_peer": true,
+        "peer": {
+          "host_id": "h-1",
+          "label": "desk",
+          "overlay": "netbird",
+          "peer_id": "peer-1"
+        },
+        "reason": "committed",
+        "since": "2026-12-22T00:00:00Z",
+        "situation": "moved_away",
+        "state": "away"
+      },
       "cwd": "/workspace/pohunek",
       "cwd_source": "osc7",
       "ended_at": "2026-07-08T00:01:00Z",
@@ -65,6 +81,19 @@
       "native_session_id": "codex-native-fixture",
       "output_force_closed": true,
       "pid": 42424,
+      "preparation": {
+        "credential_files": [
+          ".env"
+        ],
+        "paused": "limit",
+        "peer": {
+          "host_id": "h-desk",
+          "label": "desk",
+          "overlay": "netbird",
+          "peer_id": "peer-desk"
+        },
+        "prepared_at": "2026-12-23T00:00:00Z"
+      },
       "project_id": "p-fixture",
       "project_label": "pohunek",
       "repo": "/workspace/pohunek",

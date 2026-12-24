@@ -26,6 +26,7 @@
 mod audit;
 mod connections;
 mod handler;
+mod handover_stream;
 mod hangup;
 mod keepalive;
 mod nodelay;
@@ -33,6 +34,7 @@ mod nodelay;
 pub use self::connections::ConnectionTasks;
 use self::connections::{Connection, ConnectionState};
 use self::hangup::{ClientTransport, HangupWatch};
+use crate::session::MOVE_STREAM_PREFIX;
 
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
@@ -593,6 +595,36 @@ const CANCEL_ON_HANGUP: &[&str] = &[
     method::COMMAND_RUN,
 ];
 
+/// Serves every connection to a loopback listener as `state`, until `stop` is
+/// cancelled: for scenarios that need a real stream.
+#[cfg(test)]
+pub(crate) async fn serve_loopback(
+    state: DaemonState,
+    stop: &CancellationToken,
+) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind loopback");
+    let address = listener.local_addr().expect("local address");
+    let connections = ConnectionTasks::new("test", stop);
+    let stop = stop.clone();
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                () = stop.cancelled() => break,
+                accepted = listener.accept() => accepted,
+            };
+            let Ok((stream, _peer)) = accepted else { break };
+            let state = state.clone();
+            connections.spawn(None, |connection| async move {
+                // A scenario reads the answer lines; the result has no other reader.
+                let _served = Box::pin(serve_connection(stream, state, connection)).await;
+            });
+        }
+    });
+    address
+}
+
 /// Serve one control connection: read newline-delimited JSON requests, dispatch
 /// each, and write back one response line per request.
 ///
@@ -704,6 +736,9 @@ where
                 .await?;
                 // The connection is consumed by the subscription stream.
                 return Ok(());
+            }
+            Dispatch::Attach(stream_id) if stream_id.starts_with(MOVE_STREAM_PREFIX) => {
+                return handover_stream::run(framed, &state, stream_id, &connection).await;
             }
             Dispatch::Attach(stream_id) => {
                 let hangup = framed.get_ref().hangup_watch(&stream_id);

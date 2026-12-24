@@ -1074,6 +1074,6 @@ async fn send_remove(
     target: &Target,
 ) -> Result<SessionRemoveResult, CliError> {
     client
-        .call::<method::SessionRemove>(SessionId(target.session_id.clone()))
+        .call::<method::SessionRemove>(SessionId(target.session_id.clone()).into())
         .await
 }

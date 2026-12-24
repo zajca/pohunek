@@ -2,11 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+mod budgets;
 mod discovery;
 mod error;
 mod export_calls;
 mod integration;
 mod local_socket;
+mod move_calls;
+mod move_part;
 mod notifications;
 mod overlay_config;
 mod paging;
@@ -16,6 +19,13 @@ mod session_new_gate;
 mod ssh;
 mod transport;
 
+pub use budgets::{
+    LIFECYCLE_STEP_BOUND_MS, RESUME_SWEEP_PASSES, SESSION_MOVE_REQUEST_BUDGET_MS,
+    SESSION_NEW_REQUEST_BUDGET_MS, SESSION_REMOVE_REQUEST_BUDGET_MS,
+    SESSION_REMOVE_TREE_REQUEST_BUDGET_MS, SESSION_RESUME_REQUEST_BUDGET_MS,
+    SESSION_STOP_REQUEST_BUDGET_MS, SESSION_TAKE_BACK_REQUEST_BUDGET_MS,
+    SESSION_TAKE_OVER_REQUEST_BUDGET_MS, WORKTREE_HOOK_TIMEOUT_MS,
+};
 #[doc(inline)]
 pub use discovery::{
     discover_hosts, discover_hosts_report, discover_hosts_with_options, DiscoveryFailure,
@@ -60,8 +70,6 @@ pub use transport::{
     resolve_host_peer_in, resolve_host_target, resolve_host_target_in,
     session_new_request_deadline, Client, ClientOptions, OriginSource, RawStream, ResolvedHost,
     ResolvedPeer, SubscribeOptions, Subscription, DEFAULT_READ_CONNECT_TIMEOUT,
-    DEFAULT_READ_DEADLINE, DEFAULT_REQUEST_TIMEOUT, LIFECYCLE_STEP_BOUND_MS, LOCAL_HOST,
-    RESUME_SWEEP_PASSES, SESSION_NEW_REQUEST_BUDGET_MS, SESSION_REMOVE_REQUEST_BUDGET_MS,
-    SESSION_REMOVE_TREE_REQUEST_BUDGET_MS, SESSION_RESUME_REQUEST_BUDGET_MS,
-    SESSION_SEARCH_RESPONSE_HEADROOM_MS, SESSION_STOP_REQUEST_BUDGET_MS, WORKTREE_HOOK_TIMEOUT_MS,
+    DEFAULT_READ_DEADLINE, DEFAULT_REQUEST_TIMEOUT, LOCAL_HOST,
+    SESSION_SEARCH_RESPONSE_HEADROOM_MS,
 };

@@ -330,6 +330,13 @@ fn assert_denied(result: &(i32, String), reason: &str) {
 /// Rows 1-4, 8 and 9: a worker is confined to its descendants, the owner is
 /// not, a manager reaches its worker, and a worker answers its manager.
 #[test]
+fn the_daemon_says_that_it_moves_sessions() {
+    let scenario = Scenario::start();
+    let inspected = scenario.host.ok(&["host", "inspect", "local"]);
+    assert_eq!(inspected["session_move_supported"], true, "{inspected}");
+}
+
+#[test]
 fn a_session_reaches_its_descendants_and_its_parent_only() {
     let scenario = Scenario::start();
     let manager = scenario.spawn(AGENT_PROFILE, "manager", None);
@@ -1295,6 +1302,9 @@ const HOST_MUTATING_METHODS: &[&str] = &[
 
 /// Methods only the owner calls, from a terminal outside every session.
 const OWNER_TERMINAL_METHODS: &[&str] = &["project.answer_hooks"];
+/// Methods a session calls for itself alone, limited or not: a request that
+/// names no session, or another one, is refused.
+const OWN_SESSION_METHODS: &[&str] = &["session.move", "session.move_cancel"];
 /// Methods every session is refused, limited or not.
 const OWNER_ONLY_METHODS: &[&str] = &[
     "session.adopt",
@@ -1303,6 +1313,11 @@ const OWNER_ONLY_METHODS: &[&str] = &[
     "package.create_preset",
     "package.remove_profile",
     "package.setup_resolve",
+    "session.take_back",
+    "session.keep",
+    "session.take_over",
+    "move.allow_target",
+    "move.allow_source",
     "project.hook_scripts",
     "project.set_sandbox",
     "sandbox.setup",
@@ -1312,8 +1327,19 @@ const OWNER_ONLY_METHODS: &[&str] = &[
 
 /// Methods the caller's profile limits do not refuse: reads, methods bound to
 /// a target session or to the caller's own tree, `session.new` with its spawn
-/// list, and the reports of session hooks.
+/// list, the reports of session hooks and the calls of a peer daemon.
 const OTHER_METHODS: &[&str] = &[
+    "move.peers",
+    "session.prepared",
+    "handover.check",
+    "handover.open",
+    "handover.prepare",
+    "handover.prepare_complete",
+    "handover.prepare_drop",
+    "handover.stage",
+    "handover.commit",
+    "handover.resolve",
+    "handover.supersede",
     "daemon.health",
     "daemon.doctor",
     "subscribe",
@@ -1476,6 +1502,7 @@ fn a_limited_session_is_refused_every_host_mutating_method() {
             HOST_MUTATING_METHODS,
             OWNER_TERMINAL_METHODS,
             OWNER_ONLY_METHODS,
+            OWN_SESSION_METHODS,
             OTHER_METHODS,
         ]
         .iter()
@@ -1491,7 +1518,9 @@ fn a_limited_session_is_refused_every_host_mutating_method() {
             Some("reason=profile_limited")
         } else if OWNER_TERMINAL_METHODS.contains(&method.as_str()) {
             Some("reason=owner_terminal_only")
-        } else if OWNER_ONLY_METHODS.contains(&method.as_str()) {
+        } else if OWNER_ONLY_METHODS.contains(&method.as_str())
+            || OWN_SESSION_METHODS.contains(&method.as_str())
+        {
             Some("reason=owner_only")
         } else {
             None

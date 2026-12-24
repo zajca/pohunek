@@ -231,3 +231,30 @@ fn assert_captured(captured: &CapturedRawStream, expected_stream_id: &str, expec
 fn trim_line_end(line: &str) -> &str {
     line.trim_end_matches('\n').trim_end_matches('\r')
 }
+
+/// A target that accepts a part stream and then neither answers nor reads ends
+/// the send after the idle limit.
+#[tokio::test]
+async fn a_silent_peer_ends_the_send_of_a_move_part() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let accepted = tokio::spawn(async move { listener.accept().await });
+    let stream = pohunek_client::attach_raw_tcp_addr("box", address, "move-silent")
+        .await
+        .expect("attach");
+    let _held = accepted.await.expect("join").expect("accept");
+
+    // No real waiting: the limit passes as soon as nothing else can happen.
+    tokio::time::pause();
+    let mut content: &[u8] = b"part";
+    let error = stream
+        .send_move_part(&mut content, std::time::Duration::from_secs(30))
+        .await
+        .expect_err("nobody answers");
+    assert!(
+        matches!(&error, pohunek_client::ClientError::Io(io) if io.kind() == std::io::ErrorKind::TimedOut),
+        "{error:?}"
+    );
+}

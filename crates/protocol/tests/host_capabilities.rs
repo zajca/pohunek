@@ -110,6 +110,7 @@ fn host_capabilities_json_shape_roundtrips() {
         session_remove_tree_supported: false,
         session_loss_groups_supported: false,
         session_adopt_supported: false,
+        session_move_supported: false,
         session_screen_links_supported: false,
         subscribe_heartbeat: None,
         session_new_branch_source_supported: true,

@@ -66,6 +66,13 @@
 //! A new lock use follows this order or updates this section in the same
 //! change.
 
+pub use custody::{ClaimAnswer, OwnerClaim, PendingNotice, SourceMoveRequest, SourceProgress};
+pub(crate) use move_departure::{
+    prefix_digest, CaptureRequest, Departing, Departure, OutgoingPart,
+};
+pub(crate) use move_source::TurnState;
+pub use move_source::{Owed, UnsettledMove};
+pub(crate) use move_stream::{content_error, OpenStream, MOVE_STREAM_PREFIX};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -140,6 +147,7 @@ use native_attestation::{attest_report_caller, unattested, NativeReportRefusal};
 use reconcile::LossClassification;
 
 mod agent_label;
+mod arrival_note;
 mod attach;
 pub(crate) mod attention_isolation;
 pub(crate) mod background;
@@ -147,7 +155,21 @@ mod claim;
 mod conflict_stop;
 use conflict_stop::CommittedStop;
 mod create_request;
+mod custody;
 mod detector;
+mod move_archive;
+mod move_checkpoints;
+mod move_departure;
+mod move_first_screen;
+mod move_import;
+mod move_post_create;
+mod move_preflight;
+mod move_prepared;
+pub(crate) use move_preflight::launch_args_digest;
+mod move_record;
+mod move_source;
+mod move_stream;
+pub(crate) mod move_take_over;
 use detector::DetectionSnapshot;
 mod diff;
 mod forward;
@@ -300,6 +322,8 @@ const ACTIVITY_EVIDENCE_RETENTION: Duration =
 /// apart; a daemon an agent prewarmed lives far longer than one interval, and
 /// the stop runs the check once more.
 const DEFAULT_PLACEMENT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Longest run of the login check a move asks of the agent program.
+const MOVE_LOGIN_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 /// Longest cadence a worker accepts for its placement escape check.
 const MAX_PLACEMENT_CHECK_INTERVAL: Duration = Duration::from_hours(1);
 /// Final runtime retention while no daemon is present.
@@ -759,6 +783,14 @@ pub struct SessionRegistryConfig {
     /// still running at the deadline is recovered by startup reconciliation from
     /// its durable record.
     pub create_drain_timeout: Duration,
+    /// Limits of session moves (`[move]` in `service.toml`).
+    pub move_limits: pohunek_service_config::MoveLimits,
+    /// Whether sessions move between hosts; needs [`Self::move_staging_root`].
+    pub session_move: bool,
+    /// Longest run of the login check a move asks of the agent program.
+    pub move_login_check_timeout: Duration,
+    /// Directory of the data of session moves; `None` stages nothing.
+    pub move_staging_root: Option<PathBuf>,
     /// Bound on how long [`SessionRegistry::shutdown`] waits for background
     /// tasks and in-flight store writes after cancelling them.
     /// The daemon reads it from `deadlines.registry_shutdown_ms` of
@@ -915,6 +947,10 @@ impl Default for SessionRegistryConfig {
             supervision: None,
             supervision_retry_initial: supervision::SUPERVISION_RETRY_INITIAL,
             create_drain_timeout: pohunek_service_config::DEFAULT_CREATE_DRAIN,
+            move_limits: pohunek_service_config::DEFAULT_MOVE_LIMITS,
+            session_move: false,
+            move_login_check_timeout: MOVE_LOGIN_CHECK_TIMEOUT,
+            move_staging_root: None,
             shutdown_timeout: pohunek_service_config::DEFAULT_REGISTRY_SHUTDOWN,
             #[cfg(feature = "test-util")]
             readiness_deadline_hold: None,
@@ -944,6 +980,8 @@ struct SessionRegistryInner {
     /// Where an approval notice on a session's terminal becomes attention;
     /// bound once by the daemon after the notification components exist.
     approval_notice_sink: std::sync::OnceLock<crate::notifications::ApprovalNoticeSink>,
+    /// Where the owner is told about requested moves.
+    move_notice_sink: std::sync::OnceLock<crate::notifications::MoveNoticeSink>,
     /// The verdict read from the failed job of a session's worker whose `Lost`
     /// classification is not committed yet. Retiring the job destroys the
     /// service manager's copy, so a repeated classification takes it from here.
@@ -1008,6 +1046,8 @@ struct SessionRegistryInner {
     /// [`SessionRegistry::set_metadata`], so a metadata edit is never overwritten
     /// by a record built from an earlier snapshot.
     persist_lock: Mutex<()>,
+    /// The part streams of the moves this host receives.
+    move_streams: move_stream::MoveStreams,
     /// The roots of the `session.remove_tree` cascades in progress, with how
     /// many run on each. A
     /// `session.adopt` of a session inside one of those trees is refused, so
@@ -1030,6 +1070,16 @@ struct SessionRegistryInner {
     /// Serializes create, native recovery, stop, and remove per session, so
     /// one session never runs two lifecycle transactions at once.
     lifecycle_locks: SessionLocks,
+    /// Sessions whose attached terminals may not type, because this host does
+    /// not own them; read by the attach input path, which cannot await.
+    input_fenced: std::sync::Mutex<HashSet<SessionId>>,
+    /// Move steps written so far.
+    moves_written: std::sync::atomic::AtomicU64,
+    /// Signalled when a move record is written, for the settlement of moves.
+    move_written: tokio::sync::Notify,
+    /// Source moves a driver of this daemon instance is carrying out; the
+    /// settlement leaves them to it.
+    moves_driven: std::sync::Mutex<HashSet<String>>,
     /// Detached create transactions, drained at daemon shutdown.
     creates: CreateTasks,
     /// Sessions whose launch is in flight and whose entry is not installed
@@ -1176,6 +1226,9 @@ struct SessionRegistryInner {
     /// intent commit.
     #[cfg(test)]
     stop_intent_hold: std::sync::Mutex<Option<crate::runtime::lifecycle::tests::StartGate>>,
+    /// Holds the next start of a moved-in session before it claims it.
+    #[cfg(test)]
+    moved_start_hold: std::sync::Mutex<Option<crate::runtime::lifecycle::tests::StartGate>>,
     /// Holds the next input a watcher received, after it was counted as pending
     /// and before it is applied, together with the name of the watcher.
     #[cfg(test)]
@@ -1384,6 +1437,10 @@ struct SessionEntry {
     worker_root: Option<ProcessIdentity>,
     /// What the record said about a worker `worker_root` does not name.
     recorded_worker: RecordedWorker,
+    /// Which host owns the session; `None` while it never moved. Changed only
+    /// through [`SessionRegistry::set_entry_custody`], and carried into every
+    /// record built from this entry.
+    custody: Option<Box<crate::store::Custody>>,
     /// The `[rights]` of the session's profile at launch. A record written
     /// before the field existed has none, and the session takes the profile
     /// file as it reads at its first use.
@@ -2639,11 +2696,19 @@ impl SessionRegistry {
             return;
         };
         record.info.metadata.clone_from(&registered.info.metadata);
+        // A record rebuilt from an earlier snapshot keeps the current custody.
+        record.custody.clone_from(&registered.custody);
         if let Some(recovery) = record.recovery.as_mut() {
             recovery.metadata.clone_from(&registered.info.metadata);
         }
         if let Some(entry) = entry {
             entry.info.metadata.clone_from(&registered.info.metadata);
+            entry.info.custody.clone_from(&registered.info.custody);
+            entry
+                .info
+                .preparation
+                .clone_from(&registered.info.preparation);
+            entry.custody.clone_from(&registered.custody);
         }
     }
 
@@ -2916,6 +2981,8 @@ impl SessionRegistry {
                 // describes the runtime this daemon is delivering into, never
                 // the record of a session that is restored elsewhere.
                 recovery_note: None,
+                custody: None,
+                preparation: None,
                 ..entry.info.clone()
             },
             // A deferred prompt lives in daemon memory only; the durable
@@ -2928,6 +2995,7 @@ impl SessionRegistry {
             create_request: entry.create_request.clone(),
             launch_rights: entry.launch_rights.as_deref().map(ProfileRights::to_record),
             worker_process: entry.worker_root.and_then(worker_process_record),
+            custody: entry.custody.clone(),
         }
     }
 
@@ -3196,6 +3264,7 @@ impl SessionRegistry {
                 unpersisted_classifications: std::sync::Mutex::new(HashMap::new()),
                 loss_groups: loss_group::LossGroups::new(config.loss_group_window),
                 approval_notice_sink: std::sync::OnceLock::new(),
+                move_notice_sink: std::sync::OnceLock::new(),
                 unrecorded_exits: std::sync::Mutex::new(HashMap::new()),
                 pending_attaches: Mutex::new(HashMap::new()),
                 active_attaches: Mutex::new(HashMap::new()),
@@ -3219,6 +3288,7 @@ impl SessionRegistry {
                 produced_events,
                 store,
                 persist_lock: Mutex::new(()),
+                move_streams: move_stream::MoveStreams::default(),
                 removing_roots: std::sync::Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 resume_writes_blocked: AtomicBool::new(false),
@@ -3228,6 +3298,10 @@ impl SessionRegistry {
                 boot_identity_blocked: AtomicBool::new(false),
                 packages,
                 lifecycle_locks: SessionLocks::default(),
+                input_fenced: std::sync::Mutex::new(HashSet::new()),
+                moves_written: std::sync::atomic::AtomicU64::new(0),
+                move_written: tokio::sync::Notify::new(),
+                moves_driven: std::sync::Mutex::new(HashSet::new()),
                 creates: CreateTasks::default(),
                 launching: std::sync::Mutex::new(HashMap::new()),
                 background: background::BackgroundTasks::default(),
@@ -3300,6 +3374,8 @@ impl SessionRegistry {
                 terminal_acknowledgement_hold: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 stop_intent_hold: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                moved_start_hold: std::sync::Mutex::new(None),
                 #[cfg(test)]
                 input_hold: std::sync::Mutex::new(None),
                 #[cfg(test)]
@@ -4722,6 +4798,40 @@ impl SessionRegistry {
         }
     }
 
+    /// Parks the start of a moved-in session when a test armed the hold.
+    #[cfg(test)]
+    async fn hold_moved_start(&self, id: &SessionId) {
+        let gate = self
+            .inner
+            .moved_start_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|gate| gate.session_id.as_deref().is_none_or(|held| held == id.0));
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
+    /// Arms a hold that parks the next start of the moved-in session `id`.
+    #[cfg(test)]
+    pub(crate) fn hold_next_moved_start(
+        &self,
+        id: &SessionId,
+    ) -> crate::runtime::lifecycle::tests::StartGate {
+        let gate = crate::runtime::lifecycle::tests::StartGate {
+            session_id: Some(id.0.clone()),
+            entered: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        };
+        *self
+            .inner
+            .moved_start_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate.clone());
+        gate
+    }
+
     /// Parks a stop before its durable intent commit when a test armed the
     /// hold.
     #[cfg(test)]
@@ -5720,7 +5830,12 @@ impl SessionRegistry {
     /// propagated, so the caller still returns the original input error.
     async fn rollback_failed_initial_input(&self, id: &SessionId) {
         if let Err(err) = self
-            .remove_with_unanswered(id, UnconfirmedCleanup::Refuse, UnansweredStop::Escalate)
+            .remove_with_unanswered(
+                id,
+                UnconfirmedCleanup::Refuse,
+                UnansweredStop::Escalate,
+                false,
+            )
             .await
         {
             warn!(
@@ -7702,7 +7817,7 @@ impl SessionRegistry {
         what: &str,
         busy_code: &str,
     ) -> Result<(SessionRecord, SessionRecord), ProtocolError> {
-        match self.commit_intent(id, intent, what, busy_code).await? {
+        match Box::pin(self.commit_intent(id, intent, what, busy_code)).await? {
             IntentCommit::Committed { intent, previous } => Ok((*intent, *previous)),
             IntentCommit::Ended(_) => Err(runtime_error(
                 busy_code,
@@ -7753,9 +7868,11 @@ impl SessionRegistry {
         id: &SessionId,
         cleanup: UnconfirmedCleanup,
         unanswered: UnansweredStop,
+        lose_newer_work: bool,
     ) -> Result<SessionRemoveResult, ProtocolError> {
         self.ensure_not_external_session(id).await?;
         let _guard = self.lock_lifecycle(id).await;
+        self.ensure_removable(id, lose_newer_work).await?;
         let prove_and_remove_conflict = {
             let sessions = self.inner.sessions.write().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
@@ -8716,6 +8833,14 @@ impl SessionRegistry {
                     .get(id)
                     .and_then(|live| live.reference_launch.clone());
             }
+            // A rebuilt entry under unchanged custody keeps the move step
+            // clients were shown.
+            if let Some(live) = sessions.get(id) {
+                if live.custody == entry.custody {
+                    entry.info.custody.clone_from(&live.info.custody);
+                    entry.info.preparation.clone_from(&live.info.preparation);
+                }
+            }
             if entry.deferred_initial_input.is_none() {
                 let recorded = sessions.get(id).and_then(|live| {
                     live.deferred_initial_input
@@ -8726,6 +8851,7 @@ impl SessionRegistry {
                     entry.deferred_initial_input = recorded;
                 }
             }
+            self.note_input_fence(id, entry.custody.as_deref());
             self.set_unpersisted(&id.0, None);
             self.inner.turns.observe_state(id, entry.info.state);
             self.inner.turns.new_generation(id);
@@ -9609,6 +9735,8 @@ fn external_session_info(
         children: None,
         placement: None,
         output_force_closed: false,
+        preparation: None,
+        custody: None,
         metadata: BTreeMap::new(),
         spawned_by: None,
         // An observed process was not started by a `session.new`.
@@ -9878,6 +10006,8 @@ fn create_intent_record(
         children: None,
         placement: None,
         output_force_closed: false,
+        preparation: None,
+        custody: None,
         created_at: created_at.clone(),
         updated_at: created_at,
         ended_at: None,
@@ -9902,6 +10032,7 @@ fn create_intent_record(
         create_request: create_request.cloned().map(Box::new),
         launch_rights: None,
         worker_process: None,
+        custody: None,
         recovery: None,
         runtime: RuntimeRecord {
             state: RuntimeState::Starting,

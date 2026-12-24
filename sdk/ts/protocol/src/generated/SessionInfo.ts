@@ -11,9 +11,11 @@ import type { SessionAttachOwnership } from "./SessionAttachOwnership";
 import type { SessionBackground } from "./SessionBackground";
 import type { SessionCapabilities } from "./SessionCapabilities";
 import type { SessionCapabilityRefusals } from "./SessionCapabilityRefusals";
+import type { SessionCustody } from "./SessionCustody";
 import type { SessionId } from "./SessionId";
 import type { SessionInitialInput } from "./SessionInitialInput";
 import type { SessionPlacement } from "./SessionPlacement";
+import type { SessionPreparation } from "./SessionPreparation";
 import type { SessionRuntime } from "./SessionRuntime";
 import type { SessionSandbox } from "./SessionSandbox";
 import type { SessionState } from "./SessionState";
@@ -275,6 +277,16 @@ export type SessionInfo = {
    * whose exit was observed, and omitted from the wire form when false.
    */
   output_force_closed?: boolean;
+  /**
+   * Which host owns the session, when it was ever part of a move. Absent for
+   * a session this host has owned since it was created.
+   */
+  custody?: SessionCustody;
+  /**
+   * What this host has sent ahead of a move of the session. Absent for a
+   * session that is not prepared.
+   */
+  preparation?: SessionPreparation;
   /**
    * Metadata set at creation or updated via `session.set_metadata`.
    * Owner-controlled; must not contain secrets.

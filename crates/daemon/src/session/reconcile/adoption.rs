@@ -739,6 +739,7 @@ impl SessionRegistry {
         let (detector_preview, detector_preview_rx) = mpsc::channel(1);
         let (input_ready_tx, input_ready) = watch::channel(false);
         let mut info = record.info.clone();
+        info.custody = Box::pin(self.record_custody_view(&record)).await;
         if adopted_deferred_drop.is_some() {
             info.initial_input = Some(SessionInitialInput {
                 state: SessionInitialInputState::Dropped,
@@ -814,6 +815,7 @@ impl SessionRegistry {
                 start_identity: crate::procwatch::StartIdentity::new(worker_process.start_identity),
             }),
             recorded_worker: super::super::RecordedWorker::Unrecorded,
+            custody: record.custody.clone(),
             launch_rights: record
                 .launch_rights
                 .as_ref()
@@ -860,6 +862,7 @@ impl SessionRegistry {
                 procwatch_rescan,
             );
         }
+        self.rewatch_adopted_start(&id);
         self.spawn_worker_exit_watcher(id, worker, expected, runtime_watch_cancel);
         if let Some(previous_worker_instance_id) = native_recovery {
             self.emit_native_recovered(&info, previous_worker_instance_id);
@@ -1140,6 +1143,11 @@ impl SessionRegistry {
         let (detector_preview, _) = mpsc::channel::<super::super::DetectionPreviewRequest>(1);
         let (_, input_ready) = watch::channel(false);
         let mut info = record.info.clone();
+        // The move step is filled in once the move records are read.
+        info.custody = record
+            .custody
+            .as_ref()
+            .map(|custody| Box::new(super::super::custody::view(custody, None, false)));
         info.initial_input = None;
         let recorded_generation =
             super::super::Generation::from_record(&record.session_id, &record.runtime);
@@ -1225,6 +1233,7 @@ impl SessionRegistry {
                 }
                 super::super::RecordedProcess::OtherBoot => super::super::RecordedWorker::OtherBoot,
             },
+            custody: record.custody.clone(),
             launch_rights: record
                 .launch_rights
                 .as_ref()

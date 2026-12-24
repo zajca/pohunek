@@ -24,6 +24,7 @@ use protocol::{
 
 use crate::agent::profile::RecoveryNoteOverride;
 
+use super::arrival_note::OwedNote;
 use super::{
     event, info, warn, InitialInputWait, RuntimeWatchIdentity, SessionRegistry,
     SessionRegistryConfig,
@@ -40,6 +41,8 @@ pub(super) struct RecoveryNotePlan {
     template: String,
     /// The host budget an enabled note waits for the agent's editable prompt.
     ready_grace: Duration,
+    /// The note of a move, written instead of the template's.
+    owed: Option<OwedNote>,
 }
 
 impl RecoveryNotePlan {
@@ -67,7 +70,14 @@ impl RecoveryNotePlan {
             mode,
             template,
             ready_grace: host.ready_grace,
+            owed: None,
         }
+    }
+
+    /// This plan telling the agent what a move did.
+    pub(super) fn telling(mut self, owed: OwedNote) -> Self {
+        self.owed = Some(owed);
+        self
     }
 
     /// [`Self::resolve`] against the host configuration of `config`.
@@ -91,7 +101,7 @@ impl RecoveryNotePlan {
     /// The registration reads this to keep the detector's startup observation
     /// closed: nothing will ever be written, so nothing waits for readiness.
     pub(super) fn is_unusable(&self) -> bool {
-        !unknown_recovery_note_variables(&self.template).is_empty()
+        self.owed.is_none() && !unknown_recovery_note_variables(&self.template).is_empty()
     }
 
     /// The state the resume response reports.
@@ -103,6 +113,20 @@ impl RecoveryNotePlan {
             RecoveryNoteState::Disabled
         } else {
             RecoveryNoteState::Pending
+        }
+    }
+}
+
+/// Drops a note that reached the agent, or that nobody wants.
+fn forget(owed: Option<&OwedNote>) {
+    if let Some(owed) = owed {
+        if let Err(error) = std::fs::remove_file(&owed.file) {
+            warn!(error = %error, "the note of a move was not removed");
+        }
+        // The note may be all the move's directory still holds; one that
+        // holds more stays.
+        if let Some(directory) = owed.file.parent() {
+            let _kept = std::fs::remove_dir(directory);
         }
     }
 }
@@ -145,10 +169,12 @@ impl SessionRegistry {
         &self,
         id: &SessionId,
         plan: RecoveryNotePlan,
-        lost: &protocol::SessionInfo,
+        lost: Option<&protocol::SessionInfo>,
     ) -> RecoveryNoteState {
         let state = plan.initial_state();
         if state != RecoveryNoteState::Pending {
+            // A note that is switched off is not owed to a later start either.
+            forget(plan.owed.as_ref());
             return self.record_recovery_note(id, state).await;
         }
         if plan.is_unusable() {
@@ -186,10 +212,10 @@ impl SessionRegistry {
         };
         let registry = self.clone();
         let session_id = id.clone();
-        let lost = lost.clone();
+        let lost = lost.cloned();
         self.spawn_cooperative("recovery_note", async move {
             registry
-                .deliver_recovery_note(&session_id, plan, &lost, runtime)
+                .deliver_recovery_note(&session_id, plan, lost.as_ref(), runtime)
                 .await;
         });
         state
@@ -215,12 +241,18 @@ impl SessionRegistry {
         &self,
         id: &SessionId,
         plan: RecoveryNotePlan,
-        lost: &protocol::SessionInfo,
+        lost: Option<&protocol::SessionInfo>,
         runtime: RuntimeWatchIdentity,
     ) {
         let Some(state) = self.recovery_note_outcome(id, &plan, lost, &runtime).await else {
             return;
         };
+        if matches!(
+            state,
+            RecoveryNoteState::Submitted | RecoveryNoteState::Prefilled
+        ) {
+            forget(plan.owed.as_ref());
+        }
         self.settle_recovery_note(id, state, &runtime).await;
     }
 
@@ -231,7 +263,7 @@ impl SessionRegistry {
         &self,
         id: &SessionId,
         plan: &RecoveryNotePlan,
-        lost: &protocol::SessionInfo,
+        lost: Option<&protocol::SessionInfo>,
         runtime: &RuntimeWatchIdentity,
     ) -> Option<RecoveryNoteState> {
         // The resumed session only proves the note still has somewhere to go:
@@ -254,7 +286,11 @@ impl SessionRegistry {
         // delivered now or never, so the guard closes the observation on every
         // path out, the early returns included.
         let _finish_observation = observation.clone().drop_guard();
-        let Ok(note) = render_recovery_note(&plan.template, lost, &super::timestamp_now()) else {
+        let rendered = match &plan.owed {
+            Some(owed) => Ok(owed.text.clone()),
+            None => render_recovery_note(&plan.template, lost?, &super::timestamp_now()),
+        };
+        let Ok(note) = rendered else {
             // The template is operator configuration, so naming the variables
             // it got wrong never discloses transcript content or an environment
             // value. `pohunek doctor` reports the same list.

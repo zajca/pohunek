@@ -323,6 +323,7 @@ mod daemon_bounds;
 mod error;
 mod inventory;
 mod memory;
+mod move_limits;
 pub mod preflight;
 mod recovery_note;
 pub mod repo_hooks;
@@ -343,6 +344,9 @@ pub use memory::{
     MIN_MEMORY_WATCH_PERCENT,
 };
 use memory::{RawMemoryBounds, RawMemoryWatch};
+use move_limits::RawMoveLimits;
+#[doc(inline)]
+pub use move_limits::{MoveLimits, DEFAULT_MOVE_LIMITS};
 use recovery_note::RawRecoveryNote;
 #[doc(inline)]
 pub use recovery_note::{
@@ -364,12 +368,13 @@ pub const SCHEMA_VERSION: u32 = 8;
 
 /// Schema version of the daemon's durable metadata store (`metadata.jsonl`).
 ///
-/// Every line of the store carries it. The daemon's store writer owns the value
-/// and bumps it with a migration step (`crates/daemon-store/src/schema.rs`);
-/// every other reader of the same file must agree on it. It lives here because
-/// the installing CLI, the daemon and the CLI's fixtures all read the store
-/// across the crate boundary that keeps them apart.
-pub const STORE_SCHEMA_VERSION: u32 = 26;
+/// Every line of the store carries it, whatever its record kind. The daemon's
+/// store writer owns the value and bumps it with a migration step
+/// (`crates/daemon-store/src/schema.rs`); every other reader of the same file
+/// must agree on it. It lives here because the installing CLI, the daemon and
+/// the CLI's fixtures all read the store across the crate boundary that keeps
+/// them apart.
+pub const STORE_SCHEMA_VERSION: u32 = 27;
 
 /// Input timings written on fresh installs and assigned explicitly when
 /// upgrading a schema-2, schema-3 or schema-4 service file, which lack some
@@ -1392,6 +1397,8 @@ pub struct ConfigSpec {
     /// Crash-recovery note written into a session that `session.resume`
     /// relaunched after a runtime loss.
     pub recovery_note: RecoveryNoteSettings,
+    /// Size, age and time limits of session moves.
+    pub move_limits: MoveLimits,
     /// Open-file limit applied to supervised jobs.
     pub open_files: u64,
 }
@@ -1429,6 +1436,7 @@ pub struct ServiceConfig {
     loss_group_window: Duration,
     attach_ownership: AttachOwnershipPolicy,
     recovery_note: RecoveryNoteSettings,
+    move_limits: MoveLimits,
     open_files: u64,
     unknown: UnknownKeys,
 }
@@ -1526,6 +1534,7 @@ impl ServiceConfig {
             });
         }
         let namespace = Namespace::derive(spec.uid, &spec.state_root, &spec.runtime_root);
+        RawMoveLimits::from(spec.move_limits).typed()?;
         Ok(Self {
             layout,
             active_version: spec.active_version,
@@ -1553,6 +1562,7 @@ impl ServiceConfig {
             loss_group_window: spec.loss_group_window,
             attach_ownership: spec.attach_ownership,
             recovery_note: spec.recovery_note,
+            move_limits: spec.move_limits,
             open_files: spec.open_files,
             unknown: UnknownKeys::default(),
         })
@@ -1812,6 +1822,7 @@ impl ServiceConfig {
             recovery: RawRecovery::from(self.loss_group_window),
             attach: RawAttach::from(self.attach_ownership),
             recovery_note: RawRecoveryNote::from(&self.recovery_note),
+            move_limits: RawMoveLimits::from(self.move_limits),
             limits: RawLimits {
                 open_files: self.open_files,
             },
@@ -1857,6 +1868,7 @@ impl ServiceConfig {
             loss_group_window: self.loss_group_window,
             attach_ownership: self.attach_ownership,
             recovery_note: self.recovery_note.clone(),
+            move_limits: self.move_limits,
             open_files: self.open_files,
         }
     }
@@ -2089,6 +2101,12 @@ impl ServiceConfig {
         &self.recovery_note
     }
 
+    /// Size, age and time limits of session moves.
+    #[must_use]
+    pub fn move_limits(&self) -> MoveLimits {
+        self.move_limits
+    }
+
     /// Returns the open-file limit for supervised jobs.
     #[must_use]
     pub fn open_files(&self) -> u64 {
@@ -2176,6 +2194,12 @@ struct RawConfig {
     attach: RawAttach,
     #[serde(default, skip_serializing_if = "RawRecoveryNote::is_default")]
     recovery_note: RawRecoveryNote,
+    #[serde(
+        rename = "move",
+        default,
+        skip_serializing_if = "RawMoveLimits::is_default"
+    )]
+    move_limits: RawMoveLimits,
     limits: RawLimits,
 }
 
@@ -3081,6 +3105,7 @@ fn parse_upgrade_source_with(
                 recovery: RawRecovery::default(),
                 attach: RawAttach::default(),
                 recovery_note: RawRecoveryNote::default(),
+                move_limits: RawMoveLimits::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 7);
@@ -3115,6 +3140,7 @@ fn parse_upgrade_source_with(
                 recovery: RawRecovery::default(),
                 attach: RawAttach::default(),
                 recovery_note: RawRecoveryNote::default(),
+                move_limits: RawMoveLimits::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 2);
@@ -3149,6 +3175,7 @@ fn parse_upgrade_source_with(
                 recovery: RawRecovery::default(),
                 attach: RawAttach::default(),
                 recovery_note: RawRecoveryNote::default(),
+                move_limits: RawMoveLimits::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 4);
@@ -3179,6 +3206,7 @@ fn parse_upgrade_source_with(
                 recovery: RawRecovery::default(),
                 attach: RawAttach::default(),
                 recovery_note: RawRecoveryNote::default(),
+                move_limits: RawMoveLimits::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 5);
@@ -3209,6 +3237,7 @@ fn parse_upgrade_source_with(
                 recovery: RawRecovery::default(),
                 attach: RawAttach::default(),
                 recovery_note: RawRecoveryNote::default(),
+                move_limits: RawMoveLimits::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 6);
@@ -3243,6 +3272,7 @@ fn parse_upgrade_source_with(
                 recovery: RawRecovery::default(),
                 attach: RawAttach::default(),
                 recovery_note: RawRecoveryNote::default(),
+                move_limits: RawMoveLimits::default(),
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 3);
@@ -3334,6 +3364,7 @@ impl RawConfig {
             recovery: RawRecovery::known_keys_sample(),
             attach: RawAttach::known_keys_sample(),
             recovery_note: RawRecoveryNote::known_keys_sample(),
+            move_limits: RawMoveLimits::known_keys_sample(),
             limits: RawLimits { open_files: 0 },
         }
     }
@@ -3725,6 +3756,7 @@ fn config_from_raw(raw: RawConfig) -> Result<ServiceConfig, ConfigError> {
             template: raw.recovery_note.template,
             ready_grace: Duration::from_millis(recovery_note_ready_grace_ms),
         },
+        move_limits: raw.move_limits.typed()?,
         open_files: raw.limits.open_files,
     })
 }

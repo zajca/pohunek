@@ -703,6 +703,8 @@ async fn run() -> Result<(), DaemonError> {
         observe_external_agents: env_bool(OBSERVE_EXTERNAL_AGENTS_ENV)?,
         worker_runtime_root: Some(paths.runtime_dir.join(WORKERS_SUBDIR)),
         worker_state_root: Some(paths.state_dir.join(WORKERS_SUBDIR)),
+        move_staging_root: Some(paths.state_dir.join("moves")),
+        session_move: true,
         ..SessionRegistryConfig::default()
     };
     let (sessions, shutdown_plan, memory_runtime) =
@@ -788,7 +790,8 @@ async fn run() -> Result<(), DaemonError> {
         overlay_source,
     )
     .with_notifications(notifications.clone())
-    .with_attention_coordinator(attention_coordinator.clone());
+    .with_attention_coordinator(attention_coordinator.clone())
+    .with_move_config_dir(paths.config_home.join(pohunek_platform::paths::APP_DIR));
     let package_commands = state.package_commands.clone();
     let shutdown_package_commands = package_commands.clone();
     tasks.add_step("package_commands", Stage::Driver, move || async move {
@@ -796,6 +799,24 @@ async fn run() -> Result<(), DaemonError> {
     });
     let server = ControlServer::bind_with_state(&paths.socket, state).await?;
     info!(socket = %server.socket_path().display(), "ready; serving control protocol");
+
+    // Reconciliation and every required local listener are ready. A manual
+    // foreground launch has no NOTIFY_SOCKET and this is a no-op.
+    pohunek_daemon::notify::ready()?;
+    // What earlier moves still owe their other host is asked for in the
+    // background; a daemon without overlays reaches none.
+    if !arguments.local_only {
+        sessions.bind_move_notice_sink(pohunek_daemon::notifications::MoveNoticeSink::new(
+            notifications.clone(),
+        ));
+        pohunek_daemon::session_move::settle::spawn(
+            &sessions,
+            &registry,
+            &governance,
+            &tasks,
+            &paths.config_home.join(pohunek_platform::paths::APP_DIR),
+        )?;
+    }
 
     // 9. Keep attempting to bind every configured overlay listener alongside
     //    the Unix socket. Providers may become ready after this daemon starts.
@@ -808,10 +829,8 @@ async fn run() -> Result<(), DaemonError> {
     )
     .with_notifications(notifications.clone())
     .with_attention_coordinator(attention_coordinator.clone())
-    .with_package_commands(package_commands.clone());
-    // Reconciliation and every required local listener are ready. A manual
-    // foreground launch has no NOTIFY_SOCKET and this is a no-op.
-    pohunek_daemon::notify::ready()?;
+    .with_package_commands(package_commands.clone())
+    .with_move_config_dir(paths.config_home.join(pohunek_platform::paths::APP_DIR));
 
     // 10. Serve both transports under ONE shutdown signal. A small task awaits
     //     the OS signal once and cancels each server, including a remote
@@ -1022,6 +1041,7 @@ fn apply_service_settings(config: &mut SessionRegistryConfig, service: &ServiceC
     let shutdown = service.deadlines().fitted_shutdown();
     config.shutdown_timeout = shutdown.registry_shutdown;
     config.create_drain_timeout = shutdown.create_drain;
+    config.move_limits = service.move_limits();
     apply_input_timing(config, service.input_timing());
     apply_wait_timing(config, service.wait_timing());
     config.hook_stderr_tail_bytes = service.hook_stderr_tail_bytes();

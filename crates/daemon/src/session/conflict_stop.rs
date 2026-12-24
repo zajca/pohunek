@@ -240,15 +240,14 @@ impl SessionRegistry {
             .release_conflicted_runtime(id, &target, &lifecycle)
             .await
         {
-            return Err(self
-                .settle_failed_release(
-                    id,
-                    &target,
-                    &transaction_id,
-                    (terminal_base, previous),
-                    failure,
-                )
-                .await);
+            return Err(Box::pin(self.settle_failed_release(
+                id,
+                &target,
+                &transaction_id,
+                (terminal_base, previous),
+                failure,
+            ))
+            .await);
         }
         // The job is retired and the workers are gone, so the stop intent is
         // kept when the terminal commit fails: reconciliation finishes it

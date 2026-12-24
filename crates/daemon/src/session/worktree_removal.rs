@@ -6,11 +6,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use protocol::{ProjectRemoveResult, ProtocolError, SessionId, WorktreeRemoveResult};
+use protocol::{ProjectRemoveResult, ProtocolError, SessionId, SessionInfo, WorktreeRemoveResult};
 use tracing::warn;
 
+use super::custody::unnamed_host;
 use super::rights::descends_from;
-use super::{runtime_error, SessionRegistry};
+use super::{custody, runtime_error, SessionRegistry};
+use crate::store::MoveRole;
 use crate::worktree::{canonical_or_original, PruneRequest, RemovalLimit, RemoveOne};
 
 /// Why a removal did not happen.
@@ -100,6 +102,78 @@ impl SessionRegistry {
         limit
     }
 
+    /// The worktrees of copies that may hold work the owner of their session
+    /// does not have, each with the session and the host that owns it.
+    async fn newer_work_worktrees(&self) -> Vec<(PathBuf, SessionInfo)> {
+        self.list_raw()
+            .await
+            .into_iter()
+            .filter(|session| {
+                session
+                    .custody
+                    .as_ref()
+                    .is_some_and(|custody| custody.newer_work_here)
+            })
+            .filter_map(|session| {
+                let path = canonical_or_original(session.worktree_path.as_ref()?);
+                Some((path, session))
+            })
+            .collect()
+    }
+
+    /// The worktrees of sessions that a move is arriving in: it may commit into
+    /// them, so each stays until the move is settled.
+    async fn arriving_worktrees(&self) -> Result<Vec<(PathBuf, String)>, ProtocolError> {
+        // A registry without a store has never recorded a move.
+        if self.inner.store.is_none() {
+            return Ok(Vec::new());
+        }
+        let arriving: HashSet<String> = self
+            .load_moves()
+            .await?
+            .into_iter()
+            .filter(|record| record.role == MoveRole::Target && record.outcome.is_none())
+            .map(|record| record.session_id)
+            .collect();
+        Ok(self
+            .list_raw()
+            .await
+            .into_iter()
+            .filter(|session| arriving.contains(&session.id.0))
+            .filter_map(|session| {
+                session
+                    .worktree_path
+                    .map(|path| (canonical_or_original(&path), session.id.0))
+            })
+            .collect())
+    }
+
+    /// What a prune leaves in place, canonical so that it matches the binder's
+    /// paths.
+    async fn prune_holds(&self) -> Result<Holds, ProtocolError> {
+        // A live session, also one still starting up, holds its worktree; one
+        // that runs in place has none.
+        let mut live: Vec<(PathBuf, String)> = self
+            .list_raw()
+            .await
+            .into_iter()
+            .filter(custody::holds_worktree)
+            .filter_map(|session| {
+                session
+                    .worktree_path
+                    .map(|path| (canonical_or_original(&path), session.id.0))
+            })
+            .collect();
+        live.extend(self.arriving_worktrees().await?);
+        let newer = self
+            .newer_work_worktrees()
+            .await
+            .into_iter()
+            .map(|(path, session)| (path, session.id.0))
+            .collect();
+        Ok(Holds { live, newer })
+    }
+
     /// [`Self::remove_project`] for the process tree of `caller`; `None` is the
     /// owner.
     ///
@@ -133,26 +207,12 @@ impl SessionRegistry {
             Some(caller) => Some(self.removal_limit(caller).await),
             None => None,
         };
-        // Gather the worktree paths of LIVE sessions up front (the session map is
-        // an async lock we cannot take inside `spawn_blocking`). The prune skips a
-        // worktree a live session is still using, so its checkout is not pulled out
-        // from under it; an in-place session (no worktree path) never blocks a
-        // prune. "Live" is the non-terminal set (`Starting`/`Running`) — a session
-        // still starting up holds its worktree too — matching `project show`'s own
-        // live-session filter. Keyed canonical so it matches the binder's paths.
-        let live: Vec<(PathBuf, String)> = if prune_worktrees {
-            self.list_raw()
-                .await
-                .into_iter()
-                .filter(|session| !session.state.is_terminal())
-                .filter_map(|session| {
-                    session
-                        .worktree_path
-                        .map(|path| (canonical_or_original(&path), session.id.0))
-                })
-                .collect()
+        // Gathered up front: the session map is an async lock that cannot be
+        // taken inside `spawn_blocking`.
+        let holds = if prune_worktrees {
+            self.prune_holds().await?
         } else {
-            Vec::new()
+            Holds::default()
         };
         let reference = reference.to_owned();
         let search_path = self.search_path_snapshot();
@@ -165,11 +225,11 @@ impl SessionRegistry {
                     // Resolve first so a missing/ambiguous reference errors before any
                     // worktree is touched, and so we have the id to scope the prune.
                     let record = projects.resolve(&reference)?;
+                    let mut kept_for_newer_work: Vec<String> = Vec::new();
                     let (pruned_count, skipped_worktrees) = if prune_worktrees {
                         match &worktree {
                             Some(manager) => {
-                                let skip: HashSet<PathBuf> =
-                                    live.iter().map(|(path, _)| path.clone()).collect();
+                                let skip = holds.paths();
                                 // Remove-hook warnings have no field on the prune response, so
                                 // log them: the prune is a fire-and-forget admin action.
                                 let mut hook_warnings = Vec::new();
@@ -194,16 +254,9 @@ impl SessionRegistry {
                                         "remove hook warning during project prune"
                                     );
                                 }
+                                kept_for_newer_work = holders(&prune.skipped, &holds.newer);
                                 // Map each skipped worktree path back to its live session id.
-                                let skipped = prune
-                                    .skipped
-                                    .iter()
-                                    .filter_map(|path| {
-                                        live.iter()
-                                            .find(|(live_path, _)| live_path == path)
-                                            .map(|(_, id)| id.clone())
-                                    })
-                                    .collect();
+                                let skipped = holders(&prune.skipped, &holds.live);
                                 (prune.removed, skipped)
                             }
                             // No worktree manager ⇒ no worktrees were ever created.
@@ -218,7 +271,8 @@ impl SessionRegistry {
                     // (removed = false) and report the skips; the operator retries `rm`
                     // once those sessions stop. Only when nothing was skipped is the record
                     // actually forgotten.
-                    let removed = if skipped_worktrees.is_empty() {
+                    let removed = if skipped_worktrees.is_empty() && kept_for_newer_work.is_empty()
+                    {
                         projects.remove(&reference)?
                     } else {
                         false
@@ -227,6 +281,7 @@ impl SessionRegistry {
                         removed,
                         pruned_worktrees: pruned_count,
                         skipped_worktrees,
+                        newer_work_worktrees: kept_for_newer_work,
                     })
                 },
             )
@@ -272,11 +327,36 @@ impl SessionRegistry {
             .list_raw()
             .await
             .into_iter()
-            .filter(|session| !session.state.is_terminal())
+            .filter(custody::holds_worktree)
             .filter_map(|session| session.worktree_path)
             .any(|worktree_path| canonical_or_original(&worktree_path) == target);
         if in_use {
             return Err(ProtocolError::worktree_in_use().into());
+        }
+        if self
+            .arriving_worktrees()
+            .await?
+            .iter()
+            .any(|(held, _)| *held == target)
+        {
+            return Err(ProtocolError::session_moving().into());
+        }
+        // Work only this copy of a moved session holds goes with the session,
+        // when a person says so, and no other way.
+        let newer = self.newer_work_worktrees().await;
+        if let Some((_, session)) = newer.iter().find(|(held, _)| *held == target) {
+            let peer = session
+                .custody
+                .as_ref()
+                .and_then(|custody| custody.peer.clone())
+                .unwrap_or_else(unnamed_host);
+            return Err(ProtocolError::session_remove_newer_work(
+                session.name.as_deref().unwrap_or(&session.id.0),
+                &session.id,
+                &peer,
+                None,
+            )
+            .into());
         }
         let path = path.to_owned();
         let search_path = self.search_path_snapshot();
@@ -316,4 +396,32 @@ impl SessionRegistry {
                 )
             })?
     }
+}
+
+/// Worktrees a prune skips, each with its session.
+#[derive(Debug, Default)]
+struct Holds {
+    /// Of live sessions.
+    live: Vec<(PathBuf, String)>,
+    /// Of copies that may hold newer work.
+    newer: Vec<(PathBuf, String)>,
+}
+
+impl Holds {
+    fn paths(&self) -> HashSet<PathBuf> {
+        let held = self.live.iter().chain(&self.newer);
+        held.map(|(path, _)| path.clone()).collect()
+    }
+}
+
+/// The sessions `held` names for the worktrees a prune `skipped`.
+fn holders(skipped: &[PathBuf], held: &[(PathBuf, String)]) -> Vec<String> {
+    skipped
+        .iter()
+        .filter_map(|path| {
+            held.iter()
+                .find(|(held, _)| held == path)
+                .map(|(_, id)| id.clone())
+        })
+        .collect()
 }

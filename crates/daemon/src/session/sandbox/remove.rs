@@ -164,9 +164,7 @@ impl SessionRegistry {
         id: &SessionId,
         cleanup: UnconfirmedCleanup,
     ) -> Result<SessionRemoveResult, ProtocolError> {
-        self.refuse_losing_sandbox_work(id).await?;
-        self.remove_with_unanswered(id, cleanup, UnansweredStop::Refuse)
-            .await
+        self.remove_with_consent(id, cleanup, false).await
     }
 
     /// [`Self::remove_with`] that also deletes work of the session's sandbox
@@ -180,7 +178,7 @@ impl SessionRegistry {
         id: &SessionId,
         cleanup: UnconfirmedCleanup,
     ) -> Result<SessionRemoveResult, ProtocolError> {
-        Box::pin(self.remove_with_unanswered(id, cleanup, UnansweredStop::Refuse)).await
+        Box::pin(self.remove_with_unanswered(id, cleanup, UnansweredStop::Refuse, false)).await
     }
 
     /// Refuses to remove a session whose sandbox holds work.

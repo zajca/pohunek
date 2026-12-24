@@ -5,16 +5,19 @@
 //! registry — not this module — owns all session state and locking; these fns
 //! are thin transport glue.
 
+use crate::session_move::peer::PeerLinks;
+use crate::session_move::take_over::take_over;
 use protocol::{
     ErrorClass, ProtocolError, Request, Response, SessionAdoptParams, SessionAttachParams,
     SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams,
     SessionDetectionParams, SessionDiffParams, SessionId, SessionInputParams, SessionListParams,
     SessionLossGroupsParams, SessionNewHookQuestion, SessionNewParams, SessionNewResult,
-    SessionOutputParams, SessionReadParams, SessionReleaseAgentParams,
-    SessionRemoveDiscardingWorkParams, SessionRemoveTreeParams, SessionRenameParams,
-    SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams,
-    SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams,
-    SessionSearchParams, SessionSetMetadataParams, SessionWaitParams, SessionWaitTurnParams,
+    SessionOutputParams, SessionPreparedResult, SessionReadParams, SessionReleaseAgentParams,
+    SessionRemoveDiscardingWorkParams, SessionRemoveParams, SessionRemoveTreeParams,
+    SessionRenameParams, SessionReportAgentParams, SessionReportNativeIdParams,
+    SessionResizeParams, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
+    SessionScreenParams, SessionSearchParams, SessionSetMetadataParams, SessionTakeBackParams,
+    SessionTakeOverParams, SessionWaitParams, SessionWaitTurnParams,
 };
 
 use super::caller_rule::tree_of;
@@ -88,6 +91,115 @@ pub(super) async fn handle_session_adopt(
         Ok(result) => ok_value(request, &result),
         Err(err) => error_value(request, err),
     }
+}
+
+/// `session.take_back`: served on the local control socket only, because it
+/// decides which host owns a session.
+pub(super) async fn handle_session_take_back(request: &Request, state: &DaemonState) -> Response {
+    if state.transport != ControlTransport::Local {
+        return error_value(
+            request,
+            ProtocolError::new(
+                ErrorClass::Daemon,
+                "session_take_back_local_only",
+                "taking a session back is served on the local control socket only",
+                Some("run the command on the host that runs the daemon".to_owned()),
+            ),
+        );
+    }
+    let params = match parse_params::<SessionTakeBackParams>(request) {
+        Ok(params) => params,
+        Err(err) => return error_value(request, err),
+    };
+    let own_host_id = match state.governance.host_id() {
+        Ok(id) => id.to_string(),
+        Err(error) => {
+            return error_value(
+                request,
+                ProtocolError::new(
+                    ErrorClass::Daemon,
+                    "move_host_identity_unavailable",
+                    format!("this host's identity cannot be read: {error}"),
+                    None,
+                ),
+            )
+        }
+    };
+    match state.sessions.take_back(&params, &own_host_id).await {
+        Ok(result) => ok_value(request, &result),
+        Err(err) => error_value(request, err),
+    }
+}
+
+/// `session.take_over`: served on the local control socket only, because it
+/// decides which host owns a session.
+pub(super) async fn handle_session_take_over(request: &Request, state: &DaemonState) -> Response {
+    if state.transport != ControlTransport::Local {
+        return error_value(request, take_over_local_only());
+    }
+    let taken = async {
+        let params = parse_params::<SessionTakeOverParams>(request)?;
+        if !state.sessions.session_move_enabled() {
+            return Err(ProtocolError::new(
+                ErrorClass::Daemon,
+                "session_move_unsupported",
+                "this daemon does not move sessions",
+                None,
+            ));
+        }
+        let own_host_id = state.governance.host_id().map_err(|error| {
+            ProtocolError::new(
+                ErrorClass::Daemon,
+                "move_host_identity_unavailable",
+                format!("this host's identity cannot be read: {error}"),
+                None,
+            )
+        })?;
+        let peers = PeerLinks::new(state.discovery.registry().clone());
+        Box::pin(take_over(
+            &state.sessions,
+            &peers,
+            &params,
+            &own_host_id.to_string(),
+        ))
+        .await
+    };
+    match taken.await {
+        Ok(result) => ok_value(request, &result),
+        Err(err) => error_value(request, err),
+    }
+}
+
+/// `session.keep`: the note about newer work on the other host is dismissed.
+pub(super) async fn handle_session_keep(request: &Request, sessions: &SessionRegistry) -> Response {
+    let id = match parse_params::<SessionId>(request) {
+        Ok(id) => id,
+        Err(err) => return error_value(request, err),
+    };
+    match sessions.keep_here(&id).await {
+        Ok(result) => ok_value(request, &result),
+        Err(err) => error_value(request, err),
+    }
+}
+
+/// `session.prepared`: local socket only, like the take-over it offers.
+pub(super) async fn handle_session_prepared(request: &Request, state: &DaemonState) -> Response {
+    if state.transport != ControlTransport::Local {
+        return error_value(request, take_over_local_only());
+    }
+    match state.sessions.prepared_sessions().await {
+        Ok(sessions) => ok_value(request, &SessionPreparedResult { sessions }),
+        Err(err) => error_value(request, err),
+    }
+}
+
+fn take_over_local_only() -> ProtocolError {
+    ProtocolError::new(
+        ErrorClass::Daemon,
+        "session_take_over_local_only",
+        "taking a session over is served on the local control socket only",
+        Some("run the command on the host that is to run the session".to_owned()),
+    )
 }
 
 /// `session.list`: the sessions matching the filters, ordered by id.
@@ -272,11 +384,14 @@ async fn remove_session(
     sessions: &SessionRegistry,
     cleanup: UnconfirmedCleanup,
 ) -> Response {
-    let id = match parse_params::<SessionId>(request) {
-        Ok(id) => id,
+    let (id, lose_newer_work) = match parse_params::<SessionRemoveParams>(request) {
+        Ok(params) => params.into_parts(),
         Err(err) => return error_value(request, err),
     };
-    match sessions.remove_with(&id, cleanup).await {
+    match sessions
+        .remove_with_consent(&id, cleanup, lose_newer_work)
+        .await
+    {
         Ok(result) => ok_value(request, &result),
         Err(err) => error_value(request, err),
     }

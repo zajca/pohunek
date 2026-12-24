@@ -220,6 +220,11 @@ pub struct ErrorDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub holder: Option<PackageId>,
+    /// The host that owns the session, on `session_moved` and
+    /// `session_remove_newer_work`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub owner_host: Option<crate::HostRef>,
     /// The repository hook scripts without an answer, on `hook_answer_needed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
@@ -982,6 +987,149 @@ impl ProtocolError {
             "session_adopt_refused",
             format!("the session cannot be given that parent (reason={reason})"),
             None,
+        )
+    }
+
+    /// The canonical `runtime/session_moving` error: a move of the session is
+    /// running or its outcome is unknown, so this host may neither start it nor
+    /// give it input.
+    #[must_use]
+    pub fn session_moving() -> Self {
+        Self::new(
+            ErrorClass::Runtime,
+            "session_moving",
+            "the session is being moved to another host",
+            Some("wait for the move to finish, or take the session back".to_owned()),
+        )
+    }
+
+    /// The canonical `runtime/session_moved` error: another host owns the
+    /// session, or two hosts claim it and a person has to decide. `peer` is the
+    /// other host of the latest move, carried in the details.
+    #[must_use]
+    pub fn session_moved(peer: Option<&crate::HostRef>) -> Self {
+        let mut error = Self::new(
+            ErrorClass::Runtime,
+            "session_moved",
+            "the session is not owned by this host",
+            Some(peer.map_or_else(
+                || "run the command on the host that owns the session".to_owned(),
+                |peer| format!("run the command with --host {}", peer.label),
+            )),
+        );
+        error.details = peer.map(|peer| {
+            Box::new(ErrorDetails {
+                owner_host: Some(peer.clone()),
+                ..ErrorDetails::default()
+            })
+        });
+        error
+    }
+
+    /// The canonical `runtime/session_remove_newer_work` error: the copy of
+    /// `name` here holds work nothing else has. `peer` is the host that owns
+    /// the session, carried in the details, `age` how long ago the state it
+    /// started from was taken. The command that deletes names the session by
+    /// `id`. Code is stable: `session_remove_newer_work`.
+    #[must_use]
+    pub fn session_remove_newer_work(
+        name: &str,
+        id: &crate::SessionId,
+        peer: &crate::HostRef,
+        age: Option<&str>,
+    ) -> Self {
+        // Only a take-over knows from how old a state the other host started.
+        let started = age.map_or_else(String::new, |age| {
+            format!(": {} was started from its state of {age}", peer.label)
+        });
+        let mut error = Self::new(
+            ErrorClass::Runtime,
+            "session_remove_newer_work",
+            format!(
+                "{name} holds work that {peer} does not have, and only this copy has it{started}",
+                peer = peer.label
+            ),
+            Some(format!(
+                "to remove it all the same, acknowledge the loss: `pohunek session rm {} --yes`",
+                id.0
+            )),
+        );
+        error.details = Some(Box::new(ErrorDetails {
+            owner_host: Some(peer.clone()),
+            ..ErrorDetails::default()
+        }));
+        error
+    }
+
+    /// The canonical `runtime/session_take_back_refused` error.
+    ///
+    /// `reason` is `not_moved`, `move_running` or `unconfirmed`.
+    #[must_use]
+    pub fn session_take_back_refused(reason: &'static str) -> Self {
+        Self::new(
+            ErrorClass::Runtime,
+            "session_take_back_refused",
+            format!("the session cannot be taken back (reason={reason})"),
+            None,
+        )
+    }
+
+    /// The canonical `runtime/session_take_over_refused` error.
+    /// Code is stable: `session_take_over_refused`.
+    #[must_use]
+    pub fn session_take_over_refused(reason: &'static str) -> Self {
+        Self::new(
+            ErrorClass::Runtime,
+            "session_take_over_refused",
+            format!("the session cannot be taken over (reason={reason})"),
+            None,
+        )
+    }
+
+    /// The canonical `runtime/session_take_over_conflict` error: the session is
+    /// stored here, and `claimant` claims it too. `running` says whether its
+    /// agent runs here.
+    /// Code is stable: `session_take_over_conflict`.
+    #[must_use]
+    pub fn session_take_over_conflict(session_id: &str, claimant: &str, running: bool) -> Self {
+        let agent = if running {
+            "its agent runs here"
+        } else {
+            "its agent was not started"
+        };
+        Self::new(
+            ErrorClass::Runtime,
+            "session_take_over_conflict",
+            format!("the session is stored here and {agent}: host {claimant} claims it too"),
+            Some(format!(
+                "run `pohunek session take-back {session_id}` on the host that is to keep it"
+            )),
+        )
+    }
+
+    /// The canonical `daemon/move_peer_not_allowed` error: the caller or the
+    /// named host is not admitted for session moves. `reason` names which
+    /// check failed and never repeats a value the caller sent.
+    /// Code is stable: `move_peer_not_allowed`.
+    #[must_use]
+    pub fn move_peer_not_allowed(reason: &str) -> Self {
+        Self::new(
+            ErrorClass::Daemon,
+            "move_peer_not_allowed",
+            format!("the host is not admitted for session moves (reason={reason})"),
+            None,
+        )
+    }
+
+    /// `runtime/session_moved` of a session that moved away so long ago that
+    /// where to is no longer kept.
+    #[must_use]
+    pub fn session_departed() -> Self {
+        Self::new(
+            ErrorClass::Runtime,
+            "session_moved",
+            "the session moved away and is no longer known here",
+            Some("look for it with `pohunek session list --all-hosts`".to_owned()),
         )
     }
 

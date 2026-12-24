@@ -9,12 +9,14 @@ import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   LIFECYCLE_STEP_BOUND_MS,
   RESUME_SWEEP_PASSES,
-  SANDBOX_TAKE_REQUEST_BUDGET_MS,
+  SANDBOX_TAKE_REQUEST_BUDGET_MS, SESSION_MOVE_REQUEST_BUDGET_MS,
   SESSION_NEW_REQUEST_BUDGET_MS,
   SESSION_REMOVE_REQUEST_BUDGET_MS,
   SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
   SESSION_RESUME_REQUEST_BUDGET_MS,
   SESSION_STOP_REQUEST_BUDGET_MS,
+  SESSION_TAKE_BACK_REQUEST_BUDGET_MS,
+  SESSION_TAKE_OVER_REQUEST_BUDGET_MS,
   WORKTREE_HOOK_TIMEOUT_MS,
   connectLocal,
   connectTcp,
@@ -48,7 +50,10 @@ interface LifecycleCase {
     | "session.remove"
     | "session.remove_accepting_unconfirmed"
     | "session.remove_discarding_work"
-    | "session.remove_tree";
+    | "session.remove_tree"
+    | "session.take_over"
+    | "session.move"
+    | "session.take_back";
   readonly params: unknown;
   readonly result: unknown;
   readonly kind: ClientErrorKind;
@@ -103,7 +108,36 @@ const LIFECYCLE_CASES: readonly LifecycleCase[] = [
     kind: "sessionRemoveTreeOutcomeUnknown",
     code: "session_remove_tree_outcome_unknown",
   },
+  {
+    method: "session.take_over",
+    params: { session_id: "s-target", confirm: true },
+    result: takeOverResult(),
+    kind: "sessionTakeOverOutcomeUnknown",
+    code: "session_take_over_outcome_unknown",
+  },
+  {
+    method: "session.move",
+    params: { session_id: "s-target", to: "h-target" },
+    result: { blockers: [], warnings: [] },
+    kind: "sessionMoveOutcomeUnknown",
+    code: "session_move_outcome_unknown",
+  },
+  {
+    method: "session.take_back",
+    params: { session_id: "s-target", confirm: true },
+    result: { session: minimalSessionInfo() },
+    kind: "sessionTakeBackOutcomeUnknown",
+    code: "session_take_back_outcome_unknown",
+  },
 ];
+
+function takeOverResult(): unknown {
+  return {
+    peer: { host_id: "h-source", overlay: "netbird", peer_id: "p-source", label: "source" },
+    captured_at: "2026-07-08T00:00:00Z",
+    age_seconds: 60,
+  };
+}
 
 function inspectStep(flags: Record<string, unknown>): ScriptStep {
   // The probe answer keeps the channel open: the dedicated connection sends
@@ -193,6 +227,9 @@ describe("lifecycle response budgets", () => {
       worktree_hook_timeout_ms: WORKTREE_HOOK_TIMEOUT_MS,
       session_remove_request_budget_ms: SESSION_REMOVE_REQUEST_BUDGET_MS,
       session_remove_tree_request_budget_ms: SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
+      session_take_over_request_budget_ms: SESSION_TAKE_OVER_REQUEST_BUDGET_MS,
+      session_move_request_budget_ms: SESSION_MOVE_REQUEST_BUDGET_MS,
+      session_take_back_request_budget_ms: SESSION_TAKE_BACK_REQUEST_BUDGET_MS,
     }).toEqual(fixture);
     expect(SESSION_REMOVE_REQUEST_BUDGET_MS).toBe(
       SESSION_STOP_REQUEST_BUDGET_MS + 4 * WORKTREE_HOOK_TIMEOUT_MS,
@@ -291,6 +328,24 @@ describe("lifecycle response budgets", () => {
       }
     }, SCENARIO_TIMEOUT_MS);
   }
+
+  test("a take-over plan that is not answered in time is an ordinary timeout", async () => {
+    const daemon = await startLifecycleDaemon(
+      LIFECYCLE_CASES.find((one) => one.method === "session.take_over")!,
+      takeOverResult(),
+    );
+    try {
+      const client = await connect(daemon, { requestTimeoutMs: EXPLICIT_REQUEST_TIMEOUT_MS });
+      await client.call("daemon.health", null);
+
+      const error = await expectClientError(client.call("session.take_over", { session_id: "s-target" }));
+
+      expect(error.kind).toBe("requestTimeout");
+      await client.close();
+    } finally {
+      await daemon.close();
+    }
+  }, SCENARIO_TIMEOUT_MS);
 
   test("session.new with the largest input_ack_timeout_ms outlasts the creation budget", async () => {
     const created = {

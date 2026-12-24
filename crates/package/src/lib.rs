@@ -54,7 +54,7 @@
 mod anchor;
 mod archive;
 mod canonical;
-mod canonical_json;
+pub mod canonical_json;
 mod catalog;
 mod compression;
 pub mod credential;

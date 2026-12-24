@@ -127,6 +127,10 @@ mod session_condition;
 mod session_lifecycle_notice;
 #[path = "session_list_all_hosts.rs"]
 mod session_list_all_hosts;
+#[path = "session_move.rs"]
+mod session_move;
+#[path = "session_move_printed.rs"]
+mod session_move_printed;
 #[path = "session_new_attention_isolation.rs"]
 mod session_new_attention_isolation;
 #[path = "session_new_cwd.rs"]

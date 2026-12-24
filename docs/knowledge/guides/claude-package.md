@@ -88,10 +88,11 @@ On a host without the package nothing serves `claude`:
 
 ## What the package declares
 
-The package is version `2.4.0`. Every descriptor fact below equals the
+The package is version `2.5.0`. Every descriptor fact below equals the
 built-in Claude descriptor release 0.34.2 shipped (package version `1.0.0`),
 except the version probe, the transcript tree (`[transcripts]`), the input
-readiness (`[input] ready`) and the session name arguments (`[naming]`), which
+readiness (`[input] ready`), the session name arguments (`[naming]`) and the
+session transfer table (`[transfer]`), which
 that descriptor does not declare, and the integration handler, which delivers
 the same hooks per launch instead of installing them. The
 detection manifest is the v0.34.2 built-in one
@@ -631,7 +632,10 @@ capture also records from a fresh home:
 - `settings.json`: `{"theme": "dark"}` ends the theme picker.
 - `.claude.json`: `hasCompletedOnboarding: true` ends the welcome flow;
   Pohunek never writes this file: the trust state belongs to Claude Code's own
-  config directory, not to Pohunek. A local `pohunek assistant` without
+  config directory, not to Pohunek. A session move only reads the trust value of
+  the main checkout on the target (`[transfer.trust]`, see [runtime
+  packages](runtime-packages.md)); while `CLAUDE_CONFIG_DIR` is unset the file is
+  `$HOME/.claude.json`. A local `pohunek assistant` without
   `--project` or `--repo` therefore runs in its own dedicated `<data-dir>/assistant` directory (created 0700 by the
   launcher, refused with `assistant_workdir_unusable` when the path is not a
   user-owned directory), so the answer persists per host — and never for

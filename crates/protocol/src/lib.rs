@@ -28,6 +28,7 @@ mod capabilities;
 mod command;
 pub mod compat;
 mod condition;
+mod custody;
 mod decimal;
 mod detection;
 mod discovery;
@@ -35,6 +36,7 @@ mod doctor;
 mod envelope;
 mod error;
 mod governance;
+mod handover;
 mod integration;
 mod limits;
 pub mod method;
@@ -43,6 +45,7 @@ mod package;
 mod project;
 mod recovery;
 mod recovery_note;
+mod repository;
 mod runtime_id;
 mod sandbox;
 mod sandbox_setup;
@@ -87,6 +90,15 @@ pub use capabilities::{
 pub use command::{CommandErrorKind, CommandRunParams, CommandRunResult};
 #[doc(inline)]
 pub use condition::{SessionCondition, SessionRecovery};
+#[doc(inline)]
+pub use custody::{
+    CustodyState, HostRef, MoveAwaits, MoveSituation, MoveStep, PreparedSession, SessionCustody,
+    SessionKeepResult, SessionMoveCancelParams, SessionMoveCancelResult, SessionMoveParams,
+    SessionMoveResult, SessionPreparation, SessionPreparedResult, SessionRemoveParams,
+    SessionTakeBackParams, SessionTakeBackResult, SessionTakeOverParams, SessionTakeOverResult,
+    MOVE_CLAIMED_ELSEWHERE, MOVE_COMMIT_UNANSWERED, MOVE_CONVERSATION_EXPIRED,
+    MOVE_NEWER_WORK_DROPPED, MOVE_NEWER_WORK_HERE,
+};
 #[doc(inline)]
 pub use decimal::{
     ActivityRevision, BackgroundRevision, DecimalWireError, OutputOffset, ProcessStartIdentity,
@@ -135,6 +147,17 @@ pub use governance::{
     ProposalNonce, QuarantineReason, RelayId, ShareSuspensionIntent, SignedTransferOutcome, TeamId,
     TransferCoordinates, TransferOutcomeCandidate, TransferOutcomeError, TransferOutcomeId,
     TransferProposal,
+};
+#[doc(inline)]
+pub use handover::{
+    HandoverCheckParams, HandoverCheckResult, HandoverHookScript, HandoverOpenParams,
+    HandoverOpenResult, HandoverOutcome, HandoverPrepareCompleteParams,
+    HandoverPrepareCompleteResult, HandoverPrepareDropParams, HandoverPrepareDropResult,
+    HandoverPrepareParams, HandoverResolveParams, HandoverResolveResult, HandoverStageParams,
+    HandoverStageResult, HandoverStreamReply, HandoverSupersedeParams, HandoverSupersedeResult,
+    HandoverTakenOver, MoveAllowSourceParams, MoveAllowTargetParams, MoveFinding, MovePeer,
+    MovePeersResult, MoveRequestedBy, MoveSendEntry, MoveTargetLimits, SessionMovePolicy,
+    SupersedeEffect,
 };
 #[doc(inline)]
 #[doc(inline)]
@@ -217,6 +240,8 @@ pub use recovery_note::{
     render_recovery_note, unknown_recovery_note_variables, DEFAULT_RECOVERY_NOTE_TEMPLATE,
     RECOVERY_NOTE_VARIABLES, UNKNOWN_RECOVERY_NOTE_VALUE,
 };
+#[doc(inline)]
+pub use repository::repository_identity;
 #[doc(inline)]
 pub use runtime_id::{
     BindingFieldError, BindingProvenance, CommandName, CommandNameError, DescriptorDigest,

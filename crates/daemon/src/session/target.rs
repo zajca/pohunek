@@ -1105,6 +1105,8 @@ impl SessionRegistry {
             children: None,
             placement: None,
             output_force_closed: false,
+            preparation: None,
+            custody: None,
             created_at: created_at.clone(),
             updated_at: created_at.clone(),
             ended_at: None,
@@ -1115,7 +1117,11 @@ impl SessionRegistry {
         // The rights are read once, before any runtime exists, so every record
         // of this launch carries the snapshot its entry will hold.
         let bare = launched_bare(&snapshot, &agent, &agent_base);
-        let launch_rights = self.profile_rights_of_launch(&agent, bare).await;
+        let mut launch_rights = self.profile_rights_of_launch(&agent, bare).await;
+        // Rights only narrow for a session that moved between hosts.
+        if let Some(held) = self.moved_rights(&id).await {
+            launch_rights = held.narrowed_by(&launch_rights);
+        }
         let mut preparing_record = SessionRecord {
             schema_version: SESSION_RECORD_SCHEMA_VERSION,
             session_id: id.0.clone(),
@@ -1133,6 +1139,7 @@ impl SessionRegistry {
             create_request: create_request.clone(),
             launch_rights: Some(launch_rights.to_record()),
             worker_process: None,
+            custody: None,
             native_identity_ordering: carried_native_report.as_deref().cloned(),
             recovery: Some(ResumeBinding {
                 session_id: id.0.clone(),
@@ -1335,6 +1342,8 @@ impl SessionRegistry {
             children: None,
             placement: None,
             output_force_closed: false,
+            preparation: None,
+            custody: None,
             created_at,
             updated_at: now,
             ended_at: None,
@@ -1404,6 +1413,7 @@ impl SessionRegistry {
             worker_root: Some(started.worker_root),
             recorded_worker: super::RecordedWorker::Unrecorded,
             launch_rights: Some(Box::new(launch_rights)),
+            custody: None,
         };
         #[cfg(test)]
         self.hold_launch_commit().await;

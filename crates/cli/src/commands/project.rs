@@ -449,6 +449,19 @@ pub(crate) async fn run_rm(
                 result.skipped_worktrees.join(", ")
             );
         }
+        // Work only that copy of a moved session holds: it goes with the
+        // session, when the person says so.
+        for session in &result.newer_work_worktrees {
+            eprintln!(
+                "pohunek: warning: kept the worktree of {session}, which may hold work the other \
+                 host does not have; to delete it all the same: {} session rm {session} --yes",
+                if crate::target::is_local_host(host) {
+                    "pohunek".to_owned()
+                } else {
+                    format!("pohunek --host {host}")
+                }
+            );
+        }
         println!(
             "project {reference}: removed={}, pruned_worktrees={}",
             result.removed, result.pruned_worktrees

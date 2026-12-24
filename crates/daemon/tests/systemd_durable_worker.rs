@@ -1040,6 +1040,7 @@ impl Fixture {
             loss_group_window: pohunek_service_config::DEFAULT_LOSS_GROUP_WINDOW,
             attach_ownership: pohunek_service_config::DEFAULT_ATTACH_OWNERSHIP,
             recovery_note: pohunek_service_config::DEFAULT_RECOVERY_NOTE,
+            move_limits: pohunek_service_config::DEFAULT_MOVE_LIMITS,
             open_files: OPEN_FILES,
         })
         .expect("valid fixture service configuration");
@@ -1339,6 +1340,8 @@ impl Fixture {
             children: None,
             placement: None,
             output_force_closed: false,
+            preparation: None,
+            custody: None,
             metadata: BTreeMap::new(),
             created_at: now.clone(),
             updated_at: now,
@@ -1355,6 +1358,7 @@ impl Fixture {
                 create_request: None,
                 launch_rights: None,
                 worker_process: None,
+                custody: None,
                 schema_version: 1,
                 session_id: session_id.to_owned(),
                 desired_state: DesiredState::Running,

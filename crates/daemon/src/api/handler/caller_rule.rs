@@ -34,11 +34,17 @@ pub(super) enum CallerRule {
     SpawnAttested,
     /// The owner and the owner's shells.
     OwnerOnly,
+    /// The owner, or the one session the request names, placed by its process
+    /// and not by what the request says about itself.
+    OwnerOrSelf,
     /// The owner on the local control socket, outside every session tree.
     OwnerTerminal,
     /// Changes state of the host beyond one session: refused to a session whose
     /// profile limits its rights.
     HostMutating,
+    /// A call of a peer daemon: the handler admits it on an overlay connection
+    /// only, against the move allow-list and the move records.
+    Peer,
     /// Open to every caller by design: session hooks and notifications run
     /// inside session trees.
     Open,
@@ -78,7 +84,9 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         | method::PROJECT_CANDIDATES
         | method::PACKAGE_LIST
         | method::PACKAGE_INSPECT
-        | method::PACKAGE_DOCTOR => CallerRule::ReadOnly,
+        | method::PACKAGE_DOCTOR
+        | method::MOVE_PEERS
+        | method::SESSION_PREPARED => CallerRule::ReadOnly,
         method::SESSION_STOP
         | method::SESSION_RESUME
         | method::SESSION_REMOVE
@@ -94,6 +102,11 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         method::SESSION_RETENTION_SWEEP | method::WORKTREE_REMOVE => CallerRule::OwnTree,
         method::SESSION_NEW => CallerRule::SpawnAttested,
         method::SESSION_ADOPT
+        | method::SESSION_TAKE_BACK
+        | method::SESSION_KEEP
+        | method::SESSION_TAKE_OVER
+        | method::MOVE_ALLOW_TARGET
+        | method::MOVE_ALLOW_SOURCE
         | method::PACKAGE_BIND_PROFILE
         | method::PACKAGE_CREATE_PROFILE
         | method::PACKAGE_CREATE_PRESET
@@ -104,6 +117,7 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         | method::SESSION_REMOVE_DISCARDING_WORK
         | method::PROJECT_SET_SANDBOX
         | method::PROJECT_HOOK_SCRIPTS => CallerRule::OwnerOnly,
+        method::SESSION_MOVE | method::SESSION_MOVE_CANCEL => CallerRule::OwnerOrSelf,
         method::PROJECT_ANSWER_HOOKS => CallerRule::OwnerTerminal,
         method::PACKAGE_INSTALL
         | method::PACKAGE_LINK
@@ -119,6 +133,15 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         // Pruning also applies the own-tree rule, in the handler.
         | method::PROJECT_REMOVE
         | method::ASSISTANT_MATERIALIZE => CallerRule::HostMutating,
+        method::HANDOVER_CHECK
+        | method::HANDOVER_OPEN
+        | method::HANDOVER_PREPARE
+        | method::HANDOVER_PREPARE_COMPLETE
+        | method::HANDOVER_PREPARE_DROP
+        | method::HANDOVER_STAGE
+        | method::HANDOVER_COMMIT
+        | method::HANDOVER_RESOLVE
+        | method::HANDOVER_SUPERSEDE => CallerRule::Peer,
         method::SESSION_REPORT_NATIVE_ID
         | method::SESSION_REPORT_AGENT
         | method::SESSION_RELEASE_AGENT
@@ -147,7 +170,10 @@ pub(super) async fn check_caller(
 ) -> Result<(), Response> {
     if !matches!(
         rule,
-        CallerRule::OwnerOnly | CallerRule::OwnerTerminal | CallerRule::HostMutating
+        CallerRule::OwnerOnly
+            | CallerRule::OwnerOrSelf
+            | CallerRule::OwnerTerminal
+            | CallerRule::HostMutating
     ) {
         return Ok(());
     }
@@ -176,6 +202,10 @@ pub(super) async fn check_caller(
         }
         CallerClass::Owner | CallerClass::OwnerShell(_) => None,
         CallerClass::Session(_) if rule == CallerRule::OwnerOnly => Some("owner_only"),
+        // A session asks about itself alone, not about the rest of its tree.
+        CallerClass::Session(caller) if rule == CallerRule::OwnerOrSelf => {
+            (requested_session(request) != caller.0).then_some("owner_only")
+        }
         CallerClass::Session(caller) => match state.sessions.session_profile_rights(caller).await {
             None => Some("unknown_caller"),
             Some(rights) if rights.is_limited() => Some("profile_limited"),

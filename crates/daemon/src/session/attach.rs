@@ -1,5 +1,6 @@
 //! Raw attach stream tokens, redemption, and lifecycle.
 
+use super::custody::{refusal, CustodyUse};
 use super::{
     debug, event, event_payload, session_not_found, session_not_running, AtomicU64, AttachEvent,
     CancellationToken, ErrorClass, Ordering, ProtocolError, RuntimeHandle, SessionAttachParams,
@@ -308,6 +309,7 @@ impl SessionRegistry {
         }
         self.prune_expired_pending_attaches().await;
         self.ensure_not_external(id).await?;
+        self.ensure_custody(id, CustodyUse::Attach).await?;
         let target_worker_id = {
             let sessions = self.inner.sessions.read().await;
             let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
@@ -443,6 +445,9 @@ impl SessionRegistry {
             let entry = sessions
                 .get(&pending.session_id)
                 .ok_or_else(|| session_not_found(&pending.session_id.0))?;
+            if let Some(error) = refusal(entry.custody.as_deref(), CustodyUse::Attach) {
+                return Err(error);
+            }
             if entry.info.state != SessionState::Running {
                 return Err(super::not_running_refusal(&pending.session_id, entry));
             }
@@ -681,6 +686,11 @@ impl SessionRegistry {
     /// at the deadline; the read re-checks the deadline as a backstop for a
     /// timer that has not run yet, so no read can report a stale owner.
     pub(crate) fn is_attach_owner(&self, session_id: &SessionId, stream_id: &str) -> bool {
+        // Input of a session this host does not own is acknowledged and
+        // dropped like a viewer's.
+        if self.is_input_fenced(session_id) {
+            return false;
+        }
         let now = tokio::time::Instant::now();
         let grace = self.inner.config.attach_owner_grace;
         let mut map = self.lock_ownership();

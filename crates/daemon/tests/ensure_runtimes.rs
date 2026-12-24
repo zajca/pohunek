@@ -2050,7 +2050,7 @@ fn detect_without_dry_run_is_a_usage_error_and_changes_nothing() {
 
 /// A Claude package version one patch above the official package, for the
 /// scenarios that need a newer retained or pinned version.
-const OFFICIAL_NEXT_PATCH: &str = "2.4.1";
+const OFFICIAL_NEXT_PATCH: &str = "2.5.1";
 
 /// The older and the newer version the repin scenarios publish as the release
 /// package of `claude`.
@@ -3079,10 +3079,10 @@ const PI_PACKAGE: &str = "pohunek.runtime.pi";
 
 /// The version of the Pi package `runtime-packages/pi` builds, which
 /// [`Host::with_installed_pi`] installs.
-const PI_INSTALLED_VERSION: &str = "1.5.0";
+const PI_INSTALLED_VERSION: &str = "1.6.0";
 
 /// A version newer than [`PI_INSTALLED_VERSION`], published as a later release.
-const PI_NEWER_VERSION: &str = "1.5.1";
+const PI_NEWER_VERSION: &str = "1.6.1";
 
 /// A version older than [`PI_INSTALLED_VERSION`], published as an earlier release.
 const PI_OLDER_VERSION: &str = "1.0.2";

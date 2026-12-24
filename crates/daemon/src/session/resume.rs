@@ -2,6 +2,7 @@
 
 // Rust guideline compliant 2026-10-12
 
+use super::custody::CustodyUse;
 use super::{
     agent_not_resumable, host, input_rules_for_definition, is_terminal,
     resume_pty_command_from_launch, runtime_error, warn, LaunchOpts, NativeSessionLaunch, Ordering,
@@ -611,6 +612,33 @@ impl SessionRegistry {
         if self.registered_with_sandbox(id).await == Some(true) {
             return Box::pin(self.resume_sandboxed(id)).await;
         }
+        // A moved session whose worktree still owes its `post-create` runs it
+        // before its agent starts.
+        let prepared = self.run_moved_post_create(id).await?;
+        let move_id = prepared.move_id.clone();
+        match Box::pin(self.resume_launch(id, change, recovery_note, hooks_off)).await {
+            Ok(info) => {
+                let info = self.note_moved_post_create(info, prepared).await;
+                self.await_first_screen(&info.id).await;
+                Ok(info)
+            }
+            Err(error) => {
+                if let Some(move_id) = &move_id {
+                    self.fail_moved_start(id, move_id, &error.code).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The launch of [`Self::resume_noting_scripts`].
+    async fn resume_launch(
+        &self,
+        id: &SessionId,
+        change: ProfileChange,
+        recovery_note: Option<bool>,
+        hooks_off: Option<SessionWarning>,
+    ) -> Result<SessionInfo, ProtocolError> {
         // The resume resolves and launches on the `PATH` the manager holds now,
         // and every step of it runs on this one snapshot.
         let search_path = self.refreshed_search_path().await;
@@ -620,6 +648,7 @@ impl SessionRegistry {
         // reference to it. Taken before the lifecycle guard.
         let package_authority = self.inner.packages.hold_launch().await;
         let guard = self.lock_lifecycle(id).await;
+        self.ensure_custody(id, CustodyUse::Launch).await?;
         let PreparedRecovery {
             binding,
             seed,
@@ -1095,6 +1124,7 @@ impl SessionRegistry {
         )?;
         let id = SessionId(binding.session_id.clone());
         let guard = self.lock_lifecycle(&id).await;
+        self.ensure_custody(&id, CustodyUse::Launch).await?;
         let record = self.load_durable_session_record(&id).await?;
         // Only a lost runtime is a crash, so only it earns a recovery note, and
         // the note renders the record of that loss: the resumed session no
@@ -1195,15 +1225,20 @@ impl SessionRegistry {
         // open for the note's readiness wait, and a template that could never
         // render keeps it closed instead. A session resumed after a clean exit
         // is not recovering a crash, so it gets no note at all.
-        let note_plan = note.lost.clone().map(|lost| {
-            (
-                super::recovery_note::RecoveryNotePlan::resolve_with(
-                    &self.inner.config,
-                    &relaunch.profile.recovery_note,
-                    note.caller,
-                ),
-                lost,
-            )
+        // What a move did matters more to the agent than how its runtime
+        // was lost.
+        let owed = self.owed_move_note(&id, &binding.cwd).await;
+        let note_plan = (owed.is_some() || note.lost.is_some()).then(|| {
+            let plan = super::recovery_note::RecoveryNotePlan::resolve_with(
+                &self.inner.config,
+                &relaunch.profile.recovery_note,
+                note.caller,
+            );
+            let plan = match owed {
+                Some(owed) => plan.telling(owed),
+                None => plan,
+            };
+            (plan, note.lost.clone())
         });
         let note_pending = note_plan
             .as_ref()
@@ -1252,13 +1287,17 @@ impl SessionRegistry {
             search_path: search_path.to_os_string(),
             worker_file: inputs.worker_file,
         };
-        let command = resume_pty_command_from_launch(
+        let mut command = resume_pty_command_from_launch(
             &program,
             command_args(&binding.args, &inputs.root_args, &relaunch.definition),
             &launch,
             &session_ref,
             &opts,
         )?;
+        command.args.extend(
+            self.moved_resume_args(&id, &relaunch.definition, &binding.cwd)
+                .await,
+        );
         // Re-freeze the snapshot: a later resize re-persist keeps the launch-time
         // shape, and the profile revision and option choices the relaunch ran under.
         let snapshot = ResumeSnapshot {
@@ -1334,7 +1373,10 @@ impl SessionRegistry {
         // The note never fails a resume: the registration has answered, and the
         // state of its delivery travels back with the answer.
         if let Some((plan, lost)) = note_plan {
-            info.recovery_note = Some(self.begin_recovery_note(&info.id, plan, &lost).await);
+            info.recovery_note = Some(
+                self.begin_recovery_note(&info.id, plan, lost.as_ref())
+                    .await,
+            );
         }
         Ok(info)
     }

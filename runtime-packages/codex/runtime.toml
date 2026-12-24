@@ -7,9 +7,9 @@
 
 schema = 1
 id = "pohunek.runtime.codex"
-version = "1.12.0"
+version = "1.13.0"
 runtime_api = 1
-requires = ["transcripts-head-paths-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "version-probe-prerelease-v1", "integration-codex-launch-hook-v1"]
+requires = ["transcripts-head-paths-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "version-probe-prerelease-v1", "integration-codex-launch-hook-v1", "transfer-v1"]
 
 [runtime]
 id = "codex"
@@ -87,3 +87,25 @@ parser = "jsonl-head-v1"
 dir = "sessions"
 id_path = ["payload", "id"]
 cwd_path = ["payload", "cwd"]
+
+# What a session move carries: the rollout file, unchanged. It lives in a
+# folder of its start date, and `--cd` gives the resume its worktree.
+[transfer]
+handler = "jsonl-file-v1"
+dir = "sessions"
+file_name = "rollout-{timestamp}-{reference}.jsonl"
+folder = "date-v1"
+id_path = ["payload", "id"]
+timestamp_path = ["payload", "timestamp"]
+resume_cwd_args = ["--cd", "{cwd}"]
+# Exit code only; the output is discarded. A profile that signs in with an API
+# key or a custom provider exits 1 too, so a failed check alone is no reason
+# to refuse such a profile.
+login_check = ["login", "status"]
+
+# Where Codex records that a folder is trusted, keyed by the main checkout of a
+# repository; its linked worktrees share the answer. Read only.
+[transfer.trust]
+file = "config.toml"
+path = ["projects", "{folder}", "trust_level"]
+trusted = "trusted"

@@ -82,6 +82,16 @@ export const SESSION_REMOVE_REQUEST_BUDGET_MS =
 /** Budget for `sandbox.take` and `session.diff`, which take in an export of up
  * to hundreds of megabytes. */
 export const SANDBOX_TAKE_REQUEST_BUDGET_MS = 15 * 60 * 1_000;
+
+/** Budget for `session.take_over`: it imports what was sent ahead and starts
+ * the agent, so it is given as long as creating a session is. */
+export const SESSION_TAKE_OVER_REQUEST_BUDGET_MS = SESSION_NEW_REQUEST_BUDGET_MS;
+/** Budget for `session.move`: it is answered once the target was asked what
+ * stands in its way. */
+export const SESSION_MOVE_REQUEST_BUDGET_MS = SESSION_NEW_REQUEST_BUDGET_MS;
+/** Budget for `session.take_back`: it waits for the lifecycle lock, like a
+ * stop, and then puts the archived conversation back. */
+export const SESSION_TAKE_BACK_REQUEST_BUDGET_MS = SESSION_STOP_REQUEST_BUDGET_MS;
 /** Budget for `session.remove_tree`: the per-remove budget times the tree
  * cap (`MAX_SESSION_REMOVE_TREE_SESSIONS`). */
 export const SESSION_REMOVE_TREE_REQUEST_BUDGET_MS =

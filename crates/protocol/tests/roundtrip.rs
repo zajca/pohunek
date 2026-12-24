@@ -148,6 +148,8 @@ fn running_shell_session(exit_code: Option<i32>) -> SessionInfo {
         children: None,
         placement: None,
         output_force_closed: false,
+        preparation: None,
+        custody: None,
         metadata: BTreeMap::new(),
         created_at: "2026-06-17T10:00:00Z".to_owned(),
         updated_at: "2026-06-17T10:01:00Z".to_owned(),
@@ -5422,7 +5424,7 @@ fn session_remove_accepting_unconfirmed_is_an_additive_method_with_the_remove_sh
     };
     let remove = spec(method::SESSION_REMOVE);
     let accepting = spec(method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED);
-    assert_eq!(remove.params_ts, "SessionId");
+    assert_eq!(remove.params_ts, "SessionRemoveParams");
     assert_eq!(accepting.params_ts, remove.params_ts);
     assert_eq!(accepting.output_ts, remove.output_ts);
 }
@@ -6215,6 +6217,7 @@ fn error_details_appear_only_on_command_failed_and_stay_forward_compatible() {
             fetched_commit: None,
             source_ref: None,
             holder: None,
+            owner_host: None,
             hook_review: None,
         }))
     );
