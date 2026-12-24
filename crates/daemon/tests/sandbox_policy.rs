@@ -580,6 +580,29 @@ async fn a_main_head_requires_a_sandbox_with_a_separate_git_directory() {
     servers.stop().await;
 }
 
+/// A repository whose worktrees git cannot list is not taken for a bare one.
+#[tokio::test]
+async fn a_main_head_requires_a_sandbox_when_git_cannot_list_the_worktrees() {
+    let servers = spawn_servers_over("policy-unlisted", Some("")).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let project = repository(directory.path(), "unlisted");
+    let linked = directory.path().join("linked");
+    let linked_path = linked.to_str().expect("a UTF-8 path");
+    git(
+        &project,
+        &["worktree", "add", "-q", "-b", "other", linked_path],
+    );
+    commit_policy(&project, REQUIRED);
+    // A value `git worktree` refuses, and no other command reads.
+    git(&project, &["config", "worktree.guessRemote", "perhaps"]);
+
+    refuses(&mut local, json!({"cwd": linked}), "sandbox_required").await;
+
+    drop(local);
+    servers.stop().await;
+}
+
 /// In a submodule too, git names the git directory as the main worktree.
 #[tokio::test]
 async fn a_main_head_requires_a_sandbox_in_a_submodule() {

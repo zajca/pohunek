@@ -1046,13 +1046,24 @@ const NOT_A_GIT_REPO_CODE: &str = "not_a_git_repo";
 /// to run: without it the command would change this machine.
 pub(crate) fn for_host(err: CliError, host: &str) -> CliError {
     let mut protocol = err.to_protocol_error();
-    if !matches!(
+    // Whatever that daemon refused with, its step is one for its own host.
+    let of_the_daemon = matches!(
+        err,
+        CliError::Client(SdkClientError::Protocol(_) | SdkClientError::RemoteProtocol { .. })
+    );
+    // These also come from the command line itself, about the same host.
+    let about_the_host = matches!(
         protocol.code.as_str(),
         SANDBOX_REQUIRED_CODE | SANDBOX_UNAVAILABLE_CODE | NOT_A_GIT_REPO_CODE
-    ) {
+    );
+    let Some(step) = protocol
+        .recover
+        .take()
+        .filter(|_step| of_the_daemon || about_the_host)
+    else {
         return err;
-    }
-    protocol.recover = protocol.recover.map(|step| step_for_host(&step, host));
+    };
+    protocol.recover = Some(step_for_host(&step, host));
     CliError::Protocol(protocol)
 }
 
@@ -1078,7 +1089,13 @@ fn step_for_host(step: &str, host: &str) -> String {
                 shown.push_str(&setup_there);
             }
         } else if let Some(command) = part.strip_prefix("pohunek ") {
-            let _ = write!(shown, "`pohunek --host {host} {command}`");
+            // A target written `host:session` or `host/session` reaches the
+            // host by itself.
+            if command.contains(&format!("{host}/")) || command.contains("--host ") {
+                let _ = write!(shown, "`{part}`");
+            } else {
+                let _ = write!(shown, "`pohunek --host {host} {command}`");
+            }
         } else if part.starts_with("git ") || part.starts_with("rm ") {
             if !shown.ends_with(&other_there) {
                 shown.push_str(&other_there);

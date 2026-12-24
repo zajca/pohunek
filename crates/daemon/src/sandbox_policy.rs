@@ -10,6 +10,7 @@
 
 // Rust guideline compliant 2026-12-23
 
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -221,7 +222,7 @@ fn files_require(
 /// worktree, as for a separate git directory or a submodule.
 fn main_requires(detected: &DetectedProject, commits: &Commits) -> Result<bool, ProtocolError> {
     let main = &detected.repo_root;
-    if *main == detected.checkout_path || commits.of_a_bare_repository() {
+    if *main == detected.checkout_path || commits.of_a_bare_repository(&detected.git_common_dir) {
         return Ok(false);
     }
     if let Ok(Some(content)) = read_in_checkout(main) {
@@ -509,17 +510,22 @@ impl Commits {
         }
     }
 
-    /// Whether git says that the repository is bare: the first worktree it
-    /// lists is marked so. A git that does not answer says bare, as it gives
-    /// no main worktree to read.
-    fn of_a_bare_repository(&self) -> bool {
-        let listed = self.reader.run(&["worktree", "list", "--porcelain"], None);
-        listed.map_or(true, |listed| {
-            String::from_utf8_lossy(&listed)
-                .lines()
-                .take_while(|line| !line.is_empty())
-                .any(|line| line == "bare")
-        })
+    /// Whether git says that the repository at `common_dir` is bare. It is
+    /// asked of that directory alone, which looks at no other worktree. One
+    /// that git does not answer for is not taken for bare: its main worktree
+    /// is read as of any other.
+    fn of_a_bare_repository(&self, common_dir: &Path) -> bool {
+        let mut git_dir = OsString::from("--git-dir=");
+        git_dir.push(common_dir);
+        let answer = self.reader.run(
+            &[
+                git_dir.as_os_str(),
+                OsStr::new("rev-parse"),
+                OsStr::new("--is-bare-repository"),
+            ],
+            None,
+        );
+        answer.is_ok_and(|answer| answer.trim_ascii() == b"true")
     }
 
     /// Whether the policy file of the commit `revision` names requires a

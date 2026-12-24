@@ -343,6 +343,12 @@ fn refusal_of(method: &str) -> Option<protocol::ProtocolError> {
             "the host cannot run a sandbox",
             "run `pohunek doctor`".to_owned(),
         ),
+        protocol::method::PROJECT_REMOVE => (
+            protocol::ErrorClass::Runtime,
+            "git_failed",
+            "git cannot read the policy",
+            "run `pohunek project set p --sandbox off`".to_owned(),
+        ),
         protocol::method::PROJECT_LIST => (
             protocol::ErrorClass::Runtime,
             protocol::SANDBOX_UNAVAILABLE_CODE,
@@ -655,6 +661,10 @@ fn steps_of_other_programs_say_which_host_they_are_for() {
         (
             vec!["session", "input", target.as_str(), "text"],
             "run `pohunek doctor` on peer-a",
+        ),
+        (
+            vec!["project", "rm", "p", "--host", "peer-a"],
+            "run `pohunek --host peer-a project set p --sandbox off`",
         ),
         (
             vec!["project", "list", "--host", "peer-a"],
