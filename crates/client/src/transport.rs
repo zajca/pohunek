@@ -989,22 +989,9 @@ impl Client {
             let params = serde_json::to_value(params)?;
             return Ok(CallGate::Routed(self.route_move_call(name, params).await?));
         }
-        if name == protocol::method::SESSION_REMOVE {
-            let params =
-                serde_json::from_value::<SessionRemoveParams>(serde_json::to_value(params)?)?;
-            let result = self.session_remove(params).await?;
-            return Ok(CallGate::Routed(serde_json::to_value(result)?));
-        }
-        if name == protocol::method::SESSION_REMOVE_DISCARDING_WORK {
-            let params = serde_json::from_value(serde_json::to_value(params)?)?;
-            let result = self.session_remove_discarding_work(params).await?;
-            return Ok(CallGate::Routed(serde_json::to_value(result)?));
-        }
-        if name == protocol::method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED {
-            let params =
-                serde_json::from_value::<SessionRemoveParams>(serde_json::to_value(params)?)?;
-            let result = self.session_remove_accepting_unconfirmed(params).await?;
-            return Ok(CallGate::Routed(serde_json::to_value(result)?));
+        if consented_removal::is_removal(name) {
+            let params = serde_json::to_value(params)?;
+            return Ok(CallGate::Routed(self.route_removal(name, params).await?));
         }
         if name == protocol::method::SESSION_WAIT {
             let params =

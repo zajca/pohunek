@@ -382,7 +382,7 @@ impl SessionRegistry {
     /// `None` when nothing requires a sandbox there.
     pub(super) async fn arrival_refusal(&self, project: &str, repo_root: &Path) -> Option<String> {
         let search_path = self.refreshed_search_path().await;
-        let required = self
+        let verdict = self
             .policy_requires(
                 repo_root.to_path_buf(),
                 Some(project.to_owned()),
@@ -391,7 +391,7 @@ impl SessionRegistry {
                 &search_path,
             )
             .await;
-        match required {
+        match verdict {
             Ok(None) => None,
             Ok(Some(requirer)) => Some(format!(
                 "that repository requires a sandbox there, and a moved session runs on the \

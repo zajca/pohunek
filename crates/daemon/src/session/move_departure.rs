@@ -470,6 +470,17 @@ impl SessionRegistry {
         blockers
     }
 
+    /// What runs in a sandbox never starts on a host, here or elsewhere.
+    async fn refuse_sandboxed_departure(&self, id: &SessionId) -> Result<(), Vec<MoveFinding>> {
+        if self.registered_with_sandbox(id).await == Some(true) {
+            return Err(vec![finding(
+                "sandboxed_session",
+                "it runs in a sandbox, and a sandboxed session stays on this host",
+            )]);
+        }
+        Ok(())
+    }
+
     /// Reads what the session `id` would bring, or everything that stops it
     /// from leaving. Nothing is changed.
     pub(crate) async fn departure(
@@ -477,13 +488,7 @@ impl SessionRegistry {
         id: &SessionId,
         end_background: bool,
     ) -> Result<Departure, Vec<MoveFinding>> {
-        // What runs in a sandbox never starts on a host, here or elsewhere.
-        if self.registered_with_sandbox(id).await == Some(true) {
-            return Err(vec![finding(
-                "sandboxed_session",
-                "it runs in a sandbox, and a sandboxed session stays on this host",
-            )]);
-        }
+        self.refuse_sandboxed_departure(id).await?;
         // A turn and background work pass; the rest is found all the same, so
         // that nobody waits for a move that cannot happen.
         let (busy, mut blockers): (Vec<_>, Vec<_>) = self

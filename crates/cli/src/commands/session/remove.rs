@@ -47,7 +47,11 @@ fn would_lose_work(error: &CliError, session: &str, json: bool) -> bool {
 /// Returns [`CliError`] if the daemon is unreachable, the host cannot be
 /// resolved, the daemon rejects the request, or the payload does not match the
 /// contract.
-#[expect(clippy::fn_params_excessive_bools, reason = "one per command flag")]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    reason = "one per command flag"
+)]
 pub(crate) async fn run_remove(
     host: &PinnedHost,
     paths: &Paths,
