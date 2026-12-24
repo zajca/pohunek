@@ -20,13 +20,14 @@ use protocol::{
 use serde::Serialize;
 use tokio::time::Instant;
 
+use super::super::command_line::Place;
 use super::super::session_labels::{Effect, Screen};
 use super::{
     ask, background, concerns, confirmed, daemon_refusal, display_name, dry_run, finished, follow,
-    has_hard_blocker, inspect, left, may_have_missed, moving_to, needs_consent_here, plan_or_start,
-    refused, succeeded, text_of, until, wait_for_consent, End, Ending, MoveArgs, Outcome, Run,
-    Waited, Watch, Watched, INTERRUPTED, NOT_IDLE, SESSION_ID_ENV, SOURCE_NOT_ALLOWED,
-    UNATTENDED_WAIT,
+    has_hard_blocker, inspect, interrupted, left, may_have_missed, moving_to, needs_consent_here,
+    plan_or_start, refusal_ending, standing, succeeded, text_of, until, wait_for_consent, End,
+    Ending, MoveArgs, Outcome, Run, Waited, Watch, Watched, INTERRUPTED, NOT_IDLE, SESSION_ID_ENV,
+    SOURCE_NOT_ALLOWED,
 };
 use crate::client::map_client_error;
 use crate::commands::move_hosts;
@@ -158,9 +159,9 @@ impl Report {
         }
         if self.stopped > 0 {
             println!(
-                "Stopped sessions left here: {}.\n  see them: {} session list",
+                "Stopped sessions left here: {}.\n  see them: {}",
                 self.stopped,
-                run.pohunek()
+                run.place().run(&["session", "list"])
             );
         }
     }
@@ -186,7 +187,7 @@ pub(super) async fn run(run: &Run<'_>) -> Result<ExitCode, CliError> {
         let screen = Screen::default().line(
             "Not moved: `--all` is the owner's command. A session moves itself with",
             Effect::Move,
-            format!("pohunek session move {}", run.args.to),
+            Place::here().run(&["session", "move", &run.args.to]),
         );
         report.add(run, run.ending(Outcome::Refused, None, screen));
         return report.close(run);
@@ -203,7 +204,7 @@ pub(super) async fn run(run: &Run<'_>) -> Result<ExitCode, CliError> {
         return report.close(run);
     };
     if run.args.dry_run {
-        preview(run, &mut report, &checked, &running);
+        preview(run, &mut report, &checked, &running).await;
         return report.close(run);
     }
     let checked = consent_here(run, &mut client, &mut report, checked).await?;
@@ -251,9 +252,9 @@ async fn plan_all(
 }
 
 /// What the run would meet, changing nothing.
-fn preview(run: &Run<'_>, report: &mut Report, checked: &[One], running: &[SessionInfo]) {
+async fn preview(run: &Run<'_>, report: &mut Report, checked: &[One], running: &[SessionInfo]) {
     for one in checked {
-        let ending = dry_run(&one.run(run), &one.session, &one.plan, &one.id);
+        let ending = dry_run(&one.run(run), &one.session, &one.plan, &one.id).await;
         report.add(run, ending);
     }
     for session in running {
@@ -279,12 +280,12 @@ async fn settle(
         let own = one.run(run);
         let name = display_name(&one.session);
         if has_hard_blocker(&one.plan) || one.plan.blockers.iter().any(needs_consent_here) {
-            report.add(run, refusal(&own, &one.id, &name, &one.plan));
-        } else if let Some(awaits) = one.plan.awaits {
-            let ending = approve(client, &own, &one.id, &name, awaits).await;
+            report.add(run, refusal_ending(&own, &one.id, &name, &one.plan).await);
+        } else if one.plan.awaits.is_some() {
+            let ending = approve(client, &own, &one.id, &name, &one.plan).await;
             report.add(run, ending);
         } else if !background(&one.plan).is_empty() {
-            report.add(run, refusal(&own, &one.id, &name, &one.plan));
+            report.add(run, refusal_ending(&own, &one.id, &name, &one.plan).await);
         } else {
             movable.push(one);
         }
@@ -324,7 +325,8 @@ async fn execute(
     });
     // Without a person here the plan of each session refuses it.
     if unwelcome && run.interactive() {
-        match wait_for_consent(run, client, &mut watch).await {
+        let deadline = run.wait_limit().map(|limit| Instant::now() + limit);
+        match wait_for_consent(run, client, &mut watch, deadline).await {
             Ok(Waited::Interrupted) => {
                 not_started(run, report, movable);
                 return Ok(());
@@ -412,11 +414,8 @@ fn sort(
         .step(
             "see",
             Effect::Inspect,
-            format!(
-                "{} session inspect {}",
-                run.pohunek(),
-                run.named(&session.id)
-            ),
+            run.place()
+                .run(&["session", "inspect", &run.named(&session.id)]),
         ),
     };
     let ending = run.ending(Outcome::Refused, Some(&session.id), skipped);
@@ -457,16 +456,6 @@ async fn call(
             None => Err(Refused::Lost(error)),
         },
     }
-}
-
-fn refusal(run: &Run<'_>, id: &SessionId, name: &str, plan: &SessionMoveResult) -> Ending {
-    let mut ending = run.ending(
-        Outcome::Refused,
-        Some(id),
-        refused(run, name, &plan.blockers),
-    );
-    ending.blockers.clone_from(&plan.blockers);
-    ending
 }
 
 /// Asks once for every repository this host does not yet let go to the target.
@@ -531,10 +520,13 @@ async fn approve(
     run: &Run<'_>,
     id: &SessionId,
     name: &str,
-    awaits: MoveAwaits,
+    plan: &SessionMoveResult,
 ) -> Ending {
     let to = &run.args.to;
-    if awaits == MoveAwaits::Approval {
+    for warning in &plan.warnings {
+        run.say(&format!("  note: {name}: {}", text_of(run, warning)));
+    }
+    if plan.awaits == Some(MoveAwaits::Approval) {
         match call(client, run, id, false).await {
             Ok(_approved) => {}
             Err(Refused::Host(text) | Refused::Session(text)) => {
@@ -547,7 +539,7 @@ async fn approve(
                     Screen::says(format!("Not known whether {name} was approved: {error}")).step(
                         "look",
                         Effect::Inspect,
-                        format!("{} session inspect {}", run.pohunek(), run.named(id)),
+                        run.place().run(&["session", "inspect", &run.named(id)]),
                     ),
                 )
             }
@@ -571,7 +563,7 @@ fn goes_on(run: &Run<'_>, id: &SessionId, why: &CliError) -> Ending {
         .step(
             "see how it ends",
             Effect::Inspect,
-            format!("{} session inspect {}", run.pohunek(), run.named(id)),
+            run.place().run(&["session", "inspect", &run.named(id)]),
         ),
     )
 }
@@ -605,7 +597,7 @@ async fn watch_running(
         .ok()
         .and_then(|plan| plan.retry_max_ms);
     // The move may have come to its end before the watch began.
-    let end = match super::end_of(&inspect(client, id).await?) {
+    let end = match standing(client, id).await? {
         Some(end) => Some(end),
         None => match follow(run, client, watch, id).await? {
             Watched::Ended(end) => end,
@@ -667,7 +659,7 @@ async fn attempt(
         .iter()
         .any(|blocker| blocker.code != NOT_IDLE || run.args.no_wait)
     {
-        return Attempt::Ended(refusal(run, id, &name, &plan));
+        return Attempt::Ended(refusal_ending(run, id, &name, &plan).await);
     }
     if !plan.blockers.is_empty() {
         return Attempt::Busy;
@@ -679,6 +671,11 @@ async fn attempt(
     ));
     for warning in &plan.warnings {
         run.say(&format!("  note: {}", text_of(run, warning)));
+    }
+    // A Ctrl-C that came while the plan was made stops the move from starting.
+    if interrupted(watch).await {
+        let message = format!("{name} stays here: its move was not started.");
+        return Attempt::Ended(run.ending(Outcome::Interrupted, Some(id), message));
     }
     match call(client, run, id, false).await {
         Ok(_started) => {}
@@ -713,15 +710,6 @@ async fn see_through(
         .map(Some)
 }
 
-/// Whether the person has pressed Ctrl-C since the watch began.
-async fn interrupted(watch: &mut Watch) -> bool {
-    tokio::select! {
-        biased;
-        _interrupted = watch.interrupt.recv() => true,
-        () = std::future::ready(()) => false,
-    }
-}
-
 async fn say_waiting(client: &mut pohunek_client::Client, run: &Run<'_>, one: &One) {
     let name = display_name(&one.session);
     let blocked = inspect(client, &one.id)
@@ -729,9 +717,9 @@ async fn say_waiting(client: &mut pohunek_client::Client, run: &Run<'_>, one: &O
         .is_ok_and(|session| session.activity == Some(AgentActivity::Blocked));
     run.say(&if blocked {
         format!(
-            "  waiting: the agent of {name} waits for your answer; give it with `pohunek attach \
-             {}` (Ctrl-C to stop waiting)",
-            run.named(&one.id)
+            "  waiting: the agent of {name} waits for your answer; give it with `{}` (Ctrl-C to \
+             stop waiting)",
+            run.place().attach(&run.named(&one.id))
         )
     } else {
         format!("  waiting for the end of the turn of {name} (Ctrl-C to stop waiting)")
@@ -746,11 +734,7 @@ async fn carry_out(
     report: &mut Report,
     mut pending: VecDeque<One>,
 ) {
-    let deadline = run
-        .args
-        .wait_limit
-        .or_else(|| (!run.interactive()).then_some(UNATTENDED_WAIT))
-        .map(|limit| Instant::now() + limit);
+    let deadline = run.wait_limit().map(|limit| Instant::now() + limit);
     while !pending.is_empty() {
         let mut progressed = false;
         for _ in 0..pending.len() {

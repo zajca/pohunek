@@ -120,15 +120,22 @@ fn situation(
     let step = moved.map(|record| record.step);
     match state {
         CustodyState::Owner if newer_work_on_peer => Some(MoveSituation::NewerWorkOnPeer),
-        CustodyState::Owner => step
-            .filter(|step| matches!(step, MoveStep::Requested | MoveStep::Waiting))
-            .map(|_| MoveSituation::MovesAfterTurn),
+        CustodyState::Owner => step.and_then(pending_situation),
         CustodyState::Fenced => Some(MoveSituation::Moving),
         CustodyState::Releasing => Some(MoveSituation::AwaitingTarget),
         CustodyState::Superseded if newer_work_here => Some(MoveSituation::NewerWorkHere),
         CustodyState::Away | CustodyState::Superseded => Some(MoveSituation::MovedAway),
         CustodyState::Conflict => Some(MoveSituation::TwoHosts),
         CustodyState::Unknown => None,
+    }
+}
+
+/// What a person is told about a move that was asked for and has not started.
+fn pending_situation(step: MoveStep) -> Option<MoveSituation> {
+    match step {
+        MoveStep::Requested => Some(MoveSituation::AwaitingApproval),
+        MoveStep::Waiting => Some(MoveSituation::MovesAfterTurn),
+        _ => None,
     }
 }
 
@@ -155,8 +162,18 @@ fn show_request(entry: &mut SessionEntry, record: &MoveRecord) {
         reason: None,
         newer_work_on_peer: false,
         newer_work_here: false,
-        situation: Some(MoveSituation::MovesAfterTurn),
+        situation: pending_situation(record.step),
     }));
+}
+
+/// The host of a custody that names none.
+pub(super) fn unnamed_host() -> HostRef {
+    HostRef {
+        host_id: String::new(),
+        overlay: String::new(),
+        peer_id: String::new(),
+        label: "another host".to_owned(),
+    }
 }
 
 /// Whether `session` still needs its worktree: it is live, or it is stopped

@@ -344,9 +344,9 @@ impl SessionRegistry {
         let _ = self.inner.move_notice_sink.set(sink);
     }
 
-    pub(crate) fn notify_move_request(&self, id: &SessionId, target: &str) {
+    pub(crate) fn notify_move_request(&self, id: &SessionId, target: &str, ends: &[String]) {
         if let Some(sink) = self.inner.move_notice_sink.get() {
-            sink.requested(id, target);
+            sink.requested(id, target, ends);
         }
     }
 

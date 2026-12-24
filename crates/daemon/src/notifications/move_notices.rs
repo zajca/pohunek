@@ -32,16 +32,25 @@ impl MoveNoticeSink {
         Self { notifications }
     }
 
-    /// The session asks to move to `target` and waits for approval.
-    pub(crate) fn requested(&self, session_id: &SessionId, target: &str) {
+    /// The session asks to move to `target` and waits for approval. `ends` is
+    /// the background work the move would end.
+    pub(crate) fn requested(&self, session_id: &SessionId, target: &str, ends: &[String]) {
+        let ends = if ends.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " The move ends {}; it is not started again.",
+                ends.join(", ")
+            )
+        };
         self.create(
             session_id,
             NotificationKind::ApprovalRequired,
             NotificationSeverity::ActionRequired,
             "Move requested".to_owned(),
             format!(
-                "Session {id} asks to move to {target}. Approve: pohunek session move {target} \
-                 {id}. Decline: pohunek session move {target} {id} --cancel",
+                "Session {id} asks to move to {target}.{ends} Approve: pohunek session move \
+                 {target} {id}. Decline: pohunek session move {target} {id} --cancel",
                 id = session_id.0
             ),
             request_key(session_id),

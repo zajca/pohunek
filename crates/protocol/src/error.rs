@@ -220,7 +220,8 @@ pub struct ErrorDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub holder: Option<PackageId>,
-    /// The host that owns the session, on `session_moved`.
+    /// The host that owns the session, on `session_moved` and
+    /// `session_remove_newer_work`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub owner_host: Option<crate::HostRef>,
@@ -1027,21 +1028,34 @@ impl ProtocolError {
 
     /// The canonical `runtime/session_remove_newer_work` error: the copy of
     /// `name` here holds work nothing else has. `peer` is the host that owns
-    /// the session, `age` how long ago the state it started from was taken.
-    /// Code is stable: `session_remove_newer_work`.
+    /// the session, carried in the details, `age` how long ago the state it
+    /// started from was taken. The command that deletes names the session by
+    /// `id`. Code is stable: `session_remove_newer_work`.
     #[must_use]
-    pub fn session_remove_newer_work(name: &str, peer: &str, age: &str) -> Self {
-        Self::new(
+    pub fn session_remove_newer_work(
+        name: &str,
+        id: &crate::SessionId,
+        peer: &crate::HostRef,
+        age: &str,
+    ) -> Self {
+        let mut error = Self::new(
             ErrorClass::Runtime,
             "session_remove_newer_work",
             format!(
                 "{name} holds newer work than {peer} has, and only this copy has it: {peer} was \
-                 started from its state of {age}"
+                 started from its state of {age}",
+                peer = peer.label
             ),
             Some(format!(
-                "to remove it all the same, acknowledge the loss: `pohunek session rm {name} --yes`"
+                "to remove it all the same, acknowledge the loss: `pohunek session rm {} --yes`",
+                id.0
             )),
-        )
+        );
+        error.details = Some(Box::new(ErrorDetails {
+            owner_host: Some(peer.clone()),
+            ..ErrorDetails::default()
+        }));
+        error
     }
 
     /// The canonical `runtime/session_take_back_refused` error.

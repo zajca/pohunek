@@ -127,9 +127,9 @@ fn content_finding(error: &ContentError) -> MoveFinding {
     finding(code, detail)
 }
 
-/// What the person is told about one task the agent left running. The label is
+/// One task the agent left running, as a person is told of it. The label is
 /// what the session list already shows, and never reaches a log.
-fn background_finding(item: &BackgroundItem) -> MoveFinding {
+fn background_name(item: &BackgroundItem) -> String {
     let kind = match item.kind {
         BackgroundKind::Subagent => "subagent",
         BackgroundKind::Workflow => "workflow",
@@ -139,20 +139,35 @@ fn background_finding(item: &BackgroundItem) -> MoveFinding {
         BackgroundKind::Teammate => "teammate",
         _ => "background task",
     };
-    let name = item
-        .label
+    item.label
         .as_deref()
-        .map_or_else(String::new, |label| format!(" `{label}`"));
+        .map_or_else(|| format!("a {kind}"), |label| format!("{kind} `{label}`"))
+}
+
+fn background_finding(item: &BackgroundItem) -> MoveFinding {
     finding(
         "background_work",
         format!(
-            "{kind}{name} is still running; wait for it, or end it with the move (it is not \
-             started again)"
+            "{} is still running; wait for it, or end it with the move (it is not started again)",
+            background_name(item)
         ),
     )
 }
 
 impl SessionRegistry {
+    /// The background work `id` runs, one name each.
+    pub(crate) async fn background_names(&self, id: &SessionId) -> Vec<String> {
+        self.inner
+            .sessions
+            .read()
+            .await
+            .get(id)
+            .and_then(|entry| entry.info.background.as_ref())
+            .map_or_else(Vec::new, |background| {
+                background.items.iter().map(background_name).collect()
+            })
+    }
+
     /// Why the session must not be stopped now: what it does, and the sessions
     /// tied to it on this host.
     pub(crate) async fn busy_blockers(

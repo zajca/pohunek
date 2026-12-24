@@ -13,6 +13,7 @@ pub(crate) mod agent_skill;
 pub(crate) mod assistant;
 pub(crate) mod attach;
 pub(crate) mod bridge;
+pub(crate) mod command_line;
 pub(crate) mod daemon;
 pub(crate) mod discovery_cache;
 pub(crate) mod doctor;

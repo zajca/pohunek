@@ -261,7 +261,14 @@ impl Driver {
             Ok(entry) => Some(entry),
             // A plan still says what else stands in the way, and names the
             // repository the list would need.
-            Err(error) if plan_only && error.code == NOT_ALLOWED => None,
+            // Only a host the list lacks: an ambiguous name is refused.
+            Err(error)
+                if plan_only
+                    && error.code == NOT_ALLOWED
+                    && error.msg.contains("reason=not_listed") =>
+            {
+                None
+            }
             Err(error) => return Err(error),
         };
         if let Some(pending) = self.sessions.pending_move(&id).await? {
@@ -307,7 +314,12 @@ impl Driver {
                 })
                 .await?;
             if ask {
-                self.sessions.notify_move_request(&id, &target);
+                let ends = if asked.end_background {
+                    self.sessions.background_names(&id).await
+                } else {
+                    Vec::new()
+                };
+                self.sessions.notify_move_request(&id, &target, &ends);
             }
             result.move_id = Some(move_id);
             result.awaits = Some(if ask {
@@ -356,9 +368,10 @@ impl Driver {
             return Err(failed(
                 "move_request_open",
                 format!(
-                    "a move of the session to {} waits already; withdraw it first with \
-                     `pohunek session move --cancel`",
-                    pending.peer.label
+                    "a move of the session to {label} waits already; withdraw it first with \
+                     `pohunek session move {label} {id} --cancel`",
+                    label = pending.peer.label,
+                    id = pending.session_id,
                 ),
             ));
         }
@@ -379,10 +392,26 @@ impl Driver {
                 .clear_move_notice(&SessionId(pending.session_id.clone()));
             awaits = MoveAwaits::TurnEnd;
         }
+        // What an approval ends is said before and with it.
+        let warnings = match &pending.request {
+            Some(request) if request.on_background == BackgroundPolicy::End => self
+                .sessions
+                .background_names(&SessionId(pending.session_id.clone()))
+                .await
+                .into_iter()
+                .map(|name| {
+                    finding(
+                        "background_work_ends",
+                        format!("the move ends {name}; it is not started again"),
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         Ok(SessionMoveResult {
             move_id: (!plan_only).then_some(pending.move_id),
             blockers: Vec::new(),
-            warnings: Vec::new(),
+            warnings,
             repository: None,
             retry_max_ms: None,
             own_session,
@@ -573,7 +602,7 @@ impl Driver {
         if self.sessions.has_outgoing_move(id).await && requester == MoveRequester::Owner {
             return Ok(refused(vec![finding(
                 "move_running",
-                "a move of the session is running; watch it with `pohunek session inspect`",
+                "a move of the session is running; `pohunek session list` shows how it stands",
             )]));
         }
         let departure = match self.sessions.departure(id, end_background).await {
@@ -586,8 +615,8 @@ impl Driver {
             blockers.push(finding(
                 "target_not_allowed",
                 format!(
-                    "<host> is not a move target yet; run: pohunek move allow-to <host> --project \
-                     {repository}"
+                    "the host is not a move target of {repository} yet; allow it with `pohunek \
+                     move allow-to` on the host that runs the session"
                 ),
             ));
             return Ok(Plan {
@@ -599,8 +628,8 @@ impl Driver {
             blockers.push(finding(
                 "project_not_allowed",
                 format!(
-                    "sessions of {repository} may not move there yet; run: pohunek move allow-to \
-                     <host> --project {repository}",
+                    "sessions of {repository} may not move there yet; allow it with `pohunek \
+                     move allow-to` on the host that runs the session",
                     repository = departure.repository
                 ),
             ));
@@ -620,8 +649,8 @@ impl Driver {
                 on_target: true,
                 ..finding(
                     "source_not_allowed",
-                    "sessions from this host are not accepted yet; run there: pohunek move \
-                     allow-from <this host>",
+                    "sessions from this host are not accepted yet; accept them with `pohunek \
+                     move allow-from` there",
                 )
             });
             return Ok(Plan {
@@ -658,10 +687,11 @@ impl Driver {
             host_id: entry.peer.host_id.clone(),
             overlay: entry.peer.overlay.clone(),
             peer_id: entry.peer.peer_id.clone(),
+            // `--host` takes the overlay's peer id and not the daemon's id.
             label: name
                 .ok()
                 .flatten()
-                .unwrap_or_else(|| entry.peer.host_id.clone()),
+                .unwrap_or_else(|| entry.peer.peer_id.clone()),
         }
     }
 

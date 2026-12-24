@@ -18,6 +18,7 @@ use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
@@ -29,12 +30,20 @@ use serde_json::{json, Value};
 
 use netbird_status::{FakeNetbird, NbPeer, NbStatus};
 
+/// Every printed command is complete and every wait ends.
+#[path = "session_move/complete_commands.rs"]
+mod complete_commands;
 #[path = "support/netbird_status.rs"]
 mod netbird_status;
 
 const SESSION: &str = "s-01K0MOVE0000000000000000AA";
 /// The name the person types for the target.
 const TARGET: &str = "mac-mini";
+/// How long a slow plan takes: long enough for a signal to arrive first.
+const PLAN_DELAY: Duration = Duration::from_secs(2);
+/// How long a command that should end by itself may take before the scenario
+/// calls it hanging.
+const HANG: Duration = Duration::from_secs(30);
 
 /// What a scripted daemon answers.
 #[derive(Default)]
@@ -81,6 +90,11 @@ struct Script {
     listed: Vec<Value>,
     /// The refusal a plan of `session.take_over` answers.
     refused_plan: Option<ProtocolError>,
+    /// The refusal `session.take_back` answers.
+    refused_take_back: Option<ProtocolError>,
+    /// The plan, counted from zero, whose call is announced here and answered
+    /// only after [`PLAN_DELAY`].
+    slow_plan: Option<(usize, Sender<()>)>,
 }
 
 /// One session of a [`Herd`].
@@ -309,6 +323,51 @@ fn session(custody: &Value) -> Value {
     session
 }
 
+/// A host that removes a session with its descendants.
+fn cascading_host() -> Value {
+    let mut host = json!({
+        "daemon_version": "fixture",
+        "protocol_version": PROTOCOL_VERSION.get(),
+        "supported_agents": ["codex"],
+        "runtimes": [],
+        "session_remove_tree_supported": true,
+    });
+    for flag in [
+        "git_available",
+        "worktree_supported",
+        "terminal_read_supported",
+        "output_read_supported",
+        "session_wait_supported",
+        "session_wait_turn_supported",
+        "session_new_cwd_supported",
+        "session_new_input_ack_supported",
+        "session_new_secret_env_supported",
+        "session_new_request_id_supported",
+        "session_new_context_pin_supported",
+        "session_new_fetch_ref_supported",
+        "session_attention_isolation_supported",
+        "session_list_tree_filters_supported",
+        "session_retention_selector_supported",
+        "session_adopt_supported",
+        "package_install_commands_supported",
+        "package_install_index_supported",
+        "package_bind_profile_expected_supported",
+        "package_install_index_context_supported",
+        "package_create_profile_supported",
+        "package_create_profile_options_supported",
+        "package_create_preset_supported",
+        "package_remove_profile_supported",
+        "integration_agent_skill_supported",
+        "package_index_apply_supported",
+        "session_new_branch_source_supported",
+        "session_new_agent_options_supported",
+        "session_new_skip_repo_hooks_supported",
+    ] {
+        host[flag] = json!(false);
+    }
+    host
+}
+
 /// The answers a take-over and the list of moved sessions ask for.
 fn take_over_answer(script: &Script, request: &Request) -> Option<Result<Value, ProtocolError>> {
     Some(Ok(match request.method() {
@@ -334,7 +393,13 @@ fn take_over_answer(script: &Script, request: &Request) -> Option<Result<Value, 
         {
             return Some(Err(ProtocolError::session_remove_newer_work(
                 "fix-login",
-                "mac-mini",
+                &protocol::SessionId(SESSION.to_owned()),
+                &protocol::HostRef {
+                    host_id: "host_target".to_owned(),
+                    overlay: "netbird".to_owned(),
+                    peer_id: "peer-b".to_owned(),
+                    label: TARGET.to_owned(),
+                },
                 "38 minutes ago",
             )))
         }
@@ -346,7 +411,17 @@ fn take_over_answer(script: &Script, request: &Request) -> Option<Result<Value, 
                 .push((request.method().to_owned(), request.params().clone()));
             json!({"removed": true, "stopped": false, "worktrees_removed": 0, "worktrees_failed": 0})
         }
+        "host.inspect" => return Some(Ok(cascading_host())),
+        "session.remove_tree" => {
+            let peer = script.listed.first()?["custody"]["peer"].clone();
+            return Some(Err(ProtocolError::session_moved(Some(
+                &serde_json::from_value(peer).expect("a host"),
+            ))));
+        }
         "session.take_back" => {
+            if let Some(refusal) = &script.refused_take_back {
+                return Some(Err(refusal.clone()));
+            }
             script
                 .written
                 .lock()
@@ -441,6 +516,10 @@ fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
                 return Ok(started);
             }
             let call = script.planned.fetch_add(1, Ordering::SeqCst);
+            if let Some((_, asked)) = script.slow_plan.as_ref().filter(|(at, _)| *at == call) {
+                asked.send(()).expect("the scenario listens");
+                std::thread::sleep(PLAN_DELAY);
+            }
             match (&script.plan_ending_background, &script.later_plan) {
                 (Some(plan), _) if ending => plan.clone(),
                 (_, Some((from, plan))) if call >= *from => plan.clone(),
@@ -735,7 +814,7 @@ fn a_refused_move_names_every_reason_and_what_to_do() {
 fn a_host_that_is_no_target_yet_gets_the_commands_that_make_it_one() {
     let machines = Machines::new(
         Script {
-            plan: Some(refused("move_peer_not_allowed")),
+            plan: Some(Err(ProtocolError::move_peer_not_allowed("not_listed"))),
             ..Script::default()
         },
         Script::default(),
@@ -744,8 +823,9 @@ fn a_host_that_is_no_target_yet_gets_the_commands_that_make_it_one() {
     assert_eq!(
         text,
         "Not moved, nothing changed: mac-mini is not a move target yet.\n\
-         \x20 here: pohunek move allow-to mac-mini\n\
-         \x20 on mac-mini, accept sessions of this host (see pohunek move allow-from --help)\n\
+         \x20 allow it: pohunek move allow-to mac-mini\n\
+         \x20 on mac-mini, accept sessions of the host that runs this one: pohunek move allow-from, \
+         with its name in `pohunek host list` there\n\
          \x20 then: pohunek session move mac-mini\n"
     );
     assert_eq!(code, Some(1));
@@ -1039,7 +1119,7 @@ fn preparing_is_asked_for_and_says_what_is_sent_and_who_loses_it() {
     assert_eq!(
         text,
         "Sessions may move to mac-mini from: github.com/acme/app\n\
-         \x20 once, on mac-mini: pohunek move allow-from nb-self\n\
+         \x20 once, on mac-mini, run: pohunek move allow-from nb-self\n\
          Sent ahead to mac-mini: github.com/acme/app\n\
          \x20 after each finished turn of their sessions: the conversation and the work its \
          repository does not hold there, uncommitted files included, so a move sends less\n\
@@ -1095,7 +1175,7 @@ fn a_host_is_paired_by_the_name_the_host_list_shows() {
     assert_eq!(
         text,
         "Sessions may move to mac-mini from: github.com/acme/api, github.com/acme/app\n\
-         \x20 once, on mac-mini: pohunek move allow-from nb-self\n"
+         \x20 once, on mac-mini, run: pohunek move allow-from nb-self\n"
     );
     assert_eq!(code, Some(0));
     let (text, code) = run(&["move", "allow-from", TARGET]);
@@ -1449,7 +1529,8 @@ fn the_consent_of_the_target_is_waited_for_in_a_terminal() {
              End it and move? [y/N] y\n\
              Moving fix-login (claude) to mac-mini.\n\
              mac-mini does not accept sessions from this host yet.\n\
-             \x20 on mac-mini, accept sessions of this host (see pohunek move allow-from --help)\n\
+             \x20 on mac-mini, accept sessions of the host that runs this one: pohunek move \
+             allow-from, with its name in `pohunek host list` there\n\
              \x20 waiting for that (Ctrl-C to stop waiting)\n\
              \x20 stopping the agent\n\
              \x20 sending\n\
@@ -1702,7 +1783,7 @@ fn an_allowed_agent_is_told_that_the_move_follows_its_turn() {
         text,
         "fix-login moves to mac-mini when this turn ends.\n\
          \x20 Nothing more to do: finish the answer.\n\
-         \x20 to stay: pohunek session move mac-mini --cancel\n"
+         \x20 to stay: pohunek session move mac-mini fix-login --cancel\n"
     );
     assert_eq!(code, Some(0));
 }
@@ -1833,7 +1914,8 @@ fn all_moves_what_can_move_and_names_what_cannot() {
     let output = all(&machines).output().expect("run the CLI");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "Not moved, nothing changed: docs stays here.\n  - nobody can answer\n"
+        "Not moved, nothing changed: docs stays here.\n  - nobody can answer\n  in a terminal, \
+         run: pohunek session move mac-mini s-2\n"
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
@@ -2152,7 +2234,10 @@ fn a_take_over_asks_one_short_question_and_says_how_to_open_the_session() {
     assert_eq!(
         text,
         format!(
-            "{QUESTION} [y/N] y\nfix-login runs here now.\n  open it: pohunek attach fix-login\n\
+            "Checking that mac-mini does not answer; this can take a minute.\n\
+             {QUESTION} [y/N] y\n\
+             Starting fix-login here, after one more check of mac-mini.\n\
+             fix-login runs here now.\n  open it: pohunek attach fix-login\n\
              \x20 When mac-mini answers again, the copy there is stopped and kept.\n"
         )
     );
@@ -2203,7 +2288,8 @@ fn a_source_that_answers_is_offered_a_move_that_brings_everything() {
     assert!(succeeded, "{text}");
     assert!(
         text.starts_with(
-            "mac-mini is on again. Move fix-login here with everything it holds? [Y/n] "
+            "Checking that mac-mini does not answer; this can take a minute.\n\
+             mac-mini is on again. Move fix-login here with everything it holds? [Y/n] "
         ),
         "{text}"
     );
@@ -2250,7 +2336,7 @@ fn a_list_gives_a_moved_session_one_line_and_an_open_choice_its_commands() {
         "fix-login runs on two hosts, here and on mac-mini.\n\
          \x20 keep this one: pohunek session take-back fix-login   (the copy on mac-mini is \
          stopped and kept)\n\
-         \x20 keep the one on mac-mini: pohunek --host mac-mini session take-back fix-login   \
+         \x20 keep the one on mac-mini: on mac-mini, run: pohunek session take-back fix-login   \
          (the copy here is stopped and kept)\n"
     );
     let old = notes(
@@ -2266,7 +2352,11 @@ fn a_list_gives_a_moved_session_one_line_and_an_open_choice_its_commands() {
         old.contains("The newer work is here, stopped and kept."),
         "{old}"
     );
-    assert!(old.contains("pohunek session rm fix-login"), "{old}");
+    // A deletion names the id: a name can move on to another session.
+    assert!(
+        old.contains(&format!("drop this one: pohunek session rm {SESSION} ")),
+        "{old}"
+    );
     let new = notes(vec![moved("owner", None, true, "running")], &[]);
     assert!(new.contains("The newer work is on mac-mini"), "{new}");
     assert!(
@@ -2338,7 +2428,8 @@ fn a_contested_take_over_gives_agents_commands_that_run_as_they_are() {
                 "description": "keep this one; the copy on mac-mini is stopped and kept",
             },
             {
-                "command": "pohunek --host mac-mini session take-back fix-login",
+                "command": "pohunek session take-back fix-login",
+                "host": "mac-mini",
                 "effect": "keep_other_copy",
                 "description": "keep the one on mac-mini; the copy here is stopped and kept",
             },
@@ -2645,7 +2736,7 @@ fn a_name_two_sessions_have_is_refused_by_attach_and_take_back() {
 fn json_of_a_move_gives_every_next_step_as_a_command_with_its_effect() {
     let machines = Machines::new(
         Script {
-            plan: Some(refused("move_peer_not_allowed")),
+            plan: Some(Err(ProtocolError::move_peer_not_allowed("not_listed"))),
             ..Script::default()
         },
         Script::default(),

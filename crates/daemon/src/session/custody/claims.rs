@@ -1056,9 +1056,7 @@ impl SessionRegistry {
             .into_iter()
             .find(|record| record.role == MoveRole::Source && record.checkpoint_id.is_some())
             .and_then(|record| record.checkpoint_id);
-        let peer = custody
-            .peer
-            .map_or_else(|| "another host".to_owned(), |peer| peer.label);
+        let peer = custody.peer.unwrap_or_else(super::unnamed_host);
         let name = self
             .inner
             .sessions
@@ -1069,6 +1067,7 @@ impl SessionRegistry {
             .unwrap_or_else(|| id.0.clone());
         Err(ProtocolError::session_remove_newer_work(
             &name,
+            id,
             &peer,
             &age_of_capture(checkpoint.as_deref()),
         ))

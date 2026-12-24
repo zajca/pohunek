@@ -13,9 +13,11 @@ use serde::Serialize;
 
 use protocol::{
     method, CustodyState, MoveSituation, PreparedSession, ProtocolError, SessionInfo,
-    SessionListParams,
+    SessionListParams, SessionRemoveTreeResult, SessionTreeOutcome,
 };
 
+use super::command_line::{Line, Place};
+use super::move_hosts::own_name;
 use super::plugin::sanitize;
 use crate::client::{Client, PinnedHost};
 use crate::error::CliError;
@@ -141,6 +143,10 @@ pub(super) enum Effect {
 pub(super) struct Step {
     /// The command, as it is typed.
     pub(super) command: String,
+    /// The host it has to be typed on, when that is not this machine and the
+    /// command is refused from another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) host: Option<String>,
     /// What it does.
     pub(super) effect: Effect,
     /// The same for a person.
@@ -148,11 +154,25 @@ pub(super) struct Step {
 }
 
 impl Step {
-    pub(super) fn new(command: String, effect: Effect, description: impl Into<String>) -> Self {
+    pub(super) fn new(
+        line: impl Into<Line>,
+        effect: Effect,
+        description: impl Into<String>,
+    ) -> Self {
+        let line = line.into();
         Self {
-            command,
+            command: line.command,
+            host: line.run_on,
             effect,
             description: description.into(),
+        }
+    }
+
+    /// The command with where to type it.
+    fn line(&self) -> Line {
+        Line {
+            command: self.command.clone(),
+            run_on: self.host.clone(),
         }
     }
 }
@@ -162,15 +182,15 @@ impl Step {
 pub(super) struct Choice {
     /// What it is for.
     label: String,
-    /// The command that does it, as it is typed.
-    command: String,
+    /// The command that does it.
+    command: Line,
     effect: Effect,
     /// What becomes of the copy that is not kept.
     consequence: Option<String>,
 }
 
 impl Choice {
-    fn new(label: impl Into<String>, command: String, effect: Effect) -> Self {
+    fn new(label: impl Into<String>, command: Line, effect: Effect) -> Self {
         Self {
             label: label.into(),
             command,
@@ -223,62 +243,85 @@ impl Note {
     }
 }
 
-/// The note of a session two hosts claim.
+/// Whose records a note is rendered from.
+#[derive(Debug, Clone, Default)]
+pub(super) struct View {
+    /// The host that holds them.
+    pub(super) at: Place,
+    /// This machine's name on the overlay, when another host was asked.
+    pub(super) own: Option<String>,
+}
+
+impl View {
+    /// The records of `host`.
+    pub(super) async fn of(host: &str) -> Self {
+        let at = Place::new(host, None);
+        // Only another host's records can name this machine as the peer.
+        let own = match at.host() {
+            Some(_) => own_name(None).await,
+            None => None,
+        };
+        Self { at, own }
+    }
+}
+
+/// How a sentence names a host.
+fn whereabout(place: &Place) -> String {
+    place
+        .host()
+        .map_or_else(|| "here".to_owned(), |host| format!("on {host}"))
+}
+
+/// The note of a session two hosts claim: the one whose records are shown, at
+/// `at`, and `peer`.
 fn contested(
     info: &SessionInfo,
     name: &str,
-    peer: &str,
+    at: &Place,
+    peer: &Place,
     here: &str,
     there: &str,
-    pohunek: &str,
 ) -> Note {
-    let remote = format!("pohunek --host {peer}");
+    let (this, other) = (whereabout(at), whereabout(peer));
+    let stopped = |place: &str| format!("the copy {place} is stopped and kept");
     Note::choice(
         if info.state.is_terminal() {
             format!(
-                "{name} was started on two hosts, here and on {peer}. Its agent does not \
-                 run here."
+                "{name} was started on two hosts, {this} and {other}. Its agent does not run \
+                 {this}."
             )
         } else {
-            format!("{name} runs on two hosts, here and on {peer}.")
+            format!("{name} runs on two hosts, {this} and {other}.")
         },
         vec![
             Choice::new(
                 "keep this one",
-                format!("{pohunek} session take-back {here}"),
+                at.only_there(&["session", "take-back", here]),
                 Effect::KeepThisCopy,
             )
-            .with_consequence(format!("the copy on {peer} is stopped and kept")),
+            .with_consequence(stopped(&other)),
             Choice::new(
-                format!("keep the one on {peer}"),
-                format!("{remote} session take-back {there}"),
+                format!("keep the one {other}"),
+                peer.only_there(&["session", "take-back", there]),
                 Effect::KeepOtherCopy,
             )
-            .with_consequence("the copy here is stopped and kept"),
+            .with_consequence(stopped(&this)),
         ],
     )
 }
 
 /// The note of `info`, `None` for a session that is simply here. `here` and
-/// `there` name it in commands for this host and for the other one.
-pub(super) fn moved_note(
-    info: &SessionInfo,
-    here: &str,
-    there: &str,
-    pohunek: &str,
-) -> Option<Note> {
+/// `there` name it in commands for the viewed host and for the other one.
+pub(super) fn moved_note(info: &SessionInfo, here: &str, there: &str, view: &View) -> Option<Note> {
     let custody = info.custody.as_ref()?;
-    let peer = custody
+    let peer_name = custody
         .peer
         .as_ref()
         .map_or_else(|| "another host".to_owned(), |peer| sanitize(&peer.label));
+    let peer = Place::new(&peer_name, view.own.as_deref());
+    let at = &view.at;
+    let (this, other) = (whereabout(at), whereabout(&peer));
     let name = sanitize(info.name.as_deref().unwrap_or(&info.id.0));
-    let remote = format!("pohunek --host {peer}");
-    let runs_there = || {
-        Note::line(format!(
-            "{name} runs on {peer}: pohunek attach {peer}/{there}"
-        ))
-    };
     if custody.state == CustodyState::Unknown {
         return Some(Note::line(format!(
             "{name} is handled by a newer pohunek; update this one."
@@ -287,67 +330,85 @@ pub(super) fn moved_note(
     let note = match custody.situation? {
         MoveSituation::NewerWorkOnPeer => Note::choice(
             format!(
-                "{name} here started from an older state than {peer} has. The newer work is on \
-                 {peer}, stopped and kept. Nothing has to be done to keep this one."
+                "{name} {this} started from an older state than {peer_name} has. The newer work \
+                 is on {peer_name}, stopped and kept. Nothing has to be done to keep this one."
             ),
             vec![
                 Choice::new(
                     "stop showing this",
-                    format!("{pohunek} session keep {here}"),
+                    at.run(&["session", "keep", here]),
                     Effect::DismissNote,
                 )
                 .with_consequence("nothing is deleted"),
                 Choice::new(
                     "see the newer work",
-                    format!("{remote} session inspect {there}"),
+                    peer.run(&["session", "inspect", there]),
                     Effect::Inspect,
                 ),
                 Choice::new(
                     "go back to it",
-                    format!("{remote} session take-back {there}"),
+                    peer.only_there(&["session", "take-back", there]),
                     Effect::KeepOtherCopy,
                 )
-                .with_consequence("the copy here is stopped and kept"),
+                .with_consequence(format!("the copy {this} is stopped and kept")),
                 // The id: a deletion must not follow a name that moved on.
                 Choice::new(
                     "when the newer work is not needed",
-                    format!("{remote} session rm {}", info.id.0),
+                    peer.run(&["session", "rm", &info.id.0]),
                     Effect::DeleteNewerWork,
                 )
-                .with_consequence(format!("deletes the copy on {peer} and that work")),
+                .with_consequence(format!("deletes the copy {other} and that work")),
+            ],
+        ),
+        MoveSituation::AwaitingApproval => Note::choice(
+            format!("{name} asked to move to {peer_name}; it waits for your approval."),
+            vec![
+                Choice::new(
+                    "approve",
+                    at.run(&["session", "move", &peer_name, here]),
+                    Effect::ApproveMove,
+                ),
+                Choice::new(
+                    "keep it here",
+                    at.run(&["session", "move", &peer_name, here, "--cancel"]),
+                    Effect::CancelRequest,
+                ),
             ],
         ),
         MoveSituation::MovesAfterTurn => {
-            Note::line(format!("{name} moves to {peer} when its turn ends."))
+            Note::line(format!("{name} moves to {peer_name} when its turn ends."))
         }
         MoveSituation::Moving => Note::line(format!(
-            "{name} is moving to {peer}; it is paused here until that is done."
+            "{name} is moving to {peer_name}; it is paused {this} until that is done."
         )),
         MoveSituation::AwaitingTarget => Note::line(format!(
-            "{name} is moving to {peer}, which has not answered yet; this settles by itself."
+            "{name} is moving to {peer_name}, which has not answered yet; this settles by itself."
         )),
         MoveSituation::NewerWorkHere => Note::choice(
             format!(
-                "{name} runs on {peer} from an older state. The newer work is here, stopped \
-                     and kept."
+                "{name} runs on {peer_name} from an older state. The newer work is {this}, \
+                 stopped and kept."
             ),
             vec![
                 Choice::new(
                     "keep this one",
-                    format!("{pohunek} session take-back {here}"),
+                    at.only_there(&["session", "take-back", here]),
                     Effect::KeepThisCopy,
                 )
-                .with_consequence(format!("the copy on {peer} is stopped and kept")),
+                .with_consequence(format!("the copy {other} is stopped and kept")),
                 Choice::new(
                     "drop this one",
-                    format!("{pohunek} session rm {here}"),
+                    at.run(&["session", "rm", &info.id.0]),
                     Effect::DeleteNewerWork,
                 )
                 .with_consequence("deletes this copy and its newer work"),
             ],
         ),
-        MoveSituation::MovedAway => runs_there(),
-        MoveSituation::TwoHosts => contested(info, &name, &peer, here, there, pohunek),
+        MoveSituation::MovedAway => Note::line(format!(
+            "{name} runs on {peer_name}: {}",
+            peer.attach(there)
+        )),
+        MoveSituation::TwoHosts => contested(info, &name, at, &peer, here, there),
         MoveSituation::Unknown => return None,
     };
     Some(note)
@@ -359,12 +420,12 @@ pub(super) fn moved_note(
 fn moved_report(
     listed: &[SessionInfo],
     sessions: &[SessionInfo],
-    pohunek: &str,
+    view: &View,
     all: bool,
 ) -> String {
     let mut moved: Vec<(&SessionInfo, bool)> = listed
         .iter()
-        .filter_map(|info| Some((info, moved_note(info, "", "", "")?.decision)))
+        .filter_map(|info| Some((info, moved_note(info, "", "", view)?.decision)))
         .collect();
     moved.sort_by_key(|(_, decision)| !decision);
     let shown = if all {
@@ -375,15 +436,16 @@ fn moved_report(
     let mut text = String::new();
     for (info, _) in &moved[..shown] {
         let here = called_in(&info.id.0, sessions);
-        if let Some(note) = moved_note(info, &here, &stored_name(info), pohunek) {
+        if let Some(note) = moved_note(info, &here, &stored_name(info), view) {
             let _ = writeln!(text, "{}", note.text());
         }
     }
     if moved.len() > shown {
         let _ = writeln!(
             text,
-            "and {} more moved sessions: {pohunek} session list --moved",
-            moved.len() - shown
+            "and {} more moved sessions: {}",
+            moved.len() - shown,
+            view.at.run(&["session", "list", "--moved"])
         );
     }
     text
@@ -421,16 +483,17 @@ fn prepared_report(prepared: &[PreparedSession]) -> String {
     for one in prepared.iter().take(EXPLAINED) {
         let peer = sanitize(&one.peer.label);
         let name = sanitize(one.name.as_deref().unwrap_or(&one.session_id.0));
+        let argument = called(
+            &one.session_id.0,
+            prepared
+                .iter()
+                .map(|one| (one.session_id.0.as_str(), one.name.as_deref())),
+        );
         let _ = writeln!(
             text,
-            "{name} was sent ahead by {peer} {}. If {peer} is gone: pohunek session take-over {}",
+            "{name} was sent ahead by {peer} {}. If {peer} is gone: {}",
             ago(one.age_seconds),
-            called(
-                &one.session_id.0,
-                prepared
-                    .iter()
-                    .map(|one| (one.session_id.0.as_str(), one.name.as_deref())),
-            ),
+            Place::here().run(&["session", "take-over", &argument]),
         );
     }
     if prepared.len() > EXPLAINED {
@@ -465,15 +528,6 @@ pub(super) fn preparation_label(info: &SessionInfo, now_ms: u64) -> String {
     label
 }
 
-/// `pohunek` as the person has to call it to reach `host`.
-fn pohunek_of(host: &str) -> String {
-    if is_local_host(host) {
-        "pohunek".to_owned()
-    } else {
-        format!("pohunek --host {host}")
-    }
-}
-
 /// What `session list` says below its table: the moved sessions among
 /// `listed`, and on this machine what was sent ahead to it.
 pub(super) async fn print_list_notes(
@@ -488,7 +542,7 @@ pub(super) async fn print_list_notes(
     } else {
         listed.to_vec()
     };
-    let notes = moved_report(listed, &every, &pohunek_of(host), false);
+    let notes = moved_report(listed, &every, &View::of(host).await, false);
     print!("{notes}");
     if is_local_host(host) {
         // A daemon that cannot say leaves the list without it.
@@ -502,14 +556,16 @@ pub(super) async fn print_list_notes(
 /// The note below `session inspect`.
 pub(super) async fn print_inspect_note(
     client: &mut Client,
+    host: &str,
     info: &SessionInfo,
 ) -> Result<(), CliError> {
-    if moved_note(info, "", "", "").is_none() {
+    if moved_note(info, "", "", &View::default()).is_none() {
         return Ok(());
     }
     let every = client.session_list(SessionListParams::default()).await?;
     let here = called_in(&info.id.0, &every);
-    if let Some(note) = moved_note(info, &here, &stored_name(info), "pohunek") {
+    let view = View::of(host).await;
+    if let Some(note) = moved_note(info, &here, &stored_name(info), &view) {
         println!("{}", note.text());
     }
     Ok(())
@@ -520,7 +576,7 @@ pub(super) async fn print_inspect_note(
 pub(crate) async fn run_list_moved(host: &str, paths: &Paths) -> Result<(), CliError> {
     let mut client = Client::connect_read(host, paths).await?;
     let sessions = client.session_list(SessionListParams::default()).await?;
-    let notes = moved_report(&sessions, &sessions, &pohunek_of(host), true);
+    let notes = moved_report(&sessions, &sessions, &View::of(host).await, true);
     if notes.is_empty() {
         println!("No session has moved.");
     } else {
@@ -556,11 +612,8 @@ pub(super) fn accept_loss(
         }
         return Ok(agreed);
     }
-    let command = format!(
-        "{} session rm {} --yes",
-        pohunek_of(host.label()),
-        target.session_id
-    );
+    let command =
+        Place::new(host.label(), None).run(&["session", "rm", &target.session_id, "--yes"]);
     let message = format!("Not removed. {lost}\n  to remove it anyway: {command}");
     if json {
         let refusal = serde_json::json!({
@@ -574,6 +627,63 @@ pub(super) fn accept_loss(
         eprintln!("{message}");
     }
     Ok(false)
+}
+
+/// The refusal to cascade over a copy another host owns, with the command that
+/// deletes the copy on the host that was asked. The general advice, the same
+/// command with `--host`, would remove the copy the other host runs.
+pub(super) fn removal_elsewhere(
+    mut error: CliError,
+    host: &PinnedHost,
+    target: &Target,
+) -> CliError {
+    if let CliError::Protocol(refused)
+    | CliError::Client(pohunek_client::ClientError::RemoteProtocol {
+        source: refused, ..
+    }) = &mut error
+    {
+        if refused.code == "session_moved" {
+            let alone = Place::new(host.label(), None).run(&["session", "rm", &target.session_id]);
+            refused.recover = Some(format!(
+                "to delete only the copy {}, run `{alone}`",
+                Place::new(host.label(), None)
+                    .host()
+                    .map_or_else(|| "here".to_owned(), |host| format!("on {host}"))
+            ));
+        }
+    }
+    error
+}
+
+/// Renders one `session.remove_tree` node: the session, its outcome and the
+/// reason that kept or refused it, indented by depth.
+pub(super) fn render_remove_tree_human(result: &SessionRemoveTreeResult) -> String {
+    let mut output = String::new();
+    for node in &result.sessions {
+        let indent = "  ".repeat(node.depth as usize);
+        let status = match node.outcome {
+            SessionTreeOutcome::Removed => "removed".to_owned(),
+            SessionTreeOutcome::Kept => match node.keep_reason {
+                Some(reason) => match node.hold {
+                    Some(hold) => format!("kept ({}: {})", reason.as_str(), hold.as_str()),
+                    None => format!("kept ({})", reason.as_str()),
+                },
+                None => "kept".to_owned(),
+            },
+            SessionTreeOutcome::Refused => match &node.error {
+                Some(error) => format!("refused ({}: {})", error.code, error.msg),
+                None => "refused".to_owned(),
+            },
+            SessionTreeOutcome::Unknown => "unknown".to_owned(),
+        };
+        let _ = writeln!(output, "{indent}{} {status}", node.session_id.0);
+    }
+    let _ = writeln!(
+        output,
+        "removed={} kept={} refused={}",
+        result.removed, result.kept, result.refused
+    );
+    output
 }
 
 /// The daemon's refusal to remove newer work that only this copy holds.
@@ -623,7 +733,7 @@ impl Screen {
         mut self,
         label: impl Into<String>,
         effect: Effect,
-        command: String,
+        command: impl Into<Line>,
     ) -> Self {
         self.parts
             .push(Part::Below(Step::new(command, effect, label)));
@@ -635,7 +745,7 @@ impl Screen {
         mut self,
         label: impl Into<String>,
         effect: Effect,
-        command: String,
+        command: impl Into<Line>,
     ) -> Self {
         self.parts
             .push(Part::Line(Step::new(command, effect, label)));
@@ -649,8 +759,8 @@ impl Screen {
             .iter()
             .map(|part| match part {
                 Part::Says(words) => words.clone(),
-                Part::Below(step) => format!("  {}: {}", step.description, step.command),
-                Part::Line(step) => format!("{}: {}", step.description, step.command),
+                Part::Below(step) => format!("  {}: {}", step.description, step.line()),
+                Part::Line(step) => format!("{}: {}", step.description, step.line()),
             })
             .collect();
         lines.join("\n")

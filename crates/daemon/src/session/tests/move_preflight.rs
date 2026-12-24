@@ -514,6 +514,14 @@ async fn trust_blockers(target: &Target, agent: &str) -> Vec<String> {
             ..target.params()
         })
         .await;
+    for blocker in &answer.blockers {
+        if blocker.code.starts_with("folder_trust") {
+            assert!(
+                blocker.detail.contains("run the move in a terminal"),
+                "{blocker:?}"
+            );
+        }
+    }
     blockers(&answer)
         .into_iter()
         .filter(|code| code.starts_with("folder_trust"))
@@ -716,6 +724,11 @@ async fn hook_scripts_of_the_moved_worktree_follow_this_hosts_permission() {
 
     let projects = target.registry.projects().expect("projects");
     let project = projects.list(&[]).expect("list").remove(0);
+    let advice = &refused.blockers[0].detail;
+    assert!(
+        advice.contains(&format!("`pohunek project hooks {}`", project.id)),
+        "{advice}"
+    );
     projects
         .answer_hooks(
             &project.id,

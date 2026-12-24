@@ -268,20 +268,21 @@ async fn assert_fenced(rig: &Rig, expected: &str) {
         expected,
         "adopt"
     );
-    assert_eq!(
-        code(
-            crate::session::remove_tree::remove_tree(
-                registry,
-                &protocol::SessionRemoveTreeParams {
-                    session_id: id.clone(),
-                    accept_unconfirmed_cleanup: false,
-                },
-            )
-            .await
-        ),
-        expected,
-        "remove_tree"
-    );
+    let cascade = crate::session::remove_tree::remove_tree(
+        registry,
+        &protocol::SessionRemoveTreeParams {
+            session_id: id.clone(),
+            accept_unconfirmed_cleanup: false,
+        },
+    )
+    .await;
+    // The general advice of a moved session, the same command with `--host`,
+    // would remove the copy that runs.
+    if let Err(refused) = &cascade {
+        let advice = refused.recover.as_deref().unwrap_or_default();
+        assert!(!advice.contains("--host"), "{advice}");
+    }
+    assert_eq!(code(cascade), expected, "remove_tree");
     registry.remove(&other.id).await.expect("remove the helper");
     assert_eq!(
         fs::read_to_string(&rig.launches).expect("launch marker"),

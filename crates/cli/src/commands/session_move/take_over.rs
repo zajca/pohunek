@@ -13,10 +13,11 @@ use std::process::ExitCode;
 use protocol::{method, PreparedSession, SessionInfo, SessionTakeOverParams};
 use serde::Serialize;
 
+use super::super::command_line::{Line, Place};
 use super::super::move_hosts::own_name;
 use super::super::plugin::sanitize;
 use super::super::session_labels::{
-    ago, called, called_in, moved_note, sessions_of, stored_name, Choice, Effect, Step,
+    ago, called, called_in, moved_note, sessions_of, stored_name, Choice, Effect, Step, View,
 };
 use super::{confirmed, daemon_refusal, inspect, run_move, MoveArgs};
 use crate::client::{map_client_error, Client};
@@ -72,9 +73,16 @@ impl Ending {
         self
     }
 
-    fn then(mut self, command: String, effect: Effect, description: &str) -> Self {
+    fn then(mut self, command: impl Into<Line>, effect: Effect, description: &str) -> Self {
         self.commands.push(Step::new(command, effect, description));
         self
+    }
+}
+
+/// Tells a person at a terminal what a long call is busy with.
+fn waiting(line: &str) {
+    if std::io::stderr().is_terminal() {
+        eprintln!("{line}");
     }
 }
 
@@ -92,13 +100,20 @@ fn argument(prepared: &PreparedSession, all: &[PreparedSession]) -> String {
     )
 }
 
+/// `pohunek session take-over` with `words` behind it.
+fn taking_over(words: &[&str]) -> Line {
+    let mut all = vec!["session", "take-over"];
+    all.extend_from_slice(words);
+    Place::here().run(&all)
+}
+
 /// The command of each session a list offers.
 fn plans(prepared: &[PreparedSession]) -> Vec<Step> {
     prepared
         .iter()
         .map(|one| {
             Step::new(
-                format!("pohunek session take-over {}", argument(one, prepared)),
+                taking_over(&[&argument(one, prepared)]),
                 Effect::PlanTakeOver,
                 format!("start {} here", name_of(one)),
             )
@@ -112,11 +127,11 @@ fn lines(prepared: &[PreparedSession]) -> String {
     for one in prepared {
         let _ = write!(
             text,
-            "\n  {}  on {}, as it was {}: pohunek session take-over {}",
+            "\n  {}  on {}, as it was {}: {}",
             name_of(one),
             sanitize(&one.peer.label),
             ago(one.age_seconds),
-            argument(one, prepared),
+            taking_over(&[&argument(one, prepared)]),
         );
     }
     text
@@ -183,6 +198,10 @@ async fn drive(
     let id = one.session_id.clone();
     let interactive = !json && std::io::stdin().is_terminal();
 
+    // The daemon asks the owner several times before it says it is gone.
+    waiting(&format!(
+        "Checking that {peer} does not answer; this can take a minute."
+    ));
     let plan = client
         .call::<method::SessionTakeOver>(SessionTakeOverParams {
             session_id: id.clone(),
@@ -206,10 +225,7 @@ async fn drive(
          but it is kept there.",
         ago(one.age_seconds)
     );
-    let again = format!(
-        "pohunek session take-over {} --yes",
-        argument(&one, &prepared)
-    );
+    let again = taking_over(&[&argument(&one, &prepared), "--yes"]);
     if !yes {
         if !interactive {
             return Ok(ended(
@@ -245,6 +261,9 @@ async fn start(
     let name = name_of(one);
     let peer = sanitize(&one.peer.label);
     let id = one.session_id.clone();
+    waiting(&format!(
+        "Starting {name} here, after one more check of {peer}."
+    ));
     let taken = client
         .call::<method::SessionTakeOver>(SessionTakeOverParams {
             session_id: id.clone(),
@@ -255,7 +274,7 @@ async fn start(
     match taken {
         Ok(_) => {
             let sessions = sessions_of(LOCAL_HOST, paths).await;
-            let open = format!("pohunek attach {}", called_in(&id.0, &sessions));
+            let open = Place::here().attach(&called_in(&id.0, &sessions));
             Ok(ended(
                 Ending::new(
                     Outcome::TakenOver,
@@ -300,7 +319,7 @@ async fn source_answers(
     };
     let theirs = sessions_of(&peer, paths).await;
     let there = called_in(&one.session_id.0, &theirs);
-    let command = format!("pohunek --host {peer} session move {own} {there}");
+    let command = Place::new(&peer, None).run(&["session", "move", &own, &there]);
     if offer {
         let question =
             format!("{peer} is on again. Move {name} here with everything it holds? [Y/n] ");
@@ -388,6 +407,7 @@ fn choose<'a>(
         return match found.as_slice() {
             [one] => Ok(one),
             [] => Err(Box::new(Ending {
+                reason: Some("not_prepared".to_owned()),
                 sessions: prepared.to_vec(),
                 commands: offered(prepared, own),
                 ..Ending::new(
@@ -400,6 +420,7 @@ fn choose<'a>(
                 )
             })),
             _ => Err(Box::new(Ending {
+                reason: Some("ambiguous_name".to_owned()),
                 sessions: prepared.to_vec(),
                 commands: plans(prepared),
                 ..Ending::new(
@@ -433,7 +454,7 @@ fn offered(prepared: &[PreparedSession], own: Option<&str>) -> Vec<Step> {
     }
     own.map(|own| {
         Step::new(
-            format!("pohunek move allow-to {own} --prepare"),
+            Place::here().run(&["move", "allow-to", own, "--prepare"]),
             Effect::AllowPrepare,
             "run on the host that runs the session, in its repository",
         )
@@ -453,7 +474,12 @@ fn offer(prepared: &[PreparedSession], own: Option<&str>) -> String {
              --help)"
                 .to_owned()
         },
-        |own| format!("run in its repository: pohunek move allow-to {own} --prepare"),
+        |own| {
+            format!(
+                "run in its repository: {}",
+                Place::here().run(&["move", "allow-to", own, "--prepare"])
+            )
+        },
     );
     format!(
         "\n  A host sends a session ahead only when it is told to. On the host that runs it, {how}"
@@ -468,7 +494,8 @@ async fn conflict(
 ) -> Result<Ending, CliError> {
     let id = &one.session_id.0;
     let here = called_in(id, &sessions_of(LOCAL_HOST, paths).await);
-    let Some(note) = moved_note(session, &here, &stored_name(session), "pohunek") else {
+    let view = View::default();
+    let Some(note) = moved_note(session, &here, &stored_name(session), &view) else {
         return Ok(Ending::new(
             Outcome::Conflict,
             format!("Not known which host {} belongs to.", name_of(one)),
@@ -525,8 +552,8 @@ async fn refusal(
 fn refused_ending(reason: String, one: &PreparedSession, registered: &str, held: &str) -> Ending {
     let name = name_of(one);
     let peer = sanitize(&one.peer.label);
-    let inspect = format!("pohunek session inspect {registered}");
-    let again = format!("pohunek session take-over {held}");
+    let inspect = Place::here().run(&["session", "inspect", registered]);
+    let again = taking_over(&[held]);
     let see = (Effect::Inspect, "see how it stands");
     let retry = (Effect::PlanTakeOver, "ask again");
     let (message, command, (effect, description)) = match reason.as_str() {

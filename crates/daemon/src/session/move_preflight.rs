@@ -251,8 +251,7 @@ impl SessionRegistry {
         if epoch_to <= owned {
             blockers.push((
                 "epoch_stale",
-                "a newer copy of the session is recorded there; look at it with `pohunek session \
-                 inspect` on that host",
+                "a newer copy of the session is recorded there; look at it on that host",
             ));
         }
         let running = self.load_moves().await?.into_iter().any(|record| {
@@ -334,10 +333,15 @@ impl SessionRegistry {
                 if code == "hook_required_skipped" {
                     "hooks.required of this host lists post-create, the session skips the \
                      repository's hooks and the host has no post-create script"
+                        .to_owned()
                 } else {
-                    "hooks.required of this host lists post-create and the repository's script \
-                     is not allowed here; allow it with `pohunek project hooks allow` in a \
-                     checkout that holds it"
+                    format!(
+                        "hooks.required of this host lists post-create and the repository's \
+                         script is not allowed here; `pohunek project hooks {}` there shows the \
+                         script and asks to allow it, with --checkout when only another \
+                         checkout holds it",
+                        project.id
+                    )
                 },
             );
         }
@@ -375,11 +379,11 @@ impl SessionRegistry {
                 code,
                 if state == TrustState::NotTrusted {
                     "nobody can answer the folder trust question of this move; trust the \
-                     repository's folder in the agent on this host, or move this session on \
-                     its own and answer after attaching"
+                     repository's folder in the agent on this host, or run the move in a \
+                     terminal and answer after attaching"
                 } else {
                     "nobody can answer a folder trust question of this move, and whether the \
-                     agent will ask is unknown; move this session on its own and answer after \
+                     agent will ask is unknown; run the move in a terminal and answer after \
                      attaching"
                 },
             );
@@ -450,18 +454,19 @@ impl SessionRegistry {
     pub(super) async fn project_of(
         &self,
         repository: &str,
-    ) -> Result<ProjectInfo, (&'static str, &'static str)> {
+    ) -> Result<ProjectInfo, (&'static str, String)> {
         let wanted = repository::identity(repository);
         let Some(projects) = self.projects() else {
             return Err((
                 "project_not_registered",
-                "that host registers no projects; run `pohunek project add` in a clone there",
+                "that host registers no projects; run `pohunek project add` in a clone there"
+                    .to_owned(),
             ));
         };
         let Ok(Ok(listed)) = tokio::task::spawn_blocking(move || projects.list(&[])).await else {
             return Err((
                 "projects_unreadable",
-                "the project list cannot be read; run `pohunek doctor` there",
+                "the project list cannot be read; run `pohunek doctor` there".to_owned(),
             ));
         };
         let mut matching = listed.into_iter().filter(|project| {
@@ -472,11 +477,16 @@ impl SessionRegistry {
             (Some(project), None) => Ok(project),
             (None, _) => Err((
                 "project_not_registered",
-                "the repository is not registered there; run `pohunek project add` in a clone",
+                "the repository is not registered there; run `pohunek project add` in a clone"
+                    .to_owned(),
             )),
-            (Some(_), Some(_)) => Err((
+            (Some(first), Some(second)) => Err((
                 "project_ambiguous",
-                "several projects there have this repository; keep one (`pohunek project forget`)",
+                format!(
+                    "several projects there have this repository; keep one, and remove another \
+                     with `pohunek project rm {}` or `pohunek project rm {}`",
+                    second.id, first.id
+                ),
             )),
         }
     }

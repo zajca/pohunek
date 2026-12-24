@@ -337,6 +337,17 @@ async fn a_source_that_returns_is_superseded_and_keeps_its_newer_work() {
         .await
         .expect_err("only this copy has the newer work");
     assert_eq!(refused.code, "session_remove_newer_work", "{}", refused.msg);
+    // The command that deletes names the id, which cannot move on to another
+    // session, and a program reads the other host from the details.
+    let advice = refused.recover.clone().unwrap_or_default();
+    assert!(
+        advice.contains(&format!("pohunek session rm {} --yes", session().0)),
+        "{advice}"
+    );
+    assert!(refused
+        .details
+        .as_ref()
+        .is_some_and(|details| details.owner_host.is_some()));
     assert!(
         refused.msg.ends_with("less than a minute ago"),
         "{}",

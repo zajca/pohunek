@@ -12,9 +12,10 @@ use std::process::ExitCode;
 
 use protocol::{
     method, repository_identity, HostRecord, MoveAllowSourceParams, MoveAllowTargetParams,
-    MovePeer, ProjectListParams, SessionListParams, SessionMovePolicy,
+    MovePeer, MoveSendEntry, ProjectListParams, SessionListParams, SessionMovePolicy,
 };
 
+use super::command_line::{quoted, Place};
 use super::plugin::sanitize;
 use super::session_labels::{Effect, Screen};
 use crate::client::{map_client_error, Client};
@@ -108,6 +109,38 @@ pub(crate) async fn own_name(overlay: Option<&str>) -> Option<String> {
         .filter(|record| overlay.is_none_or(|overlay| record.overlay == overlay))
         .find_map(|record| record.name)
         .map(|name| sanitize(&name))
+}
+
+/// The name of the host `source` on the overlay it shares with `target`, under
+/// which `target` lists it.
+pub(crate) async fn name_towards(source: &str, target: &str) -> Option<String> {
+    let records = records(false).await.ok()?;
+    let named = |record: &HostRecord, name: &str| {
+        record
+            .name
+            .as_deref()
+            .is_some_and(|listed| listed.eq_ignore_ascii_case(name))
+    };
+    let shared = records
+        .iter()
+        .find(|record| !record.local && named(record, target))
+        .map(|record| record.overlay.clone());
+    records
+        .iter()
+        .filter(|record| {
+            shared
+                .as_ref()
+                .is_none_or(|shared| record.overlay == *shared)
+        })
+        .filter(|record| {
+            if is_local_host(source) {
+                record.local
+            } else {
+                named(record, source)
+            }
+        })
+        .find_map(|record| record.name.as_deref())
+        .map(sanitize)
 }
 
 async fn records(refresh: bool) -> Result<Vec<HostRecord>, CliError> {
@@ -205,13 +238,43 @@ pub(crate) struct Allowed {
     /// Every repository whose sessions may move there.
     pub(crate) projects: Vec<String>,
     /// This machine's name on the overlay the target is reached over.
-    pub(crate) own: String,
+    pub(crate) own: Option<String>,
+    /// The repositories of an earlier entry of the same host or peer that the
+    /// entry written now does not hold; `None` when there was no such entry.
+    dropped: Option<Vec<String>>,
     /// The repositories that are no longer sent ahead because it was asked.
     stopped: Vec<String>,
     /// The repositories named or added whose sessions are now sent ahead.
     prepared: Vec<String>,
     /// The hosts that are no longer sent some of those, with which.
     switched: Vec<(String, Vec<String>)>,
+}
+
+impl Allowed {
+    /// What the person is told about an entry this one took the place of.
+    pub(super) fn replaced(&self, host: &str) -> Vec<String> {
+        let Some(dropped) = &self.dropped else {
+            return Vec::new();
+        };
+        let mut lines = vec![format!(
+            "The earlier entry of {host} is replaced: it was recorded under another identity."
+        )];
+        if !dropped.is_empty() {
+            lines.push(format!(
+                "  not allowed there any more: {}; add each again with --project",
+                dropped.join(", ")
+            ));
+        }
+        lines
+    }
+}
+
+/// Whether `old` is an earlier record of the host `new` names: the same daemon
+/// identity, or the same peer of an overlay.
+fn superseded_by(old: &MovePeer, new: &MovePeer) -> bool {
+    old != new
+        && (old.host_id == new.host_id
+            || (old.overlay == new.overlay && old.peer_id == new.peer_id))
 }
 
 /// Adds `added` to the repositories whose sessions may move to `host`, keeping
@@ -301,8 +364,41 @@ pub(super) async fn allow_to(
     let entry = written.send.iter().find(|entry| entry.peer == peer);
     let projects = readable(entry.map_or(&[], |entry| entry.projects.as_slice()));
     let prepared = readable(entry.map_or(&[], |entry| entry.prepare.as_slice()));
+    let (dropped, switched) = taken_from_others(&listed.send, &peer, entry).await;
+    let own = own_name(Some(&peer.overlay)).await;
+    Ok(Ok(Allowed {
+        dropped,
+        stopped: readable(&stopped),
+        projects,
+        own,
+        prepared,
+        switched,
+    }))
+}
+
+/// What the entry written for `peer` took from the other entries of `held`: the
+/// repositories an earlier record of the same host allowed and it does not, and
+/// the hosts that are no longer sent some repository.
+async fn taken_from_others(
+    held: &[MoveSendEntry],
+    peer: &MovePeer,
+    entry: Option<&MoveSendEntry>,
+) -> (Option<Vec<String>>, Vec<(String, Vec<String>)>) {
+    let (replaced, others): (Vec<_>, Vec<_>) = held
+        .iter()
+        .filter(|other| other.peer != *peer)
+        .partition(|other| superseded_by(&other.peer, peer));
+    let dropped = (!replaced.is_empty()).then(|| {
+        let lost: Vec<String> = replaced
+            .iter()
+            .flat_map(|old| old.projects.iter())
+            .filter(|project| entry.is_none_or(|entry| !entry.projects.contains(project)))
+            .cloned()
+            .collect();
+        readable(&lost)
+    });
     let mut switched = Vec::new();
-    for other in listed.send.iter().filter(|other| other.peer != peer) {
+    for other in others {
         let lost: Vec<String> = other
             .prepare
             .iter()
@@ -313,16 +409,7 @@ pub(super) async fn allow_to(
             switched.push((name_of(&other.peer).await, readable(&lost)));
         }
     }
-    let own = own_name(Some(&peer.overlay))
-        .await
-        .unwrap_or_else(|| "<this host>".to_owned());
-    Ok(Ok(Allowed {
-        stopped: readable(&stopped),
-        projects,
-        own,
-        prepared,
-        switched,
-    }))
+    (dropped, switched)
 }
 
 /// The repository identities as they are shown.
@@ -357,6 +444,9 @@ async fn run_allow_to(
 ) -> Result<ExitCode, CliError> {
     match allow_to(host, paths, projects, policy, prepare).await? {
         Ok(allowed) if !allowed.stopped.is_empty() => {
+            for line in allowed.replaced(host) {
+                println!("{line}");
+            }
             println!(
                 "No longer sent ahead to {host}: {}\n  their sessions can still move there",
                 allowed.stopped.join(", ")
@@ -364,18 +454,31 @@ async fn run_allow_to(
             Ok(ExitCode::SUCCESS)
         }
         Ok(allowed) => {
+            for line in allowed.replaced(host) {
+                println!("{line}");
+            }
             println!(
-                "Sessions may move to {host} from: {}\n  once, on {host}: pohunek move allow-from {}",
-                allowed.projects.join(", "),
-                allowed.own
+                "Sessions may move to {host} from: {}",
+                allowed.projects.join(", ")
             );
+            match &allowed.own {
+                Some(own) => println!(
+                    "  once, {}",
+                    Place::new(host, None).only_there(&["move", "allow-from", own])
+                ),
+                None => println!(
+                    "  once, on {host}: accept this host with pohunek move allow-from and its \
+                     name in `pohunek host list` there"
+                ),
+            }
             if !allowed.prepared.is_empty() {
                 println!(
                     "Sent ahead to {host}: {}\n  after each finished turn of their sessions: \
                      the conversation and the work its repository does not hold there, \
                      uncommitted files included, so a move sends less\n  stop it: pohunek \
-                     move allow-to {host} --no-prepare",
-                    allowed.prepared.join(", ")
+                     move allow-to {} --no-prepare",
+                    allowed.prepared.join(", "),
+                    quoted(host)
                 );
             }
             for (other, projects) in &allowed.switched {
@@ -402,10 +505,20 @@ async fn run_allow_from(host: &str, paths: &Paths) -> Result<ExitCode, CliError>
     let mut client = Client::connect(crate::target::LOCAL_HOST, paths)
         .await?
         .into_sdk();
+    let listed = client
+        .call::<method::MovePeers>(())
+        .await
+        .map_err(map_client_error)?;
+    let replaced = listed.receive.iter().any(|old| superseded_by(old, &peer));
     client
         .call::<method::MoveAllowSource>(MoveAllowSourceParams { peer })
         .await
         .map_err(map_client_error)?;
+    if replaced {
+        println!(
+            "The earlier entry of {host} is replaced: it was recorded under another identity."
+        );
+    }
     println!("Sessions from {host} are accepted here.");
     Ok(ExitCode::SUCCESS)
 }
