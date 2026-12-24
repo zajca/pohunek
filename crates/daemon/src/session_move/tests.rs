@@ -691,3 +691,42 @@ async fn a_preflight_needs_the_live_list_even_from_a_recorded_peer() {
 
     assert!(refused.unwrap_err().contains("reason=not_listed"));
 }
+
+/// Staging and committing create and start a session: each asks the live list.
+#[tokio::test]
+async fn a_host_taken_off_the_list_can_neither_stage_nor_commit() {
+    let host = Host::new();
+    host.write_list(LISTED);
+    for name in [method::HANDOVER_STAGE, method::HANDOVER_COMMIT] {
+        let params = json!({
+            "move_id": "01JGUARD0000000000000000AD",
+            "session_id": "s-moved",
+            "source_host_id": "host-b",
+            "manifest_digest": "0".repeat(64),
+        });
+        let refused = call(&host.remote, name, params)
+            .await
+            .expect_err("not listed");
+        assert!(refused.contains("reason=not_listed"), "{name}: {refused}");
+    }
+}
+
+#[tokio::test]
+async fn taking_over_is_served_on_the_local_socket_only() {
+    let host = Host::new();
+    for (name, params, code) in [
+        (
+            method::SESSION_TAKE_OVER,
+            json!({"session_id": "s-moved"}),
+            "session_take_over_local_only",
+        ),
+        (
+            method::SESSION_PREPARED,
+            Value::Null,
+            "session_take_over_local_only",
+        ),
+    ] {
+        let refused = call(&host.remote, name, params).await.expect_err("remote");
+        assert!(refused.starts_with(code), "{name}: {refused}");
+    }
+}

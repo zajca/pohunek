@@ -56,6 +56,19 @@ pub(crate) struct Preparer {
     quiet: HashMap<String, Quiet>,
     /// Drops a target still owes, by session and host.
     dropping: HashMap<(String, String), Retry>,
+    /// What a scenario lets happen while a capture is under way.
+    #[cfg(test)]
+    pub(crate) meanwhile: Option<Meanwhile>,
+}
+
+/// What can overtake a capture.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Meanwhile {
+    /// A prompt reaches the agent while the capture is taken.
+    Prompt,
+    /// A move takes the session before the capture is sent.
+    Move,
 }
 
 fn failed(code: &'static str, message: &str) -> ProtocolError {
@@ -104,6 +117,8 @@ impl Preparer {
             config_dir: Arc::from(config_dir),
             quiet: HashMap::new(),
             dropping: HashMap::new(),
+            #[cfg(test)]
+            meanwhile: None,
         }
     }
 
@@ -434,6 +449,22 @@ impl Preparer {
         Err(error)
     }
 
+    /// Whether no turn began while the capture was taken, which would have
+    /// made it a mixture.
+    async fn unchanged_since(&self, departure: &crate::session::Departure) -> bool {
+        let id = &departure.session_id;
+        #[cfg(test)]
+        if self.meanwhile == Some(Meanwhile::Prompt) {
+            self.sessions.prompt_arrives(id).await;
+        }
+        let after = self.sessions.departure(id, true).await;
+        self.sessions.turn_state(id).await == TurnState::Idle
+            && after.is_ok_and(|after| {
+                after.state == departure.state
+                    && after.conversation_bytes == departure.conversation_bytes
+            })
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the steps of one upload share these"
@@ -466,14 +497,7 @@ impl Preparer {
             link,
         };
         let departing = self.sessions.capture_departure(departure, request).await?;
-        // A turn that began while the capture was taken makes it a mixture.
-        let after = self.sessions.departure(id, true).await;
-        let unchanged = self.sessions.turn_state(id).await == TurnState::Idle
-            && after.is_ok_and(|after| {
-                after.state == departure.state
-                    && after.conversation_bytes == departure.conversation_bytes
-            });
-        if !unchanged {
+        if !self.unchanged_since(departure).await {
             return Err(failed("prepare_overtaken", "the session went on"));
         }
         // The person may have switched preparation off meanwhile.
@@ -511,7 +535,13 @@ impl Preparer {
             }
             Ok::<(), ProtocolError>(())
         };
+        // A move takes the session and with it the upload.
+        #[cfg(test)]
+        if self.meanwhile == Some(Meanwhile::Move) {
+            cancel.cancel();
+        }
         tokio::select! {
+            biased;
             () = cancel.cancelled() => {
                 return Err(failed("prepare_overtaken", "a move takes the session"));
             }

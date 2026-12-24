@@ -22,7 +22,7 @@ use super::move_preflight::{Target, JSON_TRUST};
 use crate::session::{Owed, UnconfirmedCleanup};
 use crate::session_move::drive::Halt;
 use crate::session_move::peer::PeerLinks;
-use crate::session_move::prepare::Preparer;
+use crate::session_move::prepare::{Meanwhile, Preparer};
 use crate::session_move::settle::Settler;
 use crate::session_move::take_over::take_over;
 use crate::store::{CheckpointRecord, MoveRecord, MoveRole, Store};
@@ -1394,4 +1394,141 @@ async fn a_prompt_just_accepted_keeps_the_session_from_leaving() {
     let blockers = host.registry.busy_blockers(&session(), false).await;
     assert_eq!(blockers[0].code, "session_not_idle", "{blockers:?}");
     host.registry.stop(&session()).await.expect("stop");
+}
+
+/// While a move runs, neither a sweep nor a worktree removal touches the
+/// session's files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_move_keeps_the_worktree_from_every_removal() {
+    for halt in [Halt::Captured, Halt::Releasing] {
+        let pair = prepared(&format!("held-{halt:?}")).await;
+        let checkout = worktree(&pair.source).await;
+        dies_moving(&pair, halt).await;
+
+        assert!(!super::move_drive::sweep_selects(&pair.source).await);
+        let refused = pair
+            .source
+            .registry
+            .remove_worktree(&checkout)
+            .await
+            .expect_err("the move needs it");
+        assert_eq!(refused.code, "worktree_in_use", "{halt:?}");
+        let project = pair
+            .source
+            .registry
+            .projects()
+            .expect("projects")
+            .list(&[])
+            .expect("list")
+            .remove(0);
+        let pruned = pair
+            .source
+            .registry
+            .remove_project(&project.id, true)
+            .await
+            .expect("prune");
+        assert!(!pruned.removed, "{halt:?}: {pruned:?}");
+        assert!(checkout.exists(), "{halt:?}");
+        pair.stop.cancel();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_take_over_is_refused_and_a_superseded_copy_is_not_swept() {
+    let pair = superseded("twice").await;
+
+    let refused = take(&pair, &silent(), true).await.expect_err("taken");
+
+    assert!(refused.contains("reason=owned_here"), "{refused}");
+    assert!(!super::move_drive::sweep_selects(&pair.source).await);
+    pair.stop.cancel();
+}
+
+/// A turn that begins while a capture is taken, and a move that takes the
+/// session while it is sent, leave the target with nothing half done.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overtaken_capture_is_not_kept() {
+    for meanwhile in [Meanwhile::Prompt, Meanwhile::Move] {
+        let stop = CancellationToken::new();
+        let source = quick(&format!("overtaken-{meanwhile:?}-source"));
+        let target = quick(&format!("overtaken-{meanwhile:?}-target"));
+        let (target_id, port) = serve(&target, &stop).await;
+        with_session(&source).await;
+        idle(&source).await;
+        let peers = driver(&source, &target_id, port).peers;
+        prepare_for(&source, &target_id);
+        let mut preparer = Preparer::new(
+            source.registry.clone(),
+            peers,
+            "h-a".to_owned(),
+            &source.root,
+        );
+        preparer.meanwhile = Some(meanwhile);
+
+        preparer.pass().await;
+
+        assert!(
+            checkpoint(&target, MoveRole::Target).is_none_or(|record| record.complete.is_none()),
+            "{meanwhile:?}"
+        );
+        source.registry.stop(&session()).await.expect("stop");
+        stop.cancel();
+    }
+}
+
+/// The owner's socket of `host`, whose overlay lists nobody it looks for.
+fn owner_socket(host: &Target) -> crate::api::DaemonState {
+    crate::api::DaemonState::new(
+        crate::api::HealthInfo::new("test"),
+        host.registry.clone(),
+        std::sync::Arc::new(crate::governance::HostGovernanceService::open_test()),
+        super::move_drive::overlays(
+            "nobody",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            1,
+        ),
+        crate::api::OverlaySource::Default,
+    )
+}
+
+async fn request(
+    state: &crate::api::DaemonState,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let request = protocol::Request::new("r-1", method, params).expect("request");
+    crate::api::handle_request(&request, state)
+        .await
+        .into_result()
+        .map_err(|error| error.code)
+}
+
+/// The host that takes a session over has never had it: the request reaches it
+/// all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_api_takes_over_a_session_this_host_never_had() {
+    let pair = prepared("by-request").await;
+    let target = owner_socket(&pair.target);
+
+    let taken = request(
+        &target,
+        protocol::method::SESSION_TAKE_OVER,
+        serde_json::json!({"session_id": SESSION, "confirm": true}),
+    )
+    .await
+    .expect("taken over");
+
+    assert_eq!(taken["session"]["id"], SESSION, "{taken}");
+    stop_taken(&pair).await;
+
+    let remote = owner_socket(&pair.source).with_transport(crate::api::ControlTransport::Remote);
+    let refused = request(
+        &remote,
+        protocol::method::SESSION_TAKE_BACK,
+        serde_json::json!({"session_id": SESSION, "confirm": true}),
+    )
+    .await
+    .expect_err("remote");
+    assert_eq!(refused, "session_take_back_local_only");
+    pair.stop.cancel();
 }

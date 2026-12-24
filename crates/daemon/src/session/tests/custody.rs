@@ -872,3 +872,73 @@ async fn a_step_that_may_not_be_on_disk_is_refused_and_a_live_agent_is_not_captu
     );
     rig.remove_any().await;
 }
+
+fn take_back_params(rig: &Rig) -> protocol::SessionTakeBackParams {
+    protocol::SessionTakeBackParams {
+        session_id: rig.session.id.clone(),
+        confirm: true,
+    }
+}
+
+/// A fenced session and one two hosts claim still have a live agent: nothing
+/// reaches it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_or_contested_session_with_a_live_agent_takes_nothing() {
+    let rig = resumable("guard-fenced").await;
+    let attached = rig
+        .registry
+        .attach(&SessionAttachParams {
+            session_id: rig.session.id.clone(),
+            initial_dimensions: None,
+            origin_session_id: None,
+            origin_daemon_id: None,
+            origin_worker_id: None,
+            ownership: None,
+            client_label: None,
+            stream_format: None,
+            resume: None,
+        })
+        .await
+        .expect("attach");
+    assert!(rig
+        .registry
+        .is_attach_owner(&rig.session.id, &attached.stream_id));
+
+    drive(&rig, "01JGUARD0000000000000000AA", MoveStep::Fenced).await;
+
+    // The terminal attached before the fence types into nothing.
+    assert!(!rig
+        .registry
+        .is_attach_owner(&rig.session.id, &attached.stream_id));
+    assert_fenced(&rig, "session_moving").await;
+    assert_eq!(
+        code(rig.registry.take_back(&take_back_params(&rig), "h-a").await),
+        "session_take_back_refused",
+        "a move that runs is not taken back"
+    );
+
+    let mut contested = resumable("guard-contested").await;
+    arrived(&mut contested, "01JGUARD0000000000000000AB", "b", 3).await;
+    claim(&contested, 3, "c", "b").await;
+    assert_eq!(custody(&contested).0, CustodyState::Conflict);
+    assert_fenced(&contested, "session_moved").await;
+    contested.finish().await;
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_below_the_epoch_changes_nothing_and_an_owned_session_is_not_taken_back() {
+    let mut rig = resumable("guard-lower").await;
+    arrived(&mut rig, "01JGUARD0000000000000000AC", "b", 3).await;
+
+    let answer = claim(&rig, 2, "b", "b").await;
+
+    assert_eq!(answer.effect, SupersedeEffect::Unchanged, "{answer:?}");
+    assert_eq!(custody(&rig), (CustodyState::Owner, 3));
+    assert_eq!(
+        code(rig.registry.take_back(&take_back_params(&rig), "h-a").await),
+        "session_take_back_refused",
+        "this host owns it"
+    );
+    rig.finish().await;
+}

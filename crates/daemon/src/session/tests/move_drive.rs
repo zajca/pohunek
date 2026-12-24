@@ -376,7 +376,7 @@ async fn an_archived_conversation_expires_and_a_take_back_says_so() {
 }
 
 /// Whether a sweep run a year from now would remove the session.
-async fn sweep_selects(host: &Target) -> bool {
+pub(super) async fn sweep_selects(host: &Target) -> bool {
     let later = time::OffsetDateTime::now_utc() + time::Duration::days(365);
     let swept = host
         .registry
@@ -1359,4 +1359,74 @@ async fn the_agent_of_a_moved_session_is_told_once_what_the_move_did() {
     assert_eq!(target.registry.owed_move_note(&session(), &cwd).await, None);
     target.registry.stop(&session()).await.expect("stop");
     stop.cancel();
+}
+
+/// The send list names the repositories that may move to a host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repository_the_list_does_not_name_does_not_move() {
+    let source = Target::new("guard-project-source");
+    let target = Target::new("guard-project-target");
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    idle(&source).await;
+    let driving = driver(&source, &target_id, port);
+    private(
+        &source.root.join("move.toml"),
+        &format!(
+            "[[send]]\nhost_id = \"{target_id}\"\npeer = \"netbird:peer-b\"\n\
+             projects = [\"github.com/acme/other\"]\n"
+        ),
+    );
+
+    let planned = driving
+        .move_session(session(), &target_id, true, owner(false, false))
+        .await
+        .expect("plan");
+
+    assert!(
+        codes(&planned).contains(&"project_not_allowed"),
+        "{planned:?}"
+    );
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// A session with a live child, or a live parent, stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_with_a_live_relative_does_not_leave() {
+    let source = Target::new("guard-relatives");
+    with_session(&source).await;
+    idle(&source).await;
+    for code in ["live_child", "live_parent"] {
+        let other = source
+            .registry
+            .create(params())
+            .await
+            .expect("another session");
+        let (child, parent) = if code == "live_child" {
+            (other.id.clone(), session())
+        } else {
+            (session(), other.id.clone())
+        };
+        source
+            .registry
+            .adopt(&protocol::SessionAdoptParams {
+                session_id: child,
+                new_parent: parent,
+            })
+            .await
+            .expect("adopt");
+        let found = source.registry.busy_blockers(&session(), false).await;
+        assert!(
+            found.iter().any(|finding| finding.code == code),
+            "{code}: {found:?}"
+        );
+        source
+            .registry
+            .stop(&other.id)
+            .await
+            .expect("stop the relative");
+    }
+    source.registry.stop(&session()).await.expect("stop");
 }
