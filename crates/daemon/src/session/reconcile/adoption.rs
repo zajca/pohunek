@@ -1147,7 +1147,7 @@ impl SessionRegistry {
         info.custody = record
             .custody
             .as_ref()
-            .map(|custody| Box::new(super::super::custody::view(custody, None)));
+            .map(|custody| Box::new(super::super::custody::view(custody, None, false)));
         info.initial_input = None;
         let recorded_generation =
             super::super::Generation::from_record(&record.session_id, &record.runtime);

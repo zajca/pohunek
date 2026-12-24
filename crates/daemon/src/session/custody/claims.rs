@@ -487,10 +487,7 @@ impl SessionRegistry {
         // Read from the record of the take-over, so that a repeated claim gets
         // the answer the first one did, whatever the stopped copy looks like
         // by then.
-        let newer_work = self.find_move(move_id).await?.is_some_and(|record| {
-            record.role == MoveRole::Source
-                && record.reason.as_deref() == Some(protocol::MOVE_NEWER_WORK_HERE)
-        });
+        let newer_work = self.may_hold_newer_work(session_id).await.unwrap_or(false);
         Ok(ClaimAnswer {
             newer_work,
             ..answer
@@ -557,6 +554,9 @@ impl SessionRegistry {
         let Some(sent) = self.traced(session_id, peer, checkpoint_id).await? else {
             return Ok(false);
         };
+        if !self.has_session(session_id).await {
+            return Ok(false);
+        }
         let Ok(now) = self.departure(session_id, true).await else {
             return Ok(true);
         };
@@ -746,37 +746,43 @@ impl SessionRegistry {
         })
     }
 
-    /// Drops the word of a take-over its owner has not heard, when the session
-    /// is removed here: the owner keeps it instead of stopping its copy for one
-    /// that no longer exists.
-    async fn withdraw_untold_take_over(&self, id: &SessionId) {
+    /// The take-over `custody` names when its owner has not heard of it: a
+    /// session this host has passed on since is not its to withdraw.
+    async fn untold_take_over(&self, id: &SessionId, custody: &Custody) -> Option<MoveRecord> {
+        if custody.state != CustodyState::Owner {
+            return None;
+        }
+        let record = self.find_move(custody.move_id.as_deref()?).await;
+        let record = record.unwrap_or_else(|error| {
+            warn!(session_id = %id.0, code = %error.code, "the move of a session cannot be read");
+            None
+        })?;
+        // A take-back of this host names a higher epoch.
+        (record.role == MoveRole::Target
+            && record.outcome == Some(MoveOutcome::Committed)
+            && record.notice_epoch == Some(record.epoch_to)
+            && record.epoch_to == custody.epoch
+            && !record.peer_acknowledged)
+            .then_some(record)
+    }
+
+    /// Withdraws the take-over `custody` names when its owner has not heard of
+    /// it: the copy it made was the only one of this host and is removed, so
+    /// the owner keeps the session.
+    async fn withdraw_untold_take_over(&self, id: &SessionId, custody: &Custody) {
         let _guard = self.lock_lifecycle(id).await;
-        let dropped = async {
-            let untold: Vec<MoveRecord> = self
-                .session_moves(id)
-                .await?
-                .into_iter()
-                .filter(|record| {
-                    record.role == MoveRole::Target
-                        && record.notice_epoch.is_some()
-                        && !record.peer_acknowledged
-                        && record.outcome == Some(MoveOutcome::Committed)
-                })
-                .map(|mut record| {
-                    record.notice_epoch = None;
-                    record.notice_owner = None;
-                    record.peer_acknowledged = true;
-                    record.updated_at = timestamp_now();
-                    record
-                })
-                .collect();
-            if untold.is_empty() {
-                return Ok(());
-            }
-            self.write_claim(id, None, &untold).await
+        let Some(mut record) = self.untold_take_over(id, custody).await else {
+            return;
         };
-        let dropped: Result<(), ProtocolError> = dropped.await;
-        if let Err(error) = dropped {
+        record.step = MoveStep::Revoked;
+        record.notice_epoch = None;
+        record.notice_owner = None;
+        record.peer_acknowledged = true;
+        record.updated_at = timestamp_now();
+        if let Err(error) = self
+            .write_claim(id, None, std::slice::from_ref(&record))
+            .await
+        {
             warn!(session_id = %id.0, code = %error.code, "the owner is still told of a removed copy");
         }
     }
@@ -970,12 +976,18 @@ impl SessionRegistry {
         lose_newer_work: bool,
     ) -> Result<SessionRemoveResult, ProtocolError> {
         self.refuse_losing_sandbox_work(id).await?;
+        let custody = self.entry_custody(id).await.ok().flatten();
         // A copy this host does not own.
-        let superseded = matches!(
-            self.entry_custody(id).await,
-            Ok(Some(custody)) if custody.state != CustodyState::Owner
-        );
-        let held = if superseded {
+        let superseded = custody
+            .as_ref()
+            .is_some_and(|custody| custody.state != CustodyState::Owner);
+        // A copy that goes for good leaves the store free for a later move
+        // here; so does one whose take-over the owner never heard of.
+        let withdrawn = match &custody {
+            Some(custody) => self.untold_take_over(id, custody).await.is_some(),
+            None => false,
+        };
+        let held = if superseded || withdrawn {
             self.conversation_held(id).await
         } else {
             Vec::new()
@@ -984,13 +996,15 @@ impl SessionRegistry {
             .remove_with_unanswered(id, cleanup, UnansweredStop::Refuse, lose_newer_work)
             .await?;
         self.end_requests_of_removed(id).await;
-        self.withdraw_untold_take_over(id).await;
+        if let Some(custody) = &custody {
+            self.withdraw_untold_take_over(id, custody).await;
+        }
         if superseded {
             self.note_newer_work_dropped(id).await;
-            // The removal stands; a later move here then finds the files.
-            if let Err(error) = self.put_away_removed(held).await {
-                warn!(session_id = %id.0, code = %error.code, "a removed conversation stays");
-            }
+        }
+        // The removal stands; a later move here would run into the files.
+        if let Err(error) = self.put_away_removed(held).await {
+            warn!(session_id = %id.0, code = %error.code, "a removed conversation stays");
         }
         Ok(removed)
     }
@@ -1072,17 +1086,19 @@ impl SessionRegistry {
         {
             let _guard = self.lock_lifecycle(id).await;
             let custody = self.entry_custody(id).await?;
-            if let Some(move_id) = custody.as_ref().and_then(|custody| custody.move_id.clone()) {
-                if let Some(mut record) = self
-                    .find_move(&move_id)
-                    .await?
-                    .filter(|record| record.role == MoveRole::Target && record.peer_newer_work)
-                {
+            let dismissed: Vec<MoveRecord> = self
+                .session_moves(id)
+                .await?
+                .into_iter()
+                .filter(|record| record.peer_newer_work)
+                .map(|mut record| {
                     record.peer_newer_work = false;
                     record.updated_at = timestamp_now();
-                    self.write_claim(id, custody.as_ref(), std::slice::from_ref(&record))
-                        .await?;
-                }
+                    record
+                })
+                .collect();
+            if !dismissed.is_empty() {
+                self.write_claim(id, custody.as_ref(), &dismissed).await?;
             }
         }
         Ok(SessionKeepResult {
@@ -1131,10 +1147,7 @@ impl SessionRegistry {
     ) -> Result<(), ProtocolError> {
         let _guard = self.lock_lifecycle(id).await;
         let Some(mut record) = self.find_move(move_id).await?.filter(|record| {
-            record.session_id == id.0
-                && record.role == MoveRole::Target
-                && record.peer_newer_work
-                && same_host(&record.peer, source)
+            record.session_id == id.0 && record.peer_newer_work && same_host(&record.peer, source)
         }) else {
             return Ok(());
         };
@@ -1181,6 +1194,7 @@ impl SessionRegistry {
             StoreMutation::CommittedDurabilityUncertain { error, .. } => Some(error),
             StoreMutation::Synced(_) => None,
         };
+        let on_peer = self.peer_has_newer_work(id).await;
         let published = match custody {
             Some(custody) => {
                 let named = records
@@ -1189,7 +1203,7 @@ impl SessionRegistry {
                     .find(|record| custody.move_id.as_deref() == Some(&record.move_id));
                 let mut sessions = self.inner.sessions.write().await;
                 sessions.get_mut(id).map(|entry| {
-                    self.set_entry_custody(entry, Some(custody.clone()), named);
+                    self.set_entry_custody(entry, Some(custody.clone()), named, on_peer);
                     entry.published_info()
                 })
             }

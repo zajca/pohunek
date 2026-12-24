@@ -16,7 +16,7 @@
 # raised: crates/daemon/src/session/reconcile.rs 3477 #2929 the connect error classification covers the refused sandbox launch; #1563 the startup pass settles moves, stops the runtime of a copy that keeps no agent and keeps a moved session terminal
 # raised: crates/daemon/src/session/reconcile/tests.rs 19258 #424 the prepared-recovery literal carries the lost snapshot; #2929 three worker launch literals name the sandbox launch; #1563 the session literals of the fixtures carry custody; #1563 the session view fixtures name the preparation
 # raised: crates/daemon/src/session/tests.rs 34341 #2917 the revalidation test launches the boundary release untested and keeps the other-major refusal; #1563 declares the move scenario modules; #1563 declares the settlement scenario module; #1563 declares the driver scenario module; #1563 declares the post-create scenario module; #1563 declares the first-screen scenario module; #1563 declares the preparation scenario module; #1563 declares the take-over scenario module
-# raised: crates/daemon/src/worktree/tests.rs 3343 #2937 the request fixture names the hook question
+# raised: crates/daemon/src/worktree/tests.rs 3369 #2937 the request fixture names the hook question; #1563 a session that moved back binds two checkouts and removing one keeps the other
 # raised: crates/daemon/tests/package_methods.rs 7089 #2917 the forward-compatible and deny-listed scenarios drive the probe end to end; #2937 the resume helpers serve a hook scenario too
 # raised: crates/protocol/src/session.rs 5498 #423 SessionRuntime, the wire type that records a loss, gains the two loss stamp fields; #424 SessionInfo gains the note state and the resume params gain the opt-out, and the state documents the answer of an unusable template; #2917 SessionWarningKind gains the runtime_version_untested variant; #2937 the launch params carry the hook question; #1563 the session view shows what was sent ahead of a move
 # raised: crates/protocol/tests/roundtrip.rs 6955 #2917 the roundtrip fixture carries the untested warning kind; #2937 the error details literal names the hook review; #1563 the roundtrip fixture names the preparation
@@ -44,7 +44,7 @@ crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252
 crates/daemon/src/session/reconcile.rs 3477
 crates/daemon/src/session/reconcile/tests.rs 19258
 crates/daemon/src/session/tests.rs 34341
-crates/daemon/src/worktree/tests.rs 3343
+crates/daemon/src/worktree/tests.rs 3369
 crates/daemon/tests/ensure_runtimes.rs 7636
 crates/daemon/tests/health_socket.rs 10797
 crates/daemon/tests/package_methods.rs 7089

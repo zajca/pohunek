@@ -89,9 +89,12 @@ fn forbids_runtime(custody: Option<&Custody>) -> bool {
 }
 
 /// The custody clients see for a record.
-pub(super) fn view(custody: &Custody, moved: Option<&MoveRecord>) -> SessionCustody {
-    let newer_work_on_peer =
-        custody.state == CustodyState::Owner && moved.is_some_and(|record| record.peer_newer_work);
+pub(super) fn view(
+    custody: &Custody,
+    moved: Option<&MoveRecord>,
+    peer_has_newer_work: bool,
+) -> SessionCustody {
+    let newer_work_on_peer = custody.state == CustodyState::Owner && peer_has_newer_work;
     let newer_work_here = custody.state != CustodyState::Owner && custody.may_hold_newer_work;
     SessionCustody {
         newer_work_here,
@@ -312,10 +315,11 @@ impl SessionRegistry {
         entry: &mut SessionEntry,
         custody: Option<Custody>,
         moved: Option<&MoveRecord>,
+        peer_has_newer_work: bool,
     ) {
         entry.info.custody = custody
             .as_ref()
-            .map(|custody| Box::new(view(custody, moved)));
+            .map(|custody| Box::new(view(custody, moved, peer_has_newer_work)));
         entry.custody = custody.map(Box::new);
         self.note_input_fence(&entry.info.id, entry.custody.as_deref());
     }
@@ -421,6 +425,7 @@ impl SessionRegistry {
                 )));
             }
         };
+        let on_peer = self.peer_has_newer_work(&id).await;
         let published = {
             let mut sessions = self.inner.sessions.write().await;
             sessions.get_mut(&id).map(|entry| {
@@ -429,7 +434,7 @@ impl SessionRegistry {
                     .as_ref()
                     .is_some_and(|custody| custody.move_id.as_deref() == Some(&record.move_id))
                     .then_some(record);
-                self.set_entry_custody(entry, custody, moved);
+                self.set_entry_custody(entry, custody, moved, on_peer);
                 show_request(entry, record);
                 entry.published_info()
             })
@@ -949,9 +954,22 @@ impl SessionRegistry {
         }
     }
 
+    /// Whether any move of `id` recorded that the other host holds newer work.
+    pub(super) async fn peer_has_newer_work(&self, id: &SessionId) -> bool {
+        self.inner.store.is_some()
+            && self.load_moves().await.is_ok_and(|moves| {
+                moves
+                    .iter()
+                    .any(|record| record.session_id == id.0 && record.peer_newer_work)
+            })
+    }
+
     /// Shows the step and reason of `record` on the session whose custody
     /// names it.
     async fn refresh_custody_view(&self, record: &MoveRecord) {
+        let on_peer = self
+            .peer_has_newer_work(&SessionId(record.session_id.clone()))
+            .await;
         let mut sessions = self.inner.sessions.write().await;
         let Some(entry) = sessions.get_mut(&SessionId(record.session_id.clone())) else {
             return;
@@ -961,7 +979,7 @@ impl SessionRegistry {
             .as_ref()
             .filter(|custody| custody.move_id.as_deref() == Some(&record.move_id))
         {
-            entry.info.custody = Some(Box::new(view(custody, Some(record))));
+            entry.info.custody = Some(Box::new(view(custody, Some(record), on_peer)));
         }
         show_request(entry, record);
     }
@@ -1043,6 +1061,9 @@ impl SessionRegistry {
     ) -> Option<Box<SessionCustody>> {
         let custody = record.custody.as_deref()?;
         let moved = self.custody_move(Some(custody)).await;
-        Some(Box::new(view(custody, moved.as_ref())))
+        let on_peer = self
+            .peer_has_newer_work(&SessionId(record.session_id.clone()))
+            .await;
+        Some(Box::new(view(custody, moved.as_ref(), on_peer)))
     }
 }

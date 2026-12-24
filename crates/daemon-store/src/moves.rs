@@ -447,6 +447,21 @@ impl Store {
             return Ok(CommitResult::Refused(CommitRefusal::StaleEpoch));
         }
         let mut records = snapshot.records.clone();
+        // A copy with newer work that arrives again leaves that work where it
+        // is: its checkout is released, not removed with the session later.
+        let holds_newer_work = records.sessions.iter().any(|entry| {
+            entry.record.session_id == session.session_id
+                && entry
+                    .record
+                    .custody
+                    .as_ref()
+                    .is_some_and(|custody| custody.may_hold_newer_work)
+        });
+        if holds_newer_work {
+            records.worktrees.retain(|entry| {
+                entry.record.session_id != session.session_id || entry.record.path == worktree.path
+            });
+        }
         let mut committed = current;
         committed.outcome = Some(MoveOutcome::Committed);
         committed.step = MoveStep::Committed;
@@ -671,6 +686,9 @@ fn highest_epoch(records: &Records, session_id: &str) -> u64 {
         .filter(|entry| {
             entry.record.session_id == session_id
                 && entry.record.outcome == Some(MoveOutcome::Committed)
+                // A take-over that was withdrawn before its owner heard of it.
+                && !(entry.record.role == MoveRole::Target
+                    && entry.record.step == MoveStep::Revoked)
         })
         .map(|entry| entry.record.epoch_to);
     let taken_back = records

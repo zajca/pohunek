@@ -1063,6 +1063,8 @@ async fn a_superseded_copy_receives_the_session_again() {
         let (_, back) = serve_as(&pair.source, "peer-b", &pair.stop).await;
         tell_the_source(&pair, back).await;
 
+        let left = worktree(&pair.source).await;
+
         let moved = moves_home(&pair, None).await;
 
         assert_eq!(ended(&pair.target, &moved).await, MoveStep::Away, "{newer}");
@@ -1071,6 +1073,17 @@ async fn a_superseded_copy_receives_the_session_again() {
         assert_eq!(put_away_on(&pair.source, prefix), 1, "{newer}");
         started(&pair.source, &moved).await;
         pair.source.registry.stop(&session()).await.expect("stop");
+        if newer {
+            pair.source
+                .registry
+                .remove_with_consent(&session(), UnconfirmedCleanup::Accept, false)
+                .await
+                .expect("removed");
+            assert!(
+                left.join("later.txt").exists(),
+                "the newer work is not removed unasked"
+            );
+        }
         pair.stop.cancel();
     }
 }
@@ -1187,6 +1200,27 @@ async fn a_copy_superseded_by_a_take_back_is_removed_only_on_request() {
         .expect_err("the only copy of that work");
     assert_eq!(refused.code, "session_remove_newer_work");
     assert!(there.join("there.txt").exists());
+    wait_until("the owner to hear that work may be left there", || async {
+        Box::pin(settler.pass()).await;
+        newer_work_shown(&source).await.then_some(())
+    })
+    .await;
+    let project = target
+        .registry
+        .projects()
+        .expect("projects")
+        .list(&[])
+        .expect("list")
+        .remove(0);
+    let pruned = target
+        .registry
+        .remove_project(&project.id, true)
+        .await
+        .expect("prune");
+    assert_eq!(pruned.newer_work_worktrees, [SESSION], "{pruned:?}");
+    assert!(!pruned.removed, "{pruned:?}");
+    assert!(there.join("there.txt").exists());
+
     let refused = target
         .registry
         .remove_worktree(&there)
@@ -1621,4 +1655,259 @@ async fn a_session_that_is_arriving_is_not_removed() {
     assert_eq!(refused.code, "session_moving");
     assert!(checkout.exists());
     pair.stop.cancel();
+}
+
+/// A third host of its own, served to the pair.
+async fn third_host(pair: &Pair, tag: &str) -> (Target, String, u16) {
+    let third = quick(tag);
+    let (third_id, third_port) = serve(&third, &pair.stop).await;
+    (third, third_id, third_port)
+}
+
+async fn move_to(from: &Target, to: &str, port: u16) -> String {
+    let driving = driver(from, to, port);
+    let moved = driving
+        .move_session(session(), to, false, owner(false, false))
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    driving.sessions.wait_for_driver(&moved).await;
+    moved
+}
+
+fn owes(notices: &[crate::session::PendingNotice], host: &str) -> bool {
+    notices.iter().any(|notice| notice.peer.host_id == host)
+}
+
+/// The source knows the host it passed the session on to, also once its own
+/// copy is removed, and passes the claim of a take-over on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_reaches_the_host_the_source_moved_to_after_the_source_removed_it() {
+    let pair = prepared("passed-on").await;
+    let (third, third_id, third_port) = third_host(&pair, "passed-on-third").await;
+    let moved = move_to(&pair.source, &third_id, third_port).await;
+    assert_eq!(ended(&pair.source, &moved).await, MoveStep::Away);
+    started(&third, &moved).await;
+    pair.source
+        .registry
+        .remove_with_consent(&session(), UnconfirmedCleanup::Accept, false)
+        .await
+        .expect("removed");
+
+    take(&pair, &silent(), true).await.expect("take over");
+    // Its agent starts before the source is heard of again.
+    started(&pair.target, &take_over_record(&pair.target).move_id).await;
+    let (_, back) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+    tell_the_source(&pair, back).await;
+
+    let owed = pair
+        .source
+        .registry
+        .pending_notices()
+        .await
+        .expect("notices");
+    assert!(owes(&owed, &third_id), "{owed:?}");
+    pair.target
+        .registry
+        .stop(&session())
+        .await
+        .expect("stop the taken session");
+    third.registry.stop(&session()).await.expect("stop");
+    pair.stop.cancel();
+}
+
+/// A take-over whose session moved on is not withdrawn when the copy it left
+/// behind is removed: the old owner still hears of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_the_copy_a_taken_session_moved_on_from_keeps_the_word_to_the_source() {
+    let pair = prepared("moved-further").await;
+    take(&pair, &silent(), true).await.expect("take over");
+    started(&pair.target, &take_over_record(&pair.target).move_id).await;
+    let (third, third_id, third_port) = third_host(&pair, "moved-further-third").await;
+    idle(&pair.target).await;
+    let moved = move_to(&pair.target, &third_id, third_port).await;
+    assert_eq!(ended(&pair.target, &moved).await, MoveStep::Away);
+    started(&third, &moved).await;
+
+    pair.target
+        .registry
+        .remove_with_consent(&session(), UnconfirmedCleanup::Accept, false)
+        .await
+        .expect("removed");
+
+    let owed = pair
+        .target
+        .registry
+        .pending_notices()
+        .await
+        .expect("notices");
+    assert!(
+        owed.iter().any(|notice| notice.peer.peer_id == "peer-a"),
+        "{owed:?}"
+    );
+    third.registry.stop(&session()).await.expect("stop");
+    pair.stop.cancel();
+}
+
+/// The host a withdrawn take-over left alone can receive its session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_moves_to_a_host_whose_take_over_was_withdrawn() {
+    let pair = prepared("withdrawn-then-moved").await;
+    take(&pair, &silent(), true).await.expect("take over");
+    stop_taken(&pair).await;
+    pair.target
+        .registry
+        .remove_with_consent(&session(), UnconfirmedCleanup::Accept, false)
+        .await
+        .expect("removed");
+
+    let moved = move_to(&pair.source, &pair.target_id, pair.port).await;
+
+    assert_eq!(ended(&pair.source, &moved).await, MoveStep::Away);
+    started(&pair.target, &moved).await;
+    pair.target.registry.stop(&session()).await.expect("stop");
+    pair.stop.cancel();
+}
+
+/// The word that the other host has newer work outlives a later move that did
+/// not happen.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_note_of_newer_work_survives_a_later_move_that_is_rolled_back() {
+    let mut pair = prepared("note-kept").await;
+    let left = worktree(&pair.source).await;
+    fs::write(left.join("later.txt"), "after the capture\n").expect("write");
+    take(&pair, &silent(), true).await.expect("take over");
+    started(&pair.target, &take_over_record(&pair.target).move_id).await;
+    let (_, back) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+    tell_the_source(&pair, back).await;
+    assert!(newer_work_shown(&pair.target).await);
+
+    let (_third, third_id, third_port) = third_host(&pair, "note-kept-third").await;
+    idle(&pair.target).await;
+    let mut driving = driver(&pair.target, &third_id, third_port);
+    driving.halt = Some(Halt::Captured);
+    let moved = driving
+        .move_session(session(), &third_id, false, owner(false, false))
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    driving.sessions.wait_for_driver(&moved).await;
+    Box::pin(
+        Settler::new(
+            pair.target.registry.clone(),
+            towards_target(third_port),
+            pair.target_id.clone(),
+        )
+        .pass(),
+    )
+    .await;
+    wait_until("the move to be rolled back", || async {
+        (record_of(&pair.target, &moved).step == MoveStep::RolledBack).then_some(())
+    })
+    .await;
+
+    assert!(newer_work_shown(&pair.target).await);
+    wait_until("the agent to run", || async {
+        running(&pair.target).await.then_some(())
+    })
+    .await;
+    pair.target.registry.stop(&session()).await.expect("stop");
+    pair.port = 0;
+    pair.stop.cancel();
+}
+
+/// An agent that works and asks for its own move hears what will not pass with
+/// its turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_working_agent_is_told_what_waiting_does_not_solve() {
+    let source = quick("own-reason");
+    with_session(&source).await;
+    let checkout = worktree(&source).await;
+    let detached = std::process::Command::new("git")
+        .args(["checkout", "-q", "--detach"])
+        .current_dir(&checkout)
+        .status()
+        .expect("git");
+    assert!(detached.success());
+    wait_until("the session to run", || async {
+        running(&source).await.then_some(())
+    })
+    .await;
+    source.registry.note_input(&session());
+
+    let Err(found) = source.registry.departure(&session(), false).await else {
+        panic!("a detached head does not move");
+    };
+
+    assert!(
+        found
+            .iter()
+            .any(|finding| finding.code != "session_not_idle"),
+        "{found:?}"
+    );
+    source.registry.stop(&session()).await.expect("stop");
+}
+
+/// A take-back writes what it changed also when a later, revoked move with the
+/// same host carries the notice, and a removed copy's archive still expires.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_revoked_move_hides_neither_an_expired_archive_nor_its_end() {
+    for removed in [false, true] {
+        let source = quick(&format!("expired-{removed}-source"));
+        let target = quick(&format!("expired-{removed}-target"));
+        let stop = CancellationToken::new();
+        let (target_id, port) = serve(&target, &stop).await;
+        with_session(&source).await;
+        source.registry.stop(&session()).await.expect("stop");
+        let moved = move_to(&source, &target_id, port).await;
+        assert_eq!(ended(&source, &moved).await, MoveStep::Away);
+        wait_until("the conversation to be archived", || async {
+            record_of(&source, &moved).archived.then_some(())
+        })
+        .await;
+        started(&target, &moved).await;
+        target.registry.stop(&session()).await.expect("stop");
+        let peer = record_of(&source, &moved).peer;
+        source
+            .registry
+            .resolve_incoming_move(&session(), &ulid::Ulid::new().to_string(), 9, peer)
+            .await
+            .expect("revoked");
+        if removed {
+            source
+                .registry
+                .remove_with_consent(&session(), UnconfirmedCleanup::Accept, false)
+                .await
+                .expect("removed");
+        }
+        let store = Store::new(source.root.join("metadata.jsonl"));
+        let mut record = record_of(&source, &moved);
+        "2026-01-01T00:00:00Z".clone_into(&mut record.updated_at);
+        let _ = store.record_move(&record).expect("back-dated");
+        let archive = source.root.join("moves").join(format!("archive-{moved}"));
+        source.registry.expire_archives().await;
+        assert!(!archive.exists(), "{removed}: an old archive goes");
+
+        if !removed {
+            let taken = source
+                .registry
+                .take_back(
+                    &protocol::SessionTakeBackParams {
+                        session_id: session(),
+                        confirm: true,
+                    },
+                    "h-a",
+                )
+                .await
+                .expect("taken back");
+            assert_eq!(
+                taken.session.custody.and_then(|custody| custody.reason),
+                Some(protocol::MOVE_CONVERSATION_EXPIRED.to_owned())
+            );
+            assert_eq!(record_of(&source, &moved).step, MoveStep::TakenBack);
+        }
+        stop.cancel();
+    }
 }
