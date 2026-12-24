@@ -6,6 +6,8 @@
 
 mod export;
 mod instance;
+#[cfg(feature = "roles")]
+pub(super) mod login;
 mod probe;
 mod processes;
 mod refusals;
