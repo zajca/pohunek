@@ -977,9 +977,22 @@ async fn asks_at_every_take_about_what_lies_behind_a_link(asked: &mut Asked<'_>)
 /// one nor a submodule with a listed name settles the next take.
 async fn asks_at_every_take_about_what_lies_in_a_submodule(asked: &mut Asked<'_>) {
     const UNEXAMINED: &str = "what lies behind it was not examined";
-    for (branch, link, submodule) in [
-        ("into", Some(".githooks"), "vendor"),
-        ("itself", None, ".husky"),
+    // The last way only goes through the submodule, so the script it ends at
+    // is what has to be asked about.
+    for (branch, link, submodule, wanted) in [
+        (
+            "into",
+            Some((".githooks", "vendor/hooks")),
+            "vendor",
+            ".githooks",
+        ),
+        ("itself", None, ".husky", ".husky"),
+        (
+            "through",
+            Some((".githooks", "vendor/../scripts")),
+            "vendor",
+            "scripts/pre-commit",
+        ),
     ] {
         let guest = &asked.guest;
         guest.reset();
@@ -987,8 +1000,8 @@ async fn asks_at_every_take_about_what_lies_in_a_submodule(asked: &mut Asked<'_>
         guest.git(&["add", "scripts"]);
         let pointer = format!("160000,{},{submodule}", "1".repeat(40));
         guest.git(&["update-index", "--add", "--cacheinfo", &pointer]);
-        if let Some(link) = link {
-            guest.index_link(link, format!("{submodule}/hooks").as_bytes());
+        if let Some((link, target)) = link {
+            guest.index_link(link, target.as_bytes());
         }
         let commit = guest.commit_index();
         guest.export(&commit, None, SystemTime::now());
@@ -1013,9 +1026,11 @@ async fn asks_at_every_take_about_what_lies_in_a_submodule(asked: &mut Asked<'_>
             refused.code, "sandbox_take_needs_confirmation",
             "{refused:?}"
         );
-        let wanted = format!("`{}`", link.unwrap_or(submodule));
-        for wanted in [wanted.as_str(), UNEXAMINED] {
-            assert!(refused.msg.contains(wanted), "{wanted}: {refused:?}");
+        let named = format!("`{wanted}`");
+        assert!(refused.msg.contains(&named), "{named}: {refused:?}");
+        // A script that changed is examined itself.
+        if branch != "through" {
+            assert!(refused.msg.contains(UNEXAMINED), "{refused:?}");
         }
     }
 }

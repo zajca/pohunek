@@ -424,6 +424,7 @@ impl ResultRepository {
         let mut pending = VecDeque::from([name.to_vec()]);
         let mut passed = Vec::new();
         let mut hops = 0;
+        let mut through_submodule = false;
         let to_the_end = loop {
             let Some(name) = pending.pop_front() else {
                 break true;
@@ -448,11 +449,9 @@ impl ResultRepository {
             if at.len() > MAX_TARGET_BYTES {
                 break false;
             }
-            // What lies in a submodule is another repository's.
-            if tree.pointers.contains(&at) {
-                passed.push(link.to_vec());
-                break false;
-            }
+            // What lies in a submodule is another repository's, though `..`
+            // can lead the way out of it again.
+            through_submodule |= tree.pointers.contains(&at);
             let Some(id) = tree.links.get(&at) else {
                 continue;
             };
@@ -478,12 +477,10 @@ impl ResultRepository {
                 pending.push_front(part);
             }
         };
-        if to_the_end {
-            Ok(Some((at, hops)))
-        } else {
+        if !to_the_end || through_submodule {
             followed.outside.extend(passed);
-            Ok(None)
         }
+        Ok(to_the_end.then_some((at, hops)))
     }
 }
 
@@ -509,7 +506,8 @@ struct Followed {
     everything: bool,
     /// There are too many to read.
     incomplete: bool,
-    /// The links on a way that left the tree or could not be walked.
+    /// The links on a way that left the tree, went through a submodule or
+    /// could not be walked.
     outside: HashSet<Vec<u8>>,
 }
 
