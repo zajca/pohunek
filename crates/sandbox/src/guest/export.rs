@@ -6,17 +6,22 @@
 //! deadline. The repository is the guest's: nothing here protects against it,
 //! the host's import does.
 
-// Rust guideline compliant 2026-12-23
+// Rust guideline compliant 2026-12-24
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Instant;
 
-use pohunek_sandbox::import::{stream, Header, EXPORT_FINAL, EXPORT_LIVE};
+use nix::sys::signal::{kill, Signal};
+use nix::unistd::Pid;
+use pohunek_sandbox::import::{stream, Header, EXPORT_DEADLINE, EXPORT_FINAL, EXPORT_LIVE};
 use pohunek_sandbox::VsockPort;
 
 use crate::machine::{dial, GIT, GUEST_PATH};
@@ -43,9 +48,16 @@ const MAX_REPOSITORIES: usize = 512;
 /// Deepest one of them may lie inside others.
 const MAX_REPOSITORY_DEPTH: usize = 16;
 /// What the name of a folder gets when a bound above kept it from being judged.
-const BEYOND_BOUND: &str = " (not looked at: too many repositories, or too deep)";
+const BEYOND_BOUND: &str = " (not looked at: too many repositories, too deep, or out of time)";
+/// How long into an export repositories are still judged: the rest of
+/// [`EXPORT_DEADLINE`] is for sending the snapshot.
+const JUDGING: std::time::Duration = EXPORT_DEADLINE.checked_div(2).expect("two is not zero");
 /// Where a clone keeps the repositories of its submodules.
 const MODULES: &str = "modules";
+/// Where it keeps what belongs to each of its linked worktrees.
+const WORKTREES: &str = "worktrees";
+/// The schemes of a remote on another computer.
+const NETWORK_SCHEMES: [&str; 4] = ["http", "https", "ssh", "git"];
 /// Starts of a reflog entry under which a commit arrived from elsewhere or was
 /// only checked out.
 const ARRIVALS: [&str; 3] = ["checkout:", "clone:", "fetch"];
@@ -77,6 +89,10 @@ pub(crate) struct Work {
     pub(crate) author_email: String,
     /// The index of this export.
     pub(crate) index: String,
+    /// When the session first started, in seconds since 1970.
+    pub(crate) started: u64,
+    /// When judging repositories ends.
+    pub(crate) judge_until: Instant,
     /// The byte that says why this export is made.
     pub(crate) kind: u8,
     /// The newest request made before it started; zero for the final one.
@@ -123,6 +139,8 @@ impl Work {
     fn holds_more(&self) -> io::Result<bool> {
         let mut arguments = vec!["rev-list", "--count", "--all", "--not", "HEAD", &self.base];
         arguments.extend(self.extra.as_deref());
+        // A file of the checkout can have the name of a revision.
+        arguments.push("--");
         Ok(self.line(&arguments)? != "0")
     }
 
@@ -192,7 +210,7 @@ impl Work {
                 .args(["read-tree", head]),
         )?;
         let mut paths = b".\0".to_vec();
-        for folder in nested {
+        for folder in &self.to_exclude(head, nested)? {
             paths.extend_from_slice(b":(top,exclude,literal)");
             paths.extend_from_slice(folder.as_bytes());
             paths.push(0);
@@ -218,6 +236,48 @@ impl Work {
         Ok(String::from_utf8_lossy(&tree).trim().to_owned())
     }
 
+    /// The folders of `nested` that `git add` has to be told to pass over. It
+    /// passes over an ignored one and one below a commit pointer by itself,
+    /// and fails when it is told about either.
+    fn to_exclude(&self, head: &str, nested: &[OsString]) -> io::Result<Vec<OsString>> {
+        let links = self.pointers(head)?;
+        let candidates: Vec<&OsString> = nested
+            .iter()
+            .filter(|folder| {
+                !links
+                    .iter()
+                    .any(|(link, _)| *folder != link && Path::new(folder).starts_with(link))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut check = self
+            .git()
+            .env("GIT_INDEX_FILE", &self.index)
+            .args(["check-ignore", "--stdin", "-z"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut input) = check.stdin.take() {
+            for folder in &candidates {
+                input.write_all(folder.as_bytes())?;
+                input.write_all(&[0])?;
+            }
+        }
+        let output = check.wait_with_output()?;
+        // One says that none of them is ignored.
+        if output.status.code() != Some(1) && !output.status.success() {
+            checked(output.clone())?;
+        }
+        let ignored: BTreeSet<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+        Ok(candidates
+            .into_iter()
+            .filter(|folder| !ignored.contains(folder.as_bytes()))
+            .cloned()
+            .collect())
+    }
+
     /// Every folder below the root that has a `.git` entry, relative to it.
     fn nested(&self) -> io::Result<Vec<OsString>> {
         repositories_below(&self.repository)
@@ -231,10 +291,10 @@ impl Work {
     fn named(&self, head: &str, nested: &[OsString]) -> io::Result<Header> {
         let mut judged = Judged::default();
         for commit in std::iter::once(&self.base).chain(self.extra.as_ref()) {
-            let links = self.pointers(None, commit)?;
+            let links = self.pointers(commit)?;
             judged.given.extend(links.into_iter().map(|(_, hash)| hash));
         }
-        let links = self.pointers(None, head)?;
+        let links = self.pointers(head)?;
         let mut left = Vec::new();
         for folder in nested {
             let ignored = self
@@ -275,7 +335,9 @@ impl Work {
             &mut judged,
             &mut left,
         );
+        self.judge_worktrees(&mut judged, &mut left);
         left.sort();
+        left.dedup();
         let mut header = Header::default();
         for folder in left {
             let bytes = folder.into_vec();
@@ -299,7 +361,7 @@ impl Work {
         depth: usize,
         judged: &mut Judged,
     ) -> bool {
-        if depth > MAX_REPOSITORY_DEPTH || judged.seen.len() >= MAX_REPOSITORIES {
+        if depth > MAX_REPOSITORY_DEPTH || self.out_of_bounds(judged) {
             judged.bounded = true;
             return true;
         }
@@ -313,44 +375,163 @@ impl Work {
                     return Ok(true);
                 }
             }
-            let changes = self.ask_at(
-                folder,
-                &[
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=all",
-                    "--ignore-submodules=none",
-                ],
-            )?;
-            if !changes.is_empty() || self.has_own_commits(&gitdir, judged)? {
+            // Its own commits first: that also learns what the pointers of a
+            // given commit name, which the repositories inside are held to.
+            if self.has_own_commits(&gitdir, judged)?
+                || self.has_changes(folder, &gitdir, depth, judged)?
+            {
                 return Ok(true);
-            }
-            // An unborn `HEAD` points at nothing.
-            let links = match self.ask_at(folder, &["rev-parse", "--verify", "-q", "HEAD"]) {
-                Ok(_) => self.pointers(Some(folder), "HEAD")?,
-                Err(_) => Vec::new(),
-            };
-            let inside = repositories_below(folder)?;
-            for (path, _) in &links {
-                if !inside.contains(path) && holds_files(&folder.join(path)) {
-                    return Ok(true);
-                }
-            }
-            for path in &inside {
-                // Git's status has named every other repository that is not
-                // ignored.
-                if links.iter().any(|(link, _)| link == path)
-                    && self.holds_work(&folder.join(path), None, depth + 1, judged)
-                {
-                    return Ok(true);
-                }
             }
             let mut kept = Vec::new();
             let modules = gitdir.join(MODULES);
             self.judge_modules(&modules, Path::new(MODULES), depth + 1, judged, &mut kept);
             Ok(!kept.is_empty())
         };
-        judge().unwrap_or(true)
+        let holds = judge().unwrap_or(true);
+        judged.bounded |= Instant::now() >= self.judge_until;
+        holds
+    }
+
+    fn out_of_bounds(&self, judged: &Judged) -> bool {
+        judged.seen.len() >= MAX_REPOSITORIES || Instant::now() >= self.judge_until
+    }
+
+    /// Whether the working folder `folder` of the repository at `gitdir` has a
+    /// changed or untracked file, or a repository inside it holds work.
+    fn has_changes(
+        &self,
+        folder: &Path,
+        gitdir: &Path,
+        depth: usize,
+        judged: &mut Judged,
+    ) -> io::Result<bool> {
+        if !self.status(folder, gitdir)?.is_empty() {
+            return Ok(true);
+        }
+        // An unborn `HEAD` points at nothing.
+        let head = ["rev-parse", "--verify", "-q", "HEAD"];
+        let links = match self.ask_in(folder, gitdir, &head, None) {
+            Ok(_) => {
+                let listed = ["ls-tree", "-r", "-z", "HEAD"];
+                pointers_in(&self.ask_in(folder, gitdir, &listed, None)?)
+            }
+            Err(_) => Vec::new(),
+        };
+        let inside = repositories_below(folder)?;
+        for (path, _) in &links {
+            if !inside.contains(path) && holds_files(&folder.join(path)) {
+                return Ok(true);
+            }
+        }
+        for path in &inside {
+            // Git's status has named every other repository that is not
+            // ignored.
+            if links.iter().any(|(link, _)| link == path)
+                && self.holds_work(&folder.join(path), None, depth + 1, judged)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// What `git status` says of `folder`, also of the files that a flag in
+    /// the index keeps out of it.
+    fn status(&self, folder: &Path, gitdir: &Path) -> io::Result<Vec<u8>> {
+        let status = [
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ];
+        let listed = self.ask_in(folder, gitdir, &["ls-files", "-v", "-z"], None)?;
+        let mut assumed = Vec::new();
+        let mut skipped = Vec::new();
+        for entry in listed.split(|byte| *byte == 0) {
+            let [flag, b' ', path @ ..] = entry else {
+                continue;
+            };
+            if flag.is_ascii_lowercase() {
+                assumed.extend_from_slice(path);
+                assumed.push(0);
+            }
+            // A sparse checkout has no file at most of the paths it skips,
+            // which is no change.
+            let there = || fs::symlink_metadata(folder.join(OsStr::from_bytes(path))).is_ok();
+            if flag.eq_ignore_ascii_case(&b'S') && there() {
+                skipped.extend_from_slice(path);
+                skipped.push(0);
+            }
+        }
+        if assumed.is_empty() && skipped.is_empty() {
+            return self.ask_in(folder, gitdir, &status, None);
+        }
+        // The flags are cleared in a copy: the program's index stays as it is.
+        let index = PathBuf::from(format!("{}-flags", self.index));
+        fs::copy(gitdir.join("index"), &index)?;
+        let asked = (|| {
+            for (option, paths) in [
+                ("--no-assume-unchanged", assumed),
+                ("--no-skip-worktree", skipped),
+            ] {
+                if !paths.is_empty() {
+                    let update = ["update-index", option, "-z", "--stdin"];
+                    self.ask_in(folder, gitdir, &update, Some((&index, paths)))?;
+                }
+            }
+            self.ask_in(folder, gitdir, &status, Some((&index, Vec::new())))
+        })();
+        // Nothing reads it again.
+        let _ = fs::remove_file(&index);
+        asked
+    }
+
+    /// Adds to `left` every linked worktree of the checkout that holds changes
+    /// and every repository of one's submodules with commits of its own. A
+    /// worktree shares the commits and branches of the checkout, which the
+    /// export counts there.
+    fn judge_worktrees(&self, judged: &mut Judged, left: &mut Vec<OsString>) {
+        let label = Path::new(".git").join(WORKTREES);
+        let entries = match fs::read_dir(self.repository.join(&label)) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(_) => {
+                left.push(label.into_os_string());
+                return;
+            }
+        };
+        for entry in entries {
+            let Ok((admin, kind)) = entry.and_then(|entry| Ok((entry.path(), entry.file_type()?)))
+            else {
+                left.push(label.as_os_str().to_owned());
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let label = label.join(admin.file_name().unwrap_or_default());
+            // Names the folder's `.git` file, absolute or from `admin`.
+            let Ok(mut file) = fs::read(admin.join("gitdir")) else {
+                left.push(label.clone().into_os_string());
+                continue;
+            };
+            file.truncate(file.trim_ascii_end().len());
+            let file = admin.join(OsString::from_vec(file));
+            let folder = direct(file.parent().unwrap_or(&file));
+            if folder.is_dir() {
+                let name = folder.strip_prefix(&self.repository).unwrap_or(&folder);
+                let mut name = name.as_os_str().to_owned();
+                let beyond = self.out_of_bounds(judged);
+                if beyond || self.has_changes(&folder, &admin, 1, judged).unwrap_or(true) {
+                    if beyond || Instant::now() >= self.judge_until {
+                        name.push(BEYOND_BOUND);
+                    }
+                    left.push(name);
+                }
+            }
+            let modules = label.join(MODULES);
+            self.judge_modules(&admin.join(MODULES), &modules, 1, judged, left);
+        }
     }
 
     /// Adds to `left` the name, under `label`, of every repository below the
@@ -387,7 +568,7 @@ impl Work {
                 continue;
             }
             let label = label.join(path.file_name().unwrap_or_default());
-            if depth > MAX_REPOSITORY_DEPTH || judged.seen.len() >= MAX_REPOSITORIES {
+            if depth > MAX_REPOSITORY_DEPTH || self.out_of_bounds(judged) {
                 judged.bounded = true;
                 left.push(beyond());
                 return;
@@ -410,9 +591,10 @@ impl Work {
     }
 
     /// Whether the repository at `gitdir` has a commit of its own on `HEAD`, a
-    /// branch, the stash or another ref: one that none of its remotes holds,
-    /// that is not beyond the boundary of a shallow clone and is not a pointer
-    /// the session was given. A tag counts when its commit was made there.
+    /// branch, the stash or another ref: one that no remote on another computer
+    /// holds, that is not beyond the boundary of a shallow clone and is not a
+    /// pointer the session was given. A tag counts when its commit was made
+    /// there, or is dated after the session's first start.
     fn has_own_commits(&self, gitdir: &Path, judged: &mut Judged) -> io::Result<bool> {
         let ask = |arguments: &[&str]| self.ask_git_dir(gitdir, arguments);
         let text = |arguments: &[&str]| -> io::Result<String> {
@@ -448,38 +630,74 @@ impl Work {
         };
         let mut arguments = vec!["rev-list", "--count", "--exclude=refs/tags/*", "--all"];
         arguments.extend(wanted.iter().map(String::as_str));
-        arguments.extend(["--not", "--remotes"]);
+        arguments.push("--not");
+        let remotes = self.remotes_elsewhere(gitdir);
+        arguments.extend(remotes.iter().map(String::as_str));
         arguments.extend(given.lines());
         arguments.extend(boundary.lines());
+        arguments.push("--");
         Ok(ask(&arguments)? != b"0")
     }
 
+    /// The `rev-list` arguments for the tracking refs of the remotes of the
+    /// repository at `gitdir` that lie on another computer: what was pushed to
+    /// the guest's own disk goes with it.
+    fn remotes_elsewhere(&self, gitdir: &Path) -> Vec<String> {
+        let pattern = r"^remote\..*\.(url|pushurl)$";
+        // Fails where no remote is set.
+        let listed = self
+            .ask_git_dir(gitdir, &["config", "--get-regexp", pattern])
+            .unwrap_or_default();
+        let mut remotes: BTreeMap<&str, bool> = BTreeMap::new();
+        let listed = String::from_utf8_lossy(&listed);
+        for line in listed.lines() {
+            let Some((key, address)) = line.split_once(' ') else {
+                continue;
+            };
+            let Some((name, _)) = key
+                .strip_prefix("remote.")
+                .and_then(|key| key.rsplit_once('.'))
+            else {
+                continue;
+            };
+            *remotes.entry(name).or_insert(true) &= is_network_address(address);
+        }
+        remotes
+            .into_iter()
+            .filter(|(_, elsewhere)| *elsewhere)
+            .map(|(name, _)| format!("--remotes={name}/*"))
+            .collect()
+    }
+
     /// The tagged commits of the repository at `gitdir` that were made there,
-    /// by its reflogs; every tagged commit when it keeps none.
+    /// by its reflogs or their date; every tagged commit when it keeps none.
     fn tags_made_in(&self, gitdir: &Path) -> io::Result<Vec<String>> {
         let text = |arguments: &[&str]| -> io::Result<String> {
             Ok(String::from_utf8_lossy(&self.ask_git_dir(gitdir, arguments)?).into_owned())
         };
-        let format = "--format=%(objecttype) %(objectname) %(*objecttype) %(*objectname)";
-        let tags: Vec<String> = text(&["for-each-ref", format, "refs/tags"])?
+        // An annotated tag has no date of its own here, so its fields are
+        // apart by a byte that keeps an empty one in its place.
+        let format = "--format=%(objecttype)%09%(objectname)%09%(committerdate:unix)\
+                      %09%(*objecttype)%09%(*objectname)%09%(*committerdate:unix)";
+        // Each tagged commit with its committer date.
+        let tags: Vec<(String, u64)> = text(&["for-each-ref", format, "refs/tags"])?
             .lines()
             .filter_map(|line| {
-                let mut words = line.split_whitespace();
-                while let (Some(kind), Some(object)) = (words.next(), words.next()) {
-                    if kind == "commit" {
-                        return Some(object.to_owned());
-                    }
-                }
-                None
+                let fields: Vec<&str> = line.split('\t').collect();
+                let (objects, _) = fields.as_chunks::<3>();
+                let found = objects.iter().find(|field| field[0] == "commit")?;
+                // One whose date cannot be told counts as new.
+                Some((found[1].to_owned(), found[2].parse().unwrap_or(u64::MAX)))
             })
             .collect();
+        let every = |tags: Vec<(String, u64)>| tags.into_iter().map(|(tag, _)| tag).collect();
         if tags.is_empty() {
-            return Ok(tags);
+            return Ok(Vec::new());
         }
         // A repository without a `HEAD` commit lists no reflog.
         let reflog = text(&["reflog", "show", "--all", "--format=%H %gs"]).unwrap_or_default();
         if reflog.is_empty() {
-            return Ok(tags);
+            return Ok(every(tags));
         }
         let made: BTreeSet<&str> = reflog
             .lines()
@@ -489,15 +707,18 @@ impl Work {
             .collect();
         Ok(tags
             .into_iter()
-            .filter(|tag| made.contains(tag.as_str()))
+            .filter(|(tag, date)| *date >= self.started || made.contains(tag.as_str()))
+            .map(|(tag, _)| tag)
             .collect())
     }
 
-    /// The commit pointers in the tree of `commit`, of the repository of
-    /// `folder` or of the checkout: each path with its hash.
-    fn pointers(&self, folder: Option<&Path>, commit: &str) -> io::Result<Vec<(OsString, String)>> {
-        let arguments = ["ls-tree", "-r", "-z", commit];
-        let listed = self.ask_at(folder.unwrap_or(&self.repository), &arguments)?;
+    /// The commit pointers in the tree of `commit` of the checkout: each path
+    /// with its hash.
+    fn pointers(&self, commit: &str) -> io::Result<Vec<(OsString, String)>> {
+        // The checkout's own, which no bound of judging ends.
+        let mut command = self.git();
+        command.arg("-C").arg(&self.repository);
+        let listed = ask(command, &["ls-tree", "-r", "-z", commit], None)?;
         Ok(pointers_in(&listed))
     }
 
@@ -510,7 +731,33 @@ impl Work {
     fn ask_at(&self, folder: &Path, arguments: &[&str]) -> io::Result<Vec<u8>> {
         let mut command = self.git();
         command.arg("-C").arg(folder);
-        ask(command, arguments)
+        ask(command, arguments, Some(self.judge_until))
+    }
+
+    /// What git prints of the working folder `folder` of the repository at
+    /// `gitdir`, with the index and the input of `with`.
+    fn ask_in(
+        &self,
+        folder: &Path,
+        gitdir: &Path,
+        arguments: &[&str],
+        with: Option<(&Path, Vec<u8>)>,
+    ) -> io::Result<Vec<u8>> {
+        let mut command = self.git();
+        command.arg("-C").arg(folder);
+        command.arg("--git-dir").arg(gitdir);
+        command.arg("--work-tree").arg(folder);
+        if let Some((index, input)) = with {
+            command.env("GIT_INDEX_FILE", index);
+            if !input.is_empty() {
+                let list = PathBuf::from(format!("{}-input", self.index));
+                fs::write(&list, input)?;
+                command.stdin(File::open(&list)?);
+                // Git holds it open.
+                fs::remove_file(&list)?;
+            }
+        }
+        ask(command, arguments, Some(self.judge_until))
     }
 
     /// What git prints of the repository at `gitdir`, with or without its
@@ -520,7 +767,7 @@ impl Work {
         // Over a `core.worktree` whose folder is gone.
         command.arg("--git-dir").arg(gitdir);
         command.arg("--work-tree").arg(gitdir);
-        ask(command, arguments)
+        ask(command, arguments, Some(self.judge_until))
     }
 
     /// Sends `header` and the pack of what its tip adds to `excluded`.
@@ -594,19 +841,75 @@ impl Work {
     }
 }
 
-/// Runs a git of the checkout's settings on a repository of its own.
-fn ask(mut command: Command, arguments: &[&str]) -> io::Result<Vec<u8>> {
-    let output = command
+/// Runs a git of the checkout's settings on a repository of its own, and ends
+/// it at `until`.
+fn ask(mut command: Command, arguments: &[&str], until: Option<Instant>) -> io::Result<Vec<u8>> {
+    let child = command
         // Its objects are its own, not those of the clone around it.
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         // The program may still run and want the index.
         .env("GIT_OPTIONAL_LOCKS", "0")
+        // A partial clone would ask its remote for each object it lacks.
+        .env("GIT_NO_LAZY_FETCH", "1")
         .args(arguments)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()?;
+        .spawn()?;
+    let output = match until {
+        None => child.wait_with_output()?,
+        Some(until) => waited(child, until)?,
+    };
     Ok(checked(output)?.trim_ascii_end().to_vec())
+}
+
+/// The output of `child`, which is killed at `until`. What it started itself
+/// can hold its pipes open, so the reader is left behind then.
+fn waited(child: std::process::Child, until: Instant) -> io::Result<Output> {
+    let process = i32::try_from(child.id()).map(Pid::from_raw);
+    let (done, waiting) = mpsc::channel();
+    thread::spawn(move || {
+        // Nobody waits any more for one that was too late.
+        let _ = done.send(child.wait_with_output());
+    });
+    match waiting.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(output) => output,
+        Err(_late) => {
+            if let Ok(process) = process {
+                // Gone already is what this asks for.
+                let _ = kill(process, Signal::SIGKILL);
+            }
+            Err(io::Error::other("git took too long"))
+        }
+    }
+}
+
+/// Whether a remote at `address` lies on another computer: a URL of a network
+/// protocol, or the short `host:path` of ssh. A path and a `file` URL lie on
+/// this one, and a `name::` address runs a program that can reach anything.
+fn is_network_address(address: &str) -> bool {
+    if let Some((scheme, _)) = address.split_once("://") {
+        return NETWORK_SCHEMES.contains(&scheme);
+    }
+    !address.contains("::")
+        && address
+            .split_once(':')
+            .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
+}
+
+/// `path` with its `.` and `..` components taken away.
+fn direct(path: &Path) -> PathBuf {
+    let mut direct = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                direct.pop();
+            }
+            Component::CurDir => {}
+            part => direct.push(part),
+        }
+    }
+    direct
 }
 
 /// Every folder below `root` that has a `.git` entry, relative to it; none
@@ -715,8 +1018,8 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The exit of the program that carries out an export, named by `arguments`:
-/// repository, base, extra commit or `-`, author name, author address, and
-/// `final` or `live`, and the number of the request.
+/// repository, base, extra commit or `-`, author name, author address, the
+/// session's first start, `final` or `live`, and the number of the request.
 pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> std::process::ExitCode {
     let mut arguments = arguments;
     let mut text = || arguments.next().and_then(|value| value.into_string().ok());
@@ -726,13 +1029,23 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> std::process::Ex
         Some(extra),
         Some(author_name),
         Some(author_email),
+        Some(started),
         Some(kind),
         Some(request),
-    ) = (text(), text(), text(), text(), text(), text(), text())
+    ) = (
+        text(),
+        text(),
+        text(),
+        text(),
+        text(),
+        text(),
+        text(),
+        text(),
+    )
     else {
         return std::process::ExitCode::FAILURE;
     };
-    let Ok(request) = request.parse() else {
+    let (Ok(request), Ok(started)) = (request.parse(), started.parse()) else {
         return std::process::ExitCode::FAILURE;
     };
     let work = Work {
@@ -742,6 +1055,8 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> std::process::Ex
         extra: (extra != "-").then_some(extra),
         author_name,
         author_email,
+        started,
+        judge_until: Instant::now() + JUDGING,
         index: format!("{INDEX_PREFIX}{}", std::process::id()),
         kind: if kind == "final" {
             EXPORT_FINAL

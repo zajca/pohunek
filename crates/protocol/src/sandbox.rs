@@ -132,8 +132,10 @@ pub struct SandboxResult {
     pub exported_at: String,
     /// Folders whose work did not come out, with control characters quoted: a
     /// repository of its own that holds some, a submodule's folder with files
-    /// and no repository, a repository under `.git/modules` with commits of its
-    /// own, or one the export did not look at, which the entry says. At most
+    /// and no repository, a linked worktree of the checkout with changes, by
+    /// its absolute path when it lies outside, a repository under
+    /// `.git/modules` or a worktree's `modules` with commits of its own, or one
+    /// the export did not look at, which the entry says. At most
     /// [`MAX_SANDBOX_LEFT_OUT`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "ts", ts(optional, as = "Option<Vec<String>>"))]

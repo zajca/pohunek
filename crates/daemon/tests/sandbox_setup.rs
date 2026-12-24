@@ -192,6 +192,7 @@ async fn instance_for_a_repository(directory: &Path, config: SandboxHostConfig) 
             branch: "sandbox/scenario".to_owned(),
             author_name: "Owner".to_owned(),
             author_email: "owner@example.invalid".to_owned(),
+            started: 0,
             extra_ref: None,
         },
     };
@@ -505,6 +506,134 @@ async fn a_submodule_with_its_own_work_is_kept(
     .await;
 
     every_repository_below_is_judged(local, socket, &repository, &given).await;
+    work_beside_the_checkout_is_named(local, socket, &repository, &given).await;
+    a_repository_that_takes_too_long_is_named(local, socket, &repository, &given).await;
+}
+
+/// Shell functions that make a bare repository below `.git` with a remote at an
+/// address, and a commit of no files in a repository.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const BARE_REPOSITORIES: &str = "mkdir -p .git/modules \
+     && own() { git --git-dir \"$1\" -c user.name=a -c user.email=a@example.invalid \
+       commit-tree -m \"$2\" $(git --git-dir \"$1\" mktree </dev/null); } \
+     && bare() { git init -q --bare .git/modules/$1 \
+       && git --git-dir .git/modules/$1 config remote.origin.url \"$2\" \
+       && git --git-dir .git/modules/$1 config core.logAllRefUpdates true; } \
+     && at() { git --git-dir .git/modules/$1 update-ref $2 $3; } \
+     && pushed() { c=$(own .git/modules/$1 one) && at $1 refs/heads/main $c \
+       && at $1 refs/remotes/origin/main $c; }";
+
+/// Work that lies beside the checkout or that git keeps out of sight is named,
+/// and none of it holds back the snapshot: a linked worktree and its
+/// submodules, a tag dated after the session started, a push to the guest's own
+/// disk, a flagged file, an ignored repository and a file named `HEAD`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn work_beside_the_checkout_is_named(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    repository: &Path,
+    given: &str,
+) {
+    // Pushed to this disk, to a host, a tag made now and one that is old, and
+    // a partial clone that lacks every commit the session was given.
+    let remotes = "bare pushed /tmp/elsewhere.git && pushed pushed \
+         && bare kept git@example.invalid:kept.git && pushed kept \
+         && old='2000-01-01T00:00:00Z' \
+         && for name in tagged fetched; do bare $name https://example.invalid/$name.git \
+           && c=$(GIT_COMMITTER_DATE=$old own .git/modules/$name one) \
+           && at $name refs/heads/main $c && at $name refs/remotes/origin/main $c; done \
+         && git --git-dir .git/modules/tagged -c user.name=a -c user.email=a@example.invalid \
+           tag -a -m wip wip $(own .git/modules/tagged two) \
+         && at fetched refs/tags/v1 $(GIT_COMMITTER_DATE=$old own .git/modules/fetched two) \
+         && bare partial /tmp/none && p=.git/modules/partial \
+         && git --git-dir $p config core.repositoryformatversion 1 \
+         && git --git-dir $p config extensions.partialClone origin \
+         && git --git-dir $p config remote.origin.promisor true \
+         && git --git-dir $p config remote.origin.uploadpack 'sleep 60'";
+    // One with a change, one with a repository of a submodule, one with a
+    // change under a flag, one that lacks a skipped file, and one ignored.
+    let worktrees = "git worktree add -q /tmp/beside -b beside && echo x > /tmp/beside/work \
+         && git worktree add -q /tmp/modules -b modules \
+         && m=.git/worktrees/modules/modules/vendor && git init -q --bare $m \
+         && git --git-dir $m update-ref refs/heads/main $(own $m one) \
+         && git worktree add -q /tmp/skipped -b skipped \
+         && git -C /tmp/skipped update-index --skip-worktree .gitmodules \
+         && echo x >> /tmp/skipped/.gitmodules \
+         && git worktree add -q /tmp/sparse -b sparse \
+         && git -C /tmp/sparse update-index --skip-worktree .gitmodules \
+         && rm /tmp/sparse/.gitmodules \
+         && git worktree add -q .claude/worktrees/agent -b agent \
+         && echo x > .claude/worktrees/agent/work";
+    let checkout = format!(
+        "git init -q vendor && git -C vendor fetch -q \"$PWD\" {given} \
+         && git -C vendor checkout -q FETCH_HEAD \
+         && git -C vendor update-index --assume-unchanged .gitmodules \
+         && echo x >> vendor/.gitmodules \
+         && printf 'node_modules/\\n.claude/\\n' > .gitignore \
+         && git init -q node_modules/pkg && echo x > HEAD"
+    );
+    let script = format!("{BARE_REPOSITORIES} && {remotes} && {worktrees} && {checkout}");
+    let (session, left_out) = submodule_session(local, socket, repository, "beside", &script).await;
+    assert_eq!(
+        left_out,
+        [
+            ".claude/worktrees/agent",
+            ".git/modules/pushed",
+            ".git/modules/tagged",
+            ".git/worktrees/modules/modules/vendor",
+            "/tmp/beside",
+            "/tmp/skipped",
+            "vendor",
+        ]
+    );
+    let (_, result) = result_of(local, &session).await;
+    assert_eq!(result.commits_failure, None, "{result:?}");
+    assert_eq!(
+        result.snapshot_state,
+        protocol::SandboxSnapshotState::Taken,
+        "{result:?}"
+    );
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session}),
+    )
+    .await;
+}
+
+/// A repository whose status does not end is named as not looked at, and the
+/// uncommitted files of the checkout still come out.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn a_repository_that_takes_too_long_is_named(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    repository: &Path,
+    given: &str,
+) {
+    let script = format!(
+        "git init -q vendor && git -C vendor fetch -q \"$PWD\" {given} \
+         && git -C vendor checkout -q FETCH_HEAD \
+         && git -C vendor config filter.slow.clean 'sleep 60; cat' \
+         && echo '* filter=slow' > vendor/.git/info/attributes \
+         && touch -d 2000-01-01 vendor/.gitmodules && echo x > uncommitted"
+    );
+    let (session, left_out) = submodule_session(local, socket, repository, "slow", &script).await;
+    assert!(
+        matches!(&*left_out, [slow] if slow.starts_with("vendor (not looked at")),
+        "{left_out:?}"
+    );
+    let (_, result) = result_of(local, &session).await;
+    assert_eq!(
+        result.snapshot_state,
+        protocol::SandboxSnapshotState::Taken,
+        "{result:?}"
+    );
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session}),
+    )
+    .await;
 }
 
 /// A repository whose submodule `vendor` is at the returned commit, which

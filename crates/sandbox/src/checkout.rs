@@ -27,6 +27,9 @@ pub struct Checkout {
     pub author_name: String,
     /// E-mail address of the commits made inside.
     pub author_email: String,
+    /// When the session first started, in seconds since 1970: a commit dated
+    /// later is the session's own.
+    pub started: u64,
     /// A ref the guest gets beside the branch, at a commit the seed holds too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_ref: Option<ExtraRef>,

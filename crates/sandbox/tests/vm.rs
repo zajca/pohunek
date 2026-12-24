@@ -394,6 +394,7 @@ fn a_checkout_from_the_seed_disk_takes_commits_that_survive_a_launch() {
         branch: "sandbox/scenario".to_owned(),
         author_name: "Inside".to_owned(),
         author_email: "inside@example.invalid".to_owned(),
+        started: 0,
         extra_ref: None,
     });
     a_checkout_that_fails_is_made_again(&host, &mut plan);
@@ -486,6 +487,7 @@ fn work_whose_path_lies_in_the_guests_memory_outlasts_a_stop() {
             branch: "sandbox/scenario".to_owned(),
             author_name: "Inside".to_owned(),
             author_email: "inside@example.invalid".to_owned(),
+            started: 0,
             extra_ref: None,
         });
         // An ignored file, a stash, a second branch and a file written last.

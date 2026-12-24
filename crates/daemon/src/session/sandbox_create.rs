@@ -381,6 +381,10 @@ async fn guest_checkout(
         author_email: git_line(git, repo, &["config", "user.email"])
             .await?
             .unwrap_or_default(),
+        // A clock before 1970 makes every tagged commit the session's own.
+        started: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs()),
         extra_ref: start.fetched_ref.as_ref().map(|fetched| ExtraRef {
             name: fetched.fetched_ref.clone(),
             commit: fetched.commit.clone(),

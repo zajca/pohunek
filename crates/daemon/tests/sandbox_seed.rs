@@ -72,6 +72,7 @@ fn work(git: &Path, repository: &Path) -> Work {
             branch: "sandbox/scenario".to_owned(),
             author_name: "Owner".to_owned(),
             author_email: "owner@example.invalid".to_owned(),
+            started: 0,
             extra_ref: None,
         },
     }

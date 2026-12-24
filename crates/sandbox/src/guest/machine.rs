@@ -211,6 +211,7 @@ fn start_export(checkout: &Checkout, kind: &str, request: u32) -> io::Result<std
             extra,
             &checkout.author_name,
             &checkout.author_email,
+            &checkout.started.to_string(),
             kind,
             &request.to_string(),
         ])
