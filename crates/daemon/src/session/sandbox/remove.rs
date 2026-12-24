@@ -3,6 +3,7 @@
 
 // Rust guideline compliant 2026-12-23
 
+use pohunek_sandbox::import::GONE_WITH_MEMORY;
 use protocol::{
     ErrorClass, ProtocolError, SandboxSnapshotState, SessionId, SessionRemoveResult,
     SessionSandbox, SANDBOX_WORK_NOT_TAKEN_CODE,
@@ -58,6 +59,20 @@ fn why_held(id: &str, sandbox: &SessionSandbox, running: bool) -> (String, Strin
          run did not finish its export"
             .to_owned()
     };
+    // Nothing a later run could bring back: only what came out can be taken.
+    let gone = result.commits_failure.is_none()
+        && result.snapshot_state != SandboxSnapshotState::Failed
+        && result.left_out_omitted == 0
+        && !result.left_out.is_empty()
+        && result
+            .left_out
+            .iter()
+            .all(|name| name.ends_with(GONE_WITH_MEMORY));
+    if gone {
+        let came_out = result.commit != sandbox.base_commit
+            || result.snapshot_state == SandboxSnapshotState::Taken;
+        return (why, if came_out { take } else { discard });
+    }
     let inside = format!(
         "bring it into the checkout inside with `pohunek session resume {id}`, or {discard}"
     );

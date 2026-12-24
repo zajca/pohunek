@@ -11,6 +11,8 @@ use pohunek_daemon::sandbox_host::{MachineSize, SandboxHostConfig};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use pohunek_daemon::sandbox_host::{SandboxHost, Work};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use pohunek_sandbox::import::GONE_WITH_MEMORY;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use pohunek_sandbox::Checkout;
 use protocol::{method, DaemonDoctorResult, DoctorStatus, SandboxSetupState, SandboxStatus};
 use serde_json::json;
@@ -507,6 +509,7 @@ async fn a_submodule_with_its_own_work_is_kept(
 
     every_repository_below_is_judged(local, socket, &repository, &given).await;
     work_beside_the_checkout_is_named(local, socket, &repository, &given).await;
+    what_no_snapshot_or_resume_reaches_is_said(local, socket, &repository).await;
     a_repository_that_takes_too_long_is_named(local, socket, &repository, &given).await;
 }
 
@@ -530,8 +533,9 @@ const GUEST_SCRATCH: &str = "/tmp";
 
 /// Work that lies beside the checkout or that git keeps out of sight is named,
 /// and none of it holds back the snapshot: a linked worktree and its
-/// submodules, a tag dated after the session started, a push to the guest's own
-/// disk, a flagged file, an ignored repository and a file named `HEAD`.
+/// submodules, those of a submodule and of a repository under `.git/modules`, a
+/// tag dated after the session started, a push to the guest's own disk, a
+/// flagged file, an ignored repository and a file named `HEAD`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 async fn work_beside_the_checkout_is_named(
     local: &mut Framed<UnixStream, LinesCodec>,
@@ -569,27 +573,46 @@ async fn work_beside_the_checkout_is_named(
          && git -C @scratch/sparse update-index --skip-worktree .gitmodules \
          && rm @scratch/sparse/.gitmodules \
          && git worktree add -q .claude/worktrees/agent -b agent \
-         && echo x > .claude/worktrees/agent/work";
+         && echo x > .claude/worktrees/agent/work \
+         && git --git-dir .git/modules/kept worktree add -q @scratch/of-kept main \
+         && echo x > @scratch/of-kept/work";
+    // A submodule's worktrees, one on the disk and one in memory, and a file
+    // edited to its old size and time, which only the index's own time tells.
+    let inner = "git -C vendor worktree add -q ../.claude/worktrees/inner -b inner \
+         && echo x > .claude/worktrees/inner/work \
+         && git -C vendor worktree add -q @scratch/of-vendor -b other \
+         && echo x > @scratch/of-vendor/work \
+         && git -C vendor config core.trustctime false \
+         && git -C vendor config core.checkStat minimal \
+         && touch -d @946684800 vendor/.gitmodules \
+         && git -C vendor update-index --refresh \
+         && git -C vendor update-index --assume-unchanged .gitmodules \
+         && tr e E < vendor/.gitmodules > @scratch/same-size \
+         && cat @scratch/same-size > vendor/.gitmodules \
+         && touch -d @946684800 vendor/.gitmodules vendor/.git/index";
     let checkout = format!(
         "git init -q vendor && git -C vendor fetch -q \"$PWD\" {given} \
          && git -C vendor checkout -q FETCH_HEAD \
-         && git -C vendor update-index --assume-unchanged .gitmodules \
-         && echo x >> vendor/.gitmodules \
          && printf 'node_modules/\\n.claude/\\n' > .gitignore \
          && git init -q node_modules/pkg && echo x > HEAD"
     );
-    let script = format!("{BARE_REPOSITORIES} && {remotes} && {worktrees} && {checkout}")
-        .replace("@scratch", GUEST_SCRATCH);
+    let script =
+        format!("{BARE_REPOSITORIES} && {remotes} && {worktrees} && {checkout} && {inner}")
+            .replace("@scratch", GUEST_SCRATCH);
+    let in_memory = |name: &str| format!("{GUEST_SCRATCH}/{name}{GONE_WITH_MEMORY}");
     let (session, left_out) = submodule_session(local, socket, repository, "beside", &script).await;
     assert_eq!(
         left_out,
         [
             ".claude/worktrees/agent",
+            ".claude/worktrees/inner",
             ".git/modules/pushed",
             ".git/modules/tagged",
             ".git/worktrees/modules/modules/vendor",
-            &format!("{GUEST_SCRATCH}/beside"),
-            &format!("{GUEST_SCRATCH}/skipped"),
+            &in_memory("beside"),
+            &in_memory("of-kept"),
+            &in_memory("of-vendor"),
+            &in_memory("skipped"),
             "vendor",
         ]
     );
@@ -599,6 +622,59 @@ async fn work_beside_the_checkout_is_named(
         result.snapshot_state,
         protocol::SandboxSnapshotState::Taken,
         "{result:?}"
+    );
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session}),
+    )
+    .await;
+}
+
+/// An ignored submodule that is tracked does not fail the snapshot, which keeps
+/// its pointer; a worktree in the machine's memory is not offered a resume.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn what_no_snapshot_or_resume_reaches_is_said(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    repository: &Path,
+) {
+    let own = "-c user.name=a -c user.email=a@example.invalid commit -q";
+    let ignored = format!(
+        "echo deps/ >> .gitignore && git init -q deps/sub \
+         && git -C deps/sub {own} --allow-empty -m one && git add .gitignore \
+         && git add -f deps/sub && git {own} -m pointer \
+         && git -C deps/sub {own} --allow-empty -m two"
+    );
+    let (session, left_out) =
+        submodule_session(local, socket, repository, "ignored-pointer", &ignored).await;
+    assert_eq!(left_out, ["deps/sub"]);
+    let (_, result) = result_of(local, &session).await;
+    assert_eq!(
+        result.snapshot_state,
+        protocol::SandboxSnapshotState::Clean,
+        "{result:?}"
+    );
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session}),
+    )
+    .await;
+
+    let gone = "git worktree add -q @scratch/only -b only && echo x > @scratch/only/work"
+        .replace("@scratch", GUEST_SCRATCH);
+    let (session, left_out) =
+        submodule_session(local, socket, repository, "memory-only", &gone).await;
+    assert_eq!(
+        left_out,
+        [format!("{GUEST_SCRATCH}/only{GONE_WITH_MEMORY}")]
+    );
+    let refusal = refused(local, method::SESSION_REMOVE, json!(session)).await;
+    let step = refusal.recover.clone().unwrap_or_default();
+    assert!(
+        step.contains("--discard-work") && !step.contains("resume"),
+        "{refusal:?}"
     );
     let _: protocol::SessionRemoveResult = call(
         local,

@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
+use pohunek_sandbox::import::GONE_WITH_MEMORY;
 use pohunek_sandbox::import::{stream, Header, EXPORT_DEADLINE, EXPORT_FINAL, EXPORT_LIVE};
 use pohunek_sandbox::VsockPort;
 
@@ -58,6 +59,9 @@ const JUDGING: std::time::Duration = EXPORT_DEADLINE.checked_div(2).expect("two 
 const MODULES: &str = "modules";
 /// Where it keeps what belongs to each of its linked worktrees.
 const WORKTREES: &str = "worktrees";
+/// Where the guest keeps files in its memory.
+// hermetic-allowed: #2933 directories of the guest, not of this host
+const IN_MEMORY: [&str; 3] = ["/tmp", "/run", "/dev/shm"];
 /// The schemes of a remote on another computer.
 const NETWORK_SCHEMES: [&str; 4] = ["http", "https", "ssh", "git"];
 /// Starts of a reflog entry under which a commit arrived from elsewhere or was
@@ -66,6 +70,10 @@ const ARRIVALS: [&str; 3] = ["checkout:", "clone:", "fetch"];
 /// Times a snapshot is tried: a repository can appear while it is made.
 const SNAPSHOT_TRIES: usize = 2;
 
+/// The folders `git add` is told to pass over, and the commit pointers it has
+/// to be given back.
+type PassedOver = (Vec<OsString>, Vec<(OsString, String)>);
+
 /// What one export has seen of the repositories below the checkout.
 #[derive(Default)]
 struct Judged {
@@ -73,6 +81,11 @@ struct Judged {
     given: BTreeSet<String>,
     /// The git directories looked at.
     seen: BTreeSet<PathBuf>,
+    /// The folders of linked worktrees that have been looked at.
+    walked: BTreeSet<PathBuf>,
+    /// The names of the linked worktrees, and of what only their folders of
+    /// `.git` hold, that did not come out.
+    worktrees: Vec<OsString>,
     /// The commit of the checkout whose history the export carries.
     carried: String,
     /// Whether a bound has kept one from being looked at.
@@ -213,8 +226,9 @@ impl Work {
                 .env("GIT_INDEX_FILE", &self.index)
                 .args(["read-tree", head]),
         )?;
+        let (excluded, ignored) = self.passed_over(head, nested)?;
         let mut paths = b".\0".to_vec();
-        for folder in &self.to_exclude(head, nested)? {
+        for folder in &excluded {
             paths.extend_from_slice(b":(top,exclude,literal)");
             paths.extend_from_slice(folder.as_bytes());
             paths.push(0);
@@ -230,6 +244,17 @@ impl Work {
             input.write_all(&paths)?;
         }
         checked(add.wait_with_output()?)?;
+        // Git adds the move of a tracked submodule also where it is ignored.
+        for (path, hash) in ignored {
+            let mut entry = OsString::from(format!("160000,{hash},"));
+            entry.push(path);
+            succeed(
+                self.git()
+                    .env("GIT_INDEX_FILE", &self.index)
+                    .args(["update-index", "--add", "--cacheinfo"])
+                    .arg(entry),
+            )?;
+        }
         let tree = checked(
             self.git()
                 .env("GIT_INDEX_FILE", &self.index)
@@ -240,10 +265,11 @@ impl Work {
         Ok(String::from_utf8_lossy(&tree).trim().to_owned())
     }
 
-    /// The folders of `nested` that `git add` has to be told to pass over. It
-    /// passes over an ignored one and one below a commit pointer by itself,
-    /// and fails when it is told about either.
-    fn to_exclude(&self, head: &str, nested: &[OsString]) -> io::Result<Vec<OsString>> {
+    /// The folders of `nested` that `git add` has to be told to pass over, and
+    /// the commit pointers of `head` among the ignored ones. It passes over an
+    /// ignored folder and one below a commit pointer by itself, and fails when
+    /// it is told about either.
+    fn passed_over(&self, head: &str, nested: &[OsString]) -> io::Result<PassedOver> {
         let links = self.pointers(head)?;
         let candidates: Vec<&OsString> = nested
             .iter()
@@ -254,12 +280,13 @@ impl Work {
             })
             .collect();
         if candidates.is_empty() {
-            return Ok(Vec::new());
+            return Ok(PassedOver::default());
         }
         let mut check = self
             .git()
             .env("GIT_INDEX_FILE", &self.index)
-            .args(["check-ignore", "--stdin", "-z"])
+            // Also an ignored folder that the index knows.
+            .args(["check-ignore", "--no-index", "--stdin", "-z"])
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -275,11 +302,16 @@ impl Work {
             checked(output.clone())?;
         }
         let ignored: BTreeSet<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
-        Ok(candidates
+        let excluded = candidates
             .into_iter()
             .filter(|folder| !ignored.contains(folder.as_bytes()))
             .cloned()
-            .collect())
+            .collect();
+        let kept = links
+            .into_iter()
+            .filter(|(path, _)| ignored.contains(path.as_bytes()))
+            .collect();
+        Ok((excluded, kept))
     }
 
     /// Every folder below the root that has a `.git` entry, relative to it.
@@ -342,7 +374,8 @@ impl Work {
             &mut judged,
             &mut left,
         );
-        self.judge_worktrees(&mut judged, &mut left);
+        self.judge_worktrees(&self.repository.join(".git"), 1, &mut judged);
+        left.append(&mut judged.worktrees);
         left.sort();
         left.dedup();
         let mut header = Header::default();
@@ -384,9 +417,9 @@ impl Work {
             }
             // Its own commits first: that also learns what the pointers of a
             // given commit name, which the repositories inside are held to.
-            if self.has_own_commits(&gitdir, judged)?
-                || self.has_changes(folder, &gitdir, depth, judged)?
-            {
+            let own = self.has_own_commits(&gitdir, judged)?;
+            self.judge_worktrees(&gitdir, depth, judged);
+            if own || self.has_changes(folder, &gitdir, depth, judged)? {
                 return Ok(true);
             }
             let mut kept = Vec::new();
@@ -475,7 +508,15 @@ impl Work {
         }
         // The flags are cleared in a copy: the program's index stays as it is.
         let index = PathBuf::from(format!("{}-flags", self.index));
-        fs::copy(gitdir.join("index"), &index)?;
+        let original = gitdir.join("index");
+        // Git reads a file again when it is as new as the index, so the copy
+        // keeps the time of the original.
+        let modified = fs::metadata(&original)?.modified()?;
+        fs::copy(&original, &index)?;
+        File::options()
+            .write(true)
+            .open(&index)?
+            .set_modified(modified)?;
         let asked = (|| {
             for (option, paths) in [
                 ("--no-assume-unchanged", assumed),
@@ -493,17 +534,35 @@ impl Work {
         asked
     }
 
-    /// Adds to `left` every linked worktree of the checkout that holds changes
-    /// and every repository of one's submodules with commits of its own. A
-    /// worktree shares the commits and branches of the checkout, which the
-    /// export counts there.
-    fn judge_worktrees(&self, judged: &mut Judged, left: &mut Vec<OsString>) {
-        let label = Path::new(".git").join(WORKTREES);
-        let entries = match fs::read_dir(self.repository.join(&label)) {
+    /// Notes every linked worktree of the repository at `gitdir` that holds
+    /// changes and every repository of one's submodules with commits of its
+    /// own. A worktree shares the commits and branches of its repository,
+    /// which are judged there.
+    fn judge_worktrees(&self, gitdir: &Path, depth: usize, judged: &mut Judged) {
+        let admins = gitdir.join(WORKTREES);
+        let walked = fs::canonicalize(&admins).unwrap_or_else(|_| admins.clone());
+        if !judged.walked.insert(walked) {
+            return;
+        }
+        let label = admins.strip_prefix(&self.repository).unwrap_or(&admins);
+        let mut left = Vec::new();
+        self.walk_worktrees(&admins, label, depth, judged, &mut left);
+        judged.worktrees.append(&mut left);
+    }
+
+    fn walk_worktrees(
+        &self,
+        admins: &Path,
+        label: &Path,
+        depth: usize,
+        judged: &mut Judged,
+        left: &mut Vec<OsString>,
+    ) {
+        let entries = match fs::read_dir(admins) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
             Err(_) => {
-                left.push(label.into_os_string());
+                left.push(label.as_os_str().to_owned());
                 return;
             }
         };
@@ -529,15 +588,22 @@ impl Work {
                 let name = folder.strip_prefix(&self.repository).unwrap_or(&folder);
                 let mut name = name.as_os_str().to_owned();
                 let beyond = self.out_of_bounds(judged);
-                if beyond || self.has_changes(&folder, &admin, 1, judged).unwrap_or(true) {
+                if beyond
+                    || self
+                        .has_changes(&folder, &admin, depth, judged)
+                        .unwrap_or(true)
+                {
                     if beyond || Instant::now() >= self.judge_until {
                         name.push(BEYOND_BOUND);
+                    }
+                    if in_memory(&folder) {
+                        name.push(GONE_WITH_MEMORY);
                     }
                     left.push(name);
                 }
             }
             let modules = label.join(MODULES);
-            self.judge_modules(&admin.join(MODULES), &modules, 1, judged, left);
+            self.judge_modules(&admin.join(MODULES), &modules, depth, judged, left);
         }
     }
 
@@ -592,6 +658,7 @@ impl Work {
             {
                 left.push(label.clone().into_os_string());
             }
+            self.judge_worktrees(&gitdir, depth + 1, judged);
             let inner = label.join(MODULES);
             self.judge_modules(&gitdir.join(MODULES), &inner, depth + 1, judged, left);
         }
@@ -919,6 +986,12 @@ fn is_network_address(address: &str) -> bool {
         && address
             .split_once(':')
             .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
+}
+
+/// Whether `folder` lies in the memory of the guest.
+fn in_memory(folder: &Path) -> bool {
+    let folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned());
+    IN_MEMORY.iter().any(|memory| folder.starts_with(memory))
 }
 
 /// `path` with its `.` and `..` components taken away.

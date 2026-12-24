@@ -20,6 +20,9 @@ use std::io::{self, BufRead, Read as _, Write};
 use serde::{Deserialize, Serialize};
 
 /// The first line of a transfer.
+/// What the name of a left-out folder ends with when it lay in the memory of
+/// the guest, which ends with the machine: no later run finds it.
+pub const GONE_WITH_MEMORY: &str = " (gone with the memory of the machine)";
 const MAGIC: &str = "pohunek-export 1";
 /// Longest header line of a transfer.
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
