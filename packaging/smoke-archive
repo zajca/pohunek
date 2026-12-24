@@ -57,7 +57,8 @@ set -eu
 # Name of the consumer test selected from the prebuilt executable; it is the
 # one real out-of-process test of crates/cli-daemon-tests/tests/release_consumer.rs.
 consumer_test=the_release_binaries_serve_the_runtime_out_of_process
-# The executables a daemon archive ships and the consumer report hashes.
+# The executables a daemon archive ships and the consumer report hashes;
+# x86_64 Linux archives also ship the two sandbox helpers.
 binaries="pohunek pohunekd pohunek-sessiond"
 
 fail() {
@@ -917,6 +918,11 @@ unsafe=$(find "$root" ! -type f ! -type d -print | head -n 1)
 [ -z "$unsafe" ] || fail "the extracted archive holds a link or special file: $unsafe"
 
 # --- archive checks ----------------------------------------------------------
+[ -f "$root/MANIFEST" ] || fail "the archive lacks MANIFEST"
+manifest_target=$(awk '$1 == "target" { print $2; exit }' "$root/MANIFEST")
+case $manifest_target in
+    x86_64-*-linux-*) binaries="$binaries pohunek-sandbox pohunek-sandbox-guest" ;;
+esac
 for member in MANIFEST packaging/verify-archive runtime-catalog-anchor.json plugin-index-channel.json runtime/runtime-catalog.json $binaries; do
     [ -f "$root/$member" ] || fail "the archive lacks $member"
 done
@@ -973,6 +979,13 @@ done
 expected_binary_sha() {
     sha256_digest "$root/$1"
 }
+expected_executables=
+separator=
+for binary in $binaries; do
+    expected_executables="$expected_executables$separator\"$binary\":\"$(expected_binary_sha "$binary")\""
+    separator=,
+done
+expected_executables="{$expected_executables}"
 
 # --- namespace ---------------------------------------------------------------
 cp -- "$consumer" "$work/consumer"
@@ -1205,13 +1218,9 @@ for rt in $runtimes; do
     report=$work/run/$rt/report.json
     [ -f "$report" ] || fail "no consumer report for runtime $rt"
     jq -e --arg rt "$rt" --arg digest "$(expected_digest "$rt")" \
-        --arg a "$(expected_binary_sha pohunek)" \
-        --arg b "$(expected_binary_sha pohunekd)" \
-        --arg c "$(expected_binary_sha pohunek-sessiond)" \
+        --argjson executables "$expected_executables" \
         '.schema == 1 and .runtime == $rt and .package_digest == $digest
-         and (.executables | keys) == ["pohunek", "pohunek-sessiond", "pohunekd"]
-         and .executables.pohunek == $a and .executables.pohunekd == $b
-         and .executables["pohunek-sessiond"] == $c' "$report" >/dev/null \
+         and .executables == $executables' "$report" >/dev/null \
         || fail "the consumer report for $rt does not match the archive's catalog digest and binaries"
     upstream=$(jq -r '.upstream_version' "$report")
     echo "smoke-archive: $rt ok (upstream $upstream, package $(expected_digest "$rt"))"

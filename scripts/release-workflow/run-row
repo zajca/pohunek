@@ -121,7 +121,11 @@ mkdir -p "$work/extract" "$work/stage" "$work/cwd" "$work/home" "$work/t" "$OUT_
 
 tar -xzf "$archive" -C "$work/extract" --no-same-owner || fail "the daemon archive cannot be extracted (status $?)"
 bin_dir=$work/extract/$stem
-for binary in pohunek pohunekd pohunek-sessiond; do
+binaries="pohunek pohunekd pohunek-sessiond"
+case $TARGET in
+    x86_64-*-linux-*) binaries="$binaries pohunek-sandbox pohunek-sandbox-guest" ;;
+esac
+for binary in $binaries; do
     [ -f "$bin_dir/$binary" ] && [ ! -L "$bin_dir/$binary" ] || fail "the archive lacks $binary"
 done
 

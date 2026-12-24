@@ -36,7 +36,20 @@ pub(crate) const CATALOG_VAR: &str = "POHUNEK_CONSUMER_CATALOG";
 pub(crate) const MANDATORY_VARS: [&str; 4] = [BIN_DIR_VAR, RUNTIME_VAR, PACKAGE_VAR, REPORT_VAR];
 
 /// The executables a release daemon archive ships and a run exercises.
-pub(crate) const BINARIES: [&str; 3] = ["pohunek", "pohunekd", "pohunek-sessiond"];
+///
+/// `x86_64` Linux daemon archives also ship the two sandbox helpers; every
+/// other target ships only the three core executables.
+pub(crate) const BINARIES: &[&str] = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    &[
+        "pohunek",
+        "pohunekd",
+        "pohunek-sessiond",
+        "pohunek-sandbox",
+        "pohunek-sandbox-guest",
+    ]
+} else {
+    &["pohunek", "pohunekd", "pohunek-sessiond"]
+};
 
 /// Where the catalog and trust anchor come from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

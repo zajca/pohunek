@@ -35,6 +35,8 @@ VERSION = "1.2.3"
 NAME = f"pohunek-daemon-{VERSION}-{TARGET}"
 EPOCH = "1700000000"
 BINARIES = ("pohunek", "pohunekd", "pohunek-sessiond")
+if TARGET.startswith("x86_64-") and "-linux-" in TARGET:
+    BINARIES += ("pohunek-sandbox", "pohunek-sandbox-guest")
 # A marker sleep duration no other process uses, so a leftover is recognizable.
 MARKER_SLEEP = "2987"
 # Wall-clock timeout for smoke() calls, applied as Python's subprocess timeout.
@@ -54,8 +56,13 @@ h() { $sum_cmd "$POHUNEK_CONSUMER_BIN_DIR/$1" | cut -d' ' -f1; }
 """
 
 STUB_REPORT = """
-printf '{"schema":1,"runtime":"%s","package_digest":"%s","upstream_version":"9.9.9","executables":{"pohunek":"%s","pohunekd":"%s","pohunek-sessiond":"%s"}}\\n' \\
-  "$POHUNEK_CONSUMER_RUNTIME" "$pkg" "$(h pohunek)" "$(h pohunekd)" "$(h pohunek-sessiond)" > "$POHUNEK_CONSUMER_REPORT"
+if [ -f "$POHUNEK_CONSUMER_BIN_DIR/pohunek-sandbox" ]; then
+  printf '{"schema":1,"runtime":"%s","package_digest":"%s","upstream_version":"9.9.9","executables":{"pohunek":"%s","pohunekd":"%s","pohunek-sessiond":"%s","pohunek-sandbox":"%s","pohunek-sandbox-guest":"%s"}}\\n' \\
+    "$POHUNEK_CONSUMER_RUNTIME" "$pkg" "$(h pohunek)" "$(h pohunekd)" "$(h pohunek-sessiond)" "$(h pohunek-sandbox)" "$(h pohunek-sandbox-guest)" > "$POHUNEK_CONSUMER_REPORT"
+else
+  printf '{"schema":1,"runtime":"%s","package_digest":"%s","upstream_version":"9.9.9","executables":{"pohunek":"%s","pohunekd":"%s","pohunek-sessiond":"%s"}}\\n' \\
+    "$POHUNEK_CONSUMER_RUNTIME" "$pkg" "$(h pohunek)" "$(h pohunekd)" "$(h pohunek-sessiond)" > "$POHUNEK_CONSUMER_REPORT"
+fi
 """
 
 

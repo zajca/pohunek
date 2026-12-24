@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "suite_version": 1,
+  "suite_version": 2,
   "rows": [
     {
       "runtime": "claude",

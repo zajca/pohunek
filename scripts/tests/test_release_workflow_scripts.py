@@ -206,7 +206,13 @@ class RowFixture:
         self.daemon_dir.mkdir()
         binaries = directory / "binaries" / stem
         binaries.mkdir(parents=True)
-        for name in ("pohunek", "pohunekd", "pohunek-sessiond"):
+        for name in (
+            "pohunek",
+            "pohunekd",
+            "pohunek-sessiond",
+            "pohunek-sandbox",
+            "pohunek-sandbox-guest",
+        ):
             (binaries / name).write_text("#!/bin/sh\n")
         archive = self.daemon_dir / f"{stem}.tar.gz"
         with tarfile.open(archive, "w:gz") as bundle:
@@ -391,7 +397,13 @@ class RowsFixture:
         self.daemon_dir.mkdir()
         binaries = directory / "binaries" / stem
         binaries.mkdir(parents=True)
-        for name in ("pohunek", "pohunekd", "pohunek-sessiond"):
+        for name in (
+            "pohunek",
+            "pohunekd",
+            "pohunek-sessiond",
+            "pohunek-sandbox",
+            "pohunek-sandbox-guest",
+        ):
             (binaries / name).write_text("#!/bin/sh\n")
         archive = self.daemon_dir / f"{stem}.tar.gz"
         with tarfile.open(archive, "w:gz") as bundle:

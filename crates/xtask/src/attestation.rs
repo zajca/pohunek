@@ -34,15 +34,57 @@ use crate::XtaskError;
 /// Schema version of the attestation, the consumer report and the matrix.
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 
-/// Domain separator that starts the binary-set digest input; the trailing
-/// newline and the version suffix keep it distinct from any future layout.
-const BINARY_SET_DOMAIN: &str = "pohunek-binary-set-v1\n";
+/// Domain separator of the three-program binary-set digest; the trailing
+/// newline and the version suffix keep it distinct from any other layout.
+const BINARY_SET_DOMAIN_V1: &str = "pohunek-binary-set-v1\n";
 
-/// The executables of one release, whose bytes the binary-set digest covers.
+/// Domain separator of the `x86_64` Linux binary-set digest.
+const BINARY_SET_DOMAIN_V2: &str = "pohunek-binary-set-v2\n";
+
+/// The three core executables every release daemon archive ships, equal to
+/// the installer's `BINARIES` list (CLI, daemon, session worker); a directory
+/// missing one of them is refused.
+const CORE_BINARY_SET: [&str; 3] = BINARIES;
+
+/// The executable set of an `x86_64` Linux release: the core programs and the
+/// two sandbox helpers.
+const X86_64_LINUX_BINARY_SET: [&str; 5] = [
+    "pohunek",
+    "pohunekd",
+    "pohunek-sessiond",
+    "pohunek-sandbox",
+    "pohunek-sandbox-guest",
+];
+
+/// Whether `target` is an `x86_64-*-linux-*` triple whose daemon archive
+/// ships the two sandbox helpers.
+fn is_x86_64_linux(target: &str) -> bool {
+    target
+        .strip_prefix("x86_64-")
+        .is_some_and(|rest| rest.contains("-linux-"))
+}
+
+/// The executables of `target`'s release, whose bytes the binary-set digest
+/// covers.
 ///
-/// Equal to the installer's `BINARIES` list (CLI, daemon, session worker); a
-/// directory missing one of them is refused.
-const BINARY_SET: [&str; 3] = BINARIES;
+/// Every target covers the installer's `BINARIES` list; `x86_64-*-linux-*`
+/// targets also cover the two sandbox helpers.
+pub(crate) fn binary_set(target: &str) -> &'static [&'static str] {
+    if is_x86_64_linux(target) {
+        &X86_64_LINUX_BINARY_SET
+    } else {
+        &CORE_BINARY_SET
+    }
+}
+
+/// The domain separator of `target`'s binary-set digest.
+fn binary_set_domain(target: &str) -> &'static str {
+    if is_x86_64_linux(target) {
+        BINARY_SET_DOMAIN_V2
+    } else {
+        BINARY_SET_DOMAIN_V1
+    }
+}
 
 /// Targets every official package is attested on; `compat/matrix.json` holds
 /// one row per official package and target.
@@ -436,11 +478,15 @@ fn hash_executable(dir: &Path, name: &str) -> Result<String, XtaskError> {
     Ok(hex_digest(hasher))
 }
 
-/// SHA-256 of every executable of the binary set found in `dir`, by name.
+/// SHA-256 of every executable of `target`'s binary set found in `dir`, by
+/// name.
 ///
 /// A missing executable, a symbolic link or a non-regular file is refused.
-pub(crate) fn executable_hashes(dir: &Path) -> Result<BTreeMap<String, String>, XtaskError> {
-    BINARY_SET
+pub(crate) fn executable_hashes(
+    dir: &Path,
+    target: &str,
+) -> Result<BTreeMap<String, String>, XtaskError> {
+    binary_set(target)
         .iter()
         .map(|name| Ok(((*name).to_owned(), hash_executable(dir, name)?)))
         .collect()
@@ -448,17 +494,23 @@ pub(crate) fn executable_hashes(dir: &Path) -> Result<BTreeMap<String, String>, 
 
 /// The canonical binary-set digest `sha256:<hex>` over per-executable hashes.
 ///
-/// The hashed input is [`BINARY_SET_DOMAIN`], then for each executable name
-/// in ascending byte order `<name>\0<64 hex sha256 of the file>\n`. The map
-/// must hold exactly the names of [`BINARY_SET`].
-pub(crate) fn binary_set_digest(by_name: &BTreeMap<String, String>) -> Result<String, XtaskError> {
-    let mut names: Vec<&str> = BINARY_SET.to_vec();
+/// The hashed input is the target's domain separator, then for each
+/// executable name of [`binary_set`] in ascending byte order
+/// `<name>\0<64 hex sha256 of the file>\n`. `x86_64-*-linux-*` targets use the
+/// five-program v2 layout; every other target keeps the three-program v1
+/// layout byte for byte. The map must hold exactly the names of
+/// [`binary_set`].
+pub(crate) fn binary_set_digest(
+    target: &str,
+    by_name: &BTreeMap<String, String>,
+) -> Result<String, XtaskError> {
+    let mut names: Vec<&str> = binary_set(target).to_vec();
     names.sort_unstable();
     if by_name.len() != names.len() || !names.iter().all(|name| by_name.contains_key(*name)) {
         return Err(refuse("executables", Fault::Mismatch));
     }
     let mut hasher = Sha256::new();
-    hasher.update(BINARY_SET_DOMAIN.as_bytes());
+    hasher.update(binary_set_domain(target).as_bytes());
     for name in names {
         hasher.update(name.as_bytes());
         hasher.update([0]);
@@ -595,9 +647,9 @@ fn recompute(inputs: &RecomputeArgs) -> Result<Recomputed, XtaskError> {
         return Err(refuse("target", Fault::NotDeclared));
     }
     check_supported(&lock)?;
-    let executables = executable_hashes(&inputs.bin_dir)?;
+    let executables = executable_hashes(&inputs.bin_dir, &inputs.target)?;
     let doc = Attestation {
-        binary_set_digest: binary_set_digest(&executables)?,
+        binary_set_digest: binary_set_digest(&inputs.target, &executables)?,
         commit: inputs.commit.clone(),
         package_digest,
         package_id,
@@ -671,7 +723,7 @@ fn attest(
         ("matrix".to_owned(), inputs.matrix.clone()),
     ];
     input_files.extend(
-        BINARY_SET
+        binary_set(&inputs.target)
             .iter()
             .map(|name| (format!("executables.{name}"), inputs.bin_dir.join(name))),
     );
@@ -909,7 +961,7 @@ mod tests {
                 dir: pohunek_test_support::tempdir().expect("tempdir"),
             };
             fs::create_dir(fixture.path("bin")).expect("mkdir");
-            for name in BINARY_SET {
+            for name in binary_set(GNU) {
                 fs::write(fixture.path("bin").join(name), Self::binary_bytes(name)).expect("write");
             }
             fixture.write_package("package.tar.zst", "pohunek.runtime.codex", "codex");
@@ -954,7 +1006,7 @@ mod tests {
         }
 
         fn report(&self, upstream_version: &str) -> serde_json::Value {
-            let executables: serde_json::Map<String, serde_json::Value> = BINARY_SET
+            let executables: serde_json::Map<String, serde_json::Value> = binary_set(GNU)
                 .iter()
                 .map(|name| {
                     (
@@ -1034,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_set_digest_has_the_documented_layout() {
+    fn the_v1_binary_set_digest_is_unchanged_for_non_x86_64_linux_targets() {
         // Expected value computed outside this code base with
         // `printf 'pohunek-binary-set-v1\npohunek\0<h1>\npohunek-sessiond\0<h2>\npohunekd\0<h3>\n' | sha256sum`
         // where hN is the digit N repeated 64 times.
@@ -1046,10 +1098,62 @@ mod tests {
         .into_iter()
         .map(|(name, hash)| (name.to_owned(), hash))
         .collect();
-        assert_eq!(
-            binary_set_digest(&hashes).expect("digest"),
-            "sha256:f5d9817388e28e2b90ade9853f0df626e74606853d493f2a85cd27fcb2beb3a5"
-        );
+        for target in [ARM_GNU, ARM_MUSL, MAC] {
+            assert_eq!(
+                binary_set(target),
+                &["pohunek", "pohunekd", "pohunek-sessiond"][..]
+            );
+            assert_eq!(
+                binary_set_digest(target, &hashes).expect("digest"),
+                "sha256:f5d9817388e28e2b90ade9853f0df626e74606853d493f2a85cd27fcb2beb3a5"
+            );
+        }
+    }
+
+    #[test]
+    fn the_v2_binary_set_digest_covers_five_programs_on_x86_64_linux() {
+        // Expected value computed outside this code base with
+        // `printf 'pohunek-binary-set-v2\npohunek\0<h1>\npohunek-sandbox\0<h2>\npohunek-sandbox-guest\0<h3>\npohunek-sessiond\0<h4>\npohunekd\0<h5>\n' | sha256sum`
+        // where hN is the digit N repeated 64 times.
+        let hashes: BTreeMap<String, String> = [
+            ("pohunek", "1".repeat(64)),
+            ("pohunekd", "5".repeat(64)),
+            ("pohunek-sessiond", "4".repeat(64)),
+            ("pohunek-sandbox", "2".repeat(64)),
+            ("pohunek-sandbox-guest", "3".repeat(64)),
+        ]
+        .into_iter()
+        .map(|(name, hash)| (name.to_owned(), hash))
+        .collect();
+        for target in [GNU, MUSL] {
+            let names = binary_set(target);
+            assert_eq!(names.len(), 5);
+            for helper in ["pohunek-sandbox", "pohunek-sandbox-guest"] {
+                assert!(names.contains(&helper), "{target} lacks {helper}");
+            }
+            assert_eq!(
+                binary_set_digest(target, &hashes).expect("digest"),
+                "sha256:a9a713495ec77748d079b57935d46d551666e032e02382a7f9f2429e5c20fc96"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_sandbox_helper_on_x86_64_linux_is_refused() {
+        let fixture = Fixture::new();
+        for target in [GNU, MUSL] {
+            for helper in ["pohunek-sandbox", "pohunek-sandbox-guest"] {
+                let path = fixture.path("bin").join(helper);
+                fs::remove_file(&path).expect("remove");
+                expect_refusal(
+                    fixture.attest(COMMIT, target),
+                    &format!("executables.{helper}"),
+                    Fault::Missing,
+                );
+                assert!(!fixture.path("attestation.json").exists());
+                fs::write(&path, Fixture::binary_bytes(helper)).expect("restore");
+            }
+        }
     }
 
     #[test]

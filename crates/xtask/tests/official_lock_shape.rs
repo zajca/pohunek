@@ -35,11 +35,26 @@ const TARGETS: [&str; 5] = [
     "x86_64-unknown-linux-musl",
 ];
 
-/// Executables of one release, whose bytes an attestation's binary set covers.
-const BINARIES: [&str; 3] = ["pohunek", "pohunekd", "pohunek-sessiond"];
+/// Core executables every release daemon archive ships.
+const CORE_BINARIES: [&str; 3] = ["pohunek", "pohunekd", "pohunek-sessiond"];
+
+/// Sandbox helpers `x86_64` Linux release daemon archives also ship.
+const SANDBOX_HELPERS: [&str; 2] = ["pohunek-sandbox", "pohunek-sandbox-guest"];
 
 /// Suite version of the fixture matrix.
-const SUITE_VERSION: u32 = 1;
+const SUITE_VERSION: u32 = 2;
+
+/// Executables whose bytes an attestation's binary set covers on `target`.
+fn binaries(target: &str) -> Vec<&'static str> {
+    let mut names = CORE_BINARIES.to_vec();
+    if target
+        .strip_prefix("x86_64-")
+        .is_some_and(|rest| rest.contains("-linux-"))
+    {
+        names.extend(SANDBOX_HELPERS);
+    }
+    names
+}
 
 /// A full commit id; the attestation only requires 40 lowercase hex digits.
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -172,30 +187,31 @@ fn the_hermes_package_and_lock_attest_and_verify_on_every_declared_target() {
         &"--output",
         &archive,
     ]);
-    let bin_dir = repo.path("bin");
-    let mut executables = serde_json::Map::new();
-    for name in BINARIES {
-        let bytes = format!("fixture executable {name}\n");
-        repo.write(&format!("bin/{name}"), bytes.as_bytes());
-        executables.insert(name.to_owned(), json!(sha256_hex(bytes.as_bytes())));
-    }
     let lock_path = repo.path(&lock_relative("hermes"));
     let package_digest = sha256_prefixed(&std::fs::read(&archive).expect("read archive"));
     let lock_digest = sha256_prefixed(&std::fs::read(&lock_path).expect("read lock"));
-    let report = json!({
-        "schema": 1,
-        "runtime": "hermes",
-        "suite_version": SUITE_VERSION,
-        "package_digest": package_digest,
-        "upstream_version": HERMES_RELEASE,
-        "executables": executables,
-    });
-    repo.write(
-        "report.json",
-        &serde_json::to_vec_pretty(&report).expect("report"),
-    );
     let matrix = repo.path("compat/matrix.json");
     for target in TARGETS {
+        let bin_dir = repo.path(&format!("bin-{target}"));
+        let mut executables = serde_json::Map::new();
+        for name in binaries(target) {
+            let bytes = format!("fixture executable {name}\n");
+            repo.write(&format!("bin-{target}/{name}"), bytes.as_bytes());
+            executables.insert(name.to_owned(), json!(sha256_hex(bytes.as_bytes())));
+        }
+        let report = json!({
+            "schema": 1,
+            "runtime": "hermes",
+            "suite_version": SUITE_VERSION,
+            "package_digest": package_digest,
+            "upstream_version": HERMES_RELEASE,
+            "executables": executables,
+        });
+        let report_path = repo.path(&format!("report-{target}.json"));
+        repo.write(
+            &format!("report-{target}.json"),
+            &serde_json::to_vec_pretty(&report).expect("report"),
+        );
         let attestation = repo.path(&format!("attestation-{target}.json"));
         let inputs: [&dyn AsRef<std::ffi::OsStr>; 12] = [
             &"--bin-dir",
@@ -215,7 +231,7 @@ fn the_hermes_package_and_lock_attest_and_verify_on_every_declared_target() {
             &"compat",
             &"attest",
             &"--report",
-            &"report.json",
+            &report_path,
             &"--output",
             &attestation,
         ];

@@ -330,6 +330,14 @@ check = "none"
             )
             .expect("copy a build binary");
         }
+        // The sandbox helpers are never launched by the guard scenarios, so a
+        // stand-in is enough; the layout still stages and verifies them.
+        for name in ["pohunek-sandbox", "pohunek-sandbox-guest"] {
+            if BINARIES.contains(&name) {
+                write_executable(dir.join(name), b"#!/bin/sh\nexit 1\n")
+                    .expect("write a sandbox helper stand-in");
+            }
+        }
         dir
     }
 
@@ -1384,11 +1392,14 @@ check = "none"
         let env = TestEnv::new().expect("create the hermetic environment");
         let bins = env.root().join("bins");
         fs::create_dir_all(&bins).expect("bin dir");
-        for (name, version) in [
-            ("pohunek", "1.2.3"),
-            ("pohunekd", "1.2.3"),
-            ("pohunek-sessiond", "1.2.4"),
-        ] {
+        for &name in BINARIES {
+            // Only the session worker reports another release; the sandbox
+            // helpers of an x86_64 Linux bin dir match the rest.
+            let version = if name == "pohunek-sessiond" {
+                "1.2.4"
+            } else {
+                "1.2.3"
+            };
             write_executable(
                 bins.join(name),
                 format!("#!/bin/sh\necho \"{name} {version}\"\n"),
@@ -1652,7 +1663,7 @@ check = "none"
         )
         .expect("matrix JSON");
         assert_eq!(written["suite_version"], matrix["suite_version"]);
-        for name in BINARIES {
+        for &name in BINARIES {
             assert_eq!(
                 written["executables"][name].as_str(),
                 Some(sha256_file(&bins.join(name)).expect("hash").as_str()),
@@ -1661,7 +1672,7 @@ check = "none"
         }
         assert_eq!(
             written["executables"].as_object().map(serde_json::Map::len),
-            Some(3)
+            Some(BINARIES.len())
         );
         assert!(!env.root().join("report.json.partial").exists());
     }
