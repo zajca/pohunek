@@ -4,8 +4,9 @@
 changes as two labelled parts and carries `sandbox`; a terminal is shown the
 guest's control characters written out. `sandbox.take` names exactly what it
 would write (a name too long for the answer is shown shortened, without its
-bytes), a link that leads out of the repository or cannot be followed is asked
-about at every take and said not to be examined, a refusal prints a command that
+bytes), a link that leads out of the repository or into a submodule, or cannot be
+followed, and a submodule of a listed name, are asked about at every take and
+said not to be examined, a refusal prints a command that
 is held to the refused state (`--expect`), and `sandbox_import_refused` says that nothing came out.
 The import limits the paths a tree expands to and each session's result
 repository keeps only the last commits and snapshot

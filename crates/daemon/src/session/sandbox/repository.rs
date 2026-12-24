@@ -298,8 +298,12 @@ impl ResultRepository {
                 links_read > MAX_LINKS_READ
                     || leaves_tree(&change.path, &self.target(&change.new_id)?)
             };
-            // Past the bound on links, which one leads where is not known.
-            if link && (followed.incomplete || followed.outside.contains(&change.path)) {
+            // Past the bound on links, which one leads where is not known. Of
+            // a commit pointer with a listed name, as of a link to one, tools
+            // read files that this tree does not hold.
+            let unknown = link && (followed.incomplete || followed.outside.contains(&change.path));
+            let submodule = listed && change.new_mode == COMMIT_POINTER_MODE;
+            if unknown || submodule {
                 outside.insert(change.path.clone());
             }
             if listed || pointer || leaves || followed.holds(&change.path) {
@@ -336,8 +340,9 @@ impl ResultRepository {
             "--end-of-options",
             tree,
         ];
-        let links = self.stream(&args, |output| {
+        let (links, pointers) = self.stream(&args, |output| {
             let mut links = BTreeMap::new();
+            let mut pointers = HashSet::new();
             let mut listed = 0;
             while let Some(record) = field(output)? {
                 // `mode type id`, tab, path.
@@ -351,9 +356,12 @@ impl ResultRepository {
                     let id = rest.rsplit(' ').next().ok_or_else(unreadable)?;
                     listed = bounded(listed, path)?;
                     links.insert(path[1..].to_vec(), id.to_owned());
+                } else if head.starts_with(COMMIT_POINTER_MODE) {
+                    listed = bounded(listed, path)?;
+                    pointers.insert(path[1..].to_vec());
                 }
             }
-            Ok(links)
+            Ok((links, pointers))
         })?;
         let mut followed = Followed::default();
         let mut starts: VecDeque<&Vec<u8>> = links.keys().filter(|path| is_listed(path)).collect();
@@ -365,7 +373,11 @@ impl ResultRepository {
                 followed.incomplete = true;
                 break;
             }
-            let Some((reached, hops)) = self.resolve(link, &links, &mut targets, &mut followed)?
+            let tree = Tree {
+                links: &links,
+                pointers: &pointers,
+            };
+            let Some((reached, hops)) = self.resolve(link, &tree, &mut targets, &mut followed)?
             else {
                 continue;
             };
@@ -394,12 +406,13 @@ impl ResultRepository {
     }
 
     /// The path `link` leads to through the links of the tree, empty for its
-    /// root, and after how many of them; `None` when that is outside the tree
-    /// or cannot be followed. Each link passed goes into `followed`.
+    /// root, and after how many of them; `None` when that is outside the
+    /// tree, in a submodule, or cannot be followed. Each link passed goes into
+    /// `followed`.
     fn resolve<'a>(
         &self,
         link: &[u8],
-        links: &'a BTreeMap<Vec<u8>, String>,
+        tree: &Tree<'a>,
         targets: &mut HashMap<&'a String, Vec<u8>>,
         followed: &mut Followed,
     ) -> Result<Option<(Vec<u8>, usize)>, String> {
@@ -435,7 +448,12 @@ impl ResultRepository {
             if at.len() > MAX_TARGET_BYTES {
                 break false;
             }
-            let Some(id) = links.get(&at) else {
+            // What lies in a submodule is another repository's.
+            if tree.pointers.contains(&at) {
+                passed.push(link.to_vec());
+                break false;
+            }
+            let Some(id) = tree.links.get(&at) else {
                 continue;
             };
             passed.push(at.clone());
@@ -473,6 +491,14 @@ impl ResultRepository {
 fn pop(path: &mut Vec<u8>) {
     let slash = path.iter().rposition(|byte| *byte == b'/');
     path.truncate(slash.unwrap_or(0));
+}
+
+/// The entries of a tree that a way through it can end at or go through.
+struct Tree<'a> {
+    /// Each link with the object that holds its target.
+    links: &'a BTreeMap<Vec<u8>, String>,
+    /// The commit pointers.
+    pointers: &'a HashSet<Vec<u8>>,
 }
 
 /// The files and folders that listed links lead to.

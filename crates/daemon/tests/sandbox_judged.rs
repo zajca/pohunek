@@ -346,6 +346,7 @@ pub(crate) async fn judges_exports(
     asks_once_about_a_file_that_runs(&mut asked).await;
     answers_within_one_line(&mut asked).await;
     asks_at_every_take_about_what_lies_behind_a_link(&mut asked).await;
+    asks_at_every_take_about_what_lies_in_a_submodule(&mut asked).await;
     follows_no_target_longer_than_a_path(&mut asked).await;
     shortens_a_long_name_and_lists_the_others(&mut asked).await;
     compares_with_the_commit_below_a_taken_snapshot(&mut asked).await;
@@ -969,6 +970,53 @@ async fn asks_at_every_take_about_what_lies_behind_a_link(asked: &mut Asked<'_>)
     );
     for wanted in ["`.husky`", "`far`", UNEXAMINED] {
         assert!(refused.msg.contains(wanted), "{wanted}: {refused:?}");
+    }
+}
+
+/// What lies in a submodule is another repository's, so neither a link into
+/// one nor a submodule with a listed name settles the next take.
+async fn asks_at_every_take_about_what_lies_in_a_submodule(asked: &mut Asked<'_>) {
+    const UNEXAMINED: &str = "what lies behind it was not examined";
+    for (branch, link, submodule) in [
+        ("into", Some(".githooks"), "vendor"),
+        ("itself", None, ".husky"),
+    ] {
+        let guest = &asked.guest;
+        guest.reset();
+        guest.write("scripts/pre-commit", "true\n");
+        guest.git(&["add", "scripts"]);
+        let pointer = format!("160000,{},{submodule}", "1".repeat(40));
+        guest.git(&["update-index", "--add", "--cacheinfo", &pointer]);
+        if let Some(link) = link {
+            guest.index_link(link, format!("{submodule}/hooks").as_bytes());
+        }
+        let commit = guest.commit_index();
+        guest.export(&commit, None, SystemTime::now());
+        let taken = asked
+            .take(json!({"branch": branch, "accept_auto_run_files": true}))
+            .await;
+        assert_eq!(taken.outcome, SandboxTakeOutcome::Created, "{taken:?}");
+
+        // Only a script of the outer tree changes.
+        let guest = &asked.guest;
+        let script = guest.run(&["hash-object", "-w", "--stdin"], b"echo changed\n");
+        let script = String::from_utf8_lossy(&script).trim().to_owned();
+        guest.git(&[
+            "update-index",
+            "--cacheinfo",
+            &format!("100644,{script},scripts/pre-commit"),
+        ]);
+        let commit = guest.commit_index();
+        guest.export(&commit, None, SystemTime::now());
+        let refused = asked.refusal(json!({"branch": branch})).await;
+        assert_eq!(
+            refused.code, "sandbox_take_needs_confirmation",
+            "{refused:?}"
+        );
+        let wanted = format!("`{}`", link.unwrap_or(submodule));
+        for wanted in [wanted.as_str(), UNEXAMINED] {
+            assert!(refused.msg.contains(wanted), "{wanted}: {refused:?}");
+        }
     }
 }
 
