@@ -1067,12 +1067,33 @@ pub(crate) fn for_host(err: CliError, host: &str) -> CliError {
     CliError::Protocol(protocol)
 }
 
+/// The `pohunek` commands that act on the machine they run on.
+const ACTS_WHERE_IT_RUNS: [&str; 8] = [
+    "assistant setup",
+    "daemon",
+    "doctor",
+    "integration",
+    "plugin",
+    "sandbox setup",
+    "service",
+    "setup",
+];
+
+/// Whether `command`, what follows `pohunek`, is one of them.
+fn acts_where_it_runs(command: &str) -> bool {
+    ACTS_WHERE_IT_RUNS.iter().any(|local| {
+        command
+            .strip_prefix(local)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    })
+}
+
 /// `step` with `host` at each command between backticks. A `pohunek` command
-/// reaches the host with `--host`; the setup and the doctor, which act where
-/// they run, and a command of another program have to be run on it, which the
-/// words beside them say. So has a step that takes root without backticks.
+/// reaches the host with `--host`; one that acts where it runs, and a command
+/// of another program, have to be run on it, which the words beside them say.
+/// So has a step that takes root without backticks.
 fn step_for_host(step: &str, host: &str) -> String {
-    let setup_there = format!(" on {host}");
+    let there = format!(" on {host}");
     let other_there = format!("(on {host}) ");
     let parts: Vec<&str> = step.split('`').collect();
     let mut shown = String::new();
@@ -1080,13 +1101,17 @@ fn step_for_host(step: &str, host: &str) -> String {
         // The text between an odd and an even backtick is a command.
         if index % 2 == 0 {
             shown.push_str(part);
-        } else if matches!(*part, "pohunek sandbox setup" | "pohunek doctor") {
+        } else if part
+            .strip_prefix("pohunek ")
+            .is_some_and(acts_where_it_runs)
+        {
             let _ = write!(shown, "`{part}`");
-            if !parts
-                .get(index + 1)
-                .is_some_and(|after| after.starts_with(&setup_there))
-            {
-                shown.push_str(&setup_there);
+            let said = step.contains("on that host")
+                || parts
+                    .get(index + 1)
+                    .is_some_and(|after| after.starts_with(&there));
+            if !said {
+                shown.push_str(&there);
             }
         } else if let Some(command) = part.strip_prefix("pohunek ") {
             // A target written `host:session` or `host/session` reaches the

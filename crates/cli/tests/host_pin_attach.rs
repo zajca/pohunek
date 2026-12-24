@@ -349,6 +349,18 @@ fn refusal_of(method: &str) -> Option<protocol::ProtocolError> {
             "git cannot read the policy",
             "run `pohunek project set p --sandbox off`".to_owned(),
         ),
+        protocol::method::SESSION_STOP => (
+            protocol::ErrorClass::Daemon,
+            "assistant_package_missing",
+            "the assistant has no package",
+            "run `pohunek assistant setup` (or `pohunek setup`) on that host".to_owned(),
+        ),
+        protocol::method::PROJECT_SHOW => (
+            protocol::ErrorClass::Daemon,
+            "runtime_package_missing",
+            "the runtime has no package",
+            "install it with `pohunek plugin install codex.tar.zst`".to_owned(),
+        ),
         protocol::method::PROJECT_LIST => (
             protocol::ErrorClass::Runtime,
             protocol::SANDBOX_UNAVAILABLE_CODE,
@@ -661,6 +673,14 @@ fn steps_of_other_programs_say_which_host_they_are_for() {
         (
             vec!["session", "input", target.as_str(), "text"],
             "run `pohunek doctor` on peer-a",
+        ),
+        (
+            vec!["session", "stop", target.as_str()],
+            "run `pohunek assistant setup` (or `pohunek setup`) on that host\n",
+        ),
+        (
+            vec!["project", "show", "p", "--host", "peer-a"],
+            "install it with `pohunek plugin install codex.tar.zst` on peer-a",
         ),
         (
             vec!["project", "rm", "p", "--host", "peer-a"],
