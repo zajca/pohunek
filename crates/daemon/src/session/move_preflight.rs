@@ -184,6 +184,11 @@ impl SessionRegistry {
         self.expire_incoming_moves(Some(&params.session_id)).await;
         self.check_ownership(params, &mut findings).await?;
         let project = self.check_project(params, &mut findings).await;
+        if let Some(project) = project.as_ref() {
+            if let Some(detail) = self.arrival_refusal(&project.id, &project.repo_root).await {
+                findings.block("sandbox_required", detail);
+            }
+        }
         self.check_agent(params, &mut findings).await;
         check_space(
             &params.move_id,

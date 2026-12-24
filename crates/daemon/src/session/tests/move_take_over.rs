@@ -436,6 +436,22 @@ async fn a_repeated_claim_of_a_take_over_is_answered_as_the_first_one_was() {
     }
 }
 
+/// What the owner set on this host since the capture arrived holds for a
+/// take-over too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_over_into_a_project_that_requires_a_sandbox_is_refused() {
+    let pair = prepared("take-sandbox").await;
+    super::move_preflight::require_sandbox(&pair.target.repo);
+
+    let refused = take(&pair, &silent(), true)
+        .await
+        .expect_err("the session would run on the host");
+
+    assert!(refused.contains("sandbox_required"), "{refused}");
+    assert_eq!(custody(&pair.target), None, "nothing was taken over");
+    pair.stop.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_take_over_that_fails_can_be_tried_again_from_the_same_checkpoint() {
     let pair = prepared("retried").await;

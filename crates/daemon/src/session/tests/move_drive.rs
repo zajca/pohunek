@@ -1580,3 +1580,55 @@ async fn a_session_with_a_live_relative_does_not_leave() {
     }
     source.registry.stop(&session()).await.expect("stop");
 }
+
+/// A sandboxed session stays: what runs in a sandbox never starts on a host.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_session_does_not_leave() {
+    let source = Target::new("guard-sandbox-source");
+    let target = Target::new("guard-sandbox-target");
+    target.trust_main_checkout();
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    idle(&source).await;
+    let driving = driver(&source, &target_id, port);
+    source
+        .registry
+        .inner
+        .sessions
+        .write()
+        .await
+        .get_mut(&session())
+        .expect("the session")
+        .info
+        .sandbox = Some(Box::new(protocol::SessionSandbox {
+        provider: protocol::SandboxProvider::Firecracker,
+        kind: protocol::SandboxKind::Vm,
+        network: protocol::SandboxNetwork::Public,
+        attestation: protocol::SandboxAttestation::Channel,
+        login: None,
+        image: "0".repeat(64),
+        base_commit: "0".repeat(40),
+        branch: "sandbox/test".to_owned(),
+        result: None,
+        fully_exported: false,
+        only_memory_left: false,
+        taken: None,
+        refused: Vec::new(),
+    }));
+
+    let planned = driving
+        .move_session(session(), &target_id, true, owner(false, false))
+        .await
+        .expect("plan");
+    let refused = driving
+        .move_session(session(), &target_id, false, owner(false, false))
+        .await
+        .expect_err("a sandboxed session");
+
+    assert_eq!(codes(&planned), ["sandboxed_session"], "{planned:?}");
+    assert_eq!(refused.code, "move_blocked");
+    assert!(running(&source).await, "the agent was not stopped");
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}

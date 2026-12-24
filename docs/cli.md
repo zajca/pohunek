@@ -228,7 +228,8 @@ A session can move to another of your hosts with its conversation, branch and
 uncommitted work. The two hosts are set up once: run `pohunek session move <host>`
 and follow what it prints (it asks to allow the repository here and names the
 `pohunek move allow-from` command to run on `<host>`). A daemon that predates
-moves answers `session_move_unsupported`.
+moves answers `session_move_unsupported`. A session that runs in a sandbox stays on its
+host, and a project that requires a sandbox takes no moved session.
 
 | Command | What it does |
 |---|---|

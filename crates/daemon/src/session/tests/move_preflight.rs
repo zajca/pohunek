@@ -779,3 +779,35 @@ async fn hook_scripts_of_the_moved_worktree_follow_this_hosts_permission() {
         .await;
     assert_eq!(blockers(&skipped), ["hook_required_skipped"], "{skipped:?}");
 }
+
+/// A moved session starts on the host, which a project that requires a sandbox
+/// does not allow.
+#[tokio::test]
+async fn a_project_that_requires_a_sandbox_takes_no_moved_session() {
+    let target = Target::new("preflight-sandbox");
+    require_sandbox(&target.repo);
+
+    let checked = target.check(target.params()).await;
+
+    assert_eq!(blockers(&checked), ["sandbox_required"], "{checked:?}");
+}
+
+/// Commits the policy file that makes the repository require a sandbox.
+pub(super) fn require_sandbox(repo: &std::path::Path) {
+    fs::create_dir_all(repo.join(".pohunek")).expect("policy dir");
+    fs::write(repo.join(".pohunek/sandbox.toml"), "required = true\n").expect("policy");
+    git_in(repo, &["add", ".pohunek/sandbox.toml"]);
+    git_in(
+        repo,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "require a sandbox",
+        ],
+    );
+}

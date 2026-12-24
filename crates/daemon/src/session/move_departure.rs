@@ -477,6 +477,13 @@ impl SessionRegistry {
         id: &SessionId,
         end_background: bool,
     ) -> Result<Departure, Vec<MoveFinding>> {
+        // What runs in a sandbox never starts on a host, here or elsewhere.
+        if self.registered_with_sandbox(id).await == Some(true) {
+            return Err(vec![finding(
+                "sandboxed_session",
+                "it runs in a sandbox, and a sandboxed session stays on this host",
+            )]);
+        }
         // A turn and background work pass; the rest is found all the same, so
         // that nobody waits for a move that cannot happen.
         let (busy, mut blockers): (Vec<_>, Vec<_>) = self

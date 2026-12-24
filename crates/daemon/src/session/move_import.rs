@@ -493,6 +493,13 @@ impl SessionRegistry {
             .project_of(&manifest.repository)
             .await
             .map_err(|(code, detail)| refused("move_blocked", format!("{code}: {detail}")))?;
+        // Asked again here: a take-over runs no check before it.
+        if let Some(detail) = self.arrival_refusal(&project.id, &project.repo_root).await {
+            return Err(refused(
+                "move_blocked",
+                format!("sandbox_required: {detail}"),
+            ));
+        }
         let worktrees = self
             .inner
             .worktree
