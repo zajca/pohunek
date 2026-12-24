@@ -711,6 +711,43 @@ async fn what_no_snapshot_or_resume_reaches_is_said(
     .await;
 
     what_a_memory_worktree_keeps_on_the_disk_is_offered(local, socket, repository).await;
+    a_file_added_although_it_is_ignored_comes_out(local, socket, repository).await;
+}
+
+/// git tracks an ignored file once it is added, so the snapshot holds it; its
+/// ignored neighbour stays, and an added file that is deleted again fails
+/// nothing.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn a_file_added_although_it_is_ignored_comes_out(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    repository: &Path,
+) {
+    let script = "echo build/ >> .gitignore && git add .gitignore \
+         && git -c user.name=a -c user.email=a@example.invalid commit -q -m ignore \
+         && mkdir build && printf 'forced-%s' content > build/report \
+         && printf 'unforced-%s' content > build/other && echo x > build/gone \
+         && git add -f build/report build/gone && rm build/gone";
+    let (session, left_out) =
+        submodule_session(local, socket, repository, "forced-add", script).await;
+    assert!(left_out.is_empty(), "{left_out:?}");
+    let (_, result) = result_of(local, &session).await;
+    assert_eq!(
+        result.snapshot_state,
+        protocol::SandboxSnapshotState::Taken,
+        "{result:?}"
+    );
+    let seen = crate::sandbox_take::diff_of(local, &session).await;
+    assert!(
+        seen.diff.contains("+forced-content") && !seen.diff.contains("unforced-content"),
+        "{seen:?}"
+    );
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session}),
+    )
+    .await;
 }
 
 /// The git files of a worktree in the machine's memory lie on the session

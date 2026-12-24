@@ -162,9 +162,9 @@ impl Work {
         Ok(self.line(&arguments)? != "0")
     }
 
-    /// A commit of the working tree on `head`, when it differs: tracked files
-    /// and untracked ones that are not ignored, without any folder that holds
-    /// a repository of its own.
+    /// A commit of the working tree on `head`, when it differs: tracked files,
+    /// also those added although they are ignored, and untracked ones that are
+    /// not ignored, without any folder that holds a repository of its own.
     fn snapshot(&self, head: &str) -> io::Result<Header> {
         let mut tried = 0;
         loop {
@@ -245,6 +245,7 @@ impl Work {
             input.write_all(&paths)?;
         }
         checked(add.wait_with_output()?)?;
+        self.add_staged_ignored(nested)?;
         // Git adds the move of a tracked submodule also where it is ignored.
         for (path, hash) in ignored {
             let mut entry = OsString::from(format!("160000,{hash},"));
@@ -264,6 +265,54 @@ impl Work {
                 .output()?,
         )?;
         Ok(String::from_utf8_lossy(&tree).trim().to_owned())
+    }
+
+    /// Adds to the snapshot's index the ignored files that the program's index
+    /// tracks: `git add -A` passes over one that `HEAD` does not have. Those
+    /// below a folder of `nested` are named with it.
+    fn add_staged_ignored(&self, nested: &[OsString]) -> io::Result<()> {
+        let listed = checked(
+            self.git()
+                .args(["ls-files", "--stage", "-z"])
+                .args(["--cached", "--ignored", "--exclude-standard"])
+                .stderr(Stdio::piped())
+                .output()?,
+        )?;
+        let mut paths = BTreeSet::new();
+        for entry in listed.split(|byte| *byte == 0) {
+            let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let path = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
+            // A commit pointer is no file, and a deleted one is not there to
+            // add.
+            if !entry.starts_with(b"160000 ")
+                && !nested.iter().any(|folder| path.starts_with(folder))
+                && fs::symlink_metadata(self.repository.join(path))
+                    .is_ok_and(|metadata| !metadata.is_dir())
+            {
+                paths.insert(path.as_os_str().as_bytes());
+            }
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut add = self
+            .git()
+            .env("GIT_INDEX_FILE", &self.index)
+            .args(["--literal-pathspecs", "add", "--force"])
+            .args(["--pathspec-from-file=-", "--pathspec-file-nul"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut input) = add.stdin.take() {
+            for path in paths {
+                input.write_all(path)?;
+                input.write_all(&[0])?;
+            }
+        }
+        checked(add.wait_with_output()?)?;
+        Ok(())
     }
 
     /// The folders of `nested` that `git add` has to be told to pass over, and

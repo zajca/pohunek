@@ -361,7 +361,7 @@ async fn type_line(
     .await;
 }
 
-async fn diff_of(
+pub(crate) async fn diff_of(
     local: &mut Framed<UnixStream, LinesCodec>,
     id: &protocol::SessionId,
 ) -> protocol::SessionDiffResult {
