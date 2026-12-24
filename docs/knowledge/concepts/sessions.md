@@ -1538,7 +1538,12 @@ take-back`). `pohunek session move <host>` moves a session
 
 Once the other host owns a session, the daemon moves its conversation file and
 companion directory out of the agent's store into `archive-<move_id>` below the
-daemon's move data, so the agent cannot continue it here by hand.
+daemon's move data (`$XDG_STATE_HOME/pohunek/moves`, else
+`~/.local/state/pohunek/moves`), so the agent cannot continue it here by hand.
+When the session comes back to a host whose copy may hold newer work, that
+copy's conversation goes to `kept-<move_id>` in the same directory instead. It
+does not expire, because nothing else holds that work: read it or delete it by
+hand.
 
 The plan of a move (`--dry-run`) names what keeps the content from moving, one
 line for each reason, what stays on the source (ignored files, stashes, other

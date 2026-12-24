@@ -23,8 +23,8 @@ use std::time::Duration;
 use pohunek_client::Subscription;
 use protocol::{
     event, method, AgentActivity, CustodyState, Event, MoveAwaits, MoveFinding, MoveStep,
-    ProtocolError, Request, SessionEvent, SessionId, SessionInfo, SessionListParams,
-    SessionMoveCancelParams, SessionMoveParams, SessionMoveResult, SessionState,
+    ProtocolError, Request, SessionCustody, SessionEvent, SessionId, SessionInfo,
+    SessionListParams, SessionMoveCancelParams, SessionMoveParams, SessionMoveResult, SessionState,
     SessionTakeBackParams, MOVE_COMMIT_UNANSWERED, MOVE_CONVERSATION_EXPIRED,
 };
 use serde::Serialize;
@@ -476,6 +476,14 @@ async fn drive(run: &Run<'_>) -> Result<Ending, CliError> {
 
     if run.args.cancel {
         return cancel(run, &mut client, &id, &name).await;
+    }
+    if moved_to(&session, to) {
+        let screen = Screen::default().line(
+            format!("{name} already runs on {to}"),
+            Effect::Open,
+            Place::new(to, None).attach(&name),
+        );
+        return Ok(run.ending(Outcome::Refused, Some(&id), screen));
     }
     if moving_to(&session, to) {
         run.say(&format!(
@@ -1127,7 +1135,7 @@ fn taken_back(session: &SessionInfo, named: &str, place: &Place) -> String {
     if expired {
         let cwd = session.cwd.display().to_string();
         format!(
-            "{name} is owned by this host again, but its conversation here expired.\n  start a \
+            "{name} is here again, but its conversation here expired.\n  start a \
              new session in its worktree: {}",
             place.run(&[
                 "session",
@@ -1140,7 +1148,7 @@ fn taken_back(session: &SessionInfo, named: &str, place: &Place) -> String {
         )
     } else {
         format!(
-            "{name} is owned by this host again. Resume it with: {}",
+            "{name} is here again. Resume it with: {}",
             place.run(&["session", "resume", named])
         )
     }
@@ -1328,7 +1336,7 @@ async fn allow_from_here(screen: Screen, run: &Run<'_>) -> Screen {
     let to = &run.args.to;
     match move_hosts::name_towards(run.host, to).await {
         Some(source) => screen.step(
-            "accept this host there",
+            "accept this host",
             Effect::AllowSource,
             Place::new(to, None).only_there(&["move", "allow-from", &source]),
         ),
@@ -1530,11 +1538,23 @@ fn moving_to(session: &SessionInfo, to: &str) -> bool {
         matches!(
             custody.state,
             CustodyState::Fenced | CustodyState::Releasing
-        ) && custody
-            .peer
-            .as_ref()
-            .is_some_and(|peer| peer.label.eq_ignore_ascii_case(to) || peer.host_id == to)
+        ) && names_peer(custody, to)
     })
+}
+
+/// Whether `to` has confirmed that it owns the session.
+fn moved_to(session: &SessionInfo, to: &str) -> bool {
+    session
+        .custody
+        .as_ref()
+        .is_some_and(|custody| custody.state == CustodyState::Away && names_peer(custody, to))
+}
+
+fn names_peer(custody: &SessionCustody, to: &str) -> bool {
+    custody
+        .peer
+        .as_ref()
+        .is_some_and(|peer| peer.label.eq_ignore_ascii_case(to) || peer.host_id == to)
 }
 
 /// How the move stands by `session`; `None` while it runs.

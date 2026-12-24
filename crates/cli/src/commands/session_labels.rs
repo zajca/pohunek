@@ -310,6 +310,13 @@ fn contested(
     )
 }
 
+/// Whether this host is the one that runs `info`.
+pub(super) fn runs_here(info: &SessionInfo) -> bool {
+    info.custody
+        .as_ref()
+        .is_none_or(|custody| custody.state == CustodyState::Owner)
+}
+
 /// The note of `info`, `None` for a session that is simply here. `here` and
 /// `there` name it in commands for the viewed host and for the other one.
 pub(super) fn moved_note(info: &SessionInfo, here: &str, there: &str, view: &View) -> Option<Note> {
@@ -330,8 +337,8 @@ pub(super) fn moved_note(info: &SessionInfo, here: &str, there: &str, view: &Vie
     let note = match custody.situation? {
         MoveSituation::NewerWorkOnPeer => Note::choice(
             format!(
-                "{name} {this} started from an older state than {peer_name} has. The newer work \
-                 is on {peer_name}, stopped and kept. Nothing has to be done to keep this one."
+                "{peer_name} has work of {name} that is not {this}. It is stopped and kept \
+                 there, and nothing has to be done to keep this one."
             ),
             vec![
                 Choice::new(
@@ -341,7 +348,7 @@ pub(super) fn moved_note(info: &SessionInfo, here: &str, there: &str, view: &Vie
                 )
                 .with_consequence("nothing is deleted"),
                 Choice::new(
-                    "see the newer work",
+                    "see that work",
                     peer.run(&["session", "inspect", there]),
                     Effect::Inspect,
                 ),
@@ -353,7 +360,7 @@ pub(super) fn moved_note(info: &SessionInfo, here: &str, there: &str, view: &Vie
                 .with_consequence(format!("the copy {this} is stopped and kept")),
                 // The id: a deletion must not follow a name that moved on.
                 Choice::new(
-                    "when the newer work is not needed",
+                    "when that work is not needed",
                     peer.run(&["session", "rm", &info.id.0]),
                     Effect::DeleteNewerWork,
                 )
@@ -386,8 +393,8 @@ pub(super) fn moved_note(info: &SessionInfo, here: &str, there: &str, view: &Vie
         )),
         MoveSituation::NewerWorkHere => Note::choice(
             format!(
-                "{name} runs on {peer_name} from an older state. The newer work is {this}, \
-                 stopped and kept."
+                "{name} runs on {peer_name}, which does not have all of its work. The rest is \
+                 {this}, stopped and kept."
             ),
             vec![
                 Choice::new(
@@ -401,7 +408,7 @@ pub(super) fn moved_note(info: &SessionInfo, here: &str, there: &str, view: &Vie
                     at.run(&["session", "rm", &info.id.0]),
                     Effect::DeleteNewerWork,
                 )
-                .with_consequence("deletes this copy and its newer work"),
+                .with_consequence("deletes this copy and that work"),
             ],
         ),
         MoveSituation::MovedAway => Note::line(format!(

@@ -304,10 +304,19 @@ impl SessionRegistry {
         // Work only this copy of a moved session holds goes with the session,
         // when a person says so, and no other way.
         let newer = self.newer_work_worktrees().await;
-        if let Some((_, session, peer)) = newer.iter().find(|(held, _, _)| *held == target) {
-            return Err(
-                ProtocolError::session_remove_newer_work(session, peer, "an earlier time").into(),
-            );
+        if let Some((_, session)) = newer.iter().find(|(held, _)| *held == target) {
+            let peer = session
+                .custody
+                .as_ref()
+                .and_then(|custody| custody.peer.clone())
+                .unwrap_or_else(unnamed_host);
+            return Err(ProtocolError::session_remove_newer_work(
+                session.name.as_deref().unwrap_or(&session.id.0),
+                &session.id,
+                &peer,
+                None,
+            )
+            .into());
         }
         let path = path.to_owned();
         let search_path = self.search_path_snapshot();

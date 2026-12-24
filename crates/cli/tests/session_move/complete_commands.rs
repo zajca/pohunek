@@ -52,8 +52,8 @@ fn an_inspect_of_another_host_names_that_host_in_every_command() {
     assert_eq!(code, Some(0), "{text}");
     assert!(
         text.contains(
-            "fix-login runs on desktop from an older state. The newer work is on mac-mini, \
-             stopped and kept.\n\
+            "fix-login runs on desktop, which does not have all of its work. The rest is \
+             on mac-mini, stopped and kept.\n\
              \x20 keep this one: on mac-mini, run: pohunek session take-back fix-login   (the \
              copy on desktop is stopped and kept)\n"
         ),

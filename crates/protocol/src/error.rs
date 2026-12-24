@@ -1036,14 +1036,17 @@ impl ProtocolError {
         name: &str,
         id: &crate::SessionId,
         peer: &crate::HostRef,
-        age: &str,
+        age: Option<&str>,
     ) -> Self {
+        // Only a take-over knows from how old a state the other host started.
+        let started = age.map_or_else(String::new, |age| {
+            format!(": {} was started from its state of {age}", peer.label)
+        });
         let mut error = Self::new(
             ErrorClass::Runtime,
             "session_remove_newer_work",
             format!(
-                "{name} holds newer work than {peer} has, and only this copy has it: {peer} was \
-                 started from its state of {age}",
+                "{name} holds work that {peer} does not have, and only this copy has it{started}",
                 peer = peer.label
             ),
             Some(format!(

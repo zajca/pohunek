@@ -400,7 +400,7 @@ fn take_over_answer(script: &Script, request: &Request) -> Option<Result<Value, 
                     peer_id: "peer-b".to_owned(),
                     label: TARGET.to_owned(),
                 },
-                "38 minutes ago",
+                Some("38 minutes ago"),
             )))
         }
         "session.remove" => {
@@ -2406,17 +2406,14 @@ fn a_list_gives_a_moved_session_one_line_and_an_open_choice_its_commands() {
         )],
         &[],
     );
-    assert!(
-        old.contains("The newer work is here, stopped and kept."),
-        "{old}"
-    );
+    assert!(old.contains("The rest is here, stopped and kept."), "{old}");
     // A deletion names the id: a name can move on to another session.
     assert!(
         old.contains(&format!("drop this one: pohunek session rm {SESSION} ")),
         "{old}"
     );
     let new = notes(vec![moved("owner", None, true, "running")], &[]);
-    assert!(new.contains("The newer work is on mac-mini"), "{new}");
+    assert!(new.contains("mac-mini has work of fix-login"), "{new}");
     assert!(
         new.contains(&format!("pohunek --host mac-mini session rm {SESSION}")),
         "{new}"
@@ -2529,8 +2526,8 @@ fn removal(machines: &Machines, arguments: &[&str]) -> std::process::Command {
     command
 }
 
-const LOST: &str = "fix-login holds newer work than mac-mini has, and only this copy has it: \
-                    mac-mini was started from its state of 38 minutes ago.";
+const LOST: &str = "fix-login holds work that mac-mini does not have, and only this copy has \
+                    it: mac-mini was started from its state of 38 minutes ago.";
 
 #[test]
 fn removing_newer_work_asks_once_and_a_bare_enter_keeps_it() {

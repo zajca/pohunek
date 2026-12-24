@@ -708,6 +708,43 @@ async fn a_removal_after_a_take_back_leaves_the_claim_as_the_take_back_made_it()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn removing_the_taken_copy_after_a_take_back_ends_the_note_at_the_owner() {
+    let pair = prepared("back-removed-there").await;
+    let left = worktree(&pair.source).await;
+    fs::write(left.join("later.txt"), "after the capture\n").expect("write");
+    take(&pair, &silent(), true).await.expect("take over");
+    let (_, port) = serve_as(&pair.source, "peer-b", &pair.stop).await;
+    tell_the_source(&pair, port).await;
+    stop_taken(&pair).await;
+    pair.source
+        .registry
+        .take_back(
+            &protocol::SessionTakeBackParams {
+                session_id: session(),
+                confirm: true,
+            },
+            "h-a",
+        )
+        .await
+        .expect("take back");
+    tell_the_target(&pair).await;
+    assert!(
+        newer_work_shown(&pair.source).await,
+        "the copy there ran after the take-over"
+    );
+
+    pair.target
+        .registry
+        .remove_with_consent(&session(), UnconfirmedCleanup::Refuse, true)
+        .await
+        .expect("remove the copy and its work");
+    tell_the_source(&pair, port).await;
+
+    assert!(!newer_work_shown(&pair.source).await, "that work is gone");
+    pair.stop.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_dismissed_note_of_newer_work_returns_with_newer_work_again() {
     let mut pair = prepared("dismissed").await;
     let left = worktree(&pair.source).await;

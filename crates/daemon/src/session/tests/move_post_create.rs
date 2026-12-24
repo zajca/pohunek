@@ -122,7 +122,7 @@ async fn a_required_post_create_that_fails_holds_the_agent_until_a_resume_runs_i
     assert_eq!(record.post_create, Some(PostCreate::Done));
     wait_for_file_contains(&target.root.join("resumed"), REFERENCE).await;
     // The first start that runs tells the agent, however late it comes.
-    wait_for_file_contains(&target.root.join("typed"), "post-create hook ran").await;
+    wait_for_file_contains(&target.root.join("typed"), "post-create hooks").await;
     target.registry.stop(&session()).await.expect("stop");
     stop.cancel();
 }

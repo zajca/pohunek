@@ -46,7 +46,7 @@ pub(crate) use super::session_detection::run_detection;
 use super::session_labels::{
     accept_loss, attach_ownership_label, newer_work_refusal, preparation_label,
     prepared_credentials_label, print_inspect_note, print_list_notes, removal_elsewhere,
-    render_remove_tree_human,
+    render_remove_tree_human, runs_here,
 };
 use super::{host_fanout, sandbox};
 use crate::client::{Client, PinnedHost};
@@ -2766,10 +2766,12 @@ fn render_list_footer(output: &mut String, sessions: &[&SessionInfo]) {
     // The WARN column only counts; a lost native recovery record needs its
     // recovery hint where the operator looks for the session.
     for session in sessions {
+        // A session another host runs is not recovered here; its note says so.
         if let Some(target) = session
             .native_session_id
             .as_deref()
             .or(session.native_session_path.as_deref())
+            .filter(|_| runs_here(session))
         {
             let _ = writeln!(
                 output,

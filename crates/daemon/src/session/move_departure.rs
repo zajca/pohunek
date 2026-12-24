@@ -502,7 +502,7 @@ impl SessionRegistry {
             .ok_or_else(|| {
                 vec![finding(
                     "not_a_worktree_session",
-                    "only a session in its own worktree moves; start a new session there with --branch",
+                    "it works in the checkout of the project, and only a session with a worktree of its own moves (one started with --branch)",
                 )]
             })?;
         blockers.extend(record_blockers(&record, &recovery));

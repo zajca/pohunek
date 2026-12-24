@@ -54,11 +54,10 @@ pub enum MoveSituation {
     AwaitingTarget,
     /// The session runs on the other host.
     MovedAway,
-    /// The session runs on the other host from an older state; newer work is
-    /// only here.
+    /// The session runs on the other host, which does not have work that is
+    /// here.
     NewerWorkHere,
-    /// The session runs here from an older state; the other host has newer
-    /// work.
+    /// The session runs here; the other host has work of it that is not here.
     NewerWorkOnPeer,
     /// Two hosts claim the session; a person decides.
     TwoHosts,

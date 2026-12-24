@@ -189,7 +189,8 @@ impl MoveNote {
                     text = format!("{text} {} stashes stayed there.", left.stashes);
                 }
                 if post_create_ran {
-                    text.push_str(" The repository's post-create hook ran in this worktree.");
+                    text.push_str(" The post-create hooks this host allows for the repository, if it has any, ran \
+                         in this worktree.");
                 }
                 text.push_str(if *asked {
                     " You asked for this move and have arrived: continue if work remains."

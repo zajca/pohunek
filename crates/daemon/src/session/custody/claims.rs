@@ -238,25 +238,53 @@ fn taken_over_record(
     }
 }
 
+/// The record that tells the owner the newer work of a removed copy is gone,
+/// `None` when the copy held none.
+fn newer_work_dropped(moves: Vec<MoveRecord>, custody: &Custody) -> Option<MoveRecord> {
+    let taken_over = |record: &MoveRecord| {
+        record.role == MoveRole::Source
+            && record.reason.as_deref() == Some(protocol::MOVE_NEWER_WORK_HERE)
+    };
+    // A take-over of this host's session: the move it made names the owner. A
+    // copy superseded otherwise, as the taken one after a take-back, is connected
+    // to the owner by the move custody names.
+    let (mut record, epoch, owner) = if let Some(index) = moves.iter().position(taken_over) {
+        let mut record = moves.into_iter().nth(index)?;
+        record.step = MoveStep::Away;
+        let (epoch, owner) = (record.epoch_to, record.peer.clone());
+        (record, epoch, owner)
+    } else {
+        if custody.state != CustodyState::Superseded || !custody.may_hold_newer_work {
+            return None;
+        }
+        let move_id = custody.move_id.as_deref()?;
+        let record = moves.into_iter().find(|record| record.move_id == move_id)?;
+        (record, custody.epoch, custody.peer.clone()?)
+    };
+    record.reason = Some(protocol::MOVE_NEWER_WORK_DROPPED.to_owned());
+    record.notice_epoch = Some(epoch);
+    record.notice_owner = Some(owner);
+    record.peer_acknowledged = false;
+    record.updated_at = timestamp_now();
+    Some(record)
+}
+
 /// How long ago the checkpoint `id` was captured, which its id records.
-fn age_of_capture(id: Option<&str>) -> String {
-    let Some(seconds) = id
+fn age_of_capture(id: Option<&str>) -> Option<String> {
+    let seconds = id
         .and_then(|id| ulid::Ulid::from_string(id).ok())
         .and_then(|id| id.datetime().elapsed().ok())
-        .map(|age| age.as_secs())
-    else {
-        return "an earlier time".to_owned();
-    };
+        .map(|age| age.as_secs())?;
     let counted = |count: u64, unit: &str| {
         let plural = if count == 1 { "" } else { "s" };
         format!("{count} {unit}{plural} ago")
     };
-    match seconds {
+    Some(match seconds {
         0..=59 => "less than a minute ago".to_owned(),
         60..=3599 => counted(seconds / 60, "minute"),
         3600..=86_399 => counted(seconds / 3600, "hour"),
         _ => counted(seconds / 86_400, "day"),
-    }
+    })
 }
 
 /// The record of a take-back of a session whose move has none here.
@@ -999,8 +1027,8 @@ impl SessionRegistry {
         if let Some(custody) = &custody {
             self.withdraw_untold_take_over(id, custody).await;
         }
-        if superseded {
-            self.note_newer_work_dropped(id).await;
+        if let Some(custody) = custody.as_ref().filter(|_| superseded) {
+            self.note_newer_work_dropped(id, custody).await;
         }
         // The removal stands; a later move here would run into the files.
         if let Err(error) = self.put_away_removed(held).await {
@@ -1069,7 +1097,7 @@ impl SessionRegistry {
             &name,
             id,
             &peer,
-            &age_of_capture(checkpoint.as_deref()),
+            age_of_capture(checkpoint.as_deref()).as_deref(),
         ))
     }
 
@@ -1106,22 +1134,13 @@ impl SessionRegistry {
     }
 
     /// Queues the word that the copy of `id` with newer work was removed here.
-    /// The caller has removed the session.
-    pub(crate) async fn note_newer_work_dropped(&self, id: &SessionId) {
+    /// The caller has removed the session, whose custody was `custody`.
+    pub(crate) async fn note_newer_work_dropped(&self, id: &SessionId, custody: &Custody) {
         let _guard = self.lock_lifecycle(id).await;
         let noted = async {
-            let Some(mut record) = self.session_moves(id).await?.into_iter().find(|record| {
-                record.role == MoveRole::Source
-                    && record.reason.as_deref() == Some(protocol::MOVE_NEWER_WORK_HERE)
-            }) else {
+            let Some(record) = newer_work_dropped(self.session_moves(id).await?, custody) else {
                 return Ok(());
             };
-            record.reason = Some(protocol::MOVE_NEWER_WORK_DROPPED.to_owned());
-            record.step = MoveStep::Away;
-            record.notice_epoch = Some(record.epoch_to);
-            record.notice_owner = Some(record.peer.clone());
-            record.peer_acknowledged = false;
-            record.updated_at = timestamp_now();
             self.write_claim(id, None, std::slice::from_ref(&record))
                 .await
         };
