@@ -424,7 +424,7 @@ const ALLOW_LIST: &[Entry] = &[
     "\".claude.json\",",
     "\".codex\",",
     "\".hermes\",",
-    "\".claude.json\",",
+    "const COPIED_LOGIN_FILE: &str = \".claude.json\";",
     "let agents = [\"CLAUDE_CONFIG_DIR\", \"CODEX_HOME\", \"PI_CODING_AGENT_DIR\"]",
 ]),
         Owner::Data,

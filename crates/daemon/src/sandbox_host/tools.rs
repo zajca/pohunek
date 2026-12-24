@@ -142,12 +142,10 @@ const CARGO_HOME_MARKS: &[&str] = &["registry", "bin/cargo"];
 /// Names of the files agents keep their login in. An agent's home can lie
 /// anywhere, moved by what only a shell knows, so below a folder of
 /// `[sandbox] read` a file of such a name is left out wherever it is.
-const LOGIN_FILES: &[&str] = &[
-    "auth.json",
-    ".credentials.json",
-    "oauth_creds.json",
-    ".claude.json",
-];
+const LOGIN_FILES: &[&str] = &["auth.json", ".credentials.json", "oauth_creds.json"];
+/// One more, of which every file whose name starts with it is left out too:
+/// its agent keeps dated copies beside it.
+const COPIED_LOGIN_FILE: &str = ".claude.json";
 
 /// The folders of the home the XDG variables move.
 const XDG_ROOTS: &[(&str, &str)] = &[
@@ -749,8 +747,11 @@ fn places_below(folder: &Path) -> Vec<PathBuf> {
             TOOL_HOMES.iter().filter_map(move |home| {
                 let rest = Path::new(pattern).strip_prefix(home).ok()?;
                 let settings = CARGO_SETTINGS.iter().any(|name| rest == Path::new(name));
-                (!rest.as_os_str().is_empty() && (cargo_home || !settings))
-                    .then(|| folder.join(rest))
+                let place = folder.join(rest);
+                // Cargo's own are files: a folder of such a name is another's.
+                let another = *home == ".cargo" && is_directory(&place);
+                (!rest.as_os_str().is_empty() && !another && (cargo_home || !settings))
+                    .then_some(place)
             })
         })
         .collect();
@@ -1000,34 +1001,46 @@ impl Walk<'_> {
     }
 }
 
+/// The places of the tool homes, each relative to its home.
+fn home_places() -> impl Iterator<Item = &'static Path> {
+    EXCLUDED
+        .iter()
+        .flat_map(|pattern| {
+            TOOL_HOMES
+                .iter()
+                .filter_map(move |home| Path::new(pattern).strip_prefix(home).ok())
+        })
+        .filter(|rest| !rest.as_os_str().is_empty())
+}
+
 /// Whether `path`, in the folder of `[sandbox] read` at `root`, is a login
 /// file of an agent, or a place of credentials of a tool home that lies at any
-/// depth of that folder.
+/// depth of that folder. A place of more than one name shows its home also
+/// above the folder, which can lie inside one.
 fn is_place_within(root: &Path, path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default();
-    if LOGIN_FILES.iter().any(|login| name == *login) {
+    if LOGIN_FILES.iter().any(|login| name == *login)
+        || name
+            .as_encoded_bytes()
+            .starts_with(COPIED_LOGIN_FILE.as_bytes())
+    {
         return true;
     }
-    path.ancestors()
-        .skip(1)
-        .take_while(|home| home.starts_with(root))
-        .any(|home| {
-            let Ok(below) = path.strip_prefix(home) else {
-                return false;
-            };
-            EXCLUDED.iter().any(|pattern| {
-                TOOL_HOMES.iter().any(|tool| {
-                    Path::new(pattern)
-                        .strip_prefix(tool)
-                        .is_ok_and(|rest| is_place_of(home, below, rest))
-                })
-            })
-        })
+    path.ancestors().skip(1).any(|home| {
+        let Ok(below) = path.strip_prefix(home) else {
+            return false;
+        };
+        let inside = home.starts_with(root);
+        home_places()
+            .filter(|rest| inside || rest.components().count() > 1)
+            .any(|rest| is_place_of(home, below, rest))
+    })
 }
 
 /// Whether `below`, relative to the folder `home`, is the place `rest` of a
 /// tool home there. A place of one plain name needs a sign that `home` is that
-/// tool's, as any folder can hold a file of such a name.
+/// tool's, as any folder can hold a file of such a name. Cargo keeps its
+/// settings and tokens in files, so a folder of one of these names is not its.
 fn is_place_of(home: &Path, below: &Path, rest: &Path) -> bool {
     let mut parts = below.components();
     let same = rest.components().all(|wanted| {
@@ -1044,16 +1057,23 @@ fn is_place_of(home: &Path, below: &Path, rest: &Path) -> bool {
     let cargo = CARGO_HOME_MARKS
         .iter()
         .any(|mark| fs::symlink_metadata(home.join(mark)).is_ok());
+    let folder = is_directory(&home.join(below));
     if CARGO_SETTINGS.iter().any(|name| rest == Path::new(name)) {
-        return cargo;
+        return cargo && !folder;
+    }
+    // uv keeps a folder of this name, with a file of tokens in it.
+    if folder {
+        return home.file_name().is_some_and(|name| name == "uv")
+            || fs::symlink_metadata(home.join(below).join("credentials.toml")).is_ok();
     }
     cargo
         || home.file_name().is_some_and(|name| name == "uv")
         || fs::symlink_metadata(home.join("credentials.toml")).is_ok()
 }
 
-/// Where the links below `root` that are places of credentials lead: what one
-/// names must not arrive under another name.
+/// Where the links below `root` that are places of credentials lead, and the
+/// places that lie behind a link to a folder: neither must arrive under another
+/// name.
 fn linked_places(root: &Path, deadline: Deadline) -> io::Result<Vec<PathBuf>> {
     let mut targets = Vec::new();
     let mut pending = vec![root.to_path_buf()];
@@ -1070,12 +1090,50 @@ fn linked_places(root: &Path, deadline: Deadline) -> io::Result<Vec<PathBuf>> {
             let path = entry.path();
             if kind.is_dir() {
                 pending.push(path);
-            } else if kind.is_symlink() && is_place_within(root, &path) {
-                targets.extend(fs::canonicalize(&path).ok());
+            } else if kind.is_symlink() {
+                let Ok(target) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if is_place_within(root, &path) {
+                    targets.push(target);
+                } else if target.is_dir() {
+                    targets.extend(places_through(&path, &target));
+                }
             }
         }
     }
     Ok(targets)
+}
+
+/// The places of the tool homes that lie behind the link at `link` to the
+/// folder `target`, where they are on this host: a version that a tool manager
+/// links in is still that version.
+fn places_through(link: &Path, target: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for home in link.ancestors().skip(1) {
+        let Ok(below) = link.strip_prefix(home) else {
+            continue;
+        };
+        let depth = below.components().count();
+        for place in home_places() {
+            let wanted: Vec<_> = place.components().collect();
+            let on_the_way = depth < wanted.len()
+                && wanted
+                    .iter()
+                    .zip(below.components())
+                    .all(|(wanted, part)| wanted.as_os_str() == "*" || *wanted == part);
+            if !on_the_way {
+                continue;
+            }
+            let rest: PathBuf = wanted[depth..].iter().collect();
+            found.extend(
+                expanded(&target.join(rest))
+                    .iter()
+                    .filter_map(|place| fs::canonicalize(place).ok()),
+            );
+        }
+    }
+    found
 }
 
 /// The tree a disk is written from. It goes with its owner, so that no way out

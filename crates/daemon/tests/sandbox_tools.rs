@@ -164,6 +164,57 @@ async fn session_reading(
     (notes, copies)
 }
 
+/// Writes tool homes and agent homes further down `settings`, what only looks
+/// like a Cargo home and folders named from inside a tool home; returns the
+/// folders to name beside `settings`.
+fn lookalike_layouts(directory: &Path, settings: &Path) -> [PathBuf; 3] {
+    // Tool homes and agent homes further down, moved there by what only a
+    // shell knows.
+    for place in [
+        "opt/cargo/credentials.toml",
+        "opt/cargo/config.toml",
+        // What a link at a place of credentials names.
+        "opt/cargo/kept",
+        "opt/nvm/versions/node/20/etc/npmrc",
+        "agents/codex/auth.json",
+        "agents/claude/.credentials.json",
+        "agents/claude/.claude.json",
+        // A copy the agent made of its file.
+        "agents/claude/backups/.claude.json.backup.1",
+        "agents/gemini/oauth_creds.json",
+        // A version of a tool home further down that is a link to where it
+        // was installed.
+        "opt/node-21/etc/npmrc",
+    ] {
+        write(&settings.join(place), WITHHELD);
+    }
+    std::os::unix::fs::symlink("kept", settings.join("opt/cargo/config"))
+        .expect("link a settings file");
+    write(&settings.join("opt/cargo/bin/cargo"), ARRIVES);
+    write(&settings.join("deeper/config.toml"), ARRIVES);
+    write(&settings.join("opt/node-21/etc/control"), ARRIVES);
+    let installs = settings.join("opt/mise/installs/node");
+    std::fs::create_dir_all(&installs).expect("create a folder");
+    std::os::unix::fs::symlink(settings.join("opt/node-21"), installs.join("21"))
+        .expect("link a version");
+    // A folder that only looks like a Cargo home: its `config` is a folder.
+    let office = directory.join("office");
+    for folder in [&office, &settings.join("lib/share")] {
+        write(&folder.join("registry/entry"), ARRIVES);
+        write(&folder.join("config/item"), ARRIVES);
+    }
+    // Folders named from inside a tool home.
+    let inside = directory.join("inside");
+    let version = inside.join("nvm/versions/node/22");
+    let venv = inside.join("venv");
+    for place in [version.join("etc/npmrc"), venv.join("pip.conf")] {
+        write(&place, WITHHELD);
+    }
+    write(&version.join("etc/control"), ARRIVES);
+    write(&venv.join("control"), ARRIVES);
+    [office, version, venv]
+}
+
 /// No file at a place a credential can be reaches the guest, also when
 /// `[sandbox] read` names the folder around it and when a tool's folder is a
 /// link to another place.
@@ -207,23 +258,7 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
         write(&settings.join(file), ARRIVES);
     }
     write(&settings.join("credentials.toml"), WITHHELD);
-    // Tool homes and agent homes further down, moved there by what only a
-    // shell knows.
-    for place in [
-        "opt/cargo/credentials.toml",
-        "opt/cargo/config.toml",
-        // What a link at a place of credentials names.
-        "opt/cargo/kept",
-        "opt/nvm/versions/node/20/etc/npmrc",
-        "agents/codex/auth.json",
-        "agents/claude/.credentials.json",
-    ] {
-        write(&settings.join(place), WITHHELD);
-    }
-    std::os::unix::fs::symlink("kept", settings.join("opt/cargo/config"))
-        .expect("link a settings file");
-    write(&settings.join("opt/cargo/bin/cargo"), ARRIVES);
-    write(&settings.join("deeper/config.toml"), ARRIVES);
+    let [office, version, venv] = lookalike_layouts(directory.path(), &settings);
     let mut environment = ProcessEnv::lock();
     environment.remove("CARGO_HOME");
     // A version that is a link to where it was installed.
@@ -248,6 +283,7 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
     read.push(moved.clone());
     read.push(linked.clone());
     read.push(settings.clone());
+    read.extend([office.clone(), version, venv]);
 
     let marker = |text: &str| {
         let (first, rest) = text.split_at(4);
@@ -255,8 +291,11 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
         format!("{first}\"\"{rest}")
     };
     let script = format!(
-        "cd $HOME; echo withheld:$(grep -rl {} $HOME/.. {moved} {linked} {settings} \
+        "cd $HOME; echo withheld:$(grep -rl {} $HOME/.. {moved} {linked} {settings} {inside} \
          2>/dev/null | wc -l); m=0; for f in {} {moved}/bin/control {linked}/etc/control \
+         {settings}/opt/node-21/etc/control {settings}/lib/share/config/item \
+         {office}/config/item {inside}/nvm/versions/node/22/etc/control \
+         {inside}/venv/control \
          {settings}/config {settings}/config.toml {settings}/deeper/config.toml \
          {settings}/opt/cargo/bin/cargo; do \
          grep -q {} $f || {{ echo gone $f; m=$((m+1)); }}; done; echo missing:$m; echo look\"\"ed",
@@ -266,6 +305,8 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
         moved = moved.display(),
         linked = linked.display(),
         settings = settings.display(),
+        office = office.display(),
+        inside = directory.path().join("inside").display(),
     );
     let _ = session_reading(
         "credentials",
