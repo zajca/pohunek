@@ -1835,7 +1835,7 @@ async fn a_working_agent_is_told_what_waiting_does_not_solve() {
         running(&source).await.then_some(())
     })
     .await;
-    source.registry.note_input(&session());
+    source.registry.prompt_arrives(&session()).await;
 
     let Err(found) = source.registry.departure(&session(), false).await else {
         panic!("a detached head does not move");
