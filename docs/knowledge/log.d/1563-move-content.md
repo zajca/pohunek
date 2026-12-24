@@ -6,3 +6,8 @@ table (feature `transfer-v1`, see
 Code, Codex and Pi packages declare it. `service.toml` takes an optional
 `[move]` table with the size, age and time limits of a move (see
 [setup](guides/setup.md)).
+
+A move names each reason its content cannot travel, warns about what stays and
+about untracked files that look like credentials, keeps closed file permissions,
+refuses a target that lacks a git filter of the worktree, and checks the size
+before the agent stops ([sessions](concepts/sessions.md#custody)).

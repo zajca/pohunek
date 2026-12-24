@@ -86,7 +86,7 @@ pub(crate) fn admin_lock(repo: &Path, git: &GitScope) -> Result<Arc<AdminLock>, 
 /// bound by [`GIT_COMMAND_TIMEOUT`], so a stuck sibling cannot pin this blocking
 /// thread forever. The lock protects no data, so a poisoned lock (a panicking
 /// holder) is still usable.
-pub(super) fn lock_within(
+pub(crate) fn lock_within(
     lock: &AdminLock,
     timeout: Duration,
 ) -> Result<RwLockWriteGuard<'_, ()>, String> {

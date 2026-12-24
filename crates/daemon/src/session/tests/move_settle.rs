@@ -37,7 +37,7 @@ async fn releasing(tag: &str) -> Rig {
     rig.settle(&snapshot).await;
     rig.registry
         .begin_source_move(SourceMoveRequest {
-            move_id: "01JSETT1E00000000000000001".to_owned(),
+            move_id: "01J0000000000000000000M001".to_owned(),
             session_id: rig.session.id.clone(),
             peer: target_ref(),
             requested_by: MoveRequester::Owner,
@@ -55,7 +55,7 @@ async fn releasing(tag: &str) -> Rig {
     ] {
         rig.registry
             .advance_source_move(
-                "01JSETT1E00000000000000001",
+                "01J0000000000000000000M001",
                 step,
                 SourceProgress::default(),
             )
@@ -87,7 +87,7 @@ fn links_to(port: u16) -> PeerLinks {
 fn committed(session_id: &SessionId) -> MoveRecord {
     MoveRecord {
         schema_version: crate::store::STORE_SCHEMA_VERSION,
-        move_id: "01JSETT1E00000000000000001".to_owned(),
+        move_id: "01J0000000000000000000M001".to_owned(),
         session_id: session_id.0.clone(),
         role: MoveRole::Target,
         epoch_from: 0,
@@ -162,7 +162,7 @@ async fn a_releasing_move_waits_for_the_target_and_follows_its_answer() {
     assert!(!settler.pass().await);
     assert_eq!(custody(&rig), (CustodyState::Owner, 0));
     let recorded = Store::new(target.config.path().join("metadata.jsonl"))
-        .load_move("01JSETT1E00000000000000001")
+        .load_move("01J0000000000000000000M001")
         .expect("target moves")
         .expect("the revocation is recorded");
     assert_eq!(recorded.outcome, Some(MoveOutcome::Revoked));
@@ -184,7 +184,7 @@ async fn a_releasing_move_waits_for_the_target_and_follows_its_answer() {
         ("target", target.config.path().join("metadata.jsonl")),
     ] {
         let recorded = Store::new(path)
-            .load_move("01JSETT1E00000000000000001")
+            .load_move("01J0000000000000000000M001")
             .expect("moves")
             .expect("the move");
         assert!(recorded.peer_acknowledged, "{end}");
@@ -236,21 +236,21 @@ async fn an_old_move_is_forgotten_only_once_no_host_will_ask_about_it() {
     let store = Store::new(rig.store_path());
     // The move custody names, acknowledged and long past.
     let mut named = store
-        .load_move("01JSETT1E00000000000000001")
+        .load_move("01J0000000000000000000M001")
         .expect("moves")
         .expect("the move");
     "2026-01-01T00:00:00Z".clone_into(&mut named.updated_at);
     store.record_move(&named).expect("back-dated");
-    let mut unheard = settled("01JSETT1E00000000000000014", "s-gone");
+    let mut unheard = settled("01J0000000000000000000M009", "s-gone");
     unheard.peer_acknowledged = false;
-    let mut heard = settled("01JSETT1E00000000000000010", "s-gone");
+    let mut heard = settled("01J0000000000000000000M004", "s-gone");
     heard.peer_acknowledged = true;
     let mut starting = heard.clone();
-    starting.move_id = "01JSETT1E00000000000000013".to_owned();
+    starting.move_id = "01J0000000000000000000M008".to_owned();
     starting.step = MoveStep::Starting;
-    let mut noticed = revoked("01JSETT1E00000000000000011", "s-gone");
+    let mut noticed = revoked("01J0000000000000000000M005", "s-gone");
     noticed.notice_epoch = Some(3);
-    let mut young = revoked("01JSETT1E00000000000000015", "s-gone");
+    let mut young = revoked("01J0000000000000000000M010", "s-gone");
     young.updated_at = timestamp_now();
     for record in [
         &unheard,
@@ -258,7 +258,7 @@ async fn an_old_move_is_forgotten_only_once_no_host_will_ask_about_it() {
         &starting,
         &noticed,
         &young,
-        &revoked("01JSETT1E00000000000000012", "s-gone"),
+        &revoked("01J0000000000000000000M006", "s-gone"),
     ] {
         store.record_move(record).expect("recorded");
     }
@@ -267,11 +267,11 @@ async fn an_old_move_is_forgotten_only_once_no_host_will_ask_about_it() {
     assert_eq!(
         recorded(&store),
         [
-            "01JSETT1E00000000000000001",
-            "01JSETT1E00000000000000011",
-            "01JSETT1E00000000000000013",
-            "01JSETT1E00000000000000014",
-            "01JSETT1E00000000000000015"
+            "01J0000000000000000000M001",
+            "01J0000000000000000000M005",
+            "01J0000000000000000000M008",
+            "01J0000000000000000000M009",
+            "01J0000000000000000000M010"
         ]
     );
     // Over the count, only what answers alike without its record goes early.
@@ -281,10 +281,10 @@ async fn an_old_move_is_forgotten_only_once_no_host_will_ask_about_it() {
     assert_eq!(
         recorded(&store),
         [
-            "01JSETT1E00000000000000001",
-            "01JSETT1E00000000000000011",
-            "01JSETT1E00000000000000013",
-            "01JSETT1E00000000000000014"
+            "01J0000000000000000000M001",
+            "01J0000000000000000000M005",
+            "01J0000000000000000000M008",
+            "01J0000000000000000000M009"
         ]
     );
 }

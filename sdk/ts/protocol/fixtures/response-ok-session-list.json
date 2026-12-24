@@ -82,6 +82,9 @@
       "output_force_closed": true,
       "pid": 42424,
       "preparation": {
+        "credential_files": [
+          ".env"
+        ],
         "paused": "limit",
         "peer": {
           "host_id": "h-desk",

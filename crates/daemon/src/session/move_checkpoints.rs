@@ -68,8 +68,13 @@ impl SessionRegistry {
             })
             .max_by(|one, other| one.updated_at.cmp(&other.updated_at))
             .map(|record| {
+                let (prepared_at, credential_files) =
+                    record.complete.map_or((None, Vec::new()), |slot| {
+                        (Some(slot.captured_at), slot.credential_files)
+                    });
                 Box::new(SessionPreparation {
-                    prepared_at: record.complete.map(|slot| slot.captured_at),
+                    prepared_at,
+                    credential_files,
                     peer: record.peer,
                     paused: record.paused,
                 })
@@ -322,6 +327,7 @@ impl SessionRegistry {
         let mut slot = new_slot(checkpoint_id, epoch);
         slot.repository = Some(departure.repository.clone());
         slot.kept_in = Some(departure.worktree.repository.display().to_string());
+        slot.credential_files.clone_from(&departure.credentials);
         record.pending = Some(slot);
         record.sent.push(SentCheckpoint {
             checkpoint_id: checkpoint_id.to_owned(),
@@ -486,7 +492,8 @@ impl SessionRegistry {
         self.with_store(crate::store::Store::load_checkpoints).await
     }
 
-    /// Records why the preparation of `session_id` for `peer` stands still.
+    /// Records why the preparation of `session_id` for `peer` stands still,
+    /// also when nothing was ever sent.
     pub(crate) async fn pause_preparation(
         &self,
         session_id: &SessionId,
@@ -494,12 +501,13 @@ impl SessionRegistry {
         reason: &str,
     ) -> Result<(), ProtocolError> {
         let _guard = self.lock_lifecycle(session_id).await;
-        let Some(mut record) = self
+        let mut record = self
             .prepared_record(session_id, MoveRole::Source, peer)
             .await?
-        else {
+            .unwrap_or_else(|| new_record(session_id, MoveRole::Source, peer));
+        if record.paused.as_deref() == Some(reason) {
             return Ok(());
-        };
+        }
         record.paused = Some(reason.to_owned());
         self.write_prepared(record).await
     }

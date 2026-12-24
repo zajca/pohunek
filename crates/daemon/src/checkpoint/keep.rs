@@ -23,7 +23,6 @@ use super::manifest::CodeSection;
 use super::snapshot::{is_object_id, read_bundle_header};
 use super::staging::Area;
 use super::{validate_id, ContentError, Context, Scratch};
-use crate::worktree::{admin_lock, share_within, GIT_COMMAND_TIMEOUT};
 
 /// The first words of every message this module writes.
 const MESSAGE_PREFIX: &str = "pohunek preparation";
@@ -99,7 +98,7 @@ pub fn keep_bundle(
     let message = preparation.message()?;
     check_link(code, prepared)?;
     let scratch = Scratch::create(area.path())?;
-    let git = Git::new(context, repo, scratch.path());
+    let git = Git::new(context, repo, scratch.path()).durable();
     let bundle = check_bundle(&git, code, area, preparation.checkpoint_id)?;
     let pack = bundled_pack(&git, &bundle)?;
     keep_pack(&git, &pack, &message, &["--fix-thin", "--strict"])
@@ -157,7 +156,7 @@ pub fn release_kept(
 }
 
 /// The pack a checked bundle carries behind its header, as a file of its own.
-fn bundled_pack(git: &Git<'_>, bundle: &Path) -> Result<PathBuf, ContentError> {
+pub(super) fn bundled_pack(git: &Git<'_>, bundle: &Path) -> Result<PathBuf, ContentError> {
     let offset = read_bundle_header(bundle)?.pack_offset;
     let pack = git.scratch_file();
     let mut source = File::open(bundle).map_err(ContentError::io("open the bundle"))?;
@@ -170,6 +169,7 @@ fn bundled_pack(git: &Git<'_>, bundle: &Path) -> Result<PathBuf, ContentError> {
 }
 
 /// Indexes `pack` into the repository, held by `message` from the first moment.
+/// It reads no worktree, so it takes no repository lock.
 fn keep_pack(
     git: &Git<'_>,
     pack: &Path,
@@ -180,8 +180,6 @@ fn keep_pack(
         command: "index-pack".to_owned(),
         message,
     };
-    let lock = admin_lock(git.repo(), &git.scope()).map_err(failed)?;
-    let _shared = share_within(&lock, GIT_COMMAND_TIMEOUT).map_err(failed)?;
     let keep = format!("--keep={message}");
     let mut args = vec!["index-pack", "--stdin"];
     args.extend_from_slice(extra);

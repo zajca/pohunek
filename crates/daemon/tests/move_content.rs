@@ -14,11 +14,11 @@ use package::directory::build_directory_archive;
 use package::{read_archive, Limits};
 use pohunek_daemon::agent::host::{definition_from_archive, Transfer};
 use pohunek_daemon::checkpoint::{
-    export_conversation, import_code, inspect, install_conversation, keep_bundle, keep_captured,
-    release_kept, release_refs, snapshot, target_haves, Area, CodeSection, ContentError, Context,
-    ConversationSection, Destination, HostRef, ImportRequest, Imported, KeptWorktree, Manifest,
-    ManifestParts, PartRole, Preparation, RuntimeSection, Snapshot, SnapshotRequest, Staging,
-    BUNDLE_PART,
+    export_conversation, import_code, import_code_journaled, inspect, install_conversation,
+    keep_bundle, keep_captured, release_kept, snapshot, target_haves, Area, CodeSection,
+    ContentError, Context, ConversationSection, Destination, HostRef, ImportRequest, Imported,
+    KeptWorktree, Manifest, ManifestParts, PartRole, Preparation, RuntimeSection, Snapshot,
+    SnapshotRequest, Staging, BUNDLE_PART,
 };
 use pohunek_service_config::{MoveLimits, DEFAULT_MOVE_LIMITS};
 use pohunek_test_support::{tempdir, workspace_root};
@@ -387,15 +387,171 @@ fn every_kind_of_change_arrives_identical_and_no_repository_program_runs() {
         "",
         "the capture left a ref"
     );
-    release_refs(&context, &hosts.source, out.path(), MOVE).expect("release");
     assert_eq!(files(&hosts.worktree), before_files);
     assert_eq!(std::fs::read(&index_path).expect("index"), index);
     assert_eq!(state_of(&hosts.source), (refs, worktrees, stash));
     assert_eq!(
         git(&hosts.target, &["for-each-ref", "refs/pohunek"]),
         "",
-        "the move refs are gone"
+        "the import wrote a ref"
     );
+    assert_eq!(
+        keep_files(&hosts.target),
+        0,
+        "a pack of the import stays kept"
+    );
+}
+
+/// The `.keep` files of `repo`'s packs.
+fn keep_files(repo: &Path) -> usize {
+    let packs = PathBuf::from(git(
+        repo,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects/pack",
+        ],
+    ));
+    std::fs::read_dir(packs).map_or(0, |entries| {
+        entries
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "keep"))
+            })
+            .count()
+    })
+}
+
+/// A `git` that notes the move refs of `watched` whenever a bundle is written,
+/// then runs the real one. It stands for a daemon that ends at that moment.
+fn recording_git(root: &Path, watched: &Path, seen: &Path) -> Context {
+    let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|dir| dir.join("git"))
+        .find(|git| git.is_file())
+        .expect("git on PATH");
+    let bin = root.join("recording-bin");
+    std::fs::create_dir(&bin).expect("bin");
+    std::fs::write(
+        bin.join("git"),
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *'bundle create'*)\n  env -u GIT_DIR -u GIT_INDEX_FILE \
+             '{real}' -C '{watched}' for-each-ref refs/pohunek >>'{seen}' ;;\nesac\n\
+             exec '{real}' \"$@\"\n",
+            real = real.display(),
+            watched = watched.display(),
+            seen = seen.display(),
+        ),
+    )
+    .expect("script");
+    set_executable(&bin.join("git"));
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").expect("PATH"));
+    Context::new(Some(path), DEFAULT_MOVE_LIMITS)
+}
+
+#[test]
+fn a_capture_never_writes_a_ref_in_the_persons_repository() {
+    let hosts = Hosts::new();
+    hosts.work();
+    let seen = hosts.root.join("seen");
+    std::fs::write(&seen, "").expect("log");
+    let context = recording_git(&hosts.root, &hosts.source, &seen);
+    let area = hosts.staging("source");
+
+    capture(&context, &hosts.worktree, &hosts.target, &area, MOVE);
+
+    assert_eq!(std::fs::read_to_string(seen).expect("log"), "");
+}
+
+/// A bundle whose history, but neither of the two move commits, holds a tree
+/// with an entry that would enter git.
+fn crafted_history(hosts: &Hosts, into: &Area) -> CodeSection {
+    let source = &hosts.source;
+    let base = git(source, &["rev-parse", "main"]);
+    let bad = crafted(hosts, ".GIT", &hosts.staging("crafted"));
+    let good_tree = git(source, &["rev-parse", "main^{tree}"]);
+    let past = git(
+        source,
+        &[
+            "commit-tree",
+            &git(
+                source,
+                &["rev-parse", &format!("{}^{{tree}}", bad.index_commit)],
+            ),
+            "-p",
+            &base,
+            "-m",
+            "past",
+        ],
+    );
+    let head = git(
+        source,
+        &["commit-tree", &good_tree, "-p", &past, "-m", "head"],
+    );
+    let index = git(
+        source,
+        &["commit-tree", &good_tree, "-p", &head, "-m", "index"],
+    );
+    let worktree = git(
+        source,
+        &["commit-tree", &good_tree, "-p", &index, "-m", "tree"],
+    );
+    let reference = format!("refs/pohunek/move/{MOVE}/worktree");
+    git(source, &["update-ref", &reference, &worktree]);
+    let bundle = hosts.root.join("history.bundle");
+    git(
+        source,
+        &[
+            "bundle",
+            "create",
+            bundle.to_str().expect("utf-8"),
+            &reference,
+            &format!("^{base}"),
+        ],
+    );
+    let bytes = std::fs::read(bundle).expect("bundle");
+    let code = CodeSection {
+        branch: "feature".to_owned(),
+        head,
+        index_commit: index,
+        worktree_commit: worktree,
+        linked: None,
+        intent_to_add: Vec::new(),
+        private: Vec::new(),
+        bundle: pohunek_daemon::checkpoint::BundlePart {
+            size: bytes.len() as u64,
+            sha256: sha(&bytes),
+            prerequisites: vec![base],
+        },
+    };
+    let mut writer = into
+        .writer(BUNDLE_PART, code.bundle.size, &code.bundle.sha256, 0, None)
+        .expect("writer");
+    writer.write(&bytes).expect("write");
+    writer.finish().expect("verified");
+    code
+}
+
+#[test]
+fn an_unsafe_tree_anywhere_in_the_received_history_is_refused() {
+    let hosts = Hosts::new();
+    let context = context();
+    let into = hosts.staging("target");
+    let code = crafted_history(&hosts, &into);
+    let before = state_of(&hosts.target);
+    let arrived = hosts.root.join("arrived");
+
+    let Err(error) = import(&context, &hosts.target, &code, &into, &arrived, None, MOVE) else {
+        panic!("the history was accepted");
+    };
+
+    assert_eq!(error.refusal_code(), Some("broken_bundle"), "{error}");
+    assert_eq!(state_of(&hosts.target), before);
+    assert!(!arrived.exists());
+    assert_eq!(keep_files(&hosts.target), 0);
 }
 
 /// A capture of `hosts`, linked to `link`.
@@ -1133,6 +1289,7 @@ fn crafted(hosts: &Hosts, name: &str, into: &Area) -> CodeSection {
         worktree_commit: worktree,
         linked: None,
         intent_to_add: Vec::new(),
+        private: Vec::new(),
         bundle: pohunek_daemon::checkpoint::BundlePart {
             size: bytes.len() as u64,
             sha256: sha(&bytes),
@@ -1275,6 +1432,7 @@ fn a_manifest_is_read_only_in_its_exact_form() {
         worktree_commit: "c".repeat(40),
         linked: None,
         intent_to_add: Vec::new(),
+        private: Vec::new(),
         bundle: pohunek_daemon::checkpoint::BundlePart {
             size: 1,
             sha256: "d".repeat(64),
@@ -1783,4 +1941,194 @@ fn large_file_content_of_a_kept_worktree_is_never_replaced_by_its_pointer() {
         std::fs::read_to_string(hosts.worktree.join("asset.bin")).expect("kept"),
         large
     );
+}
+
+/// The permission bits of `path` below `root`.
+fn mode_of(root: &Path, path: &str) -> u32 {
+    std::fs::metadata(root.join(path))
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+fn set_mode(root: &Path, path: &str, mode: u32) {
+    std::fs::set_permissions(root.join(path), std::fs::Permissions::from_mode(mode))
+        .expect("chmod");
+}
+
+#[test]
+fn a_file_closed_to_others_arrives_closed() {
+    let hosts = Hosts::new();
+    write(&hosts.worktree, "key.local", "invented\n");
+    set_mode(&hosts.worktree, "key.local", 0o600);
+    write(&hosts.worktree, "unstaged.txt", "changed\n");
+    set_mode(&hosts.worktree, "unstaged.txt", 0o640);
+    write(&hosts.worktree, "open.txt", "open\n");
+    set_mode(&hosts.worktree, "open.txt", 0o644);
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let taken = capture(&context, &hosts.worktree, &hosts.target, &out, MOVE);
+    send_bundle(&out, &into, &taken.code);
+    let arrived = hosts.root.join("arrived");
+
+    import(
+        &context,
+        &hosts.target,
+        &taken.code,
+        &into,
+        &arrived,
+        None,
+        MOVE,
+    )
+    .expect("import");
+
+    assert_eq!(mode_of(&arrived, "key.local"), 0o600);
+    assert_eq!(mode_of(&arrived, "unstaged.txt"), 0o640);
+    assert_eq!(mode_of(&arrived, "open.txt") & 0o400, 0o400);
+}
+
+#[test]
+fn an_undone_way_back_gives_the_kept_files_their_permissions_again() {
+    let hosts = Hosts::new();
+    write(&hosts.worktree, "key.local", "invented\n");
+    set_mode(&hosts.worktree, "key.local", 0o600);
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let taken = capture(&context, &hosts.worktree, &hosts.target, &out, MOVE);
+    send_bundle(&out, &into, &taken.code);
+    let arrived = hosts.root.join("arrived");
+    import(
+        &context,
+        &hosts.target,
+        &taken.code,
+        &into,
+        &arrived,
+        None,
+        MOVE,
+    )
+    .expect("there");
+
+    write(&arrived, "key.local", "changed\n");
+    let back_out = Staging::open(&hosts.root.join("staging-back-out"), DEFAULT_MOVE_LIMITS)
+        .expect("staging")
+        .area(MOVE_BACK)
+        .expect("area");
+    let back_in = Staging::open(&hosts.root.join("staging-back-in"), DEFAULT_MOVE_LIMITS)
+        .expect("staging")
+        .area(MOVE_BACK)
+        .expect("area");
+    let returned = capture(&context, &arrived, &hosts.source, &back_out, MOVE_BACK);
+    send_bundle(&back_out, &back_in, &returned.code);
+    let kept = Some(KeptWorktree {
+        path: hosts.worktree.clone(),
+        sent_digest: taken.state.digest(),
+    });
+
+    let (imported, undo) = import(
+        &context,
+        &hosts.source,
+        &returned.code,
+        &back_in,
+        &hosts.root.join("fresh"),
+        kept,
+        MOVE_BACK,
+    )
+    .expect("back");
+    assert!(imported.in_place, "{imported:?}");
+    assert_eq!(mode_of(&hosts.worktree, "key.local"), 0o600);
+    undo.undo().expect("undo");
+
+    assert_eq!(mode_of(&hosts.worktree, "key.local"), 0o600);
+}
+
+#[test]
+fn a_daemon_that_ends_after_receiving_leaves_no_kept_pack() {
+    let hosts = Hosts::new();
+    hosts.work();
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let taken = capture(&context, &hosts.worktree, &hosts.target, &out, MOVE);
+    send_bundle(&out, &into, &taken.code);
+    let path = hosts.root.join("arrived");
+    let path_for = move |_branch: &str| Ok(path.clone());
+
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        import_code_journaled(
+            &context,
+            &ImportRequest {
+                repo: &hosts.target,
+                move_id: MOVE,
+                code: &taken.code,
+                area: &into,
+                prepared: None,
+                kept: false,
+                destination: Destination {
+                    new_worktree: &path_for,
+                    kept: None,
+                },
+            },
+            &mut |_plan| panic!("the daemon ends before the plan is written down"),
+        )
+    }));
+
+    ended.map(drop).expect_err("the daemon ended");
+    assert_eq!(keep_files(&hosts.target), 0);
+}
+
+#[test]
+fn an_ignored_folder_nobody_can_read_does_not_stop_the_way_back() {
+    let hosts = Hosts::new();
+    hosts.work();
+    let context = context();
+    let out = hosts.staging("source");
+    let into = hosts.staging("target");
+    let taken = capture(&context, &hosts.worktree, &hosts.target, &out, MOVE);
+    send_bundle(&out, &into, &taken.code);
+    let arrived = hosts.root.join("arrived");
+    import(
+        &context,
+        &hosts.target,
+        &taken.code,
+        &into,
+        &arrived,
+        None,
+        MOVE,
+    )
+    .expect("there");
+    write(&arrived, "untracked/other.txt", "new on the target\n");
+    let back_out = Staging::open(&hosts.root.join("staging-back-out"), DEFAULT_MOVE_LIMITS)
+        .expect("staging")
+        .area(MOVE_BACK)
+        .expect("area");
+    let back_in = Staging::open(&hosts.root.join("staging-back-in"), DEFAULT_MOVE_LIMITS)
+        .expect("staging")
+        .area(MOVE_BACK)
+        .expect("area");
+    let returned = capture(&context, &arrived, &hosts.source, &back_out, MOVE_BACK);
+    send_bundle(&back_out, &back_in, &returned.code);
+    // `build/` is ignored; a container may have left such a folder there.
+    let closed = hosts.worktree.join("build/closed");
+    std::fs::create_dir_all(&closed).expect("dir");
+    set_mode(&hosts.worktree, "build/closed", 0o000);
+
+    let back = import(
+        &context,
+        &hosts.source,
+        &returned.code,
+        &back_in,
+        &hosts.root.join("fresh"),
+        Some(KeptWorktree {
+            path: hosts.worktree.clone(),
+            sent_digest: taken.state.digest(),
+        }),
+        MOVE_BACK,
+    );
+    set_mode(&hosts.worktree, "build/closed", 0o700);
+
+    let (imported, _undo) = back.expect("back");
+    assert!(imported.in_place, "{imported:?}");
 }

@@ -188,10 +188,16 @@ pub struct SessionPreparation {
     #[cfg_attr(feature = "ts", ts(optional))]
     pub prepared_at: Option<String>,
     /// Why nothing more is sent: `limit` when a limit of one of the hosts is
-    /// reached. The next turn tries again.
+    /// reached, else the code of what keeps the content from moving, such as
+    /// `detached_head`. The next turn tries again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub paused: Option<String>,
+    /// The untracked files of that state whose name is that of a credential.
+    /// They travel with the session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<String>>", optional))]
+    pub credential_files: Vec<String>,
 }
 
 /// [`SessionCustody::reason`] of a releasing move whose commit got no answer:

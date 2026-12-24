@@ -18,8 +18,8 @@
 //! 3. [`export_conversation`] copies the conversation into parts.
 //! 4. [`Manifest::new`] assembles the manifest; [`Manifest::encode`] gives the
 //!    canonical bytes and their digest, which the commit names.
-//! 5. [`release_refs`] drops `refs/pohunek/move/<move_id>/` once the move is
-//!    settled.
+//!
+//! Neither side writes a ref in the person's repository.
 //!
 //! A preparation, sent ahead of any move, is the same capture held on both
 //! hosts without a ref: [`keep_captured`] on the source, [`keep_bundle`] on
@@ -51,6 +51,7 @@
 
 mod beneath;
 mod conversation;
+mod durable;
 mod git;
 mod import;
 mod keep;
@@ -73,11 +74,12 @@ pub use keep::{holds_commit, keep_bundle, keep_captured, release_kept, Preparati
 #[doc(inline)]
 pub use manifest::{
     BundlePart, CodeSection, ConversationPart, ConversationSection, HostRef, LeftBehind, Manifest,
-    ManifestParts, PartRole, RuntimeSection, MANIFEST_FORMAT, MAX_MANIFEST_BYTES,
+    ManifestParts, PartRole, PrivateFile, RuntimeSection, MANIFEST_FORMAT, MAX_MANIFEST_BYTES,
 };
+pub(crate) use snapshot::missing_filters;
 #[doc(inline)]
 pub use snapshot::{
-    inspect, release_refs, snapshot, target_haves, Inspection, Snapshot, SnapshotRequest, TreeState,
+    inspect, snapshot, target_haves, Carried, Inspection, Snapshot, SnapshotRequest, TreeState,
 };
 #[doc(inline)]
 pub(crate) use staging::claimed_elsewhere;

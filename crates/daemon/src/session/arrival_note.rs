@@ -28,6 +28,9 @@ const ENDED_FILE: &str = "ended";
 const LISTED: usize = 5;
 /// How long one listed name may be.
 const NAME_CHARS: usize = 80;
+/// How long a path or branch the agent has to use may be: the longest path of
+/// the systems a session runs on.
+const PATH_CHARS: usize = 4096;
 
 /// A note owed to the agent of a moved session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +64,12 @@ pub(super) struct Left {
     submodules: Vec<String>,
     lfs: Vec<String>,
     ended: Vec<String>,
+    #[serde(default)]
+    stashes: u64,
+    #[serde(default)]
+    branches: Vec<String>,
+    #[serde(default)]
+    submodule_commits: Vec<String>,
 }
 
 impl From<&LeftBehind> for Left {
@@ -71,13 +80,28 @@ impl From<&LeftBehind> for Left {
             submodules: left.submodules.clone(),
             lfs: left.lfs.clone(),
             ended: left.background.clone(),
+            stashes: left.stashes,
+            branches: left.branches.clone(),
+            submodule_commits: left.submodule_commits.clone(),
         }
     }
 }
 
 /// A name as one line of a prompt may hold it.
 fn plain(name: &str) -> String {
-    name.chars()
+    one_line(name, NAME_CHARS)
+}
+
+/// A path or branch as one line of a prompt may hold it, whole.
+fn path(path: &str) -> String {
+    one_line(path, PATH_CHARS)
+}
+
+/// `text` without control characters, at most `limit` characters long, marked
+/// where it is cut.
+fn one_line(text: &str, limit: usize) -> String {
+    let mut line: String = text
+        .chars()
         .map(|character| {
             if character.is_control() {
                 ' '
@@ -85,8 +109,12 @@ fn plain(name: &str) -> String {
                 character
             }
         })
-        .take(NAME_CHARS)
-        .collect()
+        .take(limit)
+        .collect();
+    if text.chars().count() > limit {
+        line.push_str("...");
+    }
+    line
 }
 
 /// The first of `names` and how many more of `count` there are.
@@ -116,9 +144,9 @@ impl MoveNote {
                      in {} on branch {}; before the move the worktree was {}. Saved tool \
                      outputs and the memory folder still name the old paths.",
                     plain(from),
-                    plain(cwd),
-                    plain(branch),
-                    plain(old_worktree),
+                    path(cwd),
+                    path(branch),
+                    path(old_worktree),
                 );
                 let kinds = [
                     (
@@ -137,6 +165,16 @@ impl MoveNote {
                         left.lfs.len() as u64,
                     ),
                     (
+                        "Other branches with unpushed commits that stayed there",
+                        &left.branches,
+                        left.branches.len() as u64,
+                    ),
+                    (
+                        "Submodules whose local commits stayed there",
+                        &left.submodule_commits,
+                        left.submodule_commits.len() as u64,
+                    ),
+                    (
                         "Ended by the move and not started again",
                         &left.ended,
                         left.ended.len() as u64,
@@ -146,6 +184,9 @@ impl MoveNote {
                     if count > 0 {
                         text = format!("{text} {what}: {}.", listed(names, count));
                     }
+                }
+                if left.stashes > 0 {
+                    text = format!("{text} {} stashes stayed there.", left.stashes);
                 }
                 if post_create_ran {
                     text.push_str(" The repository's post-create hook ran in this worktree.");

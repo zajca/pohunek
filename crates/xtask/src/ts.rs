@@ -965,6 +965,7 @@ fn session_full() -> SessionInfo {
             },
             prepared_at: Some("2026-12-23T00:00:00Z".to_owned()),
             paused: Some("limit".to_owned()),
+            credential_files: vec![".env".to_owned()],
         })),
         metadata,
         spawned_by: Some(SpawnedBy {

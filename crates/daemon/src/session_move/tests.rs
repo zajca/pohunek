@@ -184,7 +184,7 @@ pub(crate) async fn call(
 
 fn resolve_params(host_id: &str) -> Value {
     json!({
-        "move_id": "01JM0VE0000000000000000001",
+        "move_id": "01J0000000000000000000M001",
         "session_id": "s-moved",
         "source_host_id": host_id,
         "epoch_to": 1,
@@ -234,12 +234,12 @@ async fn a_removed_peer_still_settles_the_moves_it_made_and_nothing_else() {
     let store = crate::store::Store::new(host.config.path().join("metadata.jsonl"));
     store
         .record_move(&incoming(
-            "01JM0VE000000000000000D0NE",
+            "01J0000000000000000000M003",
             Some(MoveOutcome::Committed),
         ))
         .expect("a committed move");
     store
-        .record_move(&incoming("01JM0VE000000000000000PEN0", None))
+        .record_move(&incoming("01J0000000000000000000M007", None))
         .expect("a staged move");
     // The owner removed every peer, without a restart.
     host.write_list("");
@@ -253,8 +253,8 @@ async fn a_removed_peer_still_settles_the_moves_it_made_and_nothing_else() {
         })
     };
     for (move_id, outcome) in [
-        ("01JM0VE000000000000000D0NE", "committed"),
-        ("01JM0VE000000000000000PEN0", "revoked"),
+        ("01J0000000000000000000M003", "committed"),
+        ("01J0000000000000000000M007", "revoked"),
     ] {
         let answer = call(&host.remote, method::HANDOVER_RESOLVE, resolve(move_id))
             .await
@@ -265,12 +265,12 @@ async fn a_removed_peer_still_settles_the_moves_it_made_and_nothing_else() {
     let refused = call(
         &host.remote,
         method::HANDOVER_RESOLVE,
-        resolve("01JM0VE000000000000000SEEN"),
+        resolve("01J0000000000000000000M090"),
     )
     .await;
     assert!(refused.unwrap_err().contains("reason=not_listed"));
     assert!(store
-        .load_move("01JM0VE000000000000000SEEN")
+        .load_move("01J0000000000000000000M090")
         .expect("moves")
         .is_none());
 
@@ -279,7 +279,7 @@ async fn a_removed_peer_still_settles_the_moves_it_made_and_nothing_else() {
     let refused = call(
         &host.remote,
         method::HANDOVER_RESOLVE,
-        resolve("01JM0VE000000000000000D0NE"),
+        resolve("01J0000000000000000000M003"),
     )
     .await;
     assert!(refused.unwrap_err().contains("reason=not_listed"));
@@ -414,7 +414,7 @@ async fn an_unknown_move_is_revoked_for_its_source_and_no_other_host() {
         &host.remote,
         method::HANDOVER_SUPERSEDE,
         json!({
-            "move_id": "01JM0VE0000000000000000009",
+            "move_id": "01J0000000000000000000M002",
             "session_id": "s-moved",
             "source_host_id": "host-b",
             "epoch": 9,
@@ -589,7 +589,7 @@ async fn register_clone(host: &Host, name: &str, origin: &str) -> std::path::Pat
 
 fn check_params(requested_by: &str, size_bytes: u64) -> Value {
     json!({
-        "move_id": "01JM0VE0000000000000000001",
+        "move_id": "01J0000000000000000000M001",
         "session_id": "s-moved",
         "source_host_id": "host-a",
         "requested_by": requested_by,
@@ -698,7 +698,7 @@ async fn a_preflight_needs_the_live_list_even_from_a_recorded_peer() {
     let host = Host::new();
     let store = crate::store::Store::new(host.config.path().join("metadata.jsonl"));
     store
-        .record_move(&incoming("01JM0VE0000000000000000001", None))
+        .record_move(&incoming("01J0000000000000000000M001", None))
         .expect("a staged move");
 
     let refused = call(

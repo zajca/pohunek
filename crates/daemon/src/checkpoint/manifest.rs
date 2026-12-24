@@ -28,6 +28,8 @@ pub(super) const MAX_COMPANION_DEPTH: usize = 4;
 const MAX_TEXT_BYTES: usize = 4096;
 /// Most prerequisites a bundle lists.
 const MAX_PREREQUISITES: usize = 4096;
+/// Most files one checkpoint names as private.
+pub(super) const MAX_PRIVATE_FILES: usize = 10_000;
 
 /// A host, as the move records name it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,8 +93,22 @@ pub struct CodeSection {
     pub linked: Option<String>,
     /// Paths added with `git add --intent-to-add`.
     pub intent_to_add: Vec<String>,
+    /// The changed and untracked files that others on the source could not
+    /// read, so that they arrive as closed as they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private: Vec<PrivateFile>,
     /// The bundle.
     pub bundle: BundlePart,
+}
+
+/// The permission bits of one file of the work tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateFile {
+    /// Path relative to the worktree.
+    pub path: String,
+    /// Permission bits, without set-id and sticky bits.
+    pub mode: u32,
 }
 
 /// What a conversation part is.
@@ -150,6 +166,23 @@ pub struct LeftBehind {
     pub background: Vec<String>,
     /// Files outside the worktree the daemon knows of.
     pub outside_worktree: Vec<String>,
+    /// Stashes of the repository.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub stashes: u64,
+    /// Other local branches with commits no remote has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<String>,
+    /// Submodules with a checked out commit no remote of theirs has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub submodule_commits: Vec<String>,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes the field by reference"
+)]
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 /// The values a manifest is assembled from.
@@ -390,6 +423,18 @@ impl Manifest {
         for path in &code.intent_to_add {
             components(path.as_bytes())?;
         }
+        if code.private.len() > MAX_PRIVATE_FILES {
+            return Err(invalid("the private files"));
+        }
+        for file in &code.private {
+            let inside = components(file.path.as_bytes())?;
+            if file.path.len() > MAX_TEXT_BYTES
+                || file.mode > 0o777
+                || inside.iter().any(|part| part.eq_ignore_ascii_case(".git"))
+            {
+                return Err(invalid("a private file"));
+            }
+        }
         let parts = &self.conversation.parts;
         if parts.is_empty() || parts.len() > MAX_CONVERSATION_PARTS {
             return Err(invalid("the part list"));
@@ -417,6 +462,8 @@ impl Manifest {
             &left.lfs,
             &left.background,
             &left.outside_worktree,
+            &left.branches,
+            &left.submodule_commits,
         ] {
             if list.len() > MAX_LISTED_NAMES || list.iter().any(|name| name.len() > MAX_TEXT_BYTES)
             {

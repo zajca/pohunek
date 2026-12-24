@@ -10,10 +10,19 @@ export type MoveFinding = {
    */
   code: string;
   /**
-   * One line of what is wrong and what to do about it, without paths or
-   * secrets.
+   * One line of what is wrong and what to do about it. It may name files
+   * of the worktree, never their content.
    */
   detail: string;
+  /**
+   * The paths or names the finding is about, when it names some. The list
+   * may be shorter than `count`.
+   */
+  names?: Array<string>;
+  /**
+   * How many things the finding is about, when it counts them.
+   */
+  count?: number;
   /**
    * Whether the other host of the move found it, so the text is about that
    * host.

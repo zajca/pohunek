@@ -19,9 +19,9 @@ use super::{is_terminal, timestamp_now, SessionRegistry};
 use crate::agent::profile::OptionRequest;
 use crate::checkpoint::LeftBehind;
 use crate::checkpoint::{
-    export_conversation, held_conversation, inspect, locate_conversation, release_refs, sha256_hex,
-    snapshot, CodeSection, ContentError, Context, HostRef as ManifestHost, Manifest, ManifestParts,
-    RuntimeSection, SnapshotRequest, Staging, TreeState, BUNDLE_PART,
+    export_conversation, held_conversation, inspect, locate_conversation, sha256_hex, snapshot,
+    Blocker, Carried, CodeSection, ContentError, Context, HostRef as ManifestHost, Inspection,
+    Manifest, ManifestParts, RuntimeSection, SnapshotRequest, Staging, TreeState, BUNDLE_PART,
 };
 use crate::runtime::environment::effective_variable;
 use crate::session_move::repository;
@@ -51,6 +51,14 @@ pub(crate) struct Departure {
     pub(crate) config_home: PathBuf,
     /// Bytes of the conversation and its companion files.
     pub(crate) conversation_bytes: u64,
+    /// Bytes of the changed and untracked files and the unpushed commits.
+    pub(crate) code_bytes: u64,
+    /// Untracked files whose name is that of a credential.
+    pub(crate) credentials: Vec<String>,
+    /// Filter drivers the target has to configure too.
+    pub(crate) filters: Vec<String>,
+    /// What a move leaves here, and what it takes that deserves a look.
+    pub(crate) warnings: Vec<MoveFinding>,
     pub(crate) hook_scripts: Vec<HandoverHookScript>,
     /// What only has to end before the session can leave: a running turn or
     /// work in the background.
@@ -97,11 +105,17 @@ fn finding(code: &str, detail: impl Into<String>) -> MoveFinding {
     MoveFinding {
         code: code.to_owned(),
         detail: detail.into(),
+        names: Vec::new(),
+        count: None,
         on_target: false,
     }
 }
 
-fn content_finding(error: &ContentError) -> MoveFinding {
+/// Why the content cannot be read, one finding for each reason.
+fn content_findings(error: &ContentError) -> Vec<MoveFinding> {
+    if let ContentError::Blocked(blockers) = error {
+        return blockers.iter().map(blocker_finding).collect();
+    }
     let code = error.refusal_code().unwrap_or("source_unreadable");
     let detail = match code {
         "missing_conversation" => {
@@ -124,7 +138,185 @@ fn content_finding(error: &ContentError) -> MoveFinding {
         }
         _ => "the session's content cannot be read; run `pohunek doctor`",
     };
-    finding(code, detail)
+    vec![finding(code, detail)]
+}
+
+/// Longest path one line of a finding shows.
+const SHOWN_PATH_CHARS: usize = 200;
+
+/// `path` as one line of a finding may hold it.
+fn shown(path: &str) -> String {
+    let mut shown: String = path
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(SHOWN_PATH_CHARS)
+        .collect();
+    if path.chars().count() > SHOWN_PATH_CHARS {
+        shown.push_str("...");
+    }
+    shown
+}
+
+/// The reason of `blocker` and the next step, naming the path it concerns.
+fn blocker_finding(blocker: &Blocker) -> MoveFinding {
+    let path = blocker.path.as_deref().map(shown).unwrap_or_default();
+    let detail = match blocker.code {
+        "git_operation_in_progress" => "a merge, rebase, cherry-pick, revert or bisect is in \
+                                        progress in the worktree; finish or abort it there"
+            .to_owned(),
+        "detached_head" => {
+            "the worktree is on no branch; run `git switch -c <name>` in it".to_owned()
+        }
+        "no_commit" => "the branch has no commit yet; commit once in the worktree".to_owned(),
+        "unmerged_paths" => "the worktree has unresolved conflicts; resolve them".to_owned(),
+        "sparse_checkout" => {
+            "the worktree is a sparse checkout; run `git sparse-checkout disable` in it".to_owned()
+        }
+        "nested_repository" => {
+            format!("{path} is a repository of its own; move it away or ignore it")
+        }
+        "dirty_submodule" => {
+            format!("the submodule {path} has uncommitted changes; commit or discard them")
+        }
+        "special_file" => format!("{path} is no file or link; remove it from the worktree"),
+        "path_not_utf8" => format!("the name of {path} is not UTF-8; rename it"),
+        "too_many_private_files" => "too many changed files are closed to other users to move; \
+                                     commit or ignore some"
+            .to_owned(),
+        _ => format!("the worktree cannot be moved ({})", blocker.code),
+    };
+    MoveFinding {
+        names: blocker.path.iter().cloned().collect(),
+        ..finding(blocker.code, detail)
+    }
+}
+
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+
+/// A finding when what the move carries is above this host's limits, told
+/// before the agent is stopped. The sizes are those before compression.
+fn over_limit(
+    carried: &Carried,
+    conversation_bytes: u64,
+    limits: pohunek_service_config::MoveLimits,
+) -> Option<MoveFinding> {
+    let total = carried.bytes.saturating_add(conversation_bytes);
+    let (size, limit) = if carried.bytes > limits.max_part_bytes {
+        (carried.bytes, limits.max_part_bytes)
+    } else if total > limits.max_move_bytes {
+        (total, limits.max_move_bytes)
+    } else {
+        return None;
+    };
+    let largest = carried
+        .largest
+        .as_ref()
+        .map_or_else(String::new, |(name, size)| {
+            format!(
+                "; the largest file is {} ({} MiB): ignore or remove it",
+                shown(name),
+                size / BYTES_PER_MIB
+            )
+        });
+    Some(MoveFinding {
+        names: carried
+            .largest
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect(),
+        ..finding(
+            "limit_exceeded",
+            format!(
+                "the move would carry {} MiB, above its limit of {} MiB{largest}, or raise [move] \
+                 in service.toml on both hosts",
+                size / BYTES_PER_MIB,
+                limit / BYTES_PER_MIB
+            ),
+        )
+    })
+}
+
+/// How many names one line of a warning shows.
+const SHOWN_NAMES: usize = 5;
+
+/// One short line for each kind of thing a move leaves here, and one for the
+/// files it takes that may hold credentials.
+fn content_warnings(left: &LeftBehind, credentials: &[String]) -> Vec<MoveFinding> {
+    let counted = |count: u64, names: &[String], code: &str, text: &str| {
+        (count > 0).then(|| MoveFinding {
+            names: names.to_vec(),
+            count: Some(count),
+            ..finding(code, format!("{count} {text}"))
+        })
+    };
+    let listed =
+        |names: &[String], code: &str, text: &str| counted(names.len() as u64, names, code, text);
+    let mut warnings: Vec<MoveFinding> = [
+        counted(
+            left.ignored_count,
+            &left.ignored,
+            "ignored_stay",
+            "ignored files or folders stay here",
+        ),
+        counted(
+            left.stashes,
+            &[],
+            "stashes_stay",
+            "stashes of the repository stay here",
+        ),
+        listed(
+            &left.branches,
+            "unpushed_branches_stay",
+            "other branches with unpushed commits stay here",
+        ),
+        listed(
+            &left.submodules,
+            "submodules_stay",
+            "submodules are not carried over; run `git submodule update --init` there",
+        ),
+        listed(
+            &left.submodule_commits,
+            "submodule_commits_stay",
+            "submodules have commits no remote has; push them, or they are missing there",
+        ),
+        listed(
+            &left.lfs,
+            "lfs_stay",
+            "LFS files are not carried over; run `git lfs pull` there",
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !credentials.is_empty() {
+        let mut named: Vec<String> = credentials
+            .iter()
+            .take(SHOWN_NAMES)
+            .map(|name| shown(name))
+            .collect();
+        if credentials.len() > SHOWN_NAMES {
+            named.push(format!("{} more", credentials.len() - SHOWN_NAMES));
+        }
+        warnings.push(MoveFinding {
+            names: credentials.to_vec(),
+            count: Some(credentials.len() as u64),
+            ..finding(
+                "untracked_credentials",
+                format!(
+                    "untracked files that look like credentials travel too: {}; to leave them \
+                     here, list them in the file `git rev-parse --git-path info/exclude` names",
+                    named.join(", ")
+                ),
+            )
+        });
+    }
+    warnings
 }
 
 /// One task the agent left running, as a person is told of it. The label is
@@ -152,6 +344,37 @@ fn background_finding(item: &BackgroundItem) -> MoveFinding {
             background_name(item)
         ),
     )
+}
+
+/// What a scan of the content found, or everything that stops the session from
+/// leaving: what its record says in `blockers`, the content's own reasons and
+/// what only has to end first.
+fn judged(
+    inspected: Result<(Inspection, u64, Vec<HandoverHookScript>), ContentError>,
+    mut blockers: Vec<MoveFinding>,
+    busy: &[MoveFinding],
+) -> Result<(Inspection, u64, Vec<HandoverHookScript>), Vec<MoveFinding>> {
+    match inspected {
+        Ok(inspected) if blockers.is_empty() => return Ok(inspected),
+        Ok(_) => {}
+        // What a running agent has not finished writing is no verdict: the turn
+        // is named alone, and the plan after it decides. Anything else will not
+        // pass with the turn.
+        Err(error) if blockers.is_empty() => {
+            let mut found = content_findings(&error);
+            let unfinished = found.iter().all(|finding| {
+                finding.code.contains("conversation") || finding.code == "source_unreadable"
+            });
+            if unfinished && !busy.is_empty() {
+                return Err(busy.to_vec());
+            }
+            found.extend_from_slice(busy);
+            return Err(found);
+        }
+        Err(error) => blockers.extend(content_findings(&error)),
+    }
+    blockers.extend_from_slice(busy);
+    Err(blockers)
 }
 
 impl SessionRegistry {
@@ -324,14 +547,17 @@ impl SessionRegistry {
         let inspected = self
             .inspect_content(id, &worktree.path, &transfer, &config_home, &reference)
             .await;
-        let (state, conversation_bytes, hook_scripts) = match inspected {
-            Ok(inspected) if blockers.is_empty() => inspected,
-            Ok(_) => {
-                blockers.extend(busy);
-                return Err(blockers);
-            }
-            Err(error) => return Err(uninspected(content_finding(&error), blockers, busy)),
-        };
+        let (inspection, conversation_bytes, hook_scripts) = judged(inspected, blockers, &busy)?;
+        let Inspection {
+            state,
+            left_behind,
+            carried,
+        } = inspection;
+        if let Some(over) = over_limit(&carried, conversation_bytes, self.inner.config.move_limits)
+        {
+            return Err([vec![over], busy].concat());
+        }
+        let warnings = content_warnings(&left_behind, &carried.credentials);
         Ok(Departure {
             session_id: id.clone(),
             live,
@@ -346,9 +572,21 @@ impl SessionRegistry {
             transfer,
             config_home,
             conversation_bytes,
+            code_bytes: carried.bytes,
+            credentials: carried.credentials,
+            filters: carried.filters,
+            warnings,
             hook_scripts,
             busy,
         })
+    }
+
+    /// The repository the session `id` works in, as a `move.toml` entry names
+    /// it.
+    pub(crate) async fn departing_repository(&self, id: &SessionId) -> Option<String> {
+        let record = self.load_durable_session_record(id).await.ok()??;
+        self.origin_identity(record.recovery?.project_id.as_deref())
+            .await
     }
 
     /// Whether the session `id` runs, the version of its program and what its
@@ -470,7 +708,7 @@ impl SessionRegistry {
         transfer: &crate::agent::host::Transfer,
         config_home: &Path,
         reference: &str,
-    ) -> Result<(TreeState, u64, Vec<HandoverHookScript>), ContentError> {
+    ) -> Result<(Inspection, u64, Vec<HandoverHookScript>), ContentError> {
         let context = self.content_context().await;
         let root = self.move_root().map_err(|_unset| {
             ContentError::refused("source_unreadable", "no directory for move data")
@@ -485,7 +723,7 @@ impl SessionRegistry {
                 let conversation = export_conversation(&transfer, &config_home, &reference, &area)?;
                 let bytes = conversation.parts.iter().map(|part| part.size).sum();
                 Ok((
-                    inspection.state,
+                    inspection,
                     bytes,
                     crate::worktree::worktree_scripts(&worktree),
                 ))
@@ -559,15 +797,7 @@ impl SessionRegistry {
         if record.role != MoveRole::Source || self.is_move_driven(move_id) {
             return;
         }
-        let owned = record.session_id;
-        let worktree = self
-            .with_store(move |store| store.find_worktree_for_session(&owned))
-            .await
-            .ok()
-            .flatten()
-            .map(|binding| binding.path);
-        self.discard_departure(move_id, worktree.as_deref().unwrap_or(Path::new("")))
-            .await;
+        self.discard_departure(move_id).await;
     }
 
     /// Removes the areas planning left when a daemon ended under it.
@@ -599,20 +829,18 @@ impl SessionRegistry {
         }
     }
 
-    /// Removes what the capture of `move_id` left: the refs in the repository
-    /// and the staged parts.
-    pub(crate) async fn discard_departure(&self, move_id: &str, worktree: &Path) {
+    /// Removes the staged parts the capture of `move_id` left.
+    pub(crate) async fn discard_departure(&self, move_id: &str) {
         let context = self.content_context().await;
         let Ok(root) = self.move_root() else {
             return;
         };
-        let (move_id, worktree) = (move_id.to_owned(), worktree.to_path_buf());
+        let move_id = move_id.to_owned();
         let removed = tokio::task::spawn_blocking(move || {
             if !root.join(&move_id).exists() {
                 return Ok(());
             }
             let area = Staging::open(&root, context.limits)?.area(&move_id)?;
-            release_refs(&context, &worktree, area.path(), &move_id)?;
             clear_move_directory(area.path()).map_err(ContentError::io("remove a sent move"))
         })
         .await;
@@ -645,23 +873,6 @@ impl SessionRegistry {
             })
         })
     }
-}
-
-/// What stands in the way when the content cannot be inspected: `found`, what
-/// was found before and what passes with time.
-fn uninspected(
-    found: MoveFinding,
-    mut blockers: Vec<MoveFinding>,
-    busy: Vec<MoveFinding>,
-) -> Vec<MoveFinding> {
-    // What a running agent has not finished writing is no verdict; anything
-    // else will not pass with the turn.
-    if blockers.is_empty() && !busy.is_empty() && found.code.contains("conversation") {
-        return busy;
-    }
-    blockers.push(found);
-    blockers.extend(busy);
-    blockers
 }
 
 /// The id of the conversation the record names; the file is named after it.

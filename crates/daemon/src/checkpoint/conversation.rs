@@ -22,6 +22,7 @@ use serde_json::value::RawValue;
 use serde_json::Value;
 
 use super::beneath::{Kind, Root};
+use super::durable::persist_changed;
 use super::manifest::{
     check_companion_path, ConversationPart, ConversationSection, PartRole, MAX_COMPANION_DEPTH,
     MAX_CONVERSATION_PARTS,
@@ -643,7 +644,9 @@ pub fn install_conversation_journaled(
         &relative,
         &header,
         skipped,
-    );
+    )
+    // The directories made for them reach the disk too.
+    .and_then(|()| persist_changed(&installed.tree, installed.files.iter().map(Vec::as_slice)));
     match written {
         Ok(()) => Ok(installed),
         Err(error) => {

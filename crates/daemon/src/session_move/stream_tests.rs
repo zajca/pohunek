@@ -63,6 +63,7 @@ fn manifest_of(session: &str, bundle: &[u8]) -> Vec<u8> {
         },
         repository: "github.com/acme/app".to_owned(),
         code: CodeSection {
+            private: Vec::new(),
             branch: "topic".to_owned(),
             head: commit.clone(),
             index_commit: commit.clone(),
@@ -121,7 +122,7 @@ impl Target {
         restart: bool,
     ) -> Result<HandoverOpenResult, String> {
         // Each move of these scenarios has a session of its own.
-        let session = if move_id == "01JSTREAM00000000000000001" {
+        let session = if move_id == "01J0000000000000000000M001" {
             SESSION.to_owned()
         } else {
             format!("s-{move_id}")
@@ -149,7 +150,7 @@ impl Target {
     async fn open(&self, part: &str, content: &[u8]) -> Result<HandoverOpenResult, String> {
         self.open_as(
             &self.host.remote,
-            "01JSTREAM00000000000000001",
+            "01J0000000000000000000M001",
             part,
             content,
             false,
@@ -197,7 +198,7 @@ impl Target {
     }
 
     fn read(&self, name: &str) -> Vec<u8> {
-        std::fs::read(self.staged("01JSTREAM00000000000000001").join(name)).expect("staged file")
+        std::fs::read(self.staged("01J0000000000000000000M001").join(name)).expect("staged file")
     }
 
     /// The bytes of a part that is cut off after `length`, once the target has
@@ -267,7 +268,7 @@ async fn the_manifest_comes_first_and_only_the_parts_it_names_arrive() {
         "digest_mismatch"
     );
     let record = crate::store::Store::new(target.host.config.path().join("metadata.jsonl"))
-        .load_move("01JSTREAM00000000000000001")
+        .load_move("01J0000000000000000000M001")
         .expect("store")
         .expect("the move's record");
     assert_eq!(record.manifest_digest, Some(sha256_hex(&manifest)));
@@ -288,7 +289,7 @@ async fn a_cut_part_resumes_after_its_prefix_and_restarts_when_asked() {
     let restarted = target
         .open_as(
             &target.host.remote,
-            "01JSTREAM00000000000000001",
+            "01J0000000000000000000M001",
             "bundle",
             BUNDLE,
             true,
@@ -442,7 +443,7 @@ async fn resolve_ends_a_running_stream_and_leaves_nothing_staged() {
         &target.host.remote,
         method::HANDOVER_RESOLVE,
         json!({
-            "move_id": "01JSTREAM00000000000000001",
+            "move_id": "01J0000000000000000000M001",
             "session_id": SESSION,
             "source_host_id": "host-a",
             "epoch_to": 1,
@@ -456,7 +457,7 @@ async fn resolve_ends_a_running_stream_and_leaves_nothing_staged() {
         wire.answer().await.expect_err("stopped"),
         "move_stream_replaced"
     );
-    assert!(!target.staged("01JSTREAM00000000000000001").exists());
+    assert!(!target.staged("01J0000000000000000000M001").exists());
     assert_eq!(
         target.open("bundle", BUNDLE).await.expect_err("revoked"),
         "move_revoked"
@@ -466,7 +467,7 @@ async fn resolve_ends_a_running_stream_and_leaves_nothing_staged() {
 #[tokio::test]
 async fn moves_that_together_pass_the_staging_limit_are_refused_before_the_upload() {
     let first = manifest(BUNDLE);
-    let second = manifest_of("s-01JSTREAM00000000000000002", BUNDLE);
+    let second = manifest_of("s-01J0000000000000000000M002", BUNDLE);
     let parts = (BUNDLE.len() + CONVERSATION.len()) as u64;
     let config = pohunek_test_support::tempdir().expect("config dir");
     std::fs::set_permissions(
@@ -486,7 +487,7 @@ async fn moves_that_together_pass_the_staging_limit_are_refused_before_the_uploa
     let opened = target
         .open_as(
             &target.host.remote,
-            "01JSTREAM00000000000000002",
+            "01J0000000000000000000M002",
             "manifest",
             &second,
             false,
@@ -500,7 +501,7 @@ async fn moves_that_together_pass_the_staging_limit_are_refused_before_the_uploa
 
     assert_eq!(wire.answer().await.expect_err("too much"), "limit_exceeded");
     assert!(!target
-        .staged("01JSTREAM00000000000000002")
+        .staged("01J0000000000000000000M002")
         .join("manifest")
         .exists());
     assert!(target.send("bundle", BUNDLE).await.expect("first").complete);
@@ -544,12 +545,12 @@ async fn a_manifest_this_host_has_not_admitted_opens_no_other_part() {
     // Complete on disk, but the record has not learned of it.
     target.open("manifest", &manifest).await.expect("open");
     let moves = target.host.config.path().join("moves");
-    for dir in [moves.clone(), moves.join("01JSTREAM00000000000000001")] {
+    for dir in [moves.clone(), moves.join("01J0000000000000000000M001")] {
         std::fs::create_dir_all(&dir).expect("move directory");
         std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .expect("private");
     }
-    std::fs::write(moves.join("01JSTREAM00000000000000001/manifest"), &manifest)
+    std::fs::write(moves.join("01J0000000000000000000M001/manifest"), &manifest)
         .expect("manifest file");
 
     assert_eq!(
@@ -579,7 +580,7 @@ async fn resolve_answers_even_when_the_staged_data_cannot_be_removed() {
         .expect("manifest");
     // A directory that is not private is not touched.
     std::fs::set_permissions(
-        target.staged("01JSTREAM00000000000000001"),
+        target.staged("01J0000000000000000000M001"),
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )
     .expect("widen");
@@ -588,7 +589,7 @@ async fn resolve_answers_even_when_the_staged_data_cannot_be_removed() {
         &target.host.remote,
         method::HANDOVER_RESOLVE,
         json!({
-            "move_id": "01JSTREAM00000000000000001",
+            "move_id": "01J0000000000000000000M001",
             "session_id": SESSION,
             "source_host_id": "host-a",
             "epoch_to": 1,
@@ -598,5 +599,21 @@ async fn resolve_answers_even_when_the_staged_data_cannot_be_removed() {
     .expect("resolve");
 
     assert_eq!(answer["outcome"], Value::from("revoked"));
-    assert!(target.staged("01JSTREAM00000000000000001").exists());
+    assert!(target.staged("01J0000000000000000000M001").exists());
+}
+
+/// A move id names a directory of the move data, where names like `archive-`
+/// are this daemon's own.
+#[tokio::test]
+async fn a_move_id_that_is_no_ulid_opens_nothing() {
+    let target = Target::new().await;
+    let manifest = manifest(BUNDLE);
+    let name = "archive-01J0000000000000000000M001";
+
+    let refused = target
+        .open_as(&target.host.remote, name, "manifest", &manifest, false)
+        .await;
+
+    assert_eq!(refused.map(|_opened| ()), Err("bad_request".to_owned()));
+    assert!(!target.staged(name).exists());
 }

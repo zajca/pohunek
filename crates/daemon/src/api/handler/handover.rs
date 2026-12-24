@@ -125,6 +125,7 @@ pub(super) async fn handle_session_move_cancel(request: &Request, state: &Daemon
 pub(super) async fn handle_handover_check(request: &Request, state: &DaemonState) -> Response {
     let checked = async {
         let params = parse_params::<HandoverCheckParams>(request)?;
+        peer_ulid(&params.move_id)?;
         admitted_move_source(state, &params.source_host_id).await?;
         let own = own_host_id(state)?;
         let root = state.sessions.move_root()?;
@@ -138,7 +139,7 @@ pub(super) async fn handle_handover_check(request: &Request, state: &DaemonState
 pub(super) async fn handle_handover_open(request: &Request, state: &DaemonState) -> Response {
     let opened = async {
         let params = parse_params::<HandoverOpenParams>(request)?;
-        peer_id(&params.move_id)?;
+        peer_ulid(&params.move_id)?;
         let source = admitted_move_source(state, &params.source_host_id).await?;
         let root = state.sessions.move_root()?;
         state
@@ -154,7 +155,7 @@ pub(super) async fn handle_handover_open(request: &Request, state: &DaemonState)
 pub(super) async fn handle_handover_prepare(request: &Request, state: &DaemonState) -> Response {
     let opened = async {
         let params = parse_params::<HandoverPrepareParams>(request)?;
-        peer_id(&params.checkpoint_id)?;
+        peer_ulid(&params.checkpoint_id)?;
         let source = admitted_move_source(state, &params.source_host_id).await?;
         state.sessions.open_prepared_part(&params, source).await
     };
@@ -169,6 +170,7 @@ pub(super) async fn handle_handover_prepare_complete(
 ) -> Response {
     let completed = async {
         let params = parse_params::<HandoverPrepareCompleteParams>(request)?;
+        peer_ulid(&params.checkpoint_id)?;
         let source = admitted_move_source(state, &params.source_host_id).await?;
         state.sessions.complete_preparation(params, source).await
     };
@@ -197,12 +199,14 @@ pub(super) async fn handle_handover_prepare_drop(
     respond(request, dropped.await)
 }
 
-/// An id a peer names a move or a capture with. It names files here, so it has
-/// the one shape this daemon makes itself.
-fn peer_id(id: &str) -> Result<(), ProtocolError> {
-    ulid::Ulid::from_string(id)
-        .map(drop)
-        .map_err(|_shape| ProtocolError::bad_request("a move id is a ULID"))
+/// Refuses a move or checkpoint id of a peer that is not a ULID as this daemon
+/// writes it. The id names a directory of the move data, where other names are
+/// this daemon's own.
+fn peer_ulid(id: &str) -> Result<(), ProtocolError> {
+    match ulid::Ulid::from_string(id) {
+        Ok(parsed) if parsed.to_string() == id => Ok(()),
+        _ => Err(ProtocolError::bad_request("a move id is not a ULID")),
+    }
 }
 
 /// Who is calling about the preparation of `session_id`: the peer its record
@@ -253,6 +257,7 @@ pub(in crate::api) async fn admitted_move_source(
 pub(super) async fn handle_handover_stage(request: &Request, state: &DaemonState) -> Response {
     let staged = async {
         let params = parse_params::<HandoverStageParams>(request)?;
+        peer_ulid(&params.move_id)?;
         let source = admitted_move_source(state, &params.source_host_id).await?;
         let staged = state
             .sessions
@@ -276,6 +281,7 @@ pub(super) async fn handle_handover_stage(request: &Request, state: &DaemonState
 pub(super) async fn handle_handover_commit(request: &Request, state: &DaemonState) -> Response {
     let committed = async {
         let params = parse_params::<HandoverStageParams>(request)?;
+        peer_ulid(&params.move_id)?;
         let source = admitted_move_source(state, &params.source_host_id).await?;
         let outcome = state
             .sessions
@@ -296,7 +302,7 @@ pub(super) async fn handle_handover_commit(request: &Request, state: &DaemonStat
 pub(super) async fn handle_handover_resolve(request: &Request, state: &DaemonState) -> Response {
     let resolved = async {
         let params = parse_params::<HandoverResolveParams>(request)?;
-        peer_id(&params.move_id)?;
+        peer_ulid(&params.move_id)?;
         let source = move_peer(
             state,
             &params.move_id,
@@ -347,7 +353,8 @@ pub(super) async fn handle_handover_resolve(request: &Request, state: &DaemonSta
 pub(super) async fn handle_handover_supersede(request: &Request, state: &DaemonState) -> Response {
     let superseded = async {
         let params = parse_params::<HandoverSupersedeParams>(request)?;
-        peer_id(&params.move_id)?;
+        peer_ulid(&params.move_id)?;
+        params.checkpoint_id.as_deref().map(peer_ulid).transpose()?;
         let source = claimant(state, &params).await?;
         let own = own_host_id(state)?;
         let claim = OwnerClaim {

@@ -85,6 +85,10 @@ pub(crate) struct Asked {
     pub(crate) requester: MoveRequester,
 }
 
+/// How often a living target is asked for the answer of one import, so that an
+/// import of a large session has this many git time limits.
+const STAGE_ASKS: u32 = 6;
+
 /// What of the busy findings stands in the way of `requester`: the turn that
 /// asks is the one a session's own move waits for.
 fn waited_for(busy: &[MoveFinding], requester: MoveRequester) -> Vec<MoveFinding> {
@@ -199,6 +203,8 @@ fn finding(code: &str, detail: impl Into<String>) -> MoveFinding {
     MoveFinding {
         code: code.to_owned(),
         detail: detail.into(),
+        names: Vec::new(),
+        count: None,
         on_target: false,
     }
 }
@@ -207,6 +213,19 @@ fn on_target(found: &[MoveFinding]) -> impl Iterator<Item = MoveFinding> + '_ {
     found.iter().cloned().map(|finding| MoveFinding {
         on_target: true,
         ..finding
+    })
+}
+
+/// A finding when the code is above what the target takes in one part, told
+/// before the agent is stopped.
+fn above_part_limit(departure: &Departure, check: &HandoverCheckResult) -> Option<MoveFinding> {
+    (departure.code_bytes > check.limits.max_part_bytes).then(|| MoveFinding {
+        on_target: true,
+        ..finding(
+            "limit_exceeded",
+            "the changes to carry are above the target's limit for one part; raise [move] \
+             max_part_bytes there",
+        )
     })
 }
 
@@ -665,7 +684,9 @@ impl Driver {
             ));
         }
         blockers.extend(on_target(&check.blockers));
-        let warnings = on_target(&check.warnings).collect();
+        blockers.extend(above_part_limit(&departure, &check));
+        let mut warnings = departure.warnings.clone();
+        warnings.extend(on_target(&check.warnings));
         let ready = blockers.is_empty().then_some(Ready {
             departure,
             peer,
@@ -761,9 +782,12 @@ impl Driver {
                 unattended,
                 binding: LaunchBinding::clone(&departure.binding),
                 program_version: departure.program_version.clone(),
-                size_bytes: departure.conversation_bytes,
+                size_bytes: departure
+                    .conversation_bytes
+                    .saturating_add(departure.code_bytes),
                 skip_repo_hooks: recovery.skip_repo_hooks,
                 hook_scripts: departure.hook_scripts.clone(),
+                filters: departure.filters.clone(),
             })
             .await
             .map_err(call_error)
@@ -772,7 +796,6 @@ impl Driver {
     /// Carries out the move `move_id` and ends it, however it goes.
     async fn run(&self, move_id: &str, ready: Ready) {
         let id = ready.departure.session_id.clone();
-        let worktree = ready.departure.worktree.path.clone();
         match Box::pin(self.carry(move_id, ready)).await {
             Ok(()) => info!(session_id = %id.0, move_id, "a move reached its commit"),
             Err(error) if error.code == HALTED => return,
@@ -780,7 +803,7 @@ impl Driver {
                 warn!(session_id = %id.0, move_id, code = %error.code, "a move failed");
                 // What the move staged goes first, which leaves a full disk room
                 // for the record of its end.
-                self.sessions.discard_departure(move_id, &worktree).await;
+                self.sessions.discard_departure(move_id).await;
                 // Refused once a commit may have been sent: the target's answer
                 // decides then.
                 if let Err(rollback) = self
@@ -798,7 +821,7 @@ impl Driver {
                 return;
             }
         }
-        self.sessions.discard_departure(move_id, &worktree).await;
+        self.sessions.discard_departure(move_id).await;
     }
 
     /// The commits the capture may leave out, and the one it may link to: what
@@ -966,16 +989,33 @@ impl Driver {
             self.send_part(&mut target, &opener, part).await?;
         }
         self.reach(Halt::Uploaded)?;
-        target
-            .call::<method::HandoverStage>(HandoverStageParams {
-                move_id: move_id.to_owned(),
-                session_id: SessionId(record.session_id.clone()),
-                source_host_id: self.host_id.clone(),
-                manifest_digest: departing.manifest_digest.clone(),
-            })
-            .await
-            .map_err(call_error)?;
-        Ok(())
+        let staged = HandoverStageParams {
+            move_id: move_id.to_owned(),
+            session_id: SessionId(record.session_id.clone()),
+            source_host_id: self.host_id.clone(),
+            manifest_digest: departing.manifest_digest.clone(),
+        };
+        // An import is several git commands, each as long as one request here.
+        // A target that still answers is asked again: it goes on importing, and
+        // answers a finished import at once.
+        let mut asked = 1;
+        loop {
+            let Err(error) = target
+                .call::<method::HandoverStage>(staged.clone())
+                .await
+                .map_err(call_error)
+            else {
+                return Ok(());
+            };
+            if error.code != "move_peer_unreachable"
+                || asked == STAGE_ASKS
+                || !self.peers.answers(peer, limits.stream_idle_timeout).await
+            {
+                return Err(error);
+            }
+            asked += 1;
+            target = self.peers.connect(peer, limits.git_timeout).await?;
+        }
     }
 
     /// Sends what the target misses of `part`, continuing what it holds when
