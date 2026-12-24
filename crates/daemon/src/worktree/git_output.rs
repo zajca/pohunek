@@ -129,6 +129,23 @@ pub(super) fn capture_with_input(
     run(command, timeout, after_exit, input, None)
 }
 
+/// [`capture_with_input`] returning the whole output, failing when the
+/// post-exit drain deadline or the output cap cut it.
+pub(crate) fn run_output_bounded_with_input(
+    command: Command,
+    timeout: Duration,
+    input: &[u8],
+) -> Result<Output, String> {
+    let captured = capture_with_input(command, timeout, || {}, Some(input))?;
+    if captured.deadline_hit || captured.cap_exceeded {
+        return Err(format!(
+            "git output incomplete (post-exit drain deadline reached: {}, output cap exceeded: {})",
+            captured.deadline_hit, captured.cap_exceeded
+        ));
+    }
+    Ok(captured.output)
+}
+
 fn run(
     mut command: Command,
     timeout: Duration,

@@ -706,9 +706,9 @@ fn held_error(branch: &str, holder: Holder) -> ProtocolError {
     }
 }
 
-/// How another worktree holds a branch.
+/// How a worktree holds a branch.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Holder {
+pub(crate) enum Holder {
     /// The branch is the worktree's checked-out HEAD.
     CheckedOut,
     /// The worktree's HEAD is detached while a rebase or bisect that started on
@@ -719,7 +719,7 @@ enum Holder {
 /// A multi-step git operation that leaves HEAD detached and returns to its
 /// branch when it ends.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum Operation {
+pub(crate) enum Operation {
     Rebase,
     Bisect,
 }
@@ -732,7 +732,8 @@ impl Operation {
         }
     }
 
-    fn participle(self) -> &'static str {
+    /// How the operation is said of a branch, as in "is being rebased".
+    pub(crate) fn participle(self) -> &'static str {
         match self {
             Self::Rebase => "rebased",
             Self::Bisect => "bisected",
@@ -746,7 +747,7 @@ impl Operation {
 /// `git worktree list` reports a worktree in the middle of a rebase or bisect
 /// as detached, so the per-worktree state files are read as well, the way git's
 /// own branch-in-use check does. `git update-ref` has no such check.
-fn branch_holder(
+pub(crate) fn branch_holder(
     repository: &Path,
     git: &GitScope,
     branch: &str,

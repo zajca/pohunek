@@ -3,4 +3,4 @@
 /**
  * What a take did, or would do.
  */
-export type SandboxTakeOutcome = "preview" | "created" | "fast_forwarded" | "already_taken" | "nothing";
+export type SandboxTakeOutcome = "preview" | "created" | "fast_forwarded" | "replaced" | "already_taken" | "nothing";
