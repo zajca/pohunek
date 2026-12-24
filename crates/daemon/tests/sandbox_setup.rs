@@ -523,6 +523,10 @@ const BARE_REPOSITORIES: &str = "mkdir -p .git/modules \
      && pushed() { c=$(own .git/modules/$1 one) && at $1 refs/heads/main $c \
        && at $1 refs/remotes/origin/main $c; }";
 
+/// Where the guest keeps what lies beside its checkout: in its memory.
+// hermetic-allowed: #2933 a directory of the guest, not of this host
+const GUEST_SCRATCH: &str = "/tmp";
+
 /// Work that lies beside the checkout or that git keeps out of sight is named,
 /// and none of it holds back the snapshot: a linked worktree and its
 /// submodules, a tag dated after the session started, a push to the guest's own
@@ -536,7 +540,7 @@ async fn work_beside_the_checkout_is_named(
 ) {
     // Pushed to this disk, to a host, a tag made now and one that is old, and
     // a partial clone that lacks every commit the session was given.
-    let remotes = "bare pushed /tmp/elsewhere.git && pushed pushed \
+    let remotes = "bare pushed @scratch/elsewhere.git && pushed pushed \
          && bare kept git@example.invalid:kept.git && pushed kept \
          && old='2000-01-01T00:00:00Z' \
          && for name in tagged fetched; do bare $name https://example.invalid/$name.git \
@@ -545,23 +549,24 @@ async fn work_beside_the_checkout_is_named(
          && git --git-dir .git/modules/tagged -c user.name=a -c user.email=a@example.invalid \
            tag -a -m wip wip $(own .git/modules/tagged two) \
          && at fetched refs/tags/v1 $(GIT_COMMITTER_DATE=$old own .git/modules/fetched two) \
-         && bare partial /tmp/none && p=.git/modules/partial \
+         && bare partial @scratch/none && p=.git/modules/partial \
          && git --git-dir $p config core.repositoryformatversion 1 \
          && git --git-dir $p config extensions.partialClone origin \
          && git --git-dir $p config remote.origin.promisor true \
          && git --git-dir $p config remote.origin.uploadpack 'sleep 60; true'";
     // One with a change, one with a repository of a submodule, one with a
     // change under a flag, one that lacks a skipped file, and one ignored.
-    let worktrees = "git worktree add -q /tmp/beside -b beside && echo x > /tmp/beside/work \
-         && git worktree add -q /tmp/modules -b modules \
+    let worktrees =
+        "git worktree add -q @scratch/beside -b beside && echo x > @scratch/beside/work \
+         && git worktree add -q @scratch/modules -b modules \
          && m=.git/worktrees/modules/modules/vendor && git init -q --bare $m \
          && git --git-dir $m update-ref refs/heads/main $(own $m one) \
-         && git worktree add -q /tmp/skipped -b skipped \
-         && git -C /tmp/skipped update-index --skip-worktree .gitmodules \
-         && echo x >> /tmp/skipped/.gitmodules \
-         && git worktree add -q /tmp/sparse -b sparse \
-         && git -C /tmp/sparse update-index --skip-worktree .gitmodules \
-         && rm /tmp/sparse/.gitmodules \
+         && git worktree add -q @scratch/skipped -b skipped \
+         && git -C @scratch/skipped update-index --skip-worktree .gitmodules \
+         && echo x >> @scratch/skipped/.gitmodules \
+         && git worktree add -q @scratch/sparse -b sparse \
+         && git -C @scratch/sparse update-index --skip-worktree .gitmodules \
+         && rm @scratch/sparse/.gitmodules \
          && git worktree add -q .claude/worktrees/agent -b agent \
          && echo x > .claude/worktrees/agent/work";
     let checkout = format!(
@@ -572,7 +577,8 @@ async fn work_beside_the_checkout_is_named(
          && printf 'node_modules/\\n.claude/\\n' > .gitignore \
          && git init -q node_modules/pkg && echo x > HEAD"
     );
-    let script = format!("{BARE_REPOSITORIES} && {remotes} && {worktrees} && {checkout}");
+    let script = format!("{BARE_REPOSITORIES} && {remotes} && {worktrees} && {checkout}")
+        .replace("@scratch", GUEST_SCRATCH);
     let (session, left_out) = submodule_session(local, socket, repository, "beside", &script).await;
     assert_eq!(
         left_out,
@@ -581,8 +587,8 @@ async fn work_beside_the_checkout_is_named(
             ".git/modules/pushed",
             ".git/modules/tagged",
             ".git/worktrees/modules/modules/vendor",
-            "/tmp/beside",
-            "/tmp/skipped",
+            &format!("{GUEST_SCRATCH}/beside"),
+            &format!("{GUEST_SCRATCH}/skipped"),
             "vendor",
         ]
     );
