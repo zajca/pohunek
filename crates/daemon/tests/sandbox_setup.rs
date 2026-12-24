@@ -549,7 +549,7 @@ async fn work_beside_the_checkout_is_named(
          && git --git-dir $p config core.repositoryformatversion 1 \
          && git --git-dir $p config extensions.partialClone origin \
          && git --git-dir $p config remote.origin.promisor true \
-         && git --git-dir $p config remote.origin.uploadpack 'sleep 60'";
+         && git --git-dir $p config remote.origin.uploadpack 'sleep 60; true'";
     // One with a change, one with a repository of a submodule, one with a
     // change under a flag, one that lacks a skipped file, and one ignored.
     let worktrees = "git worktree add -q /tmp/beside -b beside && echo x > /tmp/beside/work \
