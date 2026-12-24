@@ -518,6 +518,7 @@ fn answer(script: &Script, request: &Request) -> Result<Value, ProtocolError> {
             let call = script.planned.fetch_add(1, Ordering::SeqCst);
             if let Some((_, asked)) = script.slow_plan.as_ref().filter(|(at, _)| *at == call) {
                 asked.send(()).expect("the scenario listens");
+                // timing-allowed: #1563 the CLI gives no sign that it took the signal
                 std::thread::sleep(PLAN_DELAY);
             }
             match (&script.plan_ending_background, &script.later_plan) {

@@ -786,7 +786,7 @@ async fn a_host_taken_off_the_list_can_neither_stage_nor_commit() {
     host.write_list(LISTED);
     for name in [method::HANDOVER_STAGE, method::HANDOVER_COMMIT] {
         let params = json!({
-            "move_id": "01JGUARD0000000000000000AD",
+            "move_id": "01J0000000000000000000M011",
             "session_id": "s-moved",
             "source_host_id": "host-b",
             "manifest_digest": "0".repeat(64),

@@ -1836,12 +1836,7 @@ async fn a_working_agent_is_told_what_waiting_does_not_solve() {
     let source = quick("own-reason");
     with_session(&source).await;
     let checkout = worktree(&source).await;
-    let detached = std::process::Command::new("git")
-        .args(["checkout", "-q", "--detach"])
-        .current_dir(&checkout)
-        .status()
-        .expect("git");
-    assert!(detached.success());
+    super::git_in(&checkout, &["checkout", "-q", "--detach"]);
     wait_until("the session to run", || async {
         running(&source).await.then_some(())
     })
