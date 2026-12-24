@@ -38,8 +38,10 @@ export type SandboxResult = {
   /**
    * Folders whose work did not come out, with control characters quoted: a
    * repository of its own that holds some, a submodule's folder with files
-   * and no repository, a repository under `.git/modules` with commits of its
-   * own, or one the export did not look at, which the entry says. At most
+   * and no repository, a linked worktree of the checkout with changes, by
+   * its absolute path when it lies outside, a repository under
+   * `.git/modules` or a worktree's `modules` with commits of its own, or one
+   * the export did not look at, which the entry says. At most
    * [`MAX_SANDBOX_LEFT_OUT`].
    */
   left_out?: Array<string>;
