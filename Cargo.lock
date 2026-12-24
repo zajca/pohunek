@@ -1823,16 +1823,19 @@ name = "pohunek-sandbox"
 version = "0.50.0"
 dependencies = [
  "flate2",
+ "httparse",
  "nix 0.29.0",
  "pohunek-test-support",
  "pohunek-worker-protocol",
  "rustix",
+ "rustls",
  "seccompiler",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
+ "webpki-roots",
  "zeroize",
 ]
 

@@ -17,6 +17,17 @@ use zeroize::Zeroizing;
 
 pub mod store;
 
+#[cfg(feature = "roles")]
+pub mod http;
+#[cfg(feature = "roles")]
+pub mod jail;
+#[cfg(feature = "roles")]
+pub mod leak;
+#[cfg(feature = "roles")]
+pub mod serve;
+#[cfg(feature = "roles")]
+pub mod upstream;
+
 pub use store::{list, read, remove, write};
 
 /// Where the upstream credential comes from.
