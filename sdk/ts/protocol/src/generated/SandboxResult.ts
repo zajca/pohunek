@@ -36,12 +36,18 @@ export type SandboxResult = {
    */
   exported_at: string;
   /**
+   * Whether the last export's repository had commits that neither
+   * [`Self::commit`] nor the base reaches, such as another branch or a stash.
+   */
+  unexported_refs?: boolean;
+  /**
    * Folders whose work did not come out, with control characters quoted: a
    * repository of its own that holds some, a submodule's folder with files
-   * and no repository, a linked worktree of the checkout with changes, by
+   * and no repository, a linked worktree of any of these with changes, by
    * its absolute path when it lies outside, a repository under
    * `.git/modules` or a worktree's `modules` with commits of its own, or one
-   * the export did not look at, which the entry says. At most
+   * the export did not look at, which the entry says, as it says of a
+   * worktree that went with the machine's memory. At most
    * [`MAX_SANDBOX_LEFT_OUT`].
    */
   left_out?: Array<string>;

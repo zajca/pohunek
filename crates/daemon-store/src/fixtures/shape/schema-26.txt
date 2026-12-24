@@ -246,6 +246,7 @@ session.info.sandbox.result.commit
 session.info.sandbox.result.exported_at
 session.info.sandbox.result.left_out
 session.info.sandbox.result.left_out_omitted
+session.info.sandbox.result.unexported_refs
 session.info.sandbox.result.snapshot
 session.info.sandbox.result.snapshot_failure
 session.info.sandbox.result.snapshot_state

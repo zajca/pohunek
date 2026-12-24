@@ -13,6 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
@@ -988,10 +989,16 @@ fn is_network_address(address: &str) -> bool {
             .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
 }
 
-/// Whether `folder` lies in the memory of the guest.
+/// Whether `folder` lies in the memory of the guest. Its filesystem tells: the
+/// checkout can lie below one of these paths and stays on the session disk.
 fn in_memory(folder: &Path) -> bool {
-    let folder = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned());
-    IN_MEMORY.iter().any(|memory| folder.starts_with(memory))
+    let device = |path: &Path| fs::metadata(path).map(|metadata| metadata.dev());
+    let Ok(own) = device(folder) else {
+        return false;
+    };
+    IN_MEMORY
+        .iter()
+        .any(|memory| device(Path::new(memory)).is_ok_and(|device| device == own))
 }
 
 /// `path` with its `.` and `..` components taken away.

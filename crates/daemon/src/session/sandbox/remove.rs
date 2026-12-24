@@ -59,8 +59,10 @@ fn why_held(id: &str, sandbox: &SessionSandbox, running: bool) -> (String, Strin
          run did not finish its export"
             .to_owned()
     };
-    // Nothing a later run could bring back: only what came out can be taken.
+    // Nothing a later run could bring back. Taking what came out leaves the
+    // session holding work, so the discard is the step that ends it.
     let gone = result.commits_failure.is_none()
+        && !result.unexported_refs
         && result.snapshot_state != SandboxSnapshotState::Failed
         && result.left_out_omitted == 0
         && !result.left_out.is_empty()
@@ -71,7 +73,15 @@ fn why_held(id: &str, sandbox: &SessionSandbox, running: bool) -> (String, Strin
     if gone {
         let came_out = result.commit != sandbox.base_commit
             || result.snapshot_state == SandboxSnapshotState::Taken;
-        return (why, if came_out { take } else { discard });
+        let taken = sandbox.taken.as_ref().is_some_and(|taken| {
+            taken.commit == result.commit && taken.snapshot == result.snapshot
+        });
+        let step = if came_out && !taken {
+            format!("take what came out with `pohunek sandbox take {id}`, then {discard}")
+        } else {
+            discard
+        };
+        return (why, step);
     }
     let inside = format!(
         "bring it into the checkout inside with `pohunek session resume {id}`, or {discard}"

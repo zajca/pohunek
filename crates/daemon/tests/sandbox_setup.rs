@@ -632,7 +632,8 @@ async fn work_beside_the_checkout_is_named(
 }
 
 /// An ignored submodule that is tracked does not fail the snapshot, which keeps
-/// its pointer; a worktree in the machine's memory is not offered a resume.
+/// its pointer. A worktree in the machine's memory is offered no resume, unless
+/// the session has commits a resume can still bring into the checkout.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 async fn what_no_snapshot_or_resume_reaches_is_said(
     local: &mut Framed<UnixStream, LinesCodec>,
@@ -655,6 +656,23 @@ async fn what_no_snapshot_or_resume_reaches_is_said(
         protocol::SandboxSnapshotState::Clean,
         "{result:?}"
     );
+    let _: protocol::SessionRemoveResult = call(
+        local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session}),
+    )
+    .await;
+
+    let committed = format!(
+        "git worktree add -q @scratch/own -b own \
+         && git -C @scratch/own {own} --allow-empty -m kept && echo x > @scratch/own/work"
+    )
+    .replace("@scratch", GUEST_SCRATCH);
+    let (session, _) =
+        submodule_session(local, socket, repository, "memory-committed", &committed).await;
+    let refusal = refused(local, method::SESSION_REMOVE, json!(session)).await;
+    let step = refusal.recover.clone().unwrap_or_default();
+    assert!(step.contains("session resume"), "{refusal:?}");
     let _: protocol::SessionRemoveResult = call(
         local,
         method::SESSION_REMOVE_DISCARDING_WORK,
@@ -1083,21 +1101,25 @@ async fn the_refused_connections_are_listed(
     session: &protocol::SessionInfo,
 ) {
     // A private address and a closed port: neither needs a network.
-    let script = "(echo > /dev/tcp/10.1.2.3/80); (echo > /dev/tcp/45.0.0.9/22)";
-    let _: serde_json::Value = call(
-        local,
-        method::SESSION_INPUT,
-        json!({"session_id": session.id, "text": script}),
-    )
-    .await;
-    let refused = pohunek_test_support::wait::wait_until("both refusals are listed", || async {
-        let mut asking = connect_unix(socket).await;
-        let info: protocol::SessionInfo =
-            call(&mut asking, method::SESSION_INSPECT, json!(session.id)).await;
-        let refused = info.sandbox?.refused;
-        (refused.len() == 2).then_some(refused)
-    })
-    .await;
+    // The second follows the first's listing: each arrives on its own
+    // connection, so only that fixes which is the newer one.
+    let mut refused = Vec::new();
+    for (count, address) in [(1, "10.1.2.3/80"), (2, "45.0.0.9/22")] {
+        let _: serde_json::Value = call(
+            local,
+            method::SESSION_INPUT,
+            json!({"session_id": session.id, "text": format!("(echo > /dev/tcp/{address})")}),
+        )
+        .await;
+        refused = pohunek_test_support::wait::wait_until("the refusal is listed", || async {
+            let mut asking = connect_unix(socket).await;
+            let info: protocol::SessionInfo =
+                call(&mut asking, method::SESSION_INSPECT, json!(session.id)).await;
+            let refused = info.sandbox?.refused;
+            (refused.len() == count).then_some(refused)
+        })
+        .await;
+    }
     let seen: Vec<(&str, Option<u16>, &str)> = refused
         .iter()
         .map(|one| (one.host.as_str(), one.port, one.reason.as_str()))

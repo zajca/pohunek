@@ -295,6 +295,7 @@ fn apply(sandbox: &mut SessionSandbox, answer: &Answer, exported_at: String) {
         commits_failure: refused.map(|text| quoted_guest_name(text.as_bytes())),
         snapshot_failure: snapshot_failure.map(|text| quoted_guest_name(text.as_bytes())),
         exported_at,
+        unexported_refs: answer.unexported_refs,
         left_out: answer
             .left_out
             .iter()
