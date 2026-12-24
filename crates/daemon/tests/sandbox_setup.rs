@@ -524,6 +524,7 @@ const BARE_REPOSITORIES: &str = "mkdir -p .git/modules \
        && at $1 refs/remotes/origin/main $c; }";
 
 /// Where the guest keeps what lies beside its checkout: in its memory.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 // hermetic-allowed: #2933 a directory of the guest, not of this host
 const GUEST_SCRATCH: &str = "/tmp";
 
