@@ -37,6 +37,9 @@ const EVENTS: [&str; 7] = [
 /// Mode of a hook script.
 const SCRIPT_MODE: u32 = 0o755;
 
+/// How long [`rpc`] waits for an answer.
+const RPC_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// An agent over the shell that keeps reporting progress (OSC 9;4) on and
 /// off, so its activity keeps changing and the agent-state hook keeps firing.
 /// Each phase outlasts the 700 ms after which the detector publishes a changed
@@ -845,9 +848,13 @@ async fn scripts_in_use_keep_running_after_the_upgrade() {
 
 /// The raw answer of one control request.
 async fn rpc(scene: &Scene, method: &str, params: Value) -> Result<Value, protocol::ProtocolError> {
-    let mut client = pohunek_client::Client::connect_local(scene.harness.socket())
-        .await
-        .expect("connect to the daemon");
+    // A raw request has the short deadline of an ordinary one; a start runs git
+    // and hooks, and clients give it far longer.
+    let options = pohunek_client::ClientOptions::default().with_request_timeout(RPC_DEADLINE);
+    let mut client =
+        pohunek_client::Client::connect_local_with_options(scene.harness.socket(), options)
+            .await
+            .expect("connect to the daemon");
     let request = protocol::Request::new("hook-question", method, params).expect("a request");
     match client.request(&request).await {
         Ok(value) => Ok(value),

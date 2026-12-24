@@ -107,7 +107,13 @@ async fn a_daemon_without_the_sandbox_or_its_programs_installs_nothing() {
     let status: SandboxStatus = call(&mut local, method::SANDBOX_STATUS, json!(null)).await;
     assert_eq!(status.state, SandboxSetupState::Unavailable);
     let what = status.what.expect("what is missing");
-    assert!(what.contains(&absent.display().to_string()), "{what}");
+    // A host that runs no sandbox says so instead of naming the programs.
+    let missing = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        absent.display().to_string()
+    } else {
+        "Linux x86_64 only".to_owned()
+    };
+    assert!(what.contains(&missing), "{what}");
     assert!(status.remedy.is_some() && status.downloads.is_empty());
     assert!(!directory.path().join("sandbox").exists());
 }

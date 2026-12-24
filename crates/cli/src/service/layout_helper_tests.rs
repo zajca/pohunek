@@ -34,6 +34,11 @@ async fn the_sandbox_programs_are_installed_when_staged_and_belong_to_the_versio
         .expect("stage with the programs");
     assert!(publish(&layout, &staged, "2.0.0").expect("publish"));
     let installed = layout.version_dir("2.0.0").expect("version directory");
+    if cfg!(not(all(target_os = "linux", target_arch = "x86_64"))) {
+        // Nothing runs them there, also when the release directory holds some.
+        assert!(HELPERS.iter().all(|name| !installed.join(name).exists()));
+        return;
+    }
     assert!(HELPERS.iter().all(|name| installed.join(name).is_file()));
 
     // Each is probed like the other binaries.
