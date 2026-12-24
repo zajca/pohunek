@@ -1069,7 +1069,7 @@ pub(crate) fn for_host(err: CliError, host: &str) -> CliError {
 
 /// The `pohunek` commands that act on the machine they run on.
 const ACTS_WHERE_IT_RUNS: [&str; 8] = [
-    "assistant setup",
+    "assistant",
     "daemon",
     "doctor",
     "integration",

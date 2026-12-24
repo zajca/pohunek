@@ -349,6 +349,15 @@ fn refusal_of(method: &str) -> Option<protocol::ProtocolError> {
             "git cannot read the policy",
             "run `pohunek project set p --sandbox off`".to_owned(),
         ),
+        protocol::method::SESSION_SCREEN => (
+            protocol::ErrorClass::Runtime,
+            "session_cwd_missing",
+            "working directory does not exist: /d/assistant",
+            "the working directory /d/assistant does not exist; nothing was started; \
+             `pohunek assistant` creates it (run `pohunek assistant setup` first if the \
+             assistant is not installed)"
+                .to_owned(),
+        ),
         protocol::method::SESSION_STOP => (
             protocol::ErrorClass::Daemon,
             "assistant_package_missing",
@@ -677,6 +686,11 @@ fn steps_of_other_programs_say_which_host_they_are_for() {
         (
             vec!["session", "stop", target.as_str()],
             "run `pohunek assistant setup` (or `pohunek setup`) on that host\n",
+        ),
+        (
+            vec!["session", "screen", target.as_str()],
+            "`pohunek assistant` on peer-a creates it (run `pohunek assistant setup` on peer-a \
+             first if the assistant is not installed)",
         ),
         (
             vec!["project", "show", "p", "--host", "peer-a"],
