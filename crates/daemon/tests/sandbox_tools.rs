@@ -216,22 +216,30 @@ fn lookalike_layouts(directory: &Path, settings: &Path) -> [PathBuf; 3] {
 }
 
 /// Writes layouts that only links show: a tool's version that the named folder
-/// is reached through, one link after another, and a settings file of a Cargo
-/// home that is itself a link. Returns the link to name and where it ends.
-fn linked_layouts(directory: &Path, cargo: &Path) -> [PathBuf; 2] {
-    let installed = directory.join("srv-node-20");
-    write(&installed.join("etc/npmrc"), WITHHELD);
-    write(&installed.join("etc/control"), ARRIVES);
+/// is reached through, one link after another, one such way with a `..` behind
+/// a link, and a settings file of a Cargo home that is itself a link. Returns
+/// the links to name and where each of them ends.
+fn linked_layouts(directory: &Path, cargo: &Path) -> ([PathBuf; 2], [PathBuf; 2]) {
     let installs = directory.join("chain/installs/node");
     std::fs::create_dir_all(&installs).expect("create a folder");
-    std::os::unix::fs::symlink(&installed, installs.join("20")).expect("link a version");
+    let installed = ["20", "22"].map(|version| {
+        let installed = directory.join(format!("srv-node-{version}"));
+        write(&installed.join("etc/npmrc"), WITHHELD);
+        write(&installed.join("etc/control"), ARRIVES);
+        std::os::unix::fs::symlink(&installed, installs.join(version)).expect("link a version");
+        installed
+    });
     let alias = directory.join("alias");
     std::os::unix::fs::symlink(installs.join("20"), &alias).expect("link the version again");
+    // `..` leads above the folder `current` ends at, not above `current`.
+    std::os::unix::fs::symlink(&installs, directory.join("current")).expect("link the versions");
+    let around = directory.join("around");
+    std::os::unix::fs::symlink("current/../node/22", &around).expect("link a version around");
     write(&cargo.join("config.work.toml"), WITHHELD);
     std::fs::remove_file(cargo.join("config.toml")).expect("the settings written before");
     std::os::unix::fs::symlink("config.work.toml", cargo.join("config.toml"))
         .expect("link the settings");
-    [alias, installed]
+    ([alias, around], installed)
 }
 
 /// No file at a place a credential can be reaches the guest, also when
@@ -305,8 +313,9 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
     read.extend([office.clone(), version, venv]);
     // A version named beside the folder whose link says what it is.
     read.push(settings.join("opt/node-21"));
-    let [alias, installed] = linked_layouts(directory.path(), &home.join(".cargo"));
-    read.push(alias);
+    let (names, [installed, installed_around]) =
+        linked_layouts(directory.path(), &home.join(".cargo"));
+    read.extend(names);
 
     let marker = |text: &str| {
         let (first, rest) = text.split_at(4);
@@ -315,8 +324,8 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
     };
     let script = format!(
         "cd $HOME; echo withheld:$(grep -rl {} $HOME/.. {moved} {linked} {settings} {inside} \
-         {installed} 2>/dev/null | wc -l); m=0; for f in {} {moved}/bin/control \
-         {linked}/etc/control {installed}/etc/control \
+         {installed} {installed_around} 2>/dev/null | wc -l); m=0; for f in {} {moved}/bin/control \
+         {linked}/etc/control {installed}/etc/control {installed_around}/etc/control \
          {settings}/opt/node-21/etc/control {settings}/lib/share/config/item \
          {office}/config/item {inside}/nvm/versions/node/22/etc/control \
          {inside}/venv/control \
@@ -332,6 +341,7 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
         office = office.display(),
         inside = directory.path().join("inside").display(),
         installed = installed.display(),
+        installed_around = installed_around.display(),
     );
     let _ = session_reading(
         "credentials",

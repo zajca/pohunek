@@ -1133,37 +1133,38 @@ fn places_on_the_way(named: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut current = named.to_path_buf();
     for _followed in 0..MAX_LINKS_ON_THE_WAY {
-        let first = current
-            .ancestors()
-            .filter(|path| {
-                fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
-            })
-            .last();
-        let Some(link) = first else {
+        let Some((link, rest)) = first_link(&current) else {
             break;
         };
-        let (Ok(target), Ok(to), Ok(rest)) = (
-            fs::canonicalize(link),
-            fs::read_link(link),
-            current.strip_prefix(link),
-        ) else {
+        let (Ok(target), Ok(to)) = (fs::canonicalize(&link), fs::read_link(&link)) else {
             break;
         };
         // The link may be the folder itself, or lie above or below a place.
-        found.extend(places_through(link, &target));
-        let next = link.parent().unwrap_or(link).join(to).join(rest);
-        current = next.components().fold(PathBuf::new(), |mut direct, part| {
-            match part {
-                Component::ParentDir => {
-                    direct.pop();
-                }
-                Component::CurDir => {}
-                part => direct.push(part),
-            }
-            direct
-        });
+        found.extend(places_through(&link, &target));
+        current = link.parent().unwrap_or(&link).join(to).join(rest);
     }
     found
+}
+
+/// The first link on `path`, and what of the path follows it. A `..` is taken
+/// away only up to that link: behind a link it leads to the folder above the
+/// place where the link ends.
+fn first_link(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut walked = PathBuf::new();
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
+        match part {
+            Component::ParentDir => {
+                walked.pop();
+            }
+            Component::CurDir => {}
+            part => walked.push(part),
+        }
+        if fs::symlink_metadata(&walked).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            return Some((walked, parts.as_path().to_path_buf()));
+        }
+    }
+    None
 }
 
 /// The places of the tool homes that lie behind the link at `link` to the
