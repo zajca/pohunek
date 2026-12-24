@@ -727,7 +727,9 @@ async fn a_file_added_although_it_is_ignored_comes_out(
          && git -c user.name=a -c user.email=a@example.invalid commit -q -m ignore \
          && mkdir build && printf 'forced-%s' content > build/report \
          && printf 'unforced-%s' content > build/other && echo x > build/gone \
-         && git add -f build/report build/gone && rm build/gone";
+         && git add -f build/report build/gone && rm build/gone \
+         && mkdir -p build/moved && echo x > build/moved/file && git add -f build/moved/file \
+         && mv build/moved build/real && ln -s real build/moved";
     let (session, left_out) =
         submodule_session(local, socket, repository, "forced-add", script).await;
     assert!(left_out.is_empty(), "{left_out:?}");
@@ -803,6 +805,9 @@ async fn what_a_memory_worktree_keeps_on_the_disk_is_offered(
         let refusal = refused(local, method::SESSION_REMOVE, json!(session)).await;
         let step = refusal.recover.clone().unwrap_or_default();
         assert!(step.contains("session resume"), "{name}: {refusal:?}");
+        if name == "memory-staged" {
+            what_stays_staged_is_named_after_the_next_run(local, socket, &session).await;
+        }
         let _: protocol::SessionRemoveResult = call(
             local,
             method::SESSION_REMOVE_DISCARDING_WORK,
@@ -810,6 +815,44 @@ async fn what_a_memory_worktree_keeps_on_the_disk_is_offered(
         )
         .await;
     }
+}
+
+/// The folder of the worktree went with the memory of the run that staged a
+/// file in it. The next run changes nothing, and its export still names the
+/// git directory that holds the file.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn what_stays_staged_is_named_after_the_next_run(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    session: &protocol::SessionId,
+) {
+    let (_, earlier) = result_of(local, session).await;
+    let _: protocol::SessionResumeResult =
+        call(local, method::SESSION_RESUME, json!(session)).await;
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session, "text": "printf wr-%s back"}),
+    )
+    .await;
+    pohunek_test_support::wait::wait_until("the resumed shell", || {
+        read_screen(socket, session, &["wr-back"])
+    })
+    .await;
+    let _: serde_json::Value = call(local, method::SESSION_STOP, json!(session)).await;
+    let shared = tokio::sync::Mutex::new(&mut *local);
+    let (shared, earlier) = (&shared, &earlier);
+    let left_out = pohunek_test_support::wait::wait_until("the next export", || async move {
+        let mut local = shared.lock().await;
+        let info: protocol::SessionInfo =
+            call(&mut **local, method::SESSION_INSPECT, json!(session)).await;
+        let result = info.sandbox.expect("a sandboxed session").result?;
+        (result.exported_at != earlier.exported_at).then_some(result.left_out)
+    })
+    .await;
+    assert_eq!(left_out, [".git/worktrees/wt"]);
+    let refusal = refused(local, method::SESSION_REMOVE, json!(session)).await;
+    assert_eq!(refusal.code, "sandbox_work_not_taken", "{refusal:?}");
 }
 
 /// A repository whose status does not end is named as not looked at, and the

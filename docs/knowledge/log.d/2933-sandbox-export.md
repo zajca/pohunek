@@ -9,7 +9,9 @@
   its own, one under `.git/modules`, and a linked worktree, of the checkout or
   of any of these, with changes or with such a repository; one that lay in the
   guest's memory is named as gone where nothing staged of it lies on the disk,
-  and commits of its submodules are named on their own. An ignored submodule that is tracked keeps
+  and commits of its submodules are named on their own. A worktree whose folder
+  is gone and whose index holds staged files is named by its git directory. An
+  ignored submodule that is tracked keeps
   its pointer in the snapshot. A commit counts as kept only when a remote on another
   computer holds it or the export carries it, and a tag dated after the session's first start counts as
   the session's own. Judging ends after half of those 20 s, fetches nothing,

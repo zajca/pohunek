@@ -245,7 +245,7 @@ impl Work {
             input.write_all(&paths)?;
         }
         checked(add.wait_with_output()?)?;
-        self.add_staged_ignored(nested)?;
+        self.add_staged_ignored(head, nested)?;
         // Git adds the move of a tracked submodule also where it is ignored.
         for (path, hash) in ignored {
             let mut entry = OsString::from(format!("160000,{hash},"));
@@ -270,7 +270,8 @@ impl Work {
     /// Adds to the snapshot's index the ignored files that the program's index
     /// tracks: `git add -A` passes over one that `HEAD` does not have. Those
     /// below a folder of `nested` are named with it.
-    fn add_staged_ignored(&self, nested: &[OsString]) -> io::Result<()> {
+    fn add_staged_ignored(&self, head: &str, nested: &[OsString]) -> io::Result<()> {
+        let links = self.pointers(head)?;
         let listed = checked(
             self.git()
                 .args(["ls-files", "--stage", "-z"])
@@ -284,12 +285,19 @@ impl Work {
                 continue;
             };
             let path = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
-            // A commit pointer is no file, and a deleted one is not there to
-            // add.
+            // A commit pointer is no file, and git refuses a path below one,
+            // below a link or with nothing there.
+            let beyond = links.iter().any(|(link, _)| path.starts_with(link))
+                || path.ancestors().skip(1).any(|parent| {
+                    !parent.as_os_str().is_empty()
+                        && fs::symlink_metadata(self.repository.join(parent))
+                            .map_or(true, |metadata| !metadata.is_dir())
+                });
             if !entry.starts_with(b"160000 ")
+                && !beyond
                 && !nested.iter().any(|folder| path.starts_with(folder))
                 && fs::symlink_metadata(self.repository.join(path))
-                    .is_ok_and(|metadata| !metadata.is_dir())
+                    .is_ok_and(|metadata| metadata.is_file() || metadata.is_symlink())
             {
                 paths.insert(path.as_os_str().as_bytes());
             }
@@ -662,10 +670,53 @@ impl Work {
                     }
                     left.push(name);
                 }
+            } else if !self.nothing_staged_without_folder(&admin, depth) {
+                // What was staged stays on the disk after the folder, as of one
+                // that went with the memory of an earlier run.
+                left.push(label.clone().into_os_string());
             }
             if !memory {
                 self.judge_modules(&admin.join(MODULES), &modules, depth, judged, left);
             }
+        }
+    }
+
+    /// Whether no index of the git directory `gitdir`, whose working folder is
+    /// gone, or of a repository below its modules, holds what its `HEAD` does
+    /// not. One that git cannot tell of counts as holding some.
+    fn nothing_staged_without_folder(&self, gitdir: &Path, depth: usize) -> bool {
+        if depth > MAX_REPOSITORY_DEPTH {
+            return false;
+        }
+        let staged = [
+            "diff-index",
+            "--cached",
+            "--name-only",
+            "--ignore-submodules=none",
+            "HEAD",
+        ];
+        if gitdir.join("HEAD").is_file()
+            && !self
+                .ask_git_dir(gitdir, &staged)
+                .is_ok_and(|listed| listed.is_empty())
+        {
+            return false;
+        }
+        // A name of a submodule can hold slashes.
+        let below = if gitdir.join("HEAD").is_file() {
+            gitdir.join(MODULES)
+        } else {
+            gitdir.to_path_buf()
+        };
+        match fs::read_dir(below) {
+            Ok(entries) => entries.into_iter().all(|entry| {
+                entry
+                    .and_then(|entry| Ok((entry.path(), entry.file_type()?)))
+                    .is_ok_and(|(path, kind)| {
+                        !kind.is_dir() || self.nothing_staged_without_folder(&path, depth + 1)
+                    })
+            }),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
         }
     }
 

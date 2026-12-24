@@ -835,10 +835,19 @@ fn walk_part(
         deadline,
         excluded,
         tops: source.folders.iter().map(|(top, _)| top.clone()).collect(),
+        // Only what this walk visits: the mount of another folder may not
+        // answer.
         resolved: source
             .folders
             .iter()
-            .map(|(top, _)| fs::canonicalize(top).unwrap_or_else(|_gone| top.clone()))
+            .enumerate()
+            .map(|(index, (top, entries))| {
+                if added.map_or(!entries.is_empty(), |added| added.folder == index) {
+                    fs::canonicalize(top).unwrap_or_else(|_gone| top.clone())
+                } else {
+                    top.clone()
+                }
+            })
             .collect(),
         hash: Sha256::new(),
         bytes: 0,
