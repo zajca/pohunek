@@ -1500,7 +1500,7 @@ async fn request(
     crate::api::handle_request(&request, state)
         .await
         .into_result()
-        .map_err(|error| error.code)
+        .map_err(|error| format!("{}: {}", error.code, error.msg))
 }
 
 /// The host that takes a session over has never had it: the request reaches it
@@ -1529,6 +1529,92 @@ async fn the_api_takes_over_a_session_this_host_never_had() {
     )
     .await
     .expect_err("remote");
-    assert_eq!(refused, "session_take_back_local_only");
+    assert!(
+        refused.starts_with("session_take_back_local_only"),
+        "{refused}"
+    );
+    pair.stop.cancel();
+}
+
+/// A request that comes from the processes of the session asks, and waits for
+/// the owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_asks_through_the_api_waits_for_approval() {
+    use crate::procwatch::ProcessInspector as _;
+
+    let source = quick("asks-source");
+    let target = quick("asks-target");
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    idle(&source).await;
+    // Nobody answers a question for a session that asks.
+    target.trust_main_checkout();
+    let driving = driver(&source, &target_id, port);
+    // The target admits the source under the id its daemon reports.
+    let governance = std::sync::Arc::new(crate::governance::HostGovernanceService::open_test());
+    let source_id = governance.host_id().expect("host id").to_string();
+    private(
+        &target.root.join("move.toml"),
+        &format!("[[receive]]\nhost_id = \"{source_id}\"\npeer = \"netbird:peer-a\"\n"),
+    );
+    let mut state = crate::api::DaemonState::new(
+        crate::api::HealthInfo::new("test"),
+        source.registry.clone(),
+        governance,
+        super::move_drive::overlays(
+            "peer-b",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+        ),
+        crate::api::OverlaySource::Default,
+    )
+    .with_move_config_dir(driving.config_dir.to_path_buf());
+    let identity = crate::procwatch::HostInspector::new()
+        .identity(std::process::id())
+        .expect("read this process's identity")
+        .expect("this process is live");
+    state.control_peer = Some(std::sync::Arc::new(crate::session::ControlPeer::for_test(
+        identity,
+    )));
+    state
+        .rights_class
+        .set(crate::session::rights::CallerClass::Session(session()))
+        .expect("a fresh state has no class");
+
+    let answered = request(
+        &state,
+        protocol::method::SESSION_MOVE,
+        serde_json::json!({"session_id": SESSION, "to": target_id}),
+    )
+    .await
+    .expect("asked");
+
+    assert_eq!(answered["awaits"], "approval", "{answered}");
+    assert_eq!(answered["own_session"], true, "{answered}");
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// A move on its way back uses the worktree and the record that are here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_is_arriving_is_not_removed() {
+    let pair = superseded("arriving").await;
+    let checkout = worktree(&pair.source).await;
+    let moved = moves_home(&pair, Some(Halt::Staged)).await;
+    wait_until("the move to be staged here", || async {
+        (record_of(&pair.source, &moved).step == MoveStep::Staged).then_some(())
+    })
+    .await;
+
+    let refused = pair
+        .source
+        .registry
+        .remove_with_consent(&session(), UnconfirmedCleanup::Accept, true)
+        .await
+        .expect_err("the move needs what is here");
+
+    assert_eq!(refused.code, "session_moving");
+    assert!(checkout.exists());
     pair.stop.cancel();
 }

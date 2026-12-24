@@ -1008,6 +1008,15 @@ impl SessionRegistry {
         lose_newer_work: bool,
     ) -> Result<(), ProtocolError> {
         self.ensure_custody(id, CustodyUse::Remove).await?;
+        // A move on its way here may commit into what the removal would delete.
+        let arriving = self
+            .session_moves(id)
+            .await?
+            .iter()
+            .any(|record| record.role == MoveRole::Target && record.outcome.is_none());
+        if arriving {
+            return Err(ProtocolError::session_moving());
+        }
         if lose_newer_work {
             return Ok(());
         }
