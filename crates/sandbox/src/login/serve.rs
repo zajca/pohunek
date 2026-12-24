@@ -11,13 +11,15 @@
 // Rust guideline compliant 2026-12-22
 
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use super::http::{self, ResponseHead};
 use super::leak::{self, Scanner};
@@ -37,9 +39,12 @@ const STREAM_TIMEOUT: Duration = Duration::from_secs(300);
 pub const RENEWAL_COOLDOWN: Duration = Duration::from_secs(30);
 /// Largest chunk of data forwarded at once.
 const COPY_CHUNK: usize = 8 * 1024;
+/// Largest line of the supervisor control channel.
+const CONTROL_LINE_LIMIT: usize = 64 * 1024;
 
 /// Proxy switches derived from the role arguments.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Options {
     /// Whether response bytes are scanned for the real credential.
     ///
@@ -281,6 +286,112 @@ pub fn serve(config: &Config) -> io::Result<()> {
     // Before the first thread, so every thread has the filter.
     super::jail::restrict()?;
     server.serve_listener(&listener)
+}
+
+/// What the supervisor hands to the jailed login role at startup.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleInit {
+    /// The login configuration of the session.
+    pub config: Config,
+    /// The proxy switches of the role.
+    pub options: Options,
+}
+
+/// Runtime credential control command sent by the supervisor.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "command", content = "secret", rename_all = "kebab-case")]
+pub enum RoleCommand {
+    /// Drops the credential and cuts every active guest connection.
+    DropToken,
+    /// Replaces the credential of the live session.
+    SetToken(SandboxSecret),
+}
+
+/// Takes the guest listener and the control socket from standard input,
+/// restricts the process and serves until the listener is ended.
+///
+/// The supervisor sends the configuration over the control socket as one
+/// newline-delimited JSON [`RoleInit`], never through argv or the
+/// environment, and then sends [`RoleCommand`] lines on the same socket.
+///
+/// # Errors
+///
+/// Returns the error of the hand-over, the initial message, the jail or the
+/// listener.
+pub fn serve_role() -> io::Result<()> {
+    let mut descriptors = crate::handoff::receive(io::stdin(), 2)?;
+    let control = descriptors
+        .pop()
+        .ok_or_else(|| io::Error::other("no control socket was handed over"))?;
+    let listener = descriptors
+        .pop()
+        .ok_or_else(|| io::Error::other("no listener was handed over"))?;
+    let listener = UnixListener::from(listener);
+    listener.set_nonblocking(false)?;
+    let mut reader = io::BufReader::new(UnixStream::from(control));
+    let init: RoleInit = read_control_line(&mut reader)?
+        .ok_or_else(|| io::Error::other("the supervisor sent no role initialization"))
+        .and_then(|line| {
+            serde_json::from_str(&line).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid role init: {error}"),
+                )
+            })
+        })?;
+    let server = Server::with_options(&init.config, init.options).map_err(io::Error::other)?;
+    // Before the first thread, so every thread has the filter.
+    super::jail::restrict()?;
+    let control = server.control();
+    thread::spawn(move || follow_control(&control, &mut reader));
+    server.serve_listener(&listener)
+}
+
+/// Reads one newline-terminated control line of at most `CONTROL_LINE_LIMIT`
+/// bytes, or `None` at end of stream.
+fn read_control_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let (taken, ended) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(position) => (position, true),
+            None => (available.len(), false),
+        };
+        if line.len() + taken > CONTROL_LINE_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "control line is too long",
+            ));
+        }
+        line.extend_from_slice(&available[..taken]);
+        reader.consume(taken + usize::from(ended));
+        if ended {
+            break;
+        }
+    }
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|_utf8| io::Error::new(io::ErrorKind::InvalidData, "control line is not UTF-8"))
+}
+
+/// Applies every supervisor command to `control` until the control channel
+/// ends or fails, then drops the token.
+fn follow_control(control: &Control, reader: &mut impl BufRead) {
+    while let Ok(Some(line)) = read_control_line(reader) {
+        match serde_json::from_str::<RoleCommand>(&line) {
+            Ok(RoleCommand::DropToken) => control.drop_token(),
+            Ok(RoleCommand::SetToken(secret)) => control.set_token(secret),
+            Err(_invalid) => break,
+        }
+    }
+    control.drop_token();
 }
 
 fn exchange(shared: &Arc<Shared>, mut guest: UnixStream) -> io::Result<()> {
@@ -855,4 +966,96 @@ fn parse_chunk_size(line: &[u8]) -> io::Result<u64> {
     }
     u64::from_str_radix(digits, 16)
         .map_err(|_parse| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::BufReader;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use super::*;
+    use crate::login::{AuthHeader, Grant, Protocol, RouteMatcher, Source};
+
+    const SECRET: &str = "sk-real-0123456789abcdef";
+    const NEW_SECRET: &str = "sk-new-0123456789abcdef";
+
+    fn test_config() -> Config {
+        Config {
+            source: Source::ApiKey,
+            protocol: Protocol::Responses,
+            grant: Grant {
+                origin: "https://api.openai.com".to_owned(),
+                base_path: String::new(),
+                routes: RouteMatcher::compile(
+                    Source::ApiKey,
+                    Protocol::Responses,
+                    AuthHeader::Default,
+                )
+                .expect("route matcher"),
+                credential: SandboxSecret::new(SECRET).expect("test secret"),
+                addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            },
+            #[cfg(feature = "stand-in-origins")]
+            test_origin: None,
+            #[cfg(feature = "stand-in-origins")]
+            test_ca: None,
+        }
+    }
+
+    fn credential_of(server: &Server) -> Option<String> {
+        server
+            .shared
+            .upstream
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .credential()
+            .map(|secret| secret.expose_secret().to_owned())
+    }
+
+    fn wait_for(server: &Server, expected: Option<&str>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = credential_of(server);
+            if current.as_deref() == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "credential stayed {current:?}, expected {expected:?}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn control_reader_drops_token_on_command_and_eof() {
+        let server = Server::with_options(&test_config(), Options::default()).expect("server");
+        let control = server.control();
+        let (mut supervisor, control_side) = UnixStream::pair().expect("socket pair");
+        let reader = thread::spawn(move || {
+            let mut reader = BufReader::new(control_side);
+            follow_control(&control, &mut reader);
+        });
+        assert_eq!(credential_of(&server).as_deref(), Some(SECRET));
+        supervisor
+            .write_all(b"{\"command\":\"drop-token\"}\n")
+            .expect("write drop");
+        supervisor.flush().expect("flush drop");
+        wait_for(&server, None);
+
+        let set = serde_json::to_string(&RoleCommand::SetToken(
+            SandboxSecret::new(NEW_SECRET).expect("new secret"),
+        ))
+        .expect("serialize set");
+        supervisor
+            .write_all(format!("{set}\n").as_bytes())
+            .expect("write set");
+        supervisor.flush().expect("flush set");
+        wait_for(&server, Some(NEW_SECRET));
+
+        // Closing the control socket drops the token as well.
+        drop(supervisor);
+        reader.join().expect("control thread");
+        assert_eq!(credential_of(&server), None);
+    }
 }

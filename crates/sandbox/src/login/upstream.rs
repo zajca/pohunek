@@ -17,8 +17,12 @@ use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::{Grant, LoginError, LoginFile, Protocol, RouteMatcher, SandboxSecret, Source};
+use super::{
+    AuthHeader, Grant, LoginError, LoginFile, Protocol, RouteMatcher, SandboxSecret, Source,
+};
 
 /// How long opening one TCP connection may take.
 pub const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
@@ -59,6 +63,83 @@ impl Config {
             test_origin: file.test_origin.clone(),
             #[cfg(feature = "stand-in-origins")]
             test_ca: file.test_ca.clone(),
+        })
+    }
+}
+
+/// Wire form of [`Config`] for the supervisor-to-role hand-over.
+///
+/// The compiled route allowlist carries `&'static str` templates, so it is not
+/// serialized directly: the source, protocol and credential header selection
+/// rebuild it exactly.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigWire {
+    source: Source,
+    protocol: Protocol,
+    origin: String,
+    base_path: String,
+    addresses: Vec<IpAddr>,
+    credential: SandboxSecret,
+    bearer: bool,
+    #[cfg(feature = "stand-in-origins")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_origin: Option<String>,
+    #[cfg(feature = "stand-in-origins")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_ca: Option<String>,
+}
+
+impl Serialize for Config {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let default_header = AuthHeader::Default.header_name(self.source, self.protocol);
+        ConfigWire {
+            source: self.source,
+            protocol: self.protocol,
+            origin: self.grant.origin.clone(),
+            base_path: self.grant.base_path.clone(),
+            addresses: self.grant.addresses.clone(),
+            credential: self.grant.credential.clone(),
+            bearer: self.grant.routes.credential_header() != default_header,
+            #[cfg(feature = "stand-in-origins")]
+            test_origin: self.test_origin.clone(),
+            #[cfg(feature = "stand-in-origins")]
+            test_ca: self.test_ca.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let wire = ConfigWire::deserialize(deserializer)?;
+        let auth = if wire.bearer {
+            AuthHeader::Bearer
+        } else {
+            AuthHeader::Default
+        };
+        let routes =
+            RouteMatcher::compile(wire.source, wire.protocol, auth).map_err(D::Error::custom)?;
+        Ok(Self {
+            source: wire.source,
+            protocol: wire.protocol,
+            grant: Grant {
+                origin: wire.origin,
+                base_path: wire.base_path,
+                routes,
+                credential: wire.credential,
+                addresses: wire.addresses,
+            },
+            #[cfg(feature = "stand-in-origins")]
+            test_origin: wire.test_origin,
+            #[cfg(feature = "stand-in-origins")]
+            test_ca: wire.test_ca,
         })
     }
 }
