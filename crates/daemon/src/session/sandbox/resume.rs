@@ -98,6 +98,7 @@ impl SessionRegistry {
                 // New work can follow, so what was exported is not all of it.
                 info: SessionSandbox {
                     fully_exported: false,
+                    only_memory_left: false,
                     ..*sandbox
                 },
                 launch,

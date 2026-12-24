@@ -3,7 +3,7 @@
 
 // Rust guideline compliant 2026-12-23
 
-use pohunek_sandbox::import::{Answer, Verdict};
+use pohunek_sandbox::import::{Answer, Verdict, GONE_WITH_MEMORY};
 use protocol::{
     event, quoted_guest_name, ProtocolError, RuntimeState, SandboxResult, SandboxSnapshotState,
     SandboxTaken, SessionId, SessionSandbox, MAX_SANDBOX_LEFT_OUT,
@@ -128,6 +128,7 @@ impl SessionRegistry {
             apply(sandbox, &imported.answer, exported_at);
             // Only the export a program ended with leaves nothing behind.
             sandbox.fully_exported &= imported.complete;
+            sandbox.only_memory_left &= imported.complete;
         })
         .await
     }
@@ -268,6 +269,15 @@ fn apply(sandbox: &mut SessionSandbox, answer: &Answer, exported_at: String) {
         && !answer.unexported_refs
         && answer.left_out.is_empty()
         && omitted == 0;
+    sandbox.only_memory_left = refused.is_none()
+        && snapshot_state != SandboxSnapshotState::Failed
+        && !answer.unexported_refs
+        && answer.left_out_omitted == 0
+        && !answer.left_out.is_empty()
+        && answer
+            .left_out
+            .iter()
+            .all(|name| bytes_of(name).ends_with(GONE_WITH_MEMORY.as_bytes()));
     let earlier = sandbox.result.as_ref();
     // What is kept came out when it did, not now.
     let exported_at = match earlier {
@@ -295,7 +305,6 @@ fn apply(sandbox: &mut SessionSandbox, answer: &Answer, exported_at: String) {
         commits_failure: refused.map(|text| quoted_guest_name(text.as_bytes())),
         snapshot_failure: snapshot_failure.map(|text| quoted_guest_name(text.as_bytes())),
         exported_at,
-        unexported_refs: answer.unexported_refs,
         left_out: answer
             .left_out
             .iter()

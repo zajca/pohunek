@@ -237,6 +237,7 @@ session.info.sandbox.kind
 session.info.sandbox.kind=vm
 session.info.sandbox.login
 session.info.sandbox.network
+session.info.sandbox.only_memory_left
 session.info.sandbox.network=list
 session.info.sandbox.network=public
 session.info.sandbox.provider
@@ -246,7 +247,6 @@ session.info.sandbox.result.commit
 session.info.sandbox.result.exported_at
 session.info.sandbox.result.left_out
 session.info.sandbox.result.left_out_omitted
-session.info.sandbox.result.unexported_refs
 session.info.sandbox.result.snapshot
 session.info.sandbox.result.snapshot_failure
 session.info.sandbox.result.snapshot_state

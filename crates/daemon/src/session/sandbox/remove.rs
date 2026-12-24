@@ -3,7 +3,6 @@
 
 // Rust guideline compliant 2026-12-23
 
-use pohunek_sandbox::import::GONE_WITH_MEMORY;
 use protocol::{
     ErrorClass, ProtocolError, SandboxSnapshotState, SessionId, SessionRemoveResult,
     SessionSandbox, SANDBOX_WORK_NOT_TAKEN_CODE,
@@ -61,16 +60,7 @@ fn why_held(id: &str, sandbox: &SessionSandbox, running: bool) -> (String, Strin
     };
     // Nothing a later run could bring back. Taking what came out leaves the
     // session holding work, so the discard is the step that ends it.
-    let gone = result.commits_failure.is_none()
-        && !result.unexported_refs
-        && result.snapshot_state != SandboxSnapshotState::Failed
-        && result.left_out_omitted == 0
-        && !result.left_out.is_empty()
-        && result
-            .left_out
-            .iter()
-            .all(|name| name.ends_with(GONE_WITH_MEMORY));
-    if gone {
+    if sandbox.only_memory_left {
         let came_out = result.commit != sandbox.base_commit
             || result.snapshot_state == SandboxSnapshotState::Taken;
         let taken = sandbox.taken.as_ref().is_some_and(|taken| {

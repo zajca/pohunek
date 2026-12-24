@@ -360,10 +360,10 @@ fn sandbox_json() -> Value {
             "snapshot_failure": "disk full",
             "exported_at": "2026-01-01T00:00:00Z",
             "left_out": ["dep/x"],
-            "left_out_omitted": 2,
-            "unexported_refs": true
+            "left_out_omitted": 2
         },
         "fully_exported": true,
+        "only_memory_left": true,
         "taken": {"commit": "ef56", "snapshot": "0a1b"}
     })
 }
@@ -461,6 +461,7 @@ fn assert_every_field_is_reviewed(
         branch: _,
         result,
         fully_exported: _,
+        only_memory_left: _,
         taken: _,
         refused: _,
     }) = session.info.sandbox.as_deref()
@@ -480,7 +481,6 @@ fn assert_every_field_is_reviewed(
             exported_at: _,
             left_out: _,
             left_out_omitted: _,
-            unexported_refs: _,
         }) = result
         {
             let _: &SandboxSnapshotState = snapshot_state;

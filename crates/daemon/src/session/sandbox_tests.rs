@@ -57,6 +57,7 @@ async fn finished_sandboxed_session(tag: &str) -> (SessionRegistry, SessionId, P
         branch: "sandbox/test".to_owned(),
         result: None,
         fully_exported: false,
+        only_memory_left: false,
         taken: None,
         refused: Vec::new(),
     }));

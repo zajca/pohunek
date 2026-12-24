@@ -36,11 +36,6 @@ export type SandboxResult = {
    */
   exported_at: string;
   /**
-   * Whether the last export's repository had commits that neither
-   * [`Self::commit`] nor the base reaches, such as another branch or a stash.
-   */
-  unexported_refs?: boolean;
-  /**
    * Folders whose work did not come out, with control characters quoted: a
    * repository of its own that holds some, a submodule's folder with files
    * and no repository, a linked worktree of any of these with changes, by

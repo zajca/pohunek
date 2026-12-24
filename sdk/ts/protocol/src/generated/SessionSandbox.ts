@@ -55,6 +55,13 @@ export type SessionSandbox = {
    */
   fully_exported?: boolean;
   /**
+   * Whether the export the last run ended with was complete but for linked
+   * worktrees that went with the machine's memory, so no later run finds
+   * more. False, like [`Self::fully_exported`], while a run is live and
+   * after one without a complete export.
+   */
+  only_memory_left?: boolean;
+  /**
    * What the last `sandbox take` wrote to the owner's repository.
    */
   taken?: SandboxTaken;

@@ -13,7 +13,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
 use crate::package_methods::{call, refused};
-use crate::sandbox_setup::{git, processes_naming, read_screen};
+use crate::sandbox_setup::{git, processes_naming, read_screen, GUEST_SCRATCH};
 
 /// Leaves one commit and uncommitted files in the guest, each with something
 /// that a tool on the host would run by itself and something it would not.
@@ -234,12 +234,30 @@ pub(crate) async fn takes_from_a_running_session(
 }
 
 /// Everything was taken and the next run writes more: what it exported while
-/// it ran does not stand for the disk once its worker is gone.
+/// it ran does not stand for the disk once its worker is gone. Nor does what
+/// an earlier run ended with, also when only its memory had held work.
 async fn a_crash_after_an_export_keeps_the_disk(
     local: &mut Framed<UnixStream, LinesCodec>,
     socket: &Path,
     id: &protocol::SessionId,
 ) {
+    let _: protocol::SessionResumeResult = call(local, method::SESSION_RESUME, json!(id)).await;
+    let worktree = format!(
+        "git worktree add -q {GUEST_SCRATCH}/wt -b wt && echo x > {GUEST_SCRATCH}/wt/work \
+         && printf wr-%s tree"
+    );
+    type_line(local, socket, id, &worktree, "wr-tree").await;
+    // While the machine runs, its memory still holds the worktree.
+    let seen = diff_of(local, id).await;
+    let note = seen.note.clone().unwrap_or_default();
+    assert!(
+        note.contains("/wt`") && !note.contains("gone with"),
+        "{seen:?}"
+    );
+    let _: Value = call(local, method::SESSION_STOP, json!(id)).await;
+    let held = refused(local, method::SESSION_REMOVE, json!(id)).await;
+    let step = held.recover.clone().unwrap_or_default();
+    assert!(!step.contains("session resume"), "{held:?}");
     let _: protocol::SessionResumeResult = call(local, method::SESSION_RESUME, json!(id)).await;
     type_line(
         local,
@@ -277,6 +295,9 @@ async fn a_crash_after_an_export_keeps_the_disk(
 
     let held = refused(local, method::SESSION_REMOVE, json!(id)).await;
     assert_eq!(held.code, "sandbox_work_not_taken", "{held:?}");
+    // The disk has more than the run before the crash ended with.
+    let step = held.recover.clone().unwrap_or_default();
+    assert!(step.contains("session resume"), "{held:?}");
     let _: protocol::SessionRemoveResult = call(
         local,
         method::SESSION_REMOVE_DISCARDING_WORK,

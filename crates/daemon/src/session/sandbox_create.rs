@@ -61,6 +61,7 @@ pub(super) fn pending() -> SessionSandbox {
         branch: String::new(),
         result: None,
         fully_exported: false,
+        only_memory_left: false,
         taken: None,
         refused: Vec::new(),
     }

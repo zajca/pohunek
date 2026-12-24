@@ -529,7 +529,7 @@ const BARE_REPOSITORIES: &str = "mkdir -p .git/modules \
 /// Where the guest keeps what lies beside its checkout: in its memory.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 // hermetic-allowed: #2933 a directory of the guest, not of this host
-const GUEST_SCRATCH: &str = "/tmp";
+pub(crate) const GUEST_SCRATCH: &str = "/tmp";
 
 /// Work that lies beside the checkout or that git keeps out of sight is named,
 /// and none of it holds back the snapshot: a linked worktree and its

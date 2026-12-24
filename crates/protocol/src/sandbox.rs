@@ -130,11 +130,6 @@ pub struct SandboxResult {
     pub snapshot_failure: Option<String>,
     /// When what is kept was exported (RFC 3339).
     pub exported_at: String,
-    /// Whether the last export's repository had commits that neither
-    /// [`Self::commit`] nor the base reaches, such as another branch or a stash.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
-    pub unexported_refs: bool,
     /// Folders whose work did not come out, with control characters quoted: a
     /// repository of its own that holds some, a submodule's folder with files
     /// and no repository, a linked worktree of any of these with changes, by
@@ -223,6 +218,13 @@ pub struct SessionSandbox {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
     pub fully_exported: bool,
+    /// Whether the export the last run ended with was complete but for linked
+    /// worktrees that went with the machine's memory, so no later run finds
+    /// more. False, like [`Self::fully_exported`], while a run is live and
+    /// after one without a complete export.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+    pub only_memory_left: bool,
     /// What the last `sandbox take` wrote to the owner's repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]

@@ -597,7 +597,8 @@ impl Work {
                     if beyond || Instant::now() >= self.judge_until {
                         name.push(BEYOND_BOUND);
                     }
-                    if in_memory(&folder) {
+                    // A running machine still has what lies in its memory.
+                    if self.kind == EXPORT_FINAL && in_memory(&folder) {
                         name.push(GONE_WITH_MEMORY);
                     }
                     left.push(name);
