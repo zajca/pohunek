@@ -28,7 +28,7 @@ crates/cli/src/commands/session.rs 4889
 crates/cli/src/service/engine.rs 4799
 crates/cli/src/service/engine_tests.rs 13442
 crates/cli/tests/session_process_api.rs 3758
-crates/client/src/transport.rs 4286
+crates/client/src/transport.rs 4273
 crates/daemon/src/detect/mod.rs 3660
 crates/daemon/src/integration/mod.rs 7257
 crates/daemon/src/integration/removal_tests.rs 3471
