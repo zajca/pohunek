@@ -680,7 +680,8 @@ async fn what_no_snapshot_or_resume_reaches_is_said(
     )
     .await;
 
-    let gone = "git worktree add -q @scratch/only -b only && echo x > @scratch/only/work"
+    let gone = "git worktree add -q @scratch/only -b only && echo x > @scratch/only/work \
+                && echo y > uncommitted"
         .replace("@scratch", GUEST_SCRATCH);
     let (session, left_out) =
         submodule_session(local, socket, repository, "memory-only", &gone).await;
@@ -691,7 +692,9 @@ async fn what_no_snapshot_or_resume_reaches_is_said(
     let refusal = refused(local, method::SESSION_REMOVE, json!(session)).await;
     let step = refusal.recover.clone().unwrap_or_default();
     assert!(
-        step.contains("--discard-work") && !step.contains("resume"),
+        step.contains("sandbox take")
+            && step.contains("--discard-work")
+            && !step.contains("resume"),
         "{refusal:?}"
     );
     let _: protocol::SessionRemoveResult = call(
