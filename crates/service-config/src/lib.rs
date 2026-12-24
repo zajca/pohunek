@@ -374,7 +374,7 @@ pub const SCHEMA_VERSION: u32 = 8;
 /// must agree on it. It lives here because the installing CLI, the daemon and
 /// the CLI's fixtures all read the store across the crate boundary that keeps
 /// them apart.
-pub const STORE_SCHEMA_VERSION: u32 = 26;
+pub const STORE_SCHEMA_VERSION: u32 = 27;
 
 /// Input timings written on fresh installs and assigned explicitly when
 /// upgrading a schema-2, schema-3 or schema-4 service file, which lack some

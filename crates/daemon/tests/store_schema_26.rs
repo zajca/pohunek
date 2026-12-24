@@ -1,18 +1,18 @@
-//! Schema-25 store migration through the public daemon store boundary.
+//! Schema-26 store migration through the public daemon store boundary.
 //!
-//! Schema 26 adds session custody and the `move` record kind. A schema-25
+//! Schema 27 adds session custody and the `move` record kind. A schema-26
 //! store holds neither, so every one of its sessions stays owned by this host.
 
-// Rust guideline compliant 2026-06-26
+// Rust guideline compliant 2026-12-24
 
 use pohunek_daemon::store::{SchemaMigration, Store, STORE_SCHEMA_VERSION};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
-const SCHEMA_25: &str = include_str!("../../daemon-store/src/fixtures/schema-25/metadata.jsonl");
+const SCHEMA_26: &str = include_str!("../../daemon-store/src/fixtures/schema-26/metadata.jsonl");
 
 #[test]
-fn a_schema_25_store_migrates_with_every_session_owned_here() {
+fn a_schema_26_store_migrates_with_every_session_owned_here() {
     let root = pohunek_test_support::tempdir().expect("private fixture root");
     let path = root.path().join("metadata.jsonl");
     std::fs::OpenOptions::new()
@@ -21,7 +21,7 @@ fn a_schema_25_store_migrates_with_every_session_owned_here() {
         .mode(0o600)
         .open(&path)
         .expect("create owner-private store")
-        .write_all(SCHEMA_25.as_bytes())
+        .write_all(SCHEMA_26.as_bytes())
         .expect("write frozen store");
     let store = Store::new(path);
 
@@ -30,12 +30,12 @@ fn a_schema_25_store_migrates_with_every_session_owned_here() {
         from, to, backup, ..
     } = migrated
     else {
-        panic!("schema-25 store must migrate");
+        panic!("schema-26 store must migrate");
     };
-    assert_eq!((from, to), (25, STORE_SCHEMA_VERSION));
+    assert_eq!((from, to), (26, STORE_SCHEMA_VERSION));
     assert_eq!(
         std::fs::read_to_string(backup).expect("read backup"),
-        SCHEMA_25
+        SCHEMA_26
     );
 
     let sessions = store.load_sessions().expect("load migrated sessions");

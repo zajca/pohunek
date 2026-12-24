@@ -18,7 +18,7 @@ const SCHEMA_20_SESSION: &str =
 const SCHEMA_20_WORKTREE: &str =
     include_str!("../../daemon-store/src/fixtures/schema-20/worktree.jsonl");
 const CURRENT_SCHEMA: &str =
-    include_str!("../../daemon-store/src/fixtures/schema-26/metadata.jsonl");
+    include_str!("../../daemon-store/src/fixtures/schema-27/metadata.jsonl");
 
 fn fixture_store(root: &std::path::Path, contents: &str) -> Store {
     let path = root.join("metadata.jsonl");

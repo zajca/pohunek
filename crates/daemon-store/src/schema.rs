@@ -154,6 +154,10 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         from: 25,
         apply: migrate_v25_to_v26,
     },
+    Migration {
+        from: 26,
+        apply: migrate_v26_to_v27,
+    },
 ];
 
 /// Schema the [`legacy_binding`] step upgrades from.
@@ -387,13 +391,14 @@ fn migrate_v24_to_v25(record: &mut Map<String, Value>) {
 ///
 /// A record written under schema 25 holds neither: its session runs on the
 /// host and its project requires nothing. The step changes nothing.
-///
-/// Schema 25 to 26: a session record may carry `custody`, and the store may hold
+fn migrate_v25_to_v26(_record: &mut Map<String, Value>) {}
+
+/// Schema 26 to 27: a session record may carry `custody`, and the store may hold
 /// `move` records (#1563).
 ///
-/// Every session of schema 25 is owned by this host, which is how an absent
+/// Every session of schema 26 is owned by this host, which is how an absent
 /// custody reads. The step changes nothing.
-fn migrate_v25_to_v26(_record: &mut Map<String, Value>) {}
+fn migrate_v26_to_v27(_record: &mut Map<String, Value>) {}
 
 /// Removes the fork keys from one native launch spec.
 #[expect(
