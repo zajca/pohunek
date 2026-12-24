@@ -139,6 +139,16 @@ const CARGO_SETTINGS: &[&str] = &["config", "config.toml"];
 /// What a folder holds that is a Cargo home; one of them is enough.
 const CARGO_HOME_MARKS: &[&str] = &["registry", "bin/cargo"];
 
+/// Names of the files agents keep their login in. An agent's home can lie
+/// anywhere, moved by what only a shell knows, so below a folder of
+/// `[sandbox] read` a file of such a name is left out wherever it is.
+const LOGIN_FILES: &[&str] = &[
+    "auth.json",
+    ".credentials.json",
+    "oauth_creds.json",
+    ".claude.json",
+];
+
 /// The folders of the home the XDG variables move.
 const XDG_ROOTS: &[(&str, &str)] = &[
     ("XDG_CONFIG_HOME", ".config"),
@@ -459,27 +469,39 @@ fn add_folders(found: &mut Vec<Source>, mut folders: Vec<PathBuf>) {
     }
 }
 
+/// Why a folder of `[sandbox] read` cannot be used.
+#[derive(Debug)]
+enum Unusable {
+    /// It may not go inside, or is no folder: no session starts, and this says
+    /// why.
+    Refused(String),
+    /// It cannot be looked at: sessions start without it.
+    Unreadable(String),
+}
+
 /// The folder `[sandbox] read` names, resolved, unless it holds or lies in one
 /// of the owner's secrets. `None` for one that is not there.
 fn added_folder(
     home: &Path,
     private: &[PathBuf],
     folder: &Path,
-) -> Result<Option<PathBuf>, String> {
-    let resolved = match fs::canonicalize(folder) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        resolved => resolved.map_err(|error| {
-            format!(
-                "`[sandbox] read` names {}, which cannot be read: {error}",
-                folder.display()
-            )
-        })?,
-    };
-    if !resolved.is_dir() {
-        return Err(format!(
+) -> Result<Option<PathBuf>, Unusable> {
+    let no_folder = || {
+        Unusable::Refused(format!(
             "`[sandbox] read` names {}, which is no folder",
             folder.display()
-        ));
+        ))
+    };
+    let unreadable = |error: io::Error| match error.kind() {
+        io::ErrorKind::NotADirectory => no_folder(),
+        _ => Unusable::Unreadable(format!("it cannot be read: {error}")),
+    };
+    let resolved = match fs::canonicalize(folder) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        resolved => resolved.map_err(unreadable)?,
+    };
+    if !fs::metadata(&resolved).map_err(unreadable)?.is_dir() {
+        return Err(no_folder());
     }
     let home = fs::canonicalize(home).unwrap_or_else(|_missing| home.to_path_buf());
     let secrets = SECRETS
@@ -492,11 +514,11 @@ fn added_folder(
         resolved.starts_with(&secret) || secret.starts_with(&resolved)
     });
     match secret {
-        Some(secret) => Err(format!(
+        Some(secret) => Err(Unusable::Refused(format!(
             "`[sandbox] read` names {}, which is, holds or lies in {}",
             folder.display(),
             secret.display()
-        )),
+        ))),
         None => Ok(Some(resolved)),
     }
 }
@@ -814,9 +836,13 @@ fn walk_part(
         entries: Vec::new(),
         walked: HashSet::new(),
         left_out: Vec::new(),
+        added: None,
     };
     let places = if let Some(added) = added {
         let top = &source.folders[added.folder].0;
+        let root = top.join(&added.entry);
+        let linked = linked_places(&root, deadline)?;
+        walk.added = Some((root, linked));
         walk.visit(added.folder, top, &added.entry)?;
         vec![added.folder]
     } else {
@@ -851,6 +877,9 @@ struct Walk<'a> {
     /// What `entries` holds, so that nothing is taken twice.
     walked: HashSet<(usize, PathBuf)>,
     left_out: Vec<String>,
+    /// For a folder of `[sandbox] read`: where it lies, and where the links at
+    /// places of credentials below it lead.
+    added: Option<(PathBuf, Vec<PathBuf>)>,
 }
 
 impl Walk<'_> {
@@ -867,6 +896,13 @@ impl Walk<'_> {
                     .push(format!("{} (a place of credentials)", path.display()));
             }
             return Ok(());
+        }
+        if let Some((root, linked)) = &self.added {
+            if excluded(linked, &path) || is_place_within(root, &path) {
+                self.left_out
+                    .push(format!("{} (a place of credentials)", path.display()));
+                return Ok(());
+            }
         }
         let named =
             |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
@@ -962,6 +998,84 @@ impl Walk<'_> {
             size,
         });
     }
+}
+
+/// Whether `path`, in the folder of `[sandbox] read` at `root`, is a login
+/// file of an agent, or a place of credentials of a tool home that lies at any
+/// depth of that folder.
+fn is_place_within(root: &Path, path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default();
+    if LOGIN_FILES.iter().any(|login| name == *login) {
+        return true;
+    }
+    path.ancestors()
+        .skip(1)
+        .take_while(|home| home.starts_with(root))
+        .any(|home| {
+            let Ok(below) = path.strip_prefix(home) else {
+                return false;
+            };
+            EXCLUDED.iter().any(|pattern| {
+                TOOL_HOMES.iter().any(|tool| {
+                    Path::new(pattern)
+                        .strip_prefix(tool)
+                        .is_ok_and(|rest| is_place_of(home, below, rest))
+                })
+            })
+        })
+}
+
+/// Whether `below`, relative to the folder `home`, is the place `rest` of a
+/// tool home there. A place of one plain name needs a sign that `home` is that
+/// tool's, as any folder can hold a file of such a name.
+fn is_place_of(home: &Path, below: &Path, rest: &Path) -> bool {
+    let mut parts = below.components();
+    let same = rest.components().all(|wanted| {
+        parts
+            .next()
+            .is_some_and(|part| wanted.as_os_str() == "*" || wanted == part)
+    });
+    if rest.as_os_str().is_empty() || !same || parts.next().is_some() {
+        return false;
+    }
+    if rest.components().count() > 1 || rest == Path::new("credentials.toml") {
+        return true;
+    }
+    let cargo = CARGO_HOME_MARKS
+        .iter()
+        .any(|mark| fs::symlink_metadata(home.join(mark)).is_ok());
+    if CARGO_SETTINGS.iter().any(|name| rest == Path::new(name)) {
+        return cargo;
+    }
+    cargo
+        || home.file_name().is_some_and(|name| name == "uv")
+        || fs::symlink_metadata(home.join("credentials.toml")).is_ok()
+}
+
+/// Where the links below `root` that are places of credentials lead: what one
+/// names must not arrive under another name.
+fn linked_places(root: &Path, deadline: Deadline) -> io::Result<Vec<PathBuf>> {
+    let mut targets = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        deadline.check()?;
+        // What cannot be listed, the walk says.
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_symlink() && is_place_within(root, &path) {
+                targets.extend(fs::canonicalize(&path).ok());
+            }
+        }
+    }
+    Ok(targets)
 }
 
 /// The tree a disk is written from. It goes with its owner, so that no way out
@@ -1144,7 +1258,8 @@ impl SandboxHost {
                             Found::Folder(folder, below)
                         }
                         Ok(None) => Found::Absent,
-                        Err(refusal) => Found::Refused(refusal),
+                        Err(Unusable::Refused(refusal)) => Found::Refused(refusal),
+                        Err(Unusable::Unreadable(reason)) => Found::Failed(reason),
                     }
                 });
                 (named.clone(), task)

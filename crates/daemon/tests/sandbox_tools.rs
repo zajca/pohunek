@@ -207,6 +207,23 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
         write(&settings.join(file), ARRIVES);
     }
     write(&settings.join("credentials.toml"), WITHHELD);
+    // Tool homes and agent homes further down, moved there by what only a
+    // shell knows.
+    for place in [
+        "opt/cargo/credentials.toml",
+        "opt/cargo/config.toml",
+        // What a link at a place of credentials names.
+        "opt/cargo/kept",
+        "opt/nvm/versions/node/20/etc/npmrc",
+        "agents/codex/auth.json",
+        "agents/claude/.credentials.json",
+    ] {
+        write(&settings.join(place), WITHHELD);
+    }
+    std::os::unix::fs::symlink("kept", settings.join("opt/cargo/config"))
+        .expect("link a settings file");
+    write(&settings.join("opt/cargo/bin/cargo"), ARRIVES);
+    write(&settings.join("deeper/config.toml"), ARRIVES);
     let mut environment = ProcessEnv::lock();
     environment.remove("CARGO_HOME");
     // A version that is a link to where it was installed.
@@ -240,7 +257,8 @@ async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
     let script = format!(
         "cd $HOME; echo withheld:$(grep -rl {} $HOME/.. {moved} {linked} {settings} \
          2>/dev/null | wc -l); m=0; for f in {} {moved}/bin/control {linked}/etc/control \
-         {settings}/config {settings}/config.toml; do \
+         {settings}/config {settings}/config.toml {settings}/deeper/config.toml \
+         {settings}/opt/cargo/bin/cargo; do \
          grep -q {} $f || {{ echo gone $f; m=$((m+1)); }}; done; echo missing:$m; echo look\"\"ed",
         marker(WITHHELD),
         TOOL_FILES.join(" "),
@@ -552,7 +570,13 @@ async fn each_folder_the_owner_adds_arrives_or_is_named_alone() {
         shared.join("big"),
         shared.join("locked"),
         shared.join("good"),
+        shared.join("closed/inner"),
     ];
+    // A folder in one that may not be searched: it cannot be looked at.
+    write(&shared.join("closed/inner/note"), "closed-arrived");
+    let closed = shared.join("closed");
+    let mode = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode;
+    std::fs::set_permissions(&closed, mode(0)).expect("close the folder");
     let script = format!(
         "cat $HOME/.cargo/bin/tool; echo; cat $HOME/.cargo/registry/crate; echo; \
          cat {shared}/good/note; echo; cat {shared}/linked/note; echo; \
@@ -576,6 +600,14 @@ async fn each_folder_the_owner_adds_arrives_or_is_named_alone() {
         ],
     )
     .await;
+    std::fs::set_permissions(&closed, mode(0o755)).expect("open the folder");
+    let inner = shared.join("closed/inner").display().to_string();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains(&inner) && note.contains("cannot be read")),
+        "{notes:?}"
+    );
     for (folder, file) in [("big", "big/huge"), ("locked", "locked/file")] {
         let named = shared.join(folder).display().to_string();
         let file = shared.join(file).display().to_string();
