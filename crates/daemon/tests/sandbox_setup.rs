@@ -760,10 +760,16 @@ async fn what_a_memory_worktree_keeps_on_the_disk_is_offered(
     repository: &Path,
 ) {
     let own = "-c user.name=a -c user.email=a@example.invalid commit -q";
+    // Its own commit is on a side branch and it stands at its pointer again,
+    // so the status of the worktree names nothing.
     let submodule = format!(
         "git worktree add -q @scratch/wt -b wt && m=\"$PWD\"/.git/worktrees/wt/modules \
          && mkdir -p $m && git init -q --separate-git-dir $m/vendor @scratch/wt/vendor \
-         && git -C @scratch/wt/vendor {own} --allow-empty -m one"
+         && given=$(git rev-parse HEAD:vendor) \
+         && git -C @scratch/wt/vendor fetch -q \"$PWD\" $given \
+         && git -C @scratch/wt/vendor checkout -q -b side $given \
+         && git -C @scratch/wt/vendor {own} --allow-empty -m one \
+         && git -C @scratch/wt/vendor checkout -q $given"
     );
     let staged = "git worktree add -q @scratch/wt -b wt && echo x > @scratch/wt/work \
                   && git -C @scratch/wt add work";
