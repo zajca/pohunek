@@ -594,8 +594,8 @@ released daemon runs sandboxed sessions: it reports `off`.
 Inside a sandbox `/tmp`, `/run` and `/dev/shm` are memory and empty after a
 stop. The checkout and the home stay on the session's disk, also where their
 paths lie below one of them. A linked worktree with changes in that memory is
-named as gone with it; where nothing else is left on the disk, the refused
-removal offers no resume.
+named as gone with it, unless files of it are staged, which the disk keeps;
+where nothing else is left on the disk, the refused removal offers no resume.
 
 A ready `status` also prints the limits of a new session and the root image,
 and warns about a host kernel older than the upstream fixes of known KVM

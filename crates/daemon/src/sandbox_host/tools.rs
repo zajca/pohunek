@@ -44,6 +44,9 @@ pub const TOOL_SPARE_BYTES: u64 = 1024 * MIB;
 const MIB: u64 = 1024 * 1024;
 /// Longest settings or alias file that is read to find a version.
 const MAX_SETTING_BYTES: u64 = 64 * 1024;
+/// Most links followed on the way to a folder of `[sandbox] read`, as many as
+/// Linux follows in one path.
+const MAX_LINKS_ON_THE_WAY: usize = 40;
 /// Most left-out entries of one disk that are named.
 const MAX_NAMED: usize = 8;
 
@@ -832,18 +835,21 @@ fn walk_part(
         deadline,
         excluded,
         tops: source.folders.iter().map(|(top, _)| top.clone()).collect(),
+        resolved: source
+            .folders
+            .iter()
+            .map(|(top, _)| fs::canonicalize(top).unwrap_or_else(|_gone| top.clone()))
+            .collect(),
         hash: Sha256::new(),
         bytes: 0,
         entries: Vec::new(),
         walked: HashSet::new(),
         left_out: Vec::new(),
-        added: None,
+        root: None,
     };
     let places = if let Some(added) = added {
         let top = &source.folders[added.folder].0;
-        let root = top.join(&added.entry);
-        let linked = linked_places(&root, deadline)?;
-        walk.added = Some((root, linked));
+        walk.root = Some(top.join(&added.entry));
         walk.visit(added.folder, top, &added.entry)?;
         vec![added.folder]
     } else {
@@ -872,15 +878,17 @@ struct Walk<'a> {
     deadline: Deadline,
     excluded: &'a Excluded,
     tops: Vec<PathBuf>,
+    /// Each of `tops` with its links resolved: places are kept in that form
+    /// too, so an entry is asked about under both of its names.
+    resolved: Vec<PathBuf>,
     hash: Sha256,
     bytes: u64,
     entries: Vec<Entry>,
     /// What `entries` holds, so that nothing is taken twice.
     walked: HashSet<(usize, PathBuf)>,
     left_out: Vec<String>,
-    /// For a folder of `[sandbox] read`: where it lies, and where the links at
-    /// places of credentials below it lead.
-    added: Option<(PathBuf, Vec<PathBuf>)>,
+    /// Where a folder of `[sandbox] read` lies, in the walk of one.
+    root: Option<PathBuf>,
 }
 
 impl Walk<'_> {
@@ -891,19 +899,23 @@ impl Walk<'_> {
         if self.walked.contains(&(folder, entry.to_path_buf())) {
             return Ok(());
         }
-        if excluded(&self.excluded.all, &path) {
-            if excluded(&self.excluded.below, &path) && fs::symlink_metadata(&path).is_ok() {
+        let real = self.resolved[folder].join(entry);
+        let among = |places: &[PathBuf]| excluded(places, &path) || excluded(places, &real);
+        if among(&self.excluded.all) {
+            if among(&self.excluded.below) && fs::symlink_metadata(&path).is_ok() {
                 self.left_out
                     .push(format!("{} (a place of credentials)", path.display()));
             }
             return Ok(());
         }
-        if let Some((root, linked)) = &self.added {
-            if excluded(linked, &path) || is_place_within(root, &path) {
-                self.left_out
-                    .push(format!("{} (a place of credentials)", path.display()));
-                return Ok(());
-            }
+        if self
+            .root
+            .as_ref()
+            .is_some_and(|root| is_place_within(root, &path))
+        {
+            self.left_out
+                .push(format!("{} (a place of credentials)", path.display()));
+            return Ok(());
         }
         let named =
             |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
@@ -1103,6 +1115,46 @@ fn linked_places(root: &Path, deadline: Deadline) -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(targets)
+}
+
+/// The places of the tool homes that lie behind the links on the way to
+/// `named`, followed one by one: a folder is known by each path that leads to
+/// it, not by the resolved one alone.
+fn places_on_the_way(named: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut current = named.to_path_buf();
+    for _followed in 0..MAX_LINKS_ON_THE_WAY {
+        let first = current
+            .ancestors()
+            .filter(|path| {
+                fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+            })
+            .last();
+        let Some(link) = first else {
+            break;
+        };
+        let (Ok(target), Ok(to), Ok(rest)) = (
+            fs::canonicalize(link),
+            fs::read_link(link),
+            current.strip_prefix(link),
+        ) else {
+            break;
+        };
+        // The link may be the folder itself, or lie above or below a place.
+        found.extend(places_through(link, &target));
+        let next = link.parent().unwrap_or(link).join(to).join(rest);
+        current = next.components().fold(PathBuf::new(), |mut direct, part| {
+            match part {
+                Component::ParentDir => {
+                    direct.pop();
+                }
+                Component::CurDir => {}
+                part => direct.push(part),
+            }
+            direct
+        });
+    }
+    found
 }
 
 /// The places of the tool homes that lie behind the link at `link` to the
@@ -1311,9 +1363,10 @@ impl SandboxHost {
                 let task = tokio::task::spawn_blocking(move || {
                     let private = std::slice::from_ref(&private);
                     match added_folder(&home, private, &folder) {
-                        Ok(Some(folder)) => {
-                            let below = places_below(&folder);
-                            Found::Folder(folder, below)
+                        Ok(Some(resolved)) => {
+                            let mut below = places_below(&resolved);
+                            below.extend(places_on_the_way(&folder));
+                            Found::Folder(resolved, below)
                         }
                         Ok(None) => Found::Absent,
                         Err(Unusable::Refused(refusal)) => Found::Refused(refusal),
@@ -1380,14 +1433,16 @@ impl SandboxHost {
             notes.push(format!("no tool is inside: {error}"));
             return Ok(Vec::new());
         }
+        let sources: Vec<Arc<Source>> = sources.into_iter().map(Arc::new).collect();
+        // What a link of one folder keeps out, no other folder brings in.
+        let (linked, unread) = self.linked(&sources).await;
         let excluded = Excluded {
-            all: excluded.into(),
-            below: below.into(),
+            all: excluded.into_iter().chain(linked.clone()).collect(),
+            below: below.into_iter().chain(linked).collect(),
         };
         let mut disks = Vec::new();
-        for source in sources {
-            let source = Arc::new(source);
-            let parts = self.parts(&source, &excluded, notes).await;
+        for (source, unread) in sources.into_iter().zip(unread) {
+            let parts = self.parts(&source, &excluded, &unread, notes).await;
             if let Some(disk) = self
                 .tool_disk(images, &directory, &source, parts, notes)
                 .await
@@ -1430,12 +1485,49 @@ impl SandboxHost {
         Ok((folders, below))
     }
 
+    /// Where the links of the added folders of all `sources` lead that nothing
+    /// may arrive from, and for each added folder why its links were not read,
+    /// which leaves it out. Read before any folder is walked.
+    async fn linked(&self, sources: &[Arc<Source>]) -> (Vec<PathBuf>, Vec<Vec<Option<String>>>) {
+        let allowed = self.config.build_deadline;
+        let mut linked = Vec::new();
+        let mut unread = Vec::new();
+        for source in sources {
+            let mut reasons = Vec::new();
+            for added in &source.added {
+                let root = source.folders[added.folder].0.join(&added.entry);
+                let read = tokio::task::spawn_blocking(move || {
+                    linked_places(&root, Deadline::after(allowed))
+                });
+                let read = match tokio::time::timeout(allowed.saturating_mul(2), read).await {
+                    Ok(Ok(read)) => read,
+                    Ok(Err(error)) => Err(io::Error::other(error)),
+                    Err(_elapsed) => Err(io::Error::other(format!(
+                        "it was not read within {} s",
+                        allowed.as_secs()
+                    ))),
+                };
+                reasons.push(match read {
+                    Ok(places) => {
+                        linked.extend(places);
+                        None
+                    }
+                    Err(error) => Some(error.to_string()),
+                });
+            }
+            unread.push(reasons);
+        }
+        (linked, unread)
+    }
+
     /// The tool of `source` and each folder added to it, as far as each can be
-    /// read within its own deadline.
+    /// read within its own deadline; `unread` names the added folders that are
+    /// not to be walked, with why.
     async fn parts(
         &self,
         source: &Arc<Source>,
         excluded: &Excluded,
+        unread: &[Option<String>],
         notes: &mut Vec<String>,
     ) -> Vec<Part> {
         let allowed = self.config.build_deadline;
@@ -1447,28 +1539,33 @@ impl SandboxHost {
         let wanted = tool.into_iter().chain((0..source.added.len()).map(Some));
         let mut parts: Vec<Part> = Vec::new();
         for added in wanted {
+            let refused = added.and_then(|at| unread[at].clone());
             let (home, source_of, excluded) = (
                 self.config.home.clone(),
                 Arc::clone(source),
                 excluded.clone(),
             );
-            let walk = tokio::task::spawn_blocking(move || {
-                let added = added.map(|at| &source_of.added[at]);
-                walk_part(
-                    &home,
-                    &excluded,
-                    &source_of,
-                    added,
-                    Deadline::after(allowed),
-                )
-            });
-            let walked = match tokio::time::timeout(allowed.saturating_mul(2), walk).await {
-                Ok(Ok(walked)) => walked,
-                Ok(Err(error)) => Err(io::Error::other(error)),
-                Err(_elapsed) => Err(io::Error::other(format!(
-                    "it was not read within {} s",
-                    allowed.as_secs()
-                ))),
+            let walked = if let Some(reason) = refused {
+                Err(io::Error::other(reason))
+            } else {
+                let walk = tokio::task::spawn_blocking(move || {
+                    let added = added.map(|at| &source_of.added[at]);
+                    walk_part(
+                        &home,
+                        &excluded,
+                        &source_of,
+                        added,
+                        Deadline::after(allowed),
+                    )
+                });
+                match tokio::time::timeout(allowed.saturating_mul(2), walk).await {
+                    Ok(Ok(walked)) => walked,
+                    Ok(Err(error)) => Err(io::Error::other(error)),
+                    Err(_elapsed) => Err(io::Error::other(format!(
+                        "it was not read within {} s",
+                        allowed.as_secs()
+                    ))),
+                }
             };
             let added = added.map(|at| &source.added[at]);
             let covered = added.is_some_and(|added| {

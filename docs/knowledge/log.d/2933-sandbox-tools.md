@@ -22,7 +22,10 @@ a tool home that lies there, and a file an agent keeps its login in
 (`auth.json`, `.credentials.json`, `oauth_creds.json`, and every name that
 starts with `.claude.json`) is left out wherever it is. A place of more than
 one name shows its tool home also above the folder and behind a link to a
-folder. Cargo's own three count only as a file or a link. `doctor` looks at the folders under a bound and names one it
+folder. Cargo's own three count only as a file or a link. A folder of `read`
+named through links is recognised by each link on the way. Where the links of
+one added folder lead stays out of every other one, under whichever name a
+folder is reached. `doctor` looks at the folders under a bound and names one it
 cannot read. A folder of
 secrets below `.config`, `.local/share` or `.local/state` is refused where its
 XDG variable moves it too. Each folder of `[sandbox] read` is judged alone: one
