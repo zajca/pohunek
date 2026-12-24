@@ -1146,6 +1146,10 @@ impl SessionRegistry {
     }
 
     async fn session_moves(&self, id: &SessionId) -> Result<Vec<MoveRecord>, ProtocolError> {
+        // A registry without a store has never recorded a move.
+        if self.inner.store.is_none() {
+            return Ok(Vec::new());
+        }
         let mut moves = self.load_moves().await?;
         moves.retain(|record| record.session_id == id.0);
         Ok(moves)

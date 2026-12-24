@@ -184,7 +184,7 @@ pub(crate) async fn call(
 
 fn resolve_params(host_id: &str) -> Value {
     json!({
-        "move_id": "m-1",
+        "move_id": "01JM0VE0000000000000000001",
         "session_id": "s-moved",
         "source_host_id": host_id,
         "epoch_to": 1,
@@ -233,10 +233,13 @@ async fn a_removed_peer_still_settles_the_moves_it_made_and_nothing_else() {
     let host = Host::new();
     let store = crate::store::Store::new(host.config.path().join("metadata.jsonl"));
     store
-        .record_move(&incoming("m-done", Some(MoveOutcome::Committed)))
+        .record_move(&incoming(
+            "01JM0VE000000000000000D0NE",
+            Some(MoveOutcome::Committed),
+        ))
         .expect("a committed move");
     store
-        .record_move(&incoming("m-open", None))
+        .record_move(&incoming("01JM0VE000000000000000PEN0", None))
         .expect("a staged move");
     // The owner removed every peer, without a restart.
     host.write_list("");
@@ -249,20 +252,36 @@ async fn a_removed_peer_still_settles_the_moves_it_made_and_nothing_else() {
             "epoch_to": 1,
         })
     };
-    for (move_id, outcome) in [("m-done", "committed"), ("m-open", "revoked")] {
+    for (move_id, outcome) in [
+        ("01JM0VE000000000000000D0NE", "committed"),
+        ("01JM0VE000000000000000PEN0", "revoked"),
+    ] {
         let answer = call(&host.remote, method::HANDOVER_RESOLVE, resolve(move_id))
             .await
             .expect("the recorded source is answered");
         assert_eq!(answer, json!({"outcome": outcome}), "{move_id}");
     }
 
-    let refused = call(&host.remote, method::HANDOVER_RESOLVE, resolve("m-unseen")).await;
+    let refused = call(
+        &host.remote,
+        method::HANDOVER_RESOLVE,
+        resolve("01JM0VE000000000000000SEEN"),
+    )
+    .await;
     assert!(refused.unwrap_err().contains("reason=not_listed"));
-    assert!(store.load_move("m-unseen").expect("moves").is_none());
+    assert!(store
+        .load_move("01JM0VE000000000000000SEEN")
+        .expect("moves")
+        .is_none());
 
     // Another peer cannot use the recorded move.
     *host.overlay.peers.lock().expect("peers") = vec![peer(Some("peer-b"), CALLER)];
-    let refused = call(&host.remote, method::HANDOVER_RESOLVE, resolve("m-done")).await;
+    let refused = call(
+        &host.remote,
+        method::HANDOVER_RESOLVE,
+        resolve("01JM0VE000000000000000D0NE"),
+    )
+    .await;
     assert!(refused.unwrap_err().contains("reason=not_listed"));
 }
 
@@ -395,7 +414,7 @@ async fn an_unknown_move_is_revoked_for_its_source_and_no_other_host() {
         &host.remote,
         method::HANDOVER_SUPERSEDE,
         json!({
-            "move_id": "m-9",
+            "move_id": "01JM0VE0000000000000000009",
             "session_id": "s-moved",
             "source_host_id": "host-b",
             "epoch": 9,
@@ -570,7 +589,7 @@ async fn register_clone(host: &Host, name: &str, origin: &str) -> std::path::Pat
 
 fn check_params(requested_by: &str, size_bytes: u64) -> Value {
     json!({
-        "move_id": "m-1",
+        "move_id": "01JM0VE0000000000000000001",
         "session_id": "s-moved",
         "source_host_id": "host-a",
         "requested_by": requested_by,
@@ -679,7 +698,7 @@ async fn a_preflight_needs_the_live_list_even_from_a_recorded_peer() {
     let host = Host::new();
     let store = crate::store::Store::new(host.config.path().join("metadata.jsonl"));
     store
-        .record_move(&incoming("m-1", None))
+        .record_move(&incoming("01JM0VE0000000000000000001", None))
         .expect("a staged move");
 
     let refused = call(

@@ -138,6 +138,7 @@ pub(super) async fn handle_handover_check(request: &Request, state: &DaemonState
 pub(super) async fn handle_handover_open(request: &Request, state: &DaemonState) -> Response {
     let opened = async {
         let params = parse_params::<HandoverOpenParams>(request)?;
+        peer_id(&params.move_id)?;
         let source = admitted_move_source(state, &params.source_host_id).await?;
         let root = state.sessions.move_root()?;
         state
@@ -153,6 +154,7 @@ pub(super) async fn handle_handover_open(request: &Request, state: &DaemonState)
 pub(super) async fn handle_handover_prepare(request: &Request, state: &DaemonState) -> Response {
     let opened = async {
         let params = parse_params::<HandoverPrepareParams>(request)?;
+        peer_id(&params.checkpoint_id)?;
         let source = admitted_move_source(state, &params.source_host_id).await?;
         state.sessions.open_prepared_part(&params, source).await
     };
@@ -193,6 +195,14 @@ pub(super) async fn handle_handover_prepare_drop(
         })
     };
     respond(request, dropped.await)
+}
+
+/// An id a peer names a move or a capture with. It names files here, so it has
+/// the one shape this daemon makes itself.
+fn peer_id(id: &str) -> Result<(), ProtocolError> {
+    ulid::Ulid::from_string(id)
+        .map(drop)
+        .map_err(|_shape| ProtocolError::bad_request("a move id is a ULID"))
 }
 
 /// Who is calling about the preparation of `session_id`: the peer its record
@@ -286,6 +296,7 @@ pub(super) async fn handle_handover_commit(request: &Request, state: &DaemonStat
 pub(super) async fn handle_handover_resolve(request: &Request, state: &DaemonState) -> Response {
     let resolved = async {
         let params = parse_params::<HandoverResolveParams>(request)?;
+        peer_id(&params.move_id)?;
         let source = move_peer(
             state,
             &params.move_id,
@@ -336,6 +347,7 @@ pub(super) async fn handle_handover_resolve(request: &Request, state: &DaemonSta
 pub(super) async fn handle_handover_supersede(request: &Request, state: &DaemonState) -> Response {
     let superseded = async {
         let params = parse_params::<HandoverSupersedeParams>(request)?;
+        peer_id(&params.move_id)?;
         let source = claimant(state, &params).await?;
         let own = own_host_id(state)?;
         let claim = OwnerClaim {

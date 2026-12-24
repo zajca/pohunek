@@ -1412,7 +1412,11 @@ async fn a_running_move_keeps_the_worktree_from_every_removal() {
             .remove_worktree(&checkout)
             .await
             .expect_err("the move needs it");
-        assert_eq!(refused.code, "worktree_in_use", "{halt:?}");
+        assert_eq!(
+            refused.code,
+            protocol::ProtocolError::worktree_in_use().code,
+            "{halt:?}"
+        );
         let project = pair
             .source
             .registry
