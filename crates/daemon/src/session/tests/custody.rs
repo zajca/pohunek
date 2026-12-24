@@ -760,10 +760,12 @@ async fn a_releasing_session_with_a_live_worker_is_stopped_at_startup() {
         since: "2026-12-22T00:00:00Z".to_owned(),
         may_hold_newer_work: false,
     };
+    // Written while no daemon runs, as in `arrived`.
+    rig.detach_daemon().await;
     crate::store::Store::new(rig.store_path())
         .replace_custody(&rig.session.id.0, &custody_record)
         .expect("write the releasing record");
-    rig.restart().await;
+    rig.adopt_daemon().await;
     rig.registry.settle_transactions().await;
     let info = rig
         .registry

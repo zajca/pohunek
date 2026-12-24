@@ -8,7 +8,9 @@ use std::path::Path;
 
 use tokio_util::sync::CancellationToken;
 
-use super::move_drive::{driver, ended, idle, owner, private, serve, with_session};
+use super::move_drive::{
+    driver, ended, idle, owner, private, running, sandboxed, serve, with_session,
+};
 use super::move_import::{
     capture, capture_again, commit, send, session, source_host, stage, Checkpoint, REFERENCE,
     SESSION,
@@ -548,6 +550,22 @@ async fn nothing_is_sent_ahead_unless_the_entry_prepares_the_repository() {
 
     assert_eq!(held(&source, MoveRole::Source), None);
     assert_eq!(held(&target, MoveRole::Target), None);
+    source.registry.stop(&session()).await.expect("stop");
+    stop.cancel();
+}
+
+/// What runs in a sandbox stays on its host, also ahead of any move.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandboxed_session_is_not_sent_ahead() {
+    let stop = CancellationToken::new();
+    let (source, target, mut preparer, ..) = paired("sandboxed", true, &stop).await;
+    sandboxed(&source).await;
+
+    preparer.pass().await;
+
+    assert_eq!(held(&source, MoveRole::Source), None);
+    assert_eq!(held(&target, MoveRole::Target), None);
+    assert!(running(&source).await, "the agent goes on");
     source.registry.stop(&session()).await.expect("stop");
     stop.cancel();
 }

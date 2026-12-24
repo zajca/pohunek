@@ -254,6 +254,7 @@ impl Target {
         let program = root.join("agent");
         // A resumed agent says `ready`, which the detection manifest of this
         // host reads as an idle prompt, and keeps what is typed into it.
+        // Launched afresh it ends at once, unless `stays` exists.
         // While the `hang` pipe exists, the check reports in on it and then
         // never ends; the pipe stays open as long as any of its processes live.
         write_executable(
@@ -265,11 +266,12 @@ impl Target {
                  ask) printf 'action required\\r\\n';; ready) break;; exit) exit 1;; esac; done; \
                  printf '\\033[2J\\033[3J\\033[H'; fi; \
                  printf 'ready\\r\\n'; exec cat >>'{typed}';; esac\n\
-                 [ \"$1 $2\" = \"auth status\" ] || exit 1\n\
+                 if [ \"$1 $2\" != \"auth status\" ]; then [ -e '{stays}' ] && exec cat >/dev/null; exit 1; fi\n\
                  if [ -p '{hang}' ]; then exec 3>'{hang}'; printf x >&3; sleep 600 & wait; fi\n\
                  [ -e '{login}' ]\n",
                 hang = root.join("hang").display(),
                 login = login.display(),
+                stays = root.join("stays").display(),
                 resumed = root.join("resumed").display(),
                 typed = root.join("typed").display(),
                 screen = root.join("screen").display()

@@ -551,6 +551,33 @@ pub(super) async fn idle(host: &Target) {
         .activity = Some(protocol::AgentActivity::Idle);
 }
 
+/// Records that the session of `host` runs in a sandbox.
+pub(super) async fn sandboxed(host: &Target) {
+    host.registry
+        .inner
+        .sessions
+        .write()
+        .await
+        .get_mut(&session())
+        .expect("the session")
+        .info
+        .sandbox = Some(Box::new(protocol::SessionSandbox {
+        provider: protocol::SandboxProvider::Firecracker,
+        kind: protocol::SandboxKind::Vm,
+        network: protocol::SandboxNetwork::Public,
+        attestation: protocol::SandboxAttestation::Channel,
+        login: None,
+        image: "0".repeat(64),
+        base_commit: "0".repeat(40),
+        branch: "sandbox/test".to_owned(),
+        result: None,
+        fully_exported: false,
+        only_memory_left: false,
+        taken: None,
+        refused: Vec::new(),
+    }));
+}
+
 /// Says the agent of `host` left the shell command `label` running.
 async fn left_running(host: &Target, label: &str) {
     let background = serde_json::from_value(serde_json::json!({
@@ -1581,6 +1608,67 @@ async fn a_session_with_a_live_relative_does_not_leave() {
     source.registry.stop(&session()).await.expect("stop");
 }
 
+/// A session moves with a worktree of its own and a conversation the agent
+/// reported; without either it is refused and its agent goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_in_the_project_checkout_does_not_leave() {
+    a_started_session_does_not_leave("guard-checkout", None, "not_a_worktree_session").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_with_no_reported_conversation_does_not_leave() {
+    a_started_session_does_not_leave("guard-silent", Some("topic"), "missing_conversation").await;
+}
+
+/// Starts an agent in the project checkout of a source, or on a worktree of
+/// `branch`, and asserts that both the plan and the move name `code`.
+async fn a_started_session_does_not_leave(tag: &str, branch: Option<&str>, code: &str) {
+    let source = Target::new(&format!("{tag}-source"));
+    let target = Target::new(&format!("{tag}-target"));
+    target.trust_main_checkout();
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    fs::write(source.root.join("stays"), "").expect("keep the agent up");
+    let started = source
+        .registry
+        .create(SessionNewParams {
+            agent: "codex".to_owned(),
+            cwd: branch.is_none().then(|| source.repo.clone()),
+            repo: branch.map(|_| source.repo.clone()),
+            branch: branch.map(str::to_owned),
+            ..params()
+        })
+        .await
+        .expect("start an agent");
+    source
+        .registry
+        .inner
+        .sessions
+        .write()
+        .await
+        .get_mut(&started.id)
+        .expect("the session")
+        .info
+        .activity = Some(protocol::AgentActivity::Idle);
+    let driving = driver(&source, &target_id, port);
+
+    let planned = driving
+        .move_session(started.id.clone(), &target_id, true, owner(false, false))
+        .await
+        .expect("plan");
+    let refused = driving
+        .move_session(started.id.clone(), &target_id, false, owner(false, false))
+        .await
+        .expect_err("nothing to carry");
+
+    assert_eq!(codes(&planned), [code], "{planned:?}");
+    assert_eq!(refused.code, "move_blocked");
+    let kept = source.registry.inspect(&started.id).await.expect("inspect");
+    assert!(!kept.state.is_terminal(), "the agent was not stopped");
+    source.registry.stop(&started.id).await.expect("stop");
+    stop.cancel();
+}
+
 /// A sandboxed session stays: what runs in a sandbox never starts on a host.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sandboxed_session_does_not_leave() {
@@ -1592,30 +1680,7 @@ async fn a_sandboxed_session_does_not_leave() {
     with_session(&source).await;
     idle(&source).await;
     let driving = driver(&source, &target_id, port);
-    source
-        .registry
-        .inner
-        .sessions
-        .write()
-        .await
-        .get_mut(&session())
-        .expect("the session")
-        .info
-        .sandbox = Some(Box::new(protocol::SessionSandbox {
-        provider: protocol::SandboxProvider::Firecracker,
-        kind: protocol::SandboxKind::Vm,
-        network: protocol::SandboxNetwork::Public,
-        attestation: protocol::SandboxAttestation::Channel,
-        login: None,
-        image: "0".repeat(64),
-        base_commit: "0".repeat(40),
-        branch: "sandbox/test".to_owned(),
-        result: None,
-        fully_exported: false,
-        only_memory_left: false,
-        taken: None,
-        refused: Vec::new(),
-    }));
+    sandboxed(&source).await;
 
     let planned = driving
         .move_session(session(), &target_id, true, owner(false, false))
