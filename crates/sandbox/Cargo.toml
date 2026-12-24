@@ -22,11 +22,15 @@ serde_json.workspace = true
 # Digests of the files a launch uses.
 sha2.workspace = true
 thiserror.workspace = true
+# Atomic 0600 login files and redacted credential storage.
+tempfile.workspace = true
+zeroize.workspace = true
+
+[features]
+stand-in-origins = []
 
 [dev-dependencies]
 pohunek-test-support = { workspace = true }
-# `tempfile::TempDir` names the guard type that pohunek-test-support returns.
-tempfile.workspace = true
 # Exclusive file locks that prove a jailed process is gone.
 rustix = { workspace = true, features = ["fs"] }
 
@@ -47,6 +51,10 @@ path = "src/guest/main.rs"
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[[test]]
+name = "login_store"
+path = "tests/login_store.rs"
 
 [lints]
 workspace = true

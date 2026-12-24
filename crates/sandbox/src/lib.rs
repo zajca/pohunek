@@ -24,6 +24,7 @@ pub mod host_command;
 pub mod import;
 pub mod initrd;
 pub mod jail;
+pub mod login;
 mod plan;
 pub mod probe;
 pub mod relay;
