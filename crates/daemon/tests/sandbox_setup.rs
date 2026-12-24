@@ -526,6 +526,10 @@ const BARE_REPOSITORIES: &str = "mkdir -p .git/modules \
      && pushed() { c=$(own .git/modules/$1 one) && at $1 refs/heads/main $c \
        && at $1 refs/remotes/origin/main $c; }";
 
+/// What a refused removal says of work that nothing names.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) const HOLDS_MORE: &str = "it has more than what came out";
+
 /// Where the guest keeps what lies beside its checkout: in its memory.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 // hermetic-allowed: #2933 a directory of the guest, not of this host
@@ -673,6 +677,7 @@ async fn what_no_snapshot_or_resume_reaches_is_said(
     let refusal = refused(local, method::SESSION_REMOVE, json!(session)).await;
     let step = refusal.recover.clone().unwrap_or_default();
     assert!(step.contains("session resume"), "{refusal:?}");
+    assert!(refusal.msg.contains(HOLDS_MORE), "{refusal:?}");
     let _: protocol::SessionRemoveResult = call(
         local,
         method::SESSION_REMOVE_DISCARDING_WORK,
@@ -697,12 +702,71 @@ async fn what_no_snapshot_or_resume_reaches_is_said(
             && !step.contains("resume"),
         "{refusal:?}"
     );
+    assert!(!refusal.msg.contains(HOLDS_MORE), "{refusal:?}");
     let _: protocol::SessionRemoveResult = call(
         local,
         method::SESSION_REMOVE_DISCARDING_WORK,
         json!({"session_id": session}),
     )
     .await;
+
+    what_a_memory_worktree_keeps_on_the_disk_is_offered(local, socket, repository).await;
+}
+
+/// The git files of a worktree in the machine's memory lie on the session
+/// disk: a commit of a submodule of it is named, and what is staged there
+/// keeps the worktree from being called gone. Both keep the resume on offer.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn what_a_memory_worktree_keeps_on_the_disk_is_offered(
+    local: &mut Framed<UnixStream, LinesCodec>,
+    socket: &Path,
+    repository: &Path,
+) {
+    let own = "-c user.name=a -c user.email=a@example.invalid commit -q";
+    let submodule = format!(
+        "git worktree add -q @scratch/wt -b wt && m=\"$PWD\"/.git/worktrees/wt/modules \
+         && mkdir -p $m && git init -q --separate-git-dir $m/vendor @scratch/wt/vendor \
+         && git -C @scratch/wt/vendor {own} --allow-empty -m one"
+    );
+    let staged = "git worktree add -q @scratch/wt -b wt && echo x > @scratch/wt/work \
+                  && git -C @scratch/wt add work";
+    let scratch = format!("{GUEST_SCRATCH}/wt");
+    let cases = [
+        (
+            "memory-submodule",
+            submodule.clone(),
+            vec![
+                ".git/worktrees/wt/modules/vendor".to_owned(),
+                format!("{scratch}{GONE_WITH_MEMORY}"),
+            ],
+        ),
+        ("memory-staged", staged.to_owned(), vec![scratch.clone()]),
+        (
+            "memory-staged-inside",
+            format!(
+                "{submodule} && echo x > @scratch/wt/vendor/work \
+                 && git -C @scratch/wt/vendor add work"
+            ),
+            vec![
+                ".git/worktrees/wt/modules/vendor".to_owned(),
+                scratch.clone(),
+            ],
+        ),
+    ];
+    for (name, script, wanted) in cases {
+        let script = script.replace("@scratch", GUEST_SCRATCH);
+        let (session, left_out) = submodule_session(local, socket, repository, name, &script).await;
+        assert_eq!(left_out, wanted, "{name}");
+        let refusal = refused(local, method::SESSION_REMOVE, json!(session)).await;
+        let step = refusal.recover.clone().unwrap_or_default();
+        assert!(step.contains("session resume"), "{name}: {refusal:?}");
+        let _: protocol::SessionRemoveResult = call(
+            local,
+            method::SESSION_REMOVE_DISCARDING_WORK,
+            json!({"session_id": session}),
+        )
+        .await;
+    }
 }
 
 /// A repository whose status does not end is named as not looked at, and the

@@ -13,7 +13,7 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
 use crate::package_methods::{call, connect_unix, refused};
-use crate::sandbox_setup::{git, processes_naming, read_screen, GUEST_SCRATCH};
+use crate::sandbox_setup::{git, processes_naming, read_screen, GUEST_SCRATCH, HOLDS_MORE};
 
 /// Leaves one commit and uncommitted files in the guest, each with something
 /// that a tool on the host would run by itself and something it would not.
@@ -289,6 +289,7 @@ async fn a_crash_after_an_export_keeps_the_disk(
     let held = refused(local, method::SESSION_REMOVE, json!(id)).await;
     let step = held.recover.clone().unwrap_or_default();
     assert!(step.contains("session resume"), "{held:?}");
+    assert!(held.msg.contains(HOLDS_MORE), "{held:?}");
     let _: protocol::SessionResumeResult = call(local, method::SESSION_RESUME, json!(id)).await;
     type_line(
         local,

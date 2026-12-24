@@ -3,6 +3,7 @@
 
 // Rust guideline compliant 2026-12-23
 
+use pohunek_sandbox::import::GONE_WITH_MEMORY;
 use protocol::{
     ErrorClass, ProtocolError, SandboxSnapshotState, SessionId, SessionRemoveResult,
     SessionSandbox, SANDBOX_WORK_NOT_TAKEN_CODE,
@@ -10,6 +11,10 @@ use protocol::{
 
 use super::super::{is_terminal, SessionRegistry, UnansweredStop, UnconfirmedCleanup};
 use super::{not_startable, unavailable};
+
+/// Why a sandbox holds work when nothing names what it is.
+const HOLDS_MORE: &str = "it has more than what came out, such as another branch or a stash, \
+                          or its last run did not finish its export";
 
 /// Whether removing a session would lose work of its sandbox. Only a record
 /// that proves there is none, or that it was taken out, says no; a sandbox
@@ -49,14 +54,22 @@ fn why_held(id: &str, sandbox: &SessionSandbox, running: bool) -> (String, Strin
     } else if result.snapshot_state == SandboxSnapshotState::Failed {
         "the snapshot of its uncommitted files failed".to_owned()
     } else if !result.left_out.is_empty() {
-        format!(
+        let mut why = format!(
             "these folders did not come out: {}",
             result.left_out.join(", ")
-        )
+        );
+        // The folders that are gone with the memory are then not all it holds.
+        let all_gone = result
+            .left_out
+            .iter()
+            .all(|name| name.ends_with(GONE_WITH_MEMORY));
+        if all_gone && !sandbox.only_memory_left {
+            why.push_str("; also ");
+            why.push_str(HOLDS_MORE);
+        }
+        why
     } else {
-        "it has more than what came out, such as another branch or a stash, or its last \
-         run did not finish its export"
-            .to_owned()
+        HOLDS_MORE.to_owned()
     };
     // Nothing a later run could bring back. Taking what came out leaves the
     // session holding work, so the discard is the step that ends it.

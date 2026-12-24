@@ -585,6 +585,13 @@ impl Work {
             file.truncate(file.trim_ascii_end().len());
             let file = admin.join(OsString::from_vec(file));
             let folder = direct(file.parent().unwrap_or(&file));
+            let memory = folder.is_dir() && in_memory(&folder);
+            // What lies in memory does not stand for the repositories of its
+            // submodules, which lie on the disk: they are named themselves.
+            let modules = label.join(MODULES);
+            if memory {
+                self.judge_modules(&admin.join(MODULES), &modules, depth, judged, left);
+            }
             if folder.is_dir() {
                 let name = folder.strip_prefix(&self.repository).unwrap_or(&folder);
                 let mut name = name.as_os_str().to_owned();
@@ -598,15 +605,53 @@ impl Work {
                         name.push(BEYOND_BOUND);
                     }
                     // A running machine still has what lies in its memory.
-                    if self.kind == EXPORT_FINAL && in_memory(&folder) {
+                    if self.kind == EXPORT_FINAL
+                        && memory
+                        && self.nothing_staged(&folder, &admin, depth)
+                    {
                         name.push(GONE_WITH_MEMORY);
                     }
                     left.push(name);
                 }
             }
-            let modules = label.join(MODULES);
-            self.judge_modules(&admin.join(MODULES), &modules, depth, judged, left);
+            if !memory {
+                self.judge_modules(&admin.join(MODULES), &modules, depth, judged, left);
+            }
         }
+    }
+
+    /// Whether no index on the disk holds what its `HEAD` does not: that of
+    /// the working folder `folder` and of each repository below it. One that
+    /// git cannot tell of counts as holding some.
+    fn nothing_staged(&self, folder: &Path, gitdir: &Path, depth: usize) -> bool {
+        if depth > MAX_REPOSITORY_DEPTH {
+            return false;
+        }
+        let staged = [
+            "diff-index",
+            "--cached",
+            "--name-only",
+            "--ignore-submodules=none",
+            "HEAD",
+        ];
+        // An index in memory is gone with the folder.
+        let kept = !in_memory(gitdir)
+            && !self
+                .ask_in(folder, gitdir, &staged, None)
+                .is_ok_and(|listed| listed.is_empty());
+        let below = || {
+            repositories_below(folder).is_ok_and(|inside| {
+                inside.iter().all(|path| {
+                    let inner = folder.join(path);
+                    self.ask_at(&inner, &["rev-parse", "--absolute-git-dir"])
+                        .is_ok_and(|gitdir| {
+                            let gitdir = PathBuf::from(OsString::from_vec(gitdir));
+                            self.nothing_staged(&inner, &gitdir, depth + 1)
+                        })
+                })
+            })
+        };
+        !kept && below()
     }
 
     /// Adds to `left` the name, under `label`, of every repository below the
