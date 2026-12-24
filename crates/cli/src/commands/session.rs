@@ -22,10 +22,10 @@ use protocol::{
     SessionDiffParams, SessionId, SessionInfo, SessionInputParams, SessionInputResult,
     SessionInputWait, SessionListFilter, SessionListParams, SessionNewParams, SessionOutputParams,
     SessionReadFormat, SessionReadParams, SessionReadResult, SessionReadSource,
-    SessionRemoveParams, SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult,
-    SessionRenameParams, SessionResizeParams, SessionResumeParams, SessionRetentionParams,
-    SessionRetentionResult, SessionRuntimeIdentity, SessionScreenParams, SessionSetMetadataParams,
-    SessionState, SessionStopResult, SessionTreeOutcome, SessionTurnCursor, SessionTurnEventKind,
+    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams,
+    SessionResizeParams, SessionResumeParams, SessionRetentionParams, SessionRetentionResult,
+    SessionRuntimeIdentity, SessionScreenParams, SessionSetMetadataParams, SessionState,
+    SessionStopResult, SessionTreeOutcome, SessionTurnCursor, SessionTurnEventKind,
     SessionTurnProgress, SessionWaitParams, SessionWaitTurnParams, SessionWaitTurnReason,
     SessionWaitTurnResult, SessionWarningKind, StateSource, SubagentLifecycle, TerminalWatermark,
     MAX_SESSION_INPUT_BYTES, MAX_SESSION_OUTPUT_BYTES, MAX_SESSION_READ_LINES,
@@ -44,9 +44,8 @@ use super::hooks_question;
 use super::plugin::sanitize;
 pub(crate) use super::session_detection::run_detection;
 use super::session_labels::{
-    accept_loss, attach_ownership_label, newer_work_refusal, preparation_label,
-    prepared_credentials_label, print_inspect_note, print_list_notes, removal_elsewhere,
-    render_remove_tree_human, runs_here,
+    attach_ownership_label, preparation_label, prepared_credentials_label, print_inspect_note,
+    print_list_notes, removal_elsewhere, render_remove_tree_human, runs_here,
 };
 use super::{host_fanout, sandbox};
 use crate::client::{Client, PinnedHost};
@@ -4550,6 +4549,7 @@ mod tests {
                     accept_unconfirmed_cleanup,
                     false,
                     false,
+                    false,
                     true,
                 )
                 .await
@@ -4615,6 +4615,7 @@ mod tests {
                             &PinnedHost::local(),
                             paths,
                             target,
+                            false,
                             false,
                             false,
                             false,

@@ -12,7 +12,12 @@ use protocol::{
     SessionClaimOwnershipParams, SessionClaimOwnershipResult, SessionDetachParams,
     SessionDetectionParams, SessionDiffParams, SessionId, SessionInputParams, SessionListParams,
     SessionLossGroupsParams, SessionNewHookQuestion, SessionNewParams, SessionNewResult,
-    SessionOutputParams, SessionReadParams, SessionReleaseAgentParams, SessionRemoveDiscardingWorkParams, SessionRemoveTreeParams, SessionRenameParams, SessionReportAgentParams, SessionReportNativeIdParams, SessionResizeParams, SessionResumeParams, SessionResumeResult, SessionRetentionParams, SessionScreenParams, SessionSearchParams, SessionSetMetadataParams, SessionTakeBackParams, SessionWaitParams, SessionWaitTurnParams, SessionTakeOverParams, SessionPreparedResult, SessionRemoveParams,
+    SessionOutputParams, SessionPreparedResult, SessionReadParams, SessionReleaseAgentParams,
+    SessionRemoveDiscardingWorkParams, SessionRemoveParams, SessionRemoveTreeParams,
+    SessionRenameParams, SessionReportAgentParams, SessionReportNativeIdParams,
+    SessionResizeParams, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
+    SessionScreenParams, SessionSearchParams, SessionSetMetadataParams, SessionTakeBackParams,
+    SessionTakeOverParams, SessionWaitParams, SessionWaitTurnParams,
 };
 
 use super::caller_rule::tree_of;

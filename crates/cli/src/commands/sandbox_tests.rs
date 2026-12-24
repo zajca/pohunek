@@ -271,6 +271,7 @@ async fn only_the_flag_calls_the_removal_that_discards_work() {
             false,
             false,
             discard,
+            false,
             true,
         )
         .await;

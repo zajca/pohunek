@@ -1976,7 +1976,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     target,
                     accept_unconfirmed_cleanup,
                     with_children,
-                    discard_work, yes,
+                    discard_work,
+                    yes,
                     json,
                 } => {
                     let host = effective_host(&global_host, Some(&target));
@@ -1991,7 +1992,8 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                         &target,
                         accept_unconfirmed_cleanup,
                         with_children,
-                        discard_work, yes,
+                        discard_work,
+                        yes,
                         json,
                     )
                     .await?

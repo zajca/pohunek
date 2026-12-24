@@ -8,8 +8,8 @@ use protocol::{
 
 use super::{missing_consent_method_hint, render_remove_human, run_remove_tree, with_wait_notice};
 use crate::client::{Client, PinnedHost};
-use crate::commands::session_labels::{accept_loss, newer_work_refusal};
 use crate::commands::sandbox;
+use crate::commands::session_labels::{accept_loss, newer_work_refusal};
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::target::Target;

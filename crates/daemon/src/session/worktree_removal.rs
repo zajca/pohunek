@@ -6,9 +6,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use protocol::{ProjectRemoveResult, ProtocolError, SessionId, WorktreeRemoveResult};
+use protocol::{ProjectRemoveResult, ProtocolError, SessionId, SessionInfo, WorktreeRemoveResult};
 use tracing::warn;
 
+use super::custody::unnamed_host;
 use super::rights::descends_from;
 use super::{custody, runtime_error, SessionRegistry};
 use crate::worktree::{canonical_or_original, PruneRequest, RemovalLimit, RemoveOne};
@@ -102,17 +103,19 @@ impl SessionRegistry {
 
     /// The worktrees of copies that may hold work the owner of their session
     /// does not have, each with the session and the host that owns it.
-    async fn newer_work_worktrees(&self) -> Vec<(PathBuf, String, String)> {
+    async fn newer_work_worktrees(&self) -> Vec<(PathBuf, SessionInfo)> {
         self.list_raw()
             .await
             .into_iter()
+            .filter(|session| {
+                session
+                    .custody
+                    .as_ref()
+                    .is_some_and(|custody| custody.newer_work_here)
+            })
             .filter_map(|session| {
-                let custody = session.custody.filter(|custody| custody.newer_work_here)?;
-                let peer = custody
-                    .peer
-                    .map_or_else(|| "another host".to_owned(), |peer| peer.label);
-                let path = session.worktree_path?;
-                Some((canonical_or_original(&path), session.id.0, peer))
+                let path = canonical_or_original(session.worktree_path.as_ref()?);
+                Some((path, session))
             })
             .collect()
     }
@@ -137,7 +140,7 @@ impl SessionRegistry {
             .newer_work_worktrees()
             .await
             .into_iter()
-            .map(|(path, id, _)| (path, id))
+            .map(|(path, session)| (path, session.id.0))
             .collect();
         Holds { live, newer }
     }
