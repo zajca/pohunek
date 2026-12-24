@@ -19,8 +19,10 @@ way to them leads, and below every folder of `[sandbox] read`, where a plain
 `config` or `config.toml` counts only in a Cargo home (one holding `registry` or
 `bin/cargo`). At any depth of such a folder the same places are recognised for
 a tool home that lies there, and a file an agent keeps its login in
-(`auth.json`, `.credentials.json`, `oauth_creds.json`, `.claude.json`) is left
-out wherever it is. `doctor` looks at the folders under a bound and names one it
+(`auth.json`, `.credentials.json`, `oauth_creds.json`, and every name that
+starts with `.claude.json`) is left out wherever it is. A place of more than
+one name shows its tool home also above the folder and behind a link to a
+folder. Cargo's own three count only as a file or a link. `doctor` looks at the folders under a bound and names one it
 cannot read. A folder of
 secrets below `.config`, `.local/share` or `.local/state` is refused where its
 XDG variable moves it too. Each folder of `[sandbox] read` is judged alone: one
