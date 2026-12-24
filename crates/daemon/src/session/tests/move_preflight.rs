@@ -633,14 +633,7 @@ async fn a_hanging_login_check_is_killed_with_every_process_it_started() {
         config.move_login_check_timeout = Duration::from_secs(2);
     });
     let pipe = target.root.join("hang");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &pipe,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::from_raw_mode(0o600),
-        0,
-    )
-    .expect("pipe");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::from_bits_truncate(0o600)).expect("pipe");
     // Opened without blocking before the check, so the check never waits for a
     // reader.
     let reader = rustix::fs::open(
