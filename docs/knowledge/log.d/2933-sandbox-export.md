@@ -7,6 +7,6 @@
 - What does not come out is named: a repository below the checkout with work of
   its own, one under `.git/modules`, and a linked worktree with changes or with
   such a repository. A commit counts as kept only when a remote on another
-  computer holds it, and a tag dated after the session's first start counts as
+  computer holds it or the export carries it, and a tag dated after the session's first start counts as
   the session's own. Judging ends after half of those 20 s, fetches nothing,
   and names what it did not reach.

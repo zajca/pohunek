@@ -45,6 +45,8 @@ const SNAPSHOT_NAME: &str = "Pohunek sandbox";
 const SNAPSHOT_EMAIL: &str = "sandbox@pohunek.invalid";
 /// Most repositories below the checkout one export looks at.
 const MAX_REPOSITORIES: usize = 512;
+/// Most commits of one repository that are looked up in the checkout.
+const MAX_LOOKED_UP: usize = 1024;
 /// Deepest one of them may lie inside others.
 const MAX_REPOSITORY_DEPTH: usize = 16;
 /// What the name of a folder gets when a bound above kept it from being judged.
@@ -71,6 +73,8 @@ struct Judged {
     given: BTreeSet<String>,
     /// The git directories looked at.
     seen: BTreeSet<PathBuf>,
+    /// The commit of the checkout whose history the export carries.
+    carried: String,
     /// Whether a bound has kept one from being looked at.
     bounded: bool,
 }
@@ -289,7 +293,10 @@ impl Work {
     /// `.git/modules` with commits no folder leads to. Nothing that is ignored
     /// anyway is named.
     fn named(&self, head: &str, nested: &[OsString]) -> io::Result<Header> {
-        let mut judged = Judged::default();
+        let mut judged = Judged {
+            carried: head.to_owned(),
+            ..Judged::default()
+        };
         for commit in std::iter::once(&self.base).chain(self.extra.as_ref()) {
             let links = self.pointers(commit)?;
             judged.given.extend(links.into_iter().map(|(_, hash)| hash));
@@ -592,8 +599,8 @@ impl Work {
 
     /// Whether the repository at `gitdir` has a commit of its own on `HEAD`, a
     /// branch, the stash or another ref: one that no remote on another computer
-    /// holds, that is not beyond the boundary of a shallow clone and is not a
-    /// pointer the session was given. A tag counts when its commit was made
+    /// holds, that the export does not carry, that is not beyond the boundary
+    /// of a shallow clone and is not a pointer the session was given. A tag counts when its commit was made
     /// there, or is dated after the session's first start.
     fn has_own_commits(&self, gitdir: &Path, judged: &mut Judged) -> io::Result<bool> {
         let ask = |arguments: &[&str]| self.ask_git_dir(gitdir, arguments);
@@ -628,7 +635,7 @@ impl Work {
             Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error),
         };
-        let mut arguments = vec!["rev-list", "--count", "--exclude=refs/tags/*", "--all"];
+        let mut arguments = vec!["rev-list", "--exclude=refs/tags/*", "--all"];
         arguments.extend(wanted.iter().map(String::as_str));
         arguments.push("--not");
         let remotes = self.remotes_elsewhere(gitdir);
@@ -636,7 +643,24 @@ impl Work {
         arguments.extend(given.lines());
         arguments.extend(boundary.lines());
         arguments.push("--");
-        Ok(ask(&arguments)? != b"0")
+        let own = text(&arguments)?;
+        Ok(!own.is_empty() && !self.carries(own.lines(), &judged.carried))
+    }
+
+    /// Whether the history of `head` in the checkout holds every one of
+    /// `commits`, as after a clone of the checkout itself.
+    fn carries<'a>(&self, commits: impl Iterator<Item = &'a str>, head: &str) -> bool {
+        let commits: Vec<&str> = commits.collect();
+        if commits.len() > MAX_LOOKED_UP {
+            return false;
+        }
+        let mut arguments = vec!["rev-list", "--count"];
+        arguments.extend(commits);
+        arguments.extend(["--not", head, &self.base]);
+        arguments.extend(self.extra.as_deref());
+        arguments.push("--");
+        // Git fails on a commit the checkout does not have.
+        self.line(&arguments).is_ok_and(|left| left == "0")
     }
 
     /// The `rev-list` arguments for the tracking refs of the remotes of the

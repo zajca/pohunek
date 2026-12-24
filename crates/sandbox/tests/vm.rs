@@ -583,8 +583,8 @@ fn taken_in(host: &Host, instance: &str, seed: &Path, base: &str) {
         panic!("not accepted: {answer:?}");
     };
     assert_ne!(head, snapshot);
-    // "dep" and "vendor", in hex. "mirror" points at a commit its remote
-    // holds; the commit "vendor" points at is nowhere else.
+    // "dep" and "vendor", in hex. "mirror" points at a commit the export
+    // carries; the commit "vendor" points at is nowhere else.
     assert_eq!(answer.left_out, ["646570", "76656e646f72"], "{answer:?}");
     assert!(!answer.unexported_refs, "{answer:?}");
 
