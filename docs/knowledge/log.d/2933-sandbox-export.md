@@ -4,3 +4,9 @@
   ignored files and without folders that hold their own repository. The
   supervisor stores the bytes without reading them. A stop of a sandboxed
   session leaves 20 s for this beside the program's grace.
+- What does not come out is named: a repository below the checkout with work of
+  its own, one under `.git/modules`, and a linked worktree with changes or with
+  such a repository. A commit counts as kept only when a remote on another
+  computer holds it, and a tag dated after the session's first start counts as
+  the session's own. Judging ends after half of those 20 s, fetches nothing,
+  and names what it did not reach.
