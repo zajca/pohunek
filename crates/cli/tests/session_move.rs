@@ -2255,6 +2255,38 @@ fn a_copy_with_newer_work_is_not_offered_a_take_over() {
     assert!(!text.contains("session take-over"), "{text}");
 }
 
+#[test]
+fn a_move_to_the_host_that_runs_the_session_says_so() {
+    let answered = |state: &str, reason: Option<&str>| {
+        let machines = Machines::new(
+            Script {
+                listed: vec![moved(state, reason, false, "stopped")],
+                ..Script::default()
+            },
+            Script::default(),
+        );
+        ran(&machines, &["session", "move", TARGET, SESSION])
+    };
+
+    for state in ["away", "superseded"] {
+        let (text, code) = answered(state, None);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(
+            text.contains("fix-login already runs on mac-mini: pohunek attach mac-mini/fix-login"),
+            "{text}"
+        );
+    }
+
+    let (text, code) = answered("superseded", Some("newer_work_here"));
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("The rest is here, stopped and kept."),
+        "{text}"
+    );
+    assert!(text.contains("session take-back fix-login"), "{text}");
+    assert!(!text.contains("stays here"), "{text}");
+}
+
 /// What was sent ahead travels with the session, so inspect names the files
 /// among it that look like credentials.
 #[test]

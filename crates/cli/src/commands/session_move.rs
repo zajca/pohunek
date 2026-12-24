@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use pohunek_client::Subscription;
 use protocol::{
-    event, method, AgentActivity, CustodyState, Event, MoveAwaits, MoveFinding, MoveStep,
-    ProtocolError, Request, SessionCustody, SessionEvent, SessionId, SessionInfo,
+    event, method, AgentActivity, CustodyState, Event, MoveAwaits, MoveFinding, MoveSituation,
+    MoveStep, ProtocolError, Request, SessionCustody, SessionEvent, SessionId, SessionInfo,
     SessionListParams, SessionMoveCancelParams, SessionMoveParams, SessionMoveResult, SessionState,
     SessionTakeBackParams, MOVE_COMMIT_UNANSWERED, MOVE_CONVERSATION_EXPIRED,
 };
@@ -37,7 +37,7 @@ use super::command_line::{Line, Place};
 use super::move_hosts;
 use super::plugin::sanitize;
 use super::session::{parse_turn_timeout, resolve_target_pinned};
-use super::session_labels::{called_in, sessions_of, Effect, Screen, Step};
+use super::session_labels::{called_in, moved_note, sessions_of, Effect, Screen, Step, View};
 use crate::client::{map_client_error, Client, PinnedHost};
 use crate::error::CliError;
 use crate::paths::Paths;
@@ -477,12 +477,7 @@ async fn drive(run: &Run<'_>) -> Result<Ending, CliError> {
     if run.args.cancel {
         return cancel(run, &mut client, &id, &name).await;
     }
-    if moved_to(&session, to) {
-        let screen = Screen::default().line(
-            format!("{name} already runs on {to}"),
-            Effect::Open,
-            Place::new(to, None).attach(&name),
-        );
+    if let Some(screen) = runs_there(run, &session, &name).await {
         return Ok(run.ending(Outcome::Refused, Some(&id), screen));
     }
     if moving_to(&session, to) {
@@ -1542,12 +1537,27 @@ fn moving_to(session: &SessionInfo, to: &str) -> bool {
     })
 }
 
-/// Whether `to` has confirmed that it owns the session.
-fn moved_to(session: &SessionInfo, to: &str) -> bool {
-    session
+/// The answer to a move to the host that already owns the session; `None` when
+/// another host, or this one, owns it.
+async fn runs_there(run: &Run<'_>, session: &SessionInfo, name: &str) -> Option<Screen> {
+    let to = &run.args.to;
+    let custody = session
         .custody
         .as_ref()
-        .is_some_and(|custody| custody.state == CustodyState::Away && names_peer(custody, to))
+        .filter(|custody| names_peer(custody, to))?;
+    match custody.situation? {
+        MoveSituation::MovedAway => Some(Screen::default().line(
+            format!("{name} already runs on {to}"),
+            Effect::Open,
+            Place::new(to, None).attach(name),
+        )),
+        // The choices say what becomes of the work that is here.
+        MoveSituation::NewerWorkHere => {
+            let view = View::of(run.host).await;
+            moved_note(session, name, name, &view).map(|note| note.screen())
+        }
+        _ => None,
+    }
 }
 
 fn names_peer(custody: &SessionCustody, to: &str) -> bool {

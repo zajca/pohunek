@@ -230,6 +230,18 @@ impl Note {
         }
     }
 
+    /// The note as the answer of a command: its sentence, then each choice as
+    /// a step.
+    pub(super) fn screen(&self) -> Screen {
+        self.choices.iter().map(Choice::step).fold(
+            Screen::says(self.sentence.clone()),
+            |screen, step| {
+                let line = step.line();
+                screen.step(step.description, step.effect, line)
+            },
+        )
+    }
+
     /// The sentence with its choices below it.
     pub(super) fn text(&self) -> String {
         let mut text = self.sentence.clone();
