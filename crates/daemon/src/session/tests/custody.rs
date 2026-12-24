@@ -85,10 +85,13 @@ async fn arrived(rig: &mut Rig, move_id: &str, from: &str, epoch: u64) {
         since: now,
         may_hold_newer_work: false,
     };
+    // The store serialises the writes of one instance only, so no daemon runs
+    // while this one writes: its own rewrite would drop the record.
+    rig.detach_daemon().await;
     crate::store::Store::new(rig.store_path())
         .record_ownership(&rig.session.id.0, Some(&custody), &[record])
         .expect("write the arrived copy");
-    rig.restart().await;
+    rig.adopt_daemon().await;
 }
 
 /// Delivers what `from` still has to tell `to`, as the source driver will.

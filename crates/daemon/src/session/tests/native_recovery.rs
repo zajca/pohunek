@@ -305,7 +305,7 @@ impl Rig {
             .expect("durable Codex record")
     }
 
-    async fn detach_daemon(&mut self) {
+    pub(super) async fn detach_daemon(&mut self) {
         let report = self.registry.shutdown().await;
         assert!(report.is_quiescent(), "{report:?}");
         let entry = self
@@ -320,7 +320,7 @@ impl Rig {
         drop(entry);
     }
 
-    async fn adopt_daemon(&mut self) {
+    pub(super) async fn adopt_daemon(&mut self) {
         let next = Self::registry(&self.config, &self.host, &self.launcher);
         next.reconcile_workers()
             .await
