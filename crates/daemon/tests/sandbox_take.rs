@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 
-use crate::package_methods::{call, refused};
+use crate::package_methods::{call, connect_unix, refused};
 use crate::sandbox_setup::{git, processes_naming, read_screen, GUEST_SCRATCH};
 
 /// Leaves one commit and uncommitted files in the guest, each with something
@@ -275,6 +275,17 @@ async fn a_crash_after_an_export_keeps_the_disk(
         .map(|(pid, _)| pid.to_string())
         .collect();
     kill(&every, &id.0).await;
+    pohunek_test_support::wait::wait_until("the daemon to see the run is over", || async {
+        let mut asking = connect_unix(socket).await;
+        let info: protocol::SessionInfo =
+            call(&mut asking, method::SESSION_INSPECT, json!(id)).await;
+        matches!(
+            info.runtime?.state,
+            protocol::RuntimeState::Lost | protocol::RuntimeState::Terminal
+        )
+        .then_some(())
+    })
+    .await;
     let held = refused(local, method::SESSION_REMOVE, json!(id)).await;
     let step = held.recover.clone().unwrap_or_default();
     assert!(step.contains("session resume"), "{held:?}");
