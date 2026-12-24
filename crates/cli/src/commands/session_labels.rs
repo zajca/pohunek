@@ -485,7 +485,20 @@ pub(super) fn ago(seconds: u64) -> String {
 
 /// What was sent ahead to this host, one line each; past the first few only a
 /// count.
-fn prepared_report(prepared: &[PreparedSession]) -> String {
+///
+/// A session whose copy here holds newer work is left out: taking that copy
+/// back, which its note offers, loses nothing.
+fn prepared_report(prepared: &[PreparedSession], held: &[SessionInfo]) -> String {
+    let newer_here = |one: &PreparedSession| {
+        held.iter().any(|info| {
+            info.id == one.session_id
+                && info
+                    .custody
+                    .as_ref()
+                    .is_some_and(|custody| custody.situation == Some(MoveSituation::NewerWorkHere))
+        })
+    };
+    let prepared: Vec<&PreparedSession> = prepared.iter().filter(|one| !newer_here(one)).collect();
     let mut text = String::new();
     for one in prepared.iter().take(EXPLAINED) {
         let peer = sanitize(&one.peer.label);
@@ -568,7 +581,7 @@ pub(super) async fn print_list_notes(
     if is_local_host(host) {
         // A daemon that cannot say leaves the list without it.
         if let Ok(prepared) = client.call::<method::SessionPrepared>(()).await {
-            print!("{}", prepared_report(&prepared.sessions));
+            print!("{}", prepared_report(&prepared.sessions, &every));
         }
     }
     Ok(())

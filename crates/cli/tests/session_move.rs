@@ -2222,6 +2222,39 @@ fn notes(listed: Vec<Value>, arguments: &[&str]) -> String {
         .fold(String::new(), |all, line| all + line + "\n")
 }
 
+/// The copy here with newer work is taken back, not replaced by the older state
+/// that was sent ahead.
+#[test]
+fn a_copy_with_newer_work_is_not_offered_a_take_over() {
+    let listed = vec![moved(
+        "superseded",
+        Some("newer_work_here"),
+        false,
+        "stopped",
+    )];
+    let machines = holding(
+        Script {
+            listed,
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    let output = machines
+        .here
+        .command(pohunek_test_support::bin_exe("pohunek"))
+        .args(["session", "list"])
+        .env("PATH", machines.here.root().join("bin"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the CLI");
+
+    let (text, code) = screen(&output);
+
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("session take-back"), "{text}");
+    assert!(!text.contains("session take-over"), "{text}");
+}
+
 /// What was sent ahead travels with the session, so inspect names the files
 /// among it that look like credentials.
 #[test]
