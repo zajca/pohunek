@@ -44,8 +44,9 @@ use super::hooks_question;
 use super::plugin::sanitize;
 pub(crate) use super::session_detection::run_detection;
 use super::session_labels::{
-    accept_loss, attach_ownership_label, newer_work_refusal, preparation_label, print_inspect_note,
-    print_list_notes, removal_elsewhere, render_remove_tree_human,
+    accept_loss, attach_ownership_label, newer_work_refusal, preparation_label,
+    prepared_credentials_label, print_inspect_note, print_list_notes, removal_elsewhere,
+    render_remove_tree_human,
 };
 use super::{host_fanout, sandbox};
 use crate::client::{Client, PinnedHost};
@@ -3024,6 +3025,7 @@ fn render_inspect_human(info: &SessionInfo) -> String {
         ("state", state_label(info.state).to_owned()),
         ("condition", info.condition().as_str().to_owned()),
         ("prepared", preparation_label(info, now_ms())),
+        ("prepared_credentials", prepared_credentials_label(info)),
         (
             "attach_ownership",
             attach_ownership_label(info.attach_ownership.as_ref()),

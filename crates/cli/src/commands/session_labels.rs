@@ -528,6 +528,20 @@ pub(super) fn preparation_label(info: &SessionInfo, now_ms: u64) -> String {
     label
 }
 
+/// The untracked files that look like credentials among what was sent ahead,
+/// which travel with the session.
+pub(super) fn prepared_credentials_label(info: &SessionInfo) -> String {
+    let files = info
+        .preparation
+        .as_ref()
+        .map_or(&[][..], |preparation| &preparation.credential_files);
+    if files.is_empty() {
+        return "<none>".to_owned();
+    }
+    let named: Vec<String> = files.iter().map(|file| sanitize(file)).collect();
+    named.join(", ")
+}
+
 /// What `session list` says below its table: the moved sessions among
 /// `listed`, and on this machine what was sent ahead to it.
 pub(super) async fn print_list_notes(

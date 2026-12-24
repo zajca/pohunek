@@ -562,11 +562,15 @@ fn refused_ending(reason: String, one: &PreparedSession, registered: &str, held:
             inspect,
             see,
         ),
-        "move_running" => (
-            format!("A move of {name} to this host is running.\n  see: {inspect}"),
-            inspect,
-            see,
-        ),
+        "move_running" => {
+            // This host may have no record of the session yet; its owner does.
+            let there = Place::new(&peer, None).run(&["session", "inspect", held]);
+            (
+                format!("A move of {name} to this host is running.\n  see: {there}"),
+                there,
+                see,
+            )
+        }
         "preparation_changed" => (
             format!("{peer} sent a newer state while you were asked.\n  run again: {again}"),
             again,

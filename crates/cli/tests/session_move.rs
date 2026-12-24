@@ -2221,6 +2221,41 @@ fn notes(listed: Vec<Value>, arguments: &[&str]) -> String {
         .fold(String::new(), |all, line| all + line + "\n")
 }
 
+/// What was sent ahead travels with the session, so inspect names the files
+/// among it that look like credentials.
+#[test]
+fn inspect_names_the_credential_files_that_were_sent_ahead() {
+    let mut info = session(&Value::Null);
+    info["preparation"] = json!({
+        "peer": {"host_id": "host_target", "overlay": "netbird",
+                 "peer_id": "peer-b", "label": TARGET},
+        "credential_files": [".env"],
+    });
+    let machines = Machines::new(
+        Script {
+            listed: vec![info],
+            ..Script::default()
+        },
+        Script::default(),
+    );
+    let output = machines
+        .here
+        .command(pohunek_test_support::bin_exe("pohunek"))
+        .args(["session", "inspect", SESSION])
+        .env("PATH", machines.here.root().join("bin"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run the CLI");
+
+    let (text, code) = screen(&output);
+    assert_eq!(code, Some(0), "{text}");
+    let row = text
+        .lines()
+        .find(|line| line.starts_with("prepared_credentials"))
+        .unwrap_or_default();
+    assert!(row.contains(".env"), "{text}");
+}
+
 const QUESTION: &str = "Start fix-login here as it was 38 minutes ago on mac-mini? Anything done \
                         there later is not included, but it is kept there.";
 
@@ -2276,6 +2311,28 @@ fn answering_again() -> (Script, Script) {
         ..Script::default()
     };
     (here, there)
+}
+
+/// This host may hold no record of a session that is on its way, so the command
+/// that shows it asks its owner.
+#[test]
+fn a_take_over_during_a_move_points_at_the_owner_of_the_session() {
+    let machines = holding(
+        Script {
+            refused_plan: Some(ProtocolError::session_take_over_refused("move_running")),
+            before: custody("owner", "running", None),
+            ..Script::default()
+        },
+        Script::default(),
+    );
+
+    let (text, code) = ran(&machines, &["session", "take-over"]);
+
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("see: pohunek --host mac-mini session inspect fix-login"),
+        "{text}"
+    );
 }
 
 #[test]
