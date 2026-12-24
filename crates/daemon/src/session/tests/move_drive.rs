@@ -1632,3 +1632,35 @@ async fn a_sandboxed_session_does_not_leave() {
     source.registry.stop(&session()).await.expect("stop");
     stop.cancel();
 }
+
+/// A policy that arrives with the worktree counts too: the move is rolled back
+/// and the session stays with its owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worktree_that_brings_a_sandbox_requirement_is_not_taken() {
+    let source = Target::new("guard-policy-source");
+    let target = Target::new("guard-policy-target");
+    target.trust_main_checkout();
+    let stop = CancellationToken::new();
+    let (target_id, port) = serve(&target, &stop).await;
+    with_session(&source).await;
+    idle(&source).await;
+    let policy = super::move_take_over::worktree(&source)
+        .await
+        .join(".pohunek");
+    fs::create_dir_all(&policy).expect("policy dir");
+    fs::write(policy.join("sandbox.toml"), "required = true\\n").expect("policy");
+    let driving = driver(&source, &target_id, port);
+
+    let moved = driving
+        .move_session(session(), &target_id, false, owner(false, false))
+        .await
+        .expect("move");
+    let move_id = moved.move_id.expect("a move");
+
+    assert_eq!(ended(&source, &move_id).await, MoveStep::RolledBack);
+    assert_eq!(custody(&source), Some((CustodyState::Owner, 1)));
+    assert_eq!(custody(&target), None);
+    let reason = record_of(&source, &move_id).reason.unwrap_or_default();
+    assert_eq!(reason, "move_blocked");
+    stop.cancel();
+}

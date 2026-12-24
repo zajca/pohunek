@@ -1555,6 +1555,15 @@ repository of the target first. File permissions of changed and untracked files
 that others cannot read are kept.
 `session.take_back` puts them back before the session can be resumed.
 
+A host told to send sessions ahead (`move.allow_target` with `prepare`) gives
+the receiver a capture after each finished turn. While the owner does not
+answer, a person on the receiver can start the session from it
+(`session.take_over`); the state is as old as the capture. When the owner is
+back, its copy is stopped and kept. If it holds work newer than the capture,
+both hosts report it (`custody.situation`): the person can move the session
+back to the newer copy, keep the new one (`session.keep`), or remove the old
+one, which the daemon allows only with `lose_newer_work`.
+
 ## Retention
 
 A host that runs agents for weeks accumulates logical records for sessions that

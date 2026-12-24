@@ -2977,7 +2977,8 @@ that remain are cheap, free-by-default, or inherited:
   | Session target | session lifecycle, input, resize, metadata and attach methods | descendants, plus input to the parent |
   | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with pruning | the sweep: X's descendants; worktrees: those of X and its descendants |
   | Spawn | `session.new` | parent attested as X, `spawn_profiles` applied |
-  | Owner only | `session.adopt`, `session.move`, `session.take_back`, `move.allow_target`, `move.allow_source`, the profile-file package methods, `package.setup_resolve`, `project.hook_scripts` | `owner_only` |
+  | Owner only | `session.adopt`, `session.take_back`, `session.keep`, `session.take_over`, `move.allow_target`, `move.allow_source`, the profile-file package methods, `package.setup_resolve`, `project.hook_scripts` | `owner_only` |
+  | Owner or itself | `session.move`, `session.move_cancel` | `owner_only` for any other session |
   | Owner terminal | `project.answer_hooks` | `owner_terminal_only`, `OwnerShell` included; a remote connection is refused with `local_only_method` |
   | Host-mutating | `package.install`/`link`/`set_enabled`/`select`/`uninstall`, `plugin.index.apply`, `integration.install`/`uninstall`, `command.run`, `project.add`/`rename`/`remove`, `assistant.materialize` | `profile_limited` when X's profile sets `spawn_profiles` or cannot be read |
   | Peer | `handover.*` | refused as `move_peer_not_allowed` by the handler: only a peer daemon over an overlay is served |

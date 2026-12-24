@@ -494,12 +494,8 @@ impl SessionRegistry {
             .await
             .map_err(|(code, detail)| refused("move_blocked", format!("{code}: {detail}")))?;
         // Asked again here: a take-over runs no check before it.
-        if let Some(detail) = self.arrival_refusal(&project.id, &project.repo_root).await {
-            return Err(refused(
-                "move_blocked",
-                format!("sandbox_required: {detail}"),
-            ));
-        }
+        self.refuse_sandboxed_arrival(&project.id, &project.repo_root)
+            .await?;
         let worktrees = self
             .inner
             .worktree
@@ -548,6 +544,9 @@ impl SessionRegistry {
         .await?;
         self.check_relocated(&target.agent, &imported.worktree)
             .await?;
+        // What arrived may carry a policy the project checkout does not.
+        self.refuse_sandboxed_arrival(&project.id, &imported.worktree)
+            .await?;
         self.check_imported_hooks(&project.id, moved.skip_repo_hooks, &imported.worktree)
             .await?;
         let prepared = self.prepared(
@@ -576,6 +575,21 @@ impl SessionRegistry {
         })
         .await?;
         Ok(staged)
+    }
+
+    /// Refuses a moved session where `directory` requires a sandbox.
+    async fn refuse_sandboxed_arrival(
+        &self,
+        project: &str,
+        directory: &Path,
+    ) -> Result<(), ProtocolError> {
+        match self.arrival_refusal(project, directory).await {
+            Some(detail) => Err(refused(
+                "move_blocked",
+                format!("sandbox_required: {detail}"),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// The required-hook rule over what actually arrived: the worktree or the

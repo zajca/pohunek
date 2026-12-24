@@ -337,8 +337,8 @@ caller's tree never held (a marker names the instance that started the caller,
 so a session that outlived a daemon restart keeps spawning), and a profile
 outside the caller profile's `[rights] spawn_profiles` is
 `spawn_profile_not_allowed`.
-`session.adopt`, `session.move`, `session.take_back`, `move.allow_target`,
-`move.allow_source`,
+`session.adopt`, `session.take_back`, `session.keep`, `session.take_over`,
+`move.allow_target`, `move.allow_source`,
 `package.create_profile`, `package.create_preset`,
 `package.remove_profile`, `package.bind_profile` and `package.setup_resolve` are owner only
 (`owner_only`); `session.resume` of a descendant needs a profile its caller's
@@ -379,7 +379,8 @@ process that leaves the session tree has owner rights.
 | Session target | the `session.*` lifecycle, input and attach methods listed above | the target rule above |
 | Own tree | `session.retention.sweep`, `worktree.remove`, `project.remove` with `prune_worktrees` | reaches its own descendants only |
 | Spawn | `session.new` | parent attested, `spawn_profiles` applied |
-| Owner only | `session.adopt`, `session.move`, `session.take_back`, `move.allow_target`, `move.allow_source`, `sandbox.take`, `sandbox.setup`, `session.remove_discarding_work`, `project.hook_scripts`, `project.set_sandbox` and the profile-file package methods listed above, and `project.remove` of a project set to require a sandbox | `owner_only` |
+| Owner only | `session.adopt`, `session.take_back`, `session.keep`, `session.take_over`, `move.allow_target`, `move.allow_source`, `sandbox.take`, `sandbox.setup`, `session.remove_discarding_work`, `project.hook_scripts`, `project.set_sandbox` and the profile-file package methods listed above, and `project.remove` of a project set to require a sandbox | `owner_only` |
+| Owner or itself | `session.move`, `session.move_cancel` | a session may name itself and no other: `owner_only` |
 | Owner terminal | `project.answer_hooks` | `owner_terminal_only`, also for an owner's shell; a remote connection gets `local_only_method` |
 | Host-mutating | the methods listed below | `profile_limited` when the session's profile limits its rights |
 | Peer | `handover.*` | the handler serves only a peer daemon over an overlay: `move_peer_not_allowed` |
@@ -2552,7 +2553,8 @@ Important fields:
   `session_moving`, under `away`, `superseded` and `conflict` `session_moved`,
   to resume, input, attach, `session.adopt` and `session.remove_tree`; input
   of an attached terminal is dropped. `session.remove` is refused under
-  `fenced` and `releasing` and otherwise deletes this host's files only.
+  `fenced` and `releasing` and otherwise deletes this host's files only; newer
+  work only this copy holds needs `lose_newer_work` (see `session.remove`).
   Retention does not prune a session whose state is neither `owner` nor
   `away`. Changes are published as `session.updated`.
 - `preparation`: optional object, present while the answering host has sent
@@ -5260,6 +5262,7 @@ observation behavior: `agent_kind_unsupported`,
 `session_waiter_limit_reached`, `worker_feature_unavailable`, and
 `plugin_self_target_denied`, `session_right_denied`, `session_adopt_refused`, `agent_runtime_unsupported`,
 `session_moving`, `session_moved` (its details carry `owner_host`), `session_take_back_refused`,
+`session_remove_newer_work`, `session_take_over_refused`, `session_take_over_conflict`,
 `session_move_unsupported`, `move_blocked`, `move_peer_unreachable`,
 `session_input_rejected`, `session_input_blocked`, `session_agent_blocked`,
 `session_input_invalid_wait`, `session_input_wait_unsupported`,

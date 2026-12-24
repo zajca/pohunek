@@ -149,7 +149,7 @@ fn custody(host: &Target) -> Option<(CustodyState, u64)> {
         .map(|custody| (custody.state, custody.epoch))
 }
 
-async fn worktree(host: &Target) -> PathBuf {
+pub(super) async fn worktree(host: &Target) -> PathBuf {
     host.registry
         .inspect(&session())
         .await
