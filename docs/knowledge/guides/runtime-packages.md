@@ -136,7 +136,7 @@ The features this core implements:
 | `version-probe-prerelease-v1` | 0.46.0 | `version_probe.parser = "semver-prerelease-line-v1"` |
 | `detect-skip-state-v1` | 0.47.0 | detection manifest rule key `skip_state_update` (no descriptor key; enforced against the manifest the descriptor names) |
 | `version-probe-deny-list-v1` | 0.48.0 | `version_probe` with `deny` (see [Version probe](#version-probe)) |
-| `transfer-v1` | 0.49.0 | `[transfer]` (see [Session transfer](#session-transfer)) |
+| `transfer-v1` | 0.50.0 | `[transfer]` (see [Session transfer](#session-transfer)) |
 
 The core owns an append-only table of its features. A row is never removed or
 renamed, because a published descriptor may require it; the table equals a

@@ -247,7 +247,7 @@ pub(super) const RUNTIME_FEATURES: &[RuntimeFeature] = &[
     },
     RuntimeFeature {
         id: "transfer-v1",
-        since: "0.49.0",
+        since: "0.50.0",
     },
 ];
 
