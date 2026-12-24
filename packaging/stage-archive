@@ -88,6 +88,14 @@ case $component in
         copy_binary pohunekd
         copy_binary pohunek
         copy_binary pohunek-sessiond
+        # The programs of sandboxed sessions, which run on x86_64 Linux only.
+        # The build puts the statically linked ones beside the other binaries.
+        case $target in
+            x86_64-*-linux-*)
+                copy_binary pohunek-sandbox
+                copy_binary pohunek-sandbox-guest
+                ;;
+        esac
         mkdir -p "$staging/packaging"
         cp packaging/install-daemon.sh packaging/verify-archive "$staging/packaging/"
         # The Hermes plugin smoke starts the daemon to install the Hermes

@@ -37,14 +37,16 @@
 
 use std::collections::BTreeSet;
 
+use crate::ProjectSandbox;
 use persisted_shape::{
     check_snapshot, classify_leaves, collect_paths, collect_string_leaves, data_values,
     string_values, unit_values, EnumEntry, Leaves, SnapshotGuard,
 };
 use protocol::{
     AgentActivity, BackgroundKind, BackgroundStatus, BindingProvenance, CwdSource, ProjectSource,
-    RepoHookKind, RepoHookScript, RuntimeState, SessionInfo, SessionState, SessionWarningKind,
-    StateSource, SubagentLifecycle,
+    RepoHookKind, RepoHookScript, RuntimeState, SandboxAttestation, SandboxKind, SandboxNetwork,
+    SandboxProvider, SandboxResult, SandboxSnapshotState, SessionInfo, SessionSandbox,
+    SessionState, SessionWarningKind, StateSource, SubagentLifecycle,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -86,6 +88,7 @@ const SHAPE_SNAPSHOTS: &[(u32, &str)] = &[
     (23, include_str!("fixtures/shape/schema-23.txt")),
     (24, include_str!("fixtures/shape/schema-24.txt")),
     (25, include_str!("fixtures/shape/schema-25.txt")),
+    (26, include_str!("fixtures/shape/schema-26.txt")),
 ];
 
 /// A profile revision: 64 lowercase hex digits.
@@ -194,7 +197,8 @@ fn project_json() -> Value {
         "last_used_at": "2026-01-01T00:00:01Z",
         "allowed_hooks": [{"event": "post-create", "sha256": "ab12"}],
         "declined_hooks": [{"event": "pre-remove", "sha256": "cd34"}],
-        "hooks_takeover": true
+        "hooks_takeover": true,
+        "sandbox": "required"
     })
 }
 
@@ -334,7 +338,34 @@ fn session_json_with(recovery: &Value) -> Value {
     record["info"]["ended_at"] = json!("2026-01-01T00:00:01Z");
     record["info"]["agent_options"] = json!({"model": "sonnet"});
     record["info"]["skip_repo_hooks"] = json!(true);
+    record["info"]["sandbox"] = sandbox_json();
     record
+}
+
+/// A sandbox with every field set.
+fn sandbox_json() -> Value {
+    json!({
+        "provider": "firecracker",
+        "kind": "vm",
+        "network": "public",
+        "attestation": "channel",
+        "login": "openai",
+        "image": "ab12",
+        "base_commit": "cd34",
+        "branch": "sandbox/one",
+        "result": {
+            "commit": "ef56",
+            "snapshot_state": "failed",
+            "snapshot": "0a1b",
+            "snapshot_failure": "disk full",
+            "exported_at": "2026-01-01T00:00:00Z",
+            "left_out": ["dep/x"],
+            "left_out_omitted": 2
+        },
+        "fully_exported": true,
+        "only_memory_left": true,
+        "taken": {"commit": "ef56", "snapshot": "0a1b"}
+    })
 }
 
 /// Fails to compile when a persisted struct gains, loses or renames a field.
@@ -413,10 +444,47 @@ fn assert_every_field_is_reviewed(
         allowed_hooks,
         declined_hooks,
         hooks_takeover: _,
+        sandbox: _,
     } = project;
     let _: &ProjectSource = source;
     for RepoHookScript { event, sha256: _ } in allowed_hooks.iter().chain(declined_hooks) {
         let _: &RepoHookKind = event;
+    }
+    if let Some(SessionSandbox {
+        provider,
+        kind,
+        network,
+        attestation,
+        login: _,
+        image: _,
+        base_commit: _,
+        branch: _,
+        result,
+        fully_exported: _,
+        only_memory_left: _,
+        taken: _,
+        refused: _,
+    }) = session.info.sandbox.as_deref()
+    {
+        let _: (
+            &SandboxProvider,
+            &SandboxKind,
+            &SandboxNetwork,
+            &SandboxAttestation,
+        ) = (provider, kind, network, attestation);
+        if let Some(SandboxResult {
+            commit: _,
+            commits_failure: _,
+            snapshot_state,
+            snapshot: _,
+            snapshot_failure: _,
+            exported_at: _,
+            left_out: _,
+            left_out_omitted: _,
+        }) = result
+        {
+            let _: &SandboxSnapshotState = snapshot_state;
+        }
     }
     let SessionRecord {
         schema_version: _,
@@ -530,6 +598,7 @@ fn assert_every_field_is_reviewed(
         metadata: _,
         spawned_by: _,
         skip_repo_hooks: _,
+        sandbox: _,
         attention_isolated_by: _,
         created_at: _,
         updated_at: _,
@@ -732,6 +801,10 @@ fn persisted_enums() -> Vec<EnumEntry> {
         own("session.transaction.kind"),
         unit_values!(TransactionKind: Create, Stop, Recover, Remove),
     );
+    add(
+        vec!["project.sandbox".to_owned()],
+        unit_values!(ProjectSandbox: Required, Off),
+    );
     let runtime_state = || {
         unit_values!(
             RuntimeState: Starting, Live, Reconnecting, Terminal, Lost, Conflict, Incompatible; skip Unknown
@@ -786,8 +859,29 @@ fn persisted_enums() -> Vec<EnumEntry> {
         own("session.info.warnings[].kind"),
         unit_values!(
             SessionWarningKind: Fetch, BaseBranchFallback, SetupScript, Hook, NativeRecovery,
-            BranchAheadOfRemote, RuntimeVersionUntested; skip Unknown
+            BranchAheadOfRemote, RuntimeVersionUntested, UncommittedOutside,
+            SandboxToolLeftOut, SandboxStartsAtRoot; skip Unknown
         ),
+    );
+    add(
+        own("session.info.sandbox.provider"),
+        unit_values!(SandboxProvider: Firecracker; skip Unknown),
+    );
+    add(
+        own("session.info.sandbox.kind"),
+        unit_values!(SandboxKind: Vm; skip Unknown),
+    );
+    add(
+        own("session.info.sandbox.network"),
+        unit_values!(SandboxNetwork: Public, List; skip Unknown),
+    );
+    add(
+        own("session.info.sandbox.result.snapshot_state"),
+        unit_values!(SandboxSnapshotState: Clean, Taken, Failed; skip Unknown),
+    );
+    add(
+        own("session.info.sandbox.attestation"),
+        unit_values!(SandboxAttestation: Channel; skip Unknown),
     );
     add(
         own("worktree.status"),
@@ -919,6 +1013,17 @@ const ABSOLUTE_FREE: &[&str] = &[
     "session.info.agent",
     "session.info.agent_base",
     "session.info.cwd",
+    "session.info.sandbox.login",
+    "session.info.sandbox.image",
+    "session.info.sandbox.base_commit",
+    "session.info.sandbox.branch",
+    "session.info.sandbox.result.commit",
+    "session.info.sandbox.result.snapshot",
+    "session.info.sandbox.result.snapshot_failure",
+    "session.info.sandbox.result.exported_at",
+    "session.info.sandbox.result.left_out[]",
+    "session.info.sandbox.taken.commit",
+    "session.info.sandbox.taken.snapshot",
     "session.info.runtime.runtime_generation",
     "session.info.runtime.worker_id",
     "session.info.runtime.worker_instance_id",

@@ -449,6 +449,50 @@ async fn the_preflight_of_a_mixed_group_matches_resume_and_writes_nothing() {
     rig.abandon().await;
 }
 
+/// A member whose directory came to require a sandbox is not promised a
+/// recovery `session.resume` would refuse.
+#[tokio::test]
+async fn the_preflight_refuses_what_a_sandbox_requirement_refuses() {
+    let mut rig = ClaudeRig::new("loss-group-sandbox").await;
+    let incident = start_incident(&mut rig).await;
+    let mut rig = rig.lose_and_restart().await;
+    let policy = rig.cwd.to_path_buf().join(".pohunek");
+    std::fs::create_dir(&policy).expect("create .pohunek");
+    std::fs::write(policy.join("sandbox.toml"), "required = true\n").expect("write the policy");
+    // A repository no project record names yet.
+    let made = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .arg(rig.cwd.to_path_buf())
+        .status()
+        .expect("run git");
+    assert!(made.success());
+
+    let store_before = store_bytes(&rig);
+    let report = rig
+        .loss_groups(serde_json::json!({"preflight": true}))
+        .await;
+    assert_eq!(
+        store_bytes(&rig),
+        store_before,
+        "the preflight writes nothing"
+    );
+
+    let candidates = report.members.expect("the preflight lists its members");
+    let member = candidates
+        .iter()
+        .find(|candidate| candidate.session_id == incident.resumable)
+        .expect("the resumable member");
+    assert_eq!(member.outcome, RecoveryOutcome::NotRecoverable);
+    assert_eq!(member.reason.as_deref(), Some("sandbox_required"));
+    let refused = rig
+        .resume_session(&incident.resumable)
+        .await
+        .into_result()
+        .expect_err("the preflight said resume refuses");
+    assert_eq!(refused.code, "sandbox_required");
+    rig.abandon().await;
+}
+
 /// A preflight over several members of one runtime spawns one version probe,
 /// not one per member.
 #[tokio::test]

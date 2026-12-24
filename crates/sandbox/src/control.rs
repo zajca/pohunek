@@ -12,6 +12,8 @@ use std::path::{Component, Path};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::checkout::{Checkout, MAX_CHECKOUT_MESSAGE_BYTES};
+use crate::tools::ToolFolders;
 use crate::PlanError;
 
 /// Longest message of the host: a program's arguments and environment.
@@ -70,8 +72,18 @@ impl Program {
                 cols: u16::MAX,
             },
             network: false,
+            checkout: None,
+            user: Some(GuestUser {
+                name: "a".repeat(MAX_USER_NAME_BYTES),
+                uid: u32::MAX,
+                gid: u32::MAX,
+                home: "a".repeat(MAX_HOME_BYTES),
+            }),
+            tools: Vec::new(),
         };
-        serde_json::to_vec(&start).is_ok_and(|message| message.len() <= MAX_HOST_MESSAGE_BYTES)
+        serde_json::to_vec(&start).is_ok_and(|message| {
+            message.len() <= MAX_HOST_MESSAGE_BYTES - MAX_CHECKOUT_MESSAGE_BYTES
+        })
     }
 }
 
@@ -97,9 +109,66 @@ pub struct Size {
     pub cols: u16,
 }
 
+/// Longest account name a guest takes.
+const MAX_USER_NAME_BYTES: usize = 32;
+/// The account name of an owner whose own cannot be one in the guest.
+const PLAIN_USER_NAME: &str = "owner";
+/// Longest home path a guest takes.
+const MAX_HOME_BYTES: usize = 1024;
+
+/// Who the program is inside the guest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestUser {
+    /// The account name.
+    pub name: String,
+    /// Its number.
+    pub uid: u32,
+    /// The number of its group.
+    pub gid: u32,
+    /// Its home directory.
+    pub home: String,
+}
+
+impl GuestUser {
+    /// The guest's account of an owner. A name the account files cannot carry
+    /// becomes a plain one. `None` for root and for a home that is no plain
+    /// absolute path: the program then runs as the guest's root.
+    #[must_use]
+    pub fn of(name: &str, uid: u32, gid: u32, home: &str) -> Option<Self> {
+        let path = Path::new(home);
+        let plain_home = path.is_absolute()
+            && home.len() <= MAX_HOME_BYTES
+            && home != "/"
+            && !home.contains([':', '\n'])
+            && path
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
+        if uid == 0 || !plain_home {
+            return None;
+        }
+        let plain_name = name.len() <= MAX_USER_NAME_BYTES
+            && name != "root"
+            && name.starts_with(|first: char| first.is_ascii_lowercase() || first == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+        Some(Self {
+            name: if plain_name { name } else { PLAIN_USER_NAME }.to_owned(),
+            uid,
+            gid,
+            home: home.to_owned(),
+        })
+    }
+}
+
 /// What the host tells the guest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one start message exists per session, and its size is of no account"
+)]
 pub enum HostMessage {
     /// Run the program on a terminal of this size.
     Start {
@@ -109,11 +178,23 @@ pub enum HostMessage {
         size: Size,
         /// Whether the guest sets up its network.
         network: bool,
+        /// The repository it works in, from the seed disk.
+        checkout: Option<Checkout>,
+        /// Who it runs as; absent for the guest's root.
+        user: Option<GuestUser>,
+        /// What it mounts from each tool disk, in their order.
+        tools: Vec<ToolFolders>,
     },
     /// The terminal changed size.
     Resize {
         /// The new size.
         size: Size,
+    },
+    /// Send what there is to take out now, while the program runs on.
+    Export {
+        /// The number of this request, higher than every earlier one. The
+        /// export says which requests it is new enough for.
+        request: u32,
     },
     /// End the program: ask it to terminate, and kill it after `grace_ms`.
     Stop {

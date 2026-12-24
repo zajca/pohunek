@@ -1469,6 +1469,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "ed25519-dalek",
+ "flate2",
  "futures",
  "getrandom 0.2.17",
  "libc",
@@ -1497,6 +1498,7 @@ dependencies = [
  "sha2 0.10.9",
  "socket2",
  "subtle",
+ "tar",
  "tempfile",
  "thiserror 2.0.18",
  "time",
@@ -1820,6 +1822,7 @@ dependencies = [
 name = "pohunek-sandbox"
 version = "0.49.0"
 dependencies = [
+ "flate2",
  "nix 0.29.0",
  "pohunek-test-support",
  "pohunek-worker-protocol",

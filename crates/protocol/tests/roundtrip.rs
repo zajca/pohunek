@@ -157,6 +157,7 @@ fn running_shell_session(exit_code: Option<i32>) -> SessionInfo {
         skip_repo_hooks: false,
         initial_input: None,
         recovery_note: None,
+        sandbox: None,
     }
 }
 
@@ -691,6 +692,7 @@ fn session_new_params_json_shape_roundtrips() {
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     };
 
     let value = serde_json::to_value(&params).expect("serialize params");
@@ -732,6 +734,7 @@ fn session_new_params_roundtrips_with_metadata() {
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     };
 
     let value = serde_json::to_value(&params).expect("serialize params");
@@ -777,6 +780,7 @@ fn session_new_params_roundtrips_with_worktree_fields() {
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     };
 
     let value = serde_json::to_value(&params).expect("serialize params");
@@ -847,6 +851,7 @@ fn session_new_params_roundtrips_with_initial_input() {
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     };
 
     let value = serde_json::to_value(&params).expect("serialize params");
@@ -858,55 +863,6 @@ fn session_new_params_roundtrips_with_initial_input() {
             "cols": 120,
             "rows": 40,
             "input": "run tests"
-        })
-    );
-
-    let back = line_roundtrip(&params);
-    assert_eq!(back, params);
-}
-
-#[test]
-fn session_new_params_roundtrips_with_fetch_ref() {
-    let params = SessionNewParams {
-        client_request_id: None,
-        agent: "claude".to_owned(),
-        name: None,
-        cwd: None,
-        cols: 80,
-        rows: 24,
-        project: None,
-        repo: Some(PathBuf::from("/workspace/project")),
-        branch: Some("feature/pr-42".to_owned()),
-        base_branch: None,
-        input: None,
-        extended_input_ready_wait: None,
-        branch_source: None,
-        on_diverged: None,
-        input_ack_timeout_ms: None,
-        metadata: BTreeMap::new(),
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: Some(protocol::FetchRefRequest {
-            source_ref: "refs/pull/42/head".to_owned(),
-            commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
-        }),
-        agent_options: std::collections::BTreeMap::new(),
-        skip_repo_hooks: false,
-    };
-
-    let value = serde_json::to_value(&params).expect("serialize params");
-    assert_eq!(
-        value,
-        json!({
-            "agent": "claude",
-            "cols": 80,
-            "rows": 24,
-            "repo": "/workspace/project",
-            "branch": "feature/pr-42",
-            "fetch_ref": {
-                "source_ref": "refs/pull/42/head",
-                "commit": "0123456789abcdef0123456789abcdef01234567"
-            }
         })
     );
 

@@ -60,10 +60,12 @@ pub(super) async fn handle_daemon_doctor(
         }
     };
     let search_path = sessions.refreshed_search_path().await;
-    let memory_checks = match sessions.memory_diagnostics() {
+    // Checks of the running host that the report takes as they are.
+    let mut host_checks = match sessions.memory_diagnostics() {
         Some(diagnostics) => diagnostics.checks().await,
         None => Vec::new(),
     };
+    host_checks.extend(sessions.sandbox_doctor_check().await);
     match crate::doctor::report_with_memory(
         &paths,
         governance,
@@ -83,7 +85,7 @@ pub(super) async fn handle_daemon_doctor(
         sessions.probe_clock(),
         sessions.doctor_probe_budget(),
         referenced.as_ref(),
-        memory_checks,
+        host_checks,
     )
     .await
     {

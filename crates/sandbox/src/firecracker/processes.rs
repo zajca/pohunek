@@ -19,6 +19,16 @@ const RECORD: &str = "monitor.json";
 /// Pause between two looks at the processes.
 const POLL: Duration = Duration::from_millis(5);
 
+/// Names the running boot; process numbers and start times repeat across boots.
+const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
+
+/// The processes of a monitor and the boot they belong to.
+#[derive(Debug, Serialize, Deserialize)]
+struct Record {
+    boot: String,
+    processes: Vec<Identity>,
+}
+
 /// One process, named so that another one with its number is not it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Identity {
@@ -34,9 +44,27 @@ struct Status {
     start: u64,
 }
 
-/// What `/proc` says of `pid`, or `None` when there is no such process.
-fn status(pid: u32) -> Option<Status> {
-    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+/// What `/proc` says of `pid`, or `None` when there is no such process. A
+/// status that cannot be read says nothing about the process, so it is an error.
+fn status(pid: u32) -> io::Result<Option<Status>> {
+    let text = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(text) => text,
+        // A process that ends between the open and the read is "no such
+        // process" rather than "not found".
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
+    };
+    parse(&text)
+        .map(Some)
+        .ok_or_else(|| io::Error::other("a process status is not understood"))
+}
+
+fn parse(text: &str) -> Option<Status> {
     // The name in parentheses may hold anything; the fields follow the last one.
     let fields: Vec<&str> = text.rsplit_once(')')?.1.split_whitespace().collect();
     Some(Status {
@@ -50,7 +78,7 @@ fn status(pid: u32) -> Option<Status> {
 impl Identity {
     /// The process that has `pid` now.
     pub(super) fn of(pid: u32) -> Option<Self> {
-        status(pid).map(|status| Self {
+        status(pid).ok().flatten().map(|status| Self {
             pid,
             start: status.start,
         })
@@ -61,11 +89,11 @@ impl Identity {
     /// The state is the first thread's: it can be a zombie while others still
     /// run and share the files. A zombie with no other thread holds no memory
     /// and no file.
-    fn runs(self) -> bool {
-        status(self.pid).is_some_and(|status| {
+    pub(super) fn runs(self) -> io::Result<bool> {
+        Ok(status(self.pid)?.is_some_and(|status| {
             status.start == self.start
                 && !(matches!(status.state, 'Z' | 'X') && status.threads <= 1)
-        })
+        }))
     }
 }
 
@@ -81,7 +109,9 @@ fn tree(root: u32) -> io::Result<Vec<Identity>> {
         else {
             continue;
         };
-        let Some(status) = status(pid) else {
+        // Another user's process may be unreadable; none of the tree is, and
+        // `record` requires its root.
+        let Ok(Some(status)) = status(pid) else {
             continue;
         };
         let identity = Identity {
@@ -104,24 +134,43 @@ fn tree(root: u32) -> io::Result<Vec<Identity>> {
 /// Records the processes of the monitor whose jail is `jail`. Called while the
 /// guest waits at the gate, so before it may write a disk.
 pub(super) fn record(directory: &Path, jail: u32) -> io::Result<()> {
-    let processes = serde_json::to_vec(&tree(jail)?)?;
-    super::write_private(&directory.join(RECORD), &processes)
+    let processes = tree(jail)?;
+    // A record without the jail's own process would count a running machine as
+    // ended.
+    if !processes.iter().any(|process| process.pid == jail) {
+        return Err(io::Error::other("the monitor's jail is not running"));
+    }
+    let record = serde_json::to_vec(&Record {
+        boot: fs::read_to_string(BOOT_ID)?.trim().to_owned(),
+        processes,
+    })?;
+    super::write_private(&directory.join(RECORD), &record)
 }
 
 /// Waits for the recorded processes to end, and returns whether they did.
 pub(super) fn wait(directory: &Path, patience: Duration) -> io::Result<bool> {
-    let recorded: Vec<Identity> = match fs::read(directory.join(RECORD)) {
+    let recorded: Record = match fs::read(directory.join(RECORD)) {
         Ok(text) => serde_json::from_slice(&text)?,
         // No guest of this instance was let on.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(error) => return Err(error),
     };
+    // Nothing of an earlier boot runs.
+    if recorded.boot != fs::read_to_string(BOOT_ID)?.trim() {
+        return Ok(true);
+    }
     let deadline = Instant::now() + patience;
-    while recorded.iter().any(|process| process.runs()) {
+    loop {
+        let mut running = false;
+        for process in &recorded.processes {
+            running |= process.runs()?;
+        }
+        if !running {
+            return Ok(true);
+        }
         if Instant::now() >= deadline {
             return Ok(false);
         }
         thread::sleep(POLL);
     }
-    Ok(true)
 }

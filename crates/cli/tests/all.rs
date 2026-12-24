@@ -99,6 +99,10 @@ mod plugin_index_n2_install;
 mod prompt_link;
 #[path = "prompt_render.rs"]
 mod prompt_render;
+#[path = "sandbox_setup.rs"]
+mod sandbox_setup;
+#[path = "sandbox_take.rs"]
+mod sandbox_take;
 #[path = "service_config_migration.rs"]
 mod service_config_migration;
 #[path = "service_launchd.rs"]
@@ -107,6 +111,8 @@ mod service_launchd;
 mod service_lock;
 #[path = "service_lock_terminal.rs"]
 mod service_lock_terminal;
+#[path = "service_stage_helpers.rs"]
+mod service_stage_helpers;
 #[path = "service_systemd.rs"]
 mod service_systemd;
 #[path = "service_upgrade.rs"]

@@ -64,7 +64,8 @@ impl Caller {
     }
 }
 
-/// Whether `method` changes a session and is therefore audited.
+/// Whether `method` changes a session, or what may run one on the host, and is
+/// therefore audited.
 ///
 /// `session.resize` is deliberately absent.
 fn changes_session(method: &str) -> bool {
@@ -77,11 +78,15 @@ fn changes_session(method: &str) -> bool {
             | method::SESSION_REMOVE
             | method::SESSION_REMOVE_ACCEPTING_UNCONFIRMED
             | method::SESSION_REMOVE_TREE
+            | method::SESSION_REMOVE_DISCARDING_WORK
             | method::SESSION_INPUT
             | method::SESSION_DETACH
             | method::SESSION_SET_METADATA
             | method::SESSION_RENAME
             | method::SESSION_RETENTION_SWEEP
+            | method::SANDBOX_TAKE
+            | method::SANDBOX_SETUP
+            | method::PROJECT_SET_SANDBOX
     )
 }
 

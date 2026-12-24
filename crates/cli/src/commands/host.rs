@@ -12,6 +12,7 @@
 //! "known hosts" is exactly the set of live overlay peers, so `list` and
 //! `discover` share one core; they differ only in presentation.
 
+use clap::Subcommand;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -529,6 +530,7 @@ mod tests {
             session_new_skip_repo_hooks_supported: false,
             session_claim_ownership_supported: false,
             attach_default_ownership: None,
+            session_new_sandbox_supported: false,
         };
         let output = render_capabilities_human("host-b", &caps);
         assert!(output.contains("host host-b capabilities"));
@@ -607,6 +609,7 @@ mod tests {
             session_new_skip_repo_hooks_supported: false,
             session_claim_ownership_supported: false,
             attach_default_ownership: None,
+            session_new_sandbox_supported: false,
         };
         let output = render_capabilities_human("host-b", &caps);
         assert!(output
@@ -811,4 +814,49 @@ mod tests {
             "a probe-outcome reason is still a probe failure: {host_d}"
         );
     }
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum HostCommandAction {
+    /// Run one command a package declared, once, and print its stdout.
+    ///
+    /// The program and its arguments are fixed by the package descriptor the
+    /// owner consented to at install; the call carries no argument, environment
+    /// variable, working directory or input. Exit statuses: 0 success; 40
+    /// daemon without package commands; 41 package not installed; 42 no version
+    /// selected; 43 package disabled; 44 command not declared; 45 command not
+    /// callable over the overlay; 46 busy; 47 program failed; 48 timed out; 49
+    /// output too large; 50 output not UTF-8; 51 unavailable; 1 any other
+    /// failure.
+    Run {
+        /// Host name to run on (an overlay peer name, or `local`).
+        host: String,
+        /// Package that declares the command, e.g. `acme.fleet-state`.
+        package: protocol::PackageId,
+        /// Command name from the package descriptor.
+        command: protocol::CommandName,
+        /// Wall-clock limit in milliseconds; the daemon lowers a larger value
+        /// to its maximum (60000). Defaults to that maximum.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        timeout_ms: Option<u32>,
+        /// Largest stdout in bytes; the daemon lowers a larger value to its
+        /// maximum. Defaults to that maximum.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        max_output_bytes: Option<u32>,
+        /// Emit the full reply, or the typed error with its details, as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum HostGovernanceAction {
+    /// Inspect safe governance state without changing enrollment or ownership.
+    Inspect {
+        /// Host name to inspect (an overlay peer name, or `local`).
+        host: String,
+        /// Emit machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
 }

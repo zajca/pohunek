@@ -189,6 +189,7 @@ impl DaemonStub {
                 fetch_ref: None,
                 agent_options: std::collections::BTreeMap::new(),
                 skip_repo_hooks: false,
+                sandbox: false,
             })
             .await
             .expect("create the held session");
@@ -876,7 +877,6 @@ async fn a_report_of_a_newer_asset_set_is_refused_by_a_session_on_an_older_schem
         Some("claude"),
         "the older schema still admits the identity report"
     );
-
     let current = report_through_worker("identity-subagent-v1").await;
     let [subagent] = current.subagents.as_slice() else {
         panic!("the same hooks reach a session on the newer schema: {current:?}");

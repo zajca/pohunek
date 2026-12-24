@@ -99,6 +99,81 @@ impl RemotePlan {
     }
 }
 
+/// Where a session that moves no branch of the host starts from
+/// `origin/<branch>`.
+pub(super) struct RemoteStart {
+    /// The fetched head, referenced until this drops.
+    pub(super) fetched: FetchedBase,
+    /// The commit to start from: the fetched one, or a local head ahead of it.
+    pub(super) commit: String,
+    /// The warning about a local head that was taken.
+    pub(super) warning: Option<SessionWarning>,
+}
+
+/// Fetch `origin/<branch>` and choose the commit, leaving every local branch as
+/// it is.
+///
+/// # Errors
+///
+/// As [`plan_remote_branch`] for the fetch; `branch_diverged` when the local
+/// branch diverged and no reset to the remote head was requested.
+pub(super) fn remote_start(
+    repository: &Path,
+    git: &GitScope,
+    branch: &str,
+    on_diverged: Option<OnDiverged>,
+) -> Result<RemoteStart, ProtocolError> {
+    check_branch_name(repository, git, branch)?;
+    if !has_origin(repository, git) {
+        return Err(not_found(branch, "the repository has no origin remote"));
+    }
+    let fetched = fetch_remote_branch(repository, git, branch)?;
+    let remote = fetched.commit.clone();
+    let local = match branch_exists(repository, git, branch) {
+        Ok(true) => Some(
+            rev_parse_commit(repository, git, &format!("refs/heads/{branch}"))
+                .map_err(|message| fetch_failed(branch, &message))?,
+        ),
+        Ok(false) => None,
+        Err(message) => return Err(fetch_failed(branch, &message)),
+    };
+    let mut start = RemoteStart {
+        commit: remote.clone(),
+        warning: None,
+        fetched,
+    };
+    let Some(local) = local else {
+        return Ok(start);
+    };
+    if local == remote || is_ancestor(repository, git, &local, &remote)? {
+        return Ok(start);
+    }
+    if is_ancestor(repository, git, &remote, &local)? {
+        start.warning = Some(SessionWarning {
+            kind: SessionWarningKind::BranchAheadOfRemote,
+            message: format!(
+                "Branch {branch:?} is ahead of {REMOTE}/{branch}, so the session starts at the local head, which holds commits that are not on the remote."
+            ),
+            detail: Some(format!("local={local} remote={remote}")),
+        });
+        start.commit = local;
+        return Ok(start);
+    }
+    match on_diverged {
+        Some(OnDiverged::BackupReset) => Ok(start),
+        None => Err(error(
+            ErrorClass::Runtime,
+            "branch_diverged",
+            format!(
+                "branch {branch:?} has diverged from {REMOTE}/{branch}: local={local} remote={remote}"
+            ),
+            Some(
+                "reconcile the branches, or pass --reset-diverged to start from the remote head; no branch of this host changes".to_owned(),
+            ),
+        )),
+    }
+}
+
 /// Fetch `origin/<branch>` and decide how the worktree gets its branch.
 ///
 /// # Errors

@@ -15,6 +15,17 @@ use std::time::{Duration, Instant};
 use protocol::{RuntimeState, SessionRuntime, LOSS_GROUP_ID_PREFIX};
 use ulid::Ulid;
 
+/// Failed jobs read before their session's `Lost` was committed, by session.
+pub(super) type UnrecordedExits = std::sync::Mutex<
+    std::collections::HashMap<
+        String,
+        (
+            pohunek_platform::supervisor::ServiceId,
+            protocol::RuntimeExit,
+        ),
+    >,
+>;
+
 /// The group new losses join, and when its latest member was detected.
 #[derive(Debug)]
 struct OpenGroup {

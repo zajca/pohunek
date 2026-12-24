@@ -89,6 +89,11 @@ export function carriesSkipRepoHooks(params: unknown): boolean {
   return isObject(params) && isSet(params["skip_repo_hooks"]) && params["skip_repo_hooks"] !== false;
 }
 
+/** Whether `params` asks for a sandbox: `sandbox` set to anything but `false`. */
+export function carriesSandbox(params: unknown): boolean {
+  return isObject(params) && isSet(params["sandbox"]) && params["sandbox"] !== false;
+}
+
 /** Whether `params` carries a `fetch_ref` the daemon must fetch and pin. */
 export function carriesFetchRef(params: unknown): boolean {
   return isObject(params) && isSet(params["fetch_ref"]);

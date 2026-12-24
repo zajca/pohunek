@@ -6,9 +6,10 @@ use std::path::PathBuf;
 
 use pohunek_client::protocol as client_protocol;
 use pohunek_client::{
-    LIFECYCLE_STEP_BOUND_MS, RESUME_SWEEP_PASSES, SESSION_NEW_REQUEST_BUDGET_MS,
-    SESSION_REMOVE_REQUEST_BUDGET_MS, SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
-    SESSION_RESUME_REQUEST_BUDGET_MS, SESSION_STOP_REQUEST_BUDGET_MS, WORKTREE_HOOK_TIMEOUT_MS,
+    LIFECYCLE_STEP_BOUND_MS, RESUME_SWEEP_PASSES, SANDBOX_TAKE_REQUEST_BUDGET_MS,
+    SESSION_NEW_REQUEST_BUDGET_MS, SESSION_REMOVE_REQUEST_BUDGET_MS,
+    SESSION_REMOVE_TREE_REQUEST_BUDGET_MS, SESSION_RESUME_REQUEST_BUDGET_MS,
+    SESSION_STOP_REQUEST_BUDGET_MS, WORKTREE_HOOK_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
 
@@ -21,6 +22,7 @@ fn the_typescript_sdk_fixture_matches_the_client_budgets() {
     let expected = json!({
         "lifecycle_step_bound_ms": LIFECYCLE_STEP_BOUND_MS,
         "resume_sweep_passes": RESUME_SWEEP_PASSES,
+        "sandbox_take_request_budget_ms": SANDBOX_TAKE_REQUEST_BUDGET_MS,
         "session_new_request_budget_ms": SESSION_NEW_REQUEST_BUDGET_MS,
         "session_resume_request_budget_ms": SESSION_RESUME_REQUEST_BUDGET_MS,
         "session_stop_request_budget_ms": SESSION_STOP_REQUEST_BUDGET_MS,

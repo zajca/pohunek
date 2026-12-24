@@ -130,6 +130,7 @@ fn capabilities() -> protocol::HostCapabilities {
         session_new_skip_repo_hooks_supported: false,
         session_claim_ownership_supported: false,
         attach_default_ownership: None,
+        session_new_sandbox_supported: false,
     }
 }
 
@@ -278,6 +279,7 @@ fn serve_session_and_track(
                                 agent_options: std::collections::BTreeMap::new(),
                                 skip_repo_hooks: false,
                                 attach_ownership: None,
+                                sandbox: None,
                             };
                             json!([session])
                         }

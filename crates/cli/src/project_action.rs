@@ -77,6 +77,20 @@ pub(crate) enum ProjectAction {
         json: bool,
     },
 
+    /// Change a project's settings.
+    Set {
+        /// Project reference: `<id|label>` on the target host.
+        reference: String,
+        /// Whether the project's sessions must run in a sandbox. `off` also
+        /// sets aside the requirement of the repository's own
+        /// `.pohunek/sandbox.toml`.
+        #[arg(long, value_name = "required|off", value_parser = ["required", "off"])]
+        sandbox: String,
+        /// Emit machine-readable JSON instead of human text.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Forget a project record (never deletes the repository).
     Rm {
         /// Project reference: `<id|label>` on the target host.
@@ -140,6 +154,7 @@ impl ProjectAction {
             | ProjectAction::Add { json, .. }
             | ProjectAction::Show { json, .. }
             | ProjectAction::Rename { json, .. }
+            | ProjectAction::Set { json, .. }
             | ProjectAction::Rm { json, .. }
             | ProjectAction::Prompt { json, .. }
             | ProjectAction::Action { json, .. }

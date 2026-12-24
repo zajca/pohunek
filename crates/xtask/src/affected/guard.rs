@@ -371,6 +371,15 @@ pub(crate) const SCANS: &[(&str, &[&str], &str)] = &[
         &["crates"],
         "scan of every crate's Rust sources against the file-size baseline",
     ),
+    (
+        "crates/xtask/tests/sandbox_lane.rs",
+        &[
+            "crates/daemon/tests",
+            ".github/workflows/ci.yml",
+            ".config/nextest.toml",
+        ],
+        "the daemon's machine scenarios and the lists that select them",
+    ),
 ];
 
 /// Resolved reads that are not reads, as `(file, path, why)`.

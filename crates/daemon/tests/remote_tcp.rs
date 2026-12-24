@@ -319,6 +319,7 @@ fn session_params(socket: &Path) -> SessionNewParams {
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     }
 }
 
@@ -3621,7 +3622,6 @@ async fn host_inspect_probe_cache_keeps_at_most_the_configured_entries() {
     // One result survived the cap, so exactly one program is probed again.
     inspect(&mut client, Value::Null).await;
     assert_eq!(rig.calls("prog-a") + rig.calls("prog-b"), 3);
-
     let _ = shutdown.send(());
     let _ = handle.await;
 }

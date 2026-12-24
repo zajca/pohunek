@@ -37,6 +37,8 @@ pub mod engine;
 pub mod error;
 pub mod inherited;
 pub mod layout;
+#[cfg(test)]
+mod layout_helper_tests;
 pub mod ledger;
 mod legacy_store;
 pub mod manager_env;

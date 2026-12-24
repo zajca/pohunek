@@ -66,8 +66,13 @@ import type {
   ProjectRemoveParams,
   ProjectRemoveResult,
   ProjectRenameParams,
+  ProjectSetSandboxParams,
   ProjectShowParams,
   ProjectShowResult,
+  SandboxSetupParams,
+  SandboxStatus,
+  SandboxTakeParams,
+  SandboxTakeResult,
   SessionAdoptParams,
   SessionAdoptResult,
   SessionAttachParams,
@@ -95,6 +100,7 @@ import type {
   SessionReadResult,
   SessionReleaseAgentParams,
   SessionReleaseAgentResult,
+  SessionRemoveDiscardingWorkParams,
   SessionRemoveResult,
   SessionRemoveTreeParams,
   SessionRemoveTreeResult,
@@ -166,7 +172,11 @@ export interface Methods {
   "project.prompt": { params: ProjectPromptParams; output: ProjectPromptResult };
   "project.remove": { params: ProjectRemoveParams; output: ProjectRemoveResult };
   "project.rename": { params: ProjectRenameParams; output: ProjectInfo };
+  "project.set_sandbox": { params: ProjectSetSandboxParams; output: ProjectInfo };
   "project.show": { params: ProjectShowParams; output: ProjectShowResult };
+  "sandbox.setup": { params: SandboxSetupParams; output: SandboxStatus };
+  "sandbox.status": { params: null; output: SandboxStatus };
+  "sandbox.take": { params: SandboxTakeParams; output: SandboxTakeResult };
   "session.adopt": { params: SessionAdoptParams; output: SessionAdoptResult };
   "session.attach": { params: SessionAttachParams; output: SessionAttachResult };
   "session.claim_ownership": { params: SessionClaimOwnershipParams; output: SessionClaimOwnershipResult };
@@ -183,6 +193,7 @@ export interface Methods {
   "session.release_agent": { params: SessionReleaseAgentParams; output: SessionReleaseAgentResult };
   "session.remove": { params: SessionId; output: SessionRemoveResult };
   "session.remove_accepting_unconfirmed": { params: SessionId; output: SessionRemoveResult };
+  "session.remove_discarding_work": { params: SessionRemoveDiscardingWorkParams; output: SessionRemoveResult };
   "session.remove_tree": { params: SessionRemoveTreeParams; output: SessionRemoveTreeResult };
   "session.rename": { params: SessionRenameParams; output: SessionRenameResult };
   "session.report_agent": { params: SessionReportAgentParams; output: SessionReportAgentResult };
@@ -240,7 +251,11 @@ export const METHOD_NAMES = [
   "project.prompt",
   "project.remove",
   "project.rename",
+  "project.set_sandbox",
   "project.show",
+  "sandbox.setup",
+  "sandbox.status",
+  "sandbox.take",
   "session.adopt",
   "session.attach",
   "session.claim_ownership",
@@ -257,6 +272,7 @@ export const METHOD_NAMES = [
   "session.release_agent",
   "session.remove",
   "session.remove_accepting_unconfirmed",
+  "session.remove_discarding_work",
   "session.remove_tree",
   "session.rename",
   "session.report_agent",

@@ -1369,6 +1369,7 @@ async fn start_agent(installation: &Installation, profile: &str, cwd: &Path) -> 
             fetch_ref: None,
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
+            sandbox: false,
         })
         .await
         .expect("start the agent session")

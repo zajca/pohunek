@@ -37,7 +37,7 @@ import {
   type SessionWaitTurnParams,
   type SessionWaitTurnResult,
 } from "@pohunek/protocol";
-import { CompatError, carriesAgentOptions, carriesAttentionIsolationFlag, carriesClientRequestId, carriesContextPackageDigest, carriesFetchRef, carriesRetentionSelector, carriesSecretEnv, carriesSkipRepoHooks, carriesTreeListFilter, downgradeRequestParams, requestIsVersionIndependent, setsAttentionIsolationFlag, upgradeResult } from "./compat";
+import { CompatError, carriesAgentOptions, carriesAttentionIsolationFlag, carriesClientRequestId, carriesContextPackageDigest, carriesFetchRef, carriesRetentionSelector, carriesSandbox, carriesSecretEnv, carriesSkipRepoHooks, carriesTreeListFilter, downgradeRequestParams, requestIsVersionIndependent, setsAttentionIsolationFlag, upgradeResult } from "./compat";
 import { ClientError, type LifecycleOperation, type ObservedProtocolError } from "./error";
 import { decodeResponse, type Request, type Response } from "./envelope";
 import { decodeHostGovernanceInspect } from "./governance";
@@ -50,6 +50,7 @@ import {
   resolveConnectOptions,
   SESSION_LOSS_GROUPS_REQUEST_BUDGET_MS,
   SESSION_NEW_REQUEST_BUDGET_MS,
+  SANDBOX_TAKE_REQUEST_BUDGET_MS,
   SESSION_REMOVE_REQUEST_BUDGET_MS,
   SESSION_REMOVE_TREE_REQUEST_BUDGET_MS,
   SESSION_RESUME_REQUEST_BUDGET_MS,
@@ -184,11 +185,28 @@ export class Client {
         SESSION_STOP_REQUEST_BUDGET_MS,
       );
     }
-    if (method === "session.remove" || method === "session.remove_accepting_unconfirmed") {
+    if (
+      method === "session.remove" ||
+      method === "session.remove_accepting_unconfirmed" ||
+      method === "session.remove_discarding_work"
+    ) {
       return this.callDedicated(
         method,
         params as Methods["session.remove"]["params"],
         SESSION_REMOVE_REQUEST_BUDGET_MS,
+      );
+    }
+    // Both wait for an export: a diff only where its session is sandboxed.
+    if (
+      method === "sandbox.take" ||
+      (method === "session.diff" &&
+        this.options.explicitRequestTimeoutMs === undefined &&
+        (await this.isSandboxed((params as Methods["session.diff"]["params"]).session_id)))
+    ) {
+      return this.callDedicated(
+        method,
+        params as Methods["sandbox.take"]["params"],
+        SANDBOX_TAKE_REQUEST_BUDGET_MS,
       );
     }
     if (method === "session.remove_tree") {
@@ -225,6 +243,20 @@ export class Client {
    * missing `limit` is what makes the walk, so a caller that wants one page
    * passes one. The set is ordered by id, so the page order is the answer.
    */
+  /** Whether the daemon says the session runs in a sandbox. A refusal to say so
+   * is left to the request that follows. */
+  private async isSandboxed(sessionId: string): Promise<boolean> {
+    try {
+      const session = await this.call("session.inspect", sessionId);
+      return session.sandbox !== undefined && session.sandbox !== null;
+    } catch (error: unknown) {
+      if (error instanceof ClientError && (error.kind === "protocol" || error.kind === "remoteProtocol")) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
   private async listSessions(params: SessionListParams | null): Promise<SessionInfo[]> {
     const query: SessionListParams = params ?? {};
     if (query.limit !== undefined) {
@@ -539,6 +571,14 @@ export class Client {
       await this.requireCapability(connection, {
         flag: "session_new_skip_repo_hooks_supported",
         unsupported: (host) => ClientError.sessionNewSkipRepoHooksUnsupported(host),
+      });
+    }
+    // A daemon that cannot run a sandbox drops the switch and starts the agent
+    // on the host.
+    if (request.method === "session.new" && carriesSandbox(request.params)) {
+      await this.requireCapability(connection, {
+        flag: "session_new_sandbox_supported",
+        unsupported: (host) => ClientError.sessionNewSandboxUnsupported(host),
       });
     }
     // A daemon that predates attention isolation stores the reserved flag
@@ -879,7 +919,10 @@ export class Client {
       | "session.stop"
       | "session.remove"
       | "session.remove_accepting_unconfirmed"
+      | "session.remove_discarding_work"
       | "session.remove_tree"
+      | "sandbox.take"
+      | "session.diff"
       | "session.input"
       | "session.output"
       | "session.search"
@@ -901,7 +944,8 @@ export class Client {
     const snapshot = snapshotParams(params);
     const inherited = shared.poisoned === undefined ? shared.selectedVersion : undefined;
     const lifecycle = LIFECYCLE_OPERATIONS.get(method);
-    const requestTimeoutMs = isLifecycleMethod(method) && this.options.explicitRequestTimeoutMs !== undefined
+    const chosenWins = isLifecycleMethod(method) || method === "sandbox.take" || method === "session.diff";
+    const requestTimeoutMs = chosenWins && this.options.explicitRequestTimeoutMs !== undefined
       ? this.options.explicitRequestTimeoutMs
       : Math.max(this.options.requestTimeoutMs, wireTimeoutMs + DEDICATED_REQUEST_HEADROOM_MS);
     const client = await Client.connectTransport(
@@ -991,6 +1035,7 @@ const LIFECYCLE_OPERATIONS: ReadonlyMap<string, LifecycleOperation> = new Map([
   ["session.stop", "stop"],
   ["session.remove", "remove"],
   ["session.remove_accepting_unconfirmed", "remove"],
+  ["session.remove_discarding_work", "remove"],
   ["session.remove_tree", "remove_tree"],
 ]);
 

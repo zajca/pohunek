@@ -67,6 +67,8 @@ fn a_plan_outside_its_rules_is_refused() {
         with("/session_disk", json!("/images/root.ext4")),
         with("/session_disk_mib", json!(0)),
         with("/read_only_disks", json!([])),
+        with("/read_only_disks", Value::Array(vec![root.clone(); 3])),
+        // A second read-only disk is the seed of a checkout the plan must name.
         with("/read_only_disks", Value::Array(vec![root; 2])),
         with("/vsock", json!(["terminal"])),
         with("/vsock", json!(["control", "hooks"])),
@@ -93,7 +95,8 @@ fn a_plan_outside_its_rules_is_refused() {
             PlanError::SharedDisk,
             PlanError::DiskSize,
             PlanError::DiskCount(0),
-            PlanError::DiskCount(2),
+            PlanError::DiskCount(3),
+            PlanError::Checkout,
             PlanError::NoControlPort,
             PlanError::NoTerminalPort,
             PlanError::RepeatedPort(VsockPort::Hooks),

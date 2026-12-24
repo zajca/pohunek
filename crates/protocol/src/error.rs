@@ -39,6 +39,21 @@ pub const SESSION_NEW_AGENT_OPTIONS_UNSUPPORTED_CODE: &str =
 /// Error code a client raises when the daemon cannot honor `skip_repo_hooks`.
 pub const SESSION_NEW_SKIP_REPO_HOOKS_UNSUPPORTED_CODE: &str =
     "session_new_skip_repo_hooks_unsupported";
+/// Error code of a sandboxed `session.new` that the daemon, or the client for
+/// it, cannot honor.
+pub const SESSION_NEW_SANDBOX_UNSUPPORTED_CODE: &str = "session_new_sandbox_unsupported";
+/// Error code of a host that cannot run a sandbox.
+pub const SANDBOX_UNAVAILABLE_CODE: &str = "sandbox_unavailable";
+/// The session's sandbox holds work that was not taken out of it.
+pub const SANDBOX_WORK_NOT_TAKEN_CODE: &str = "sandbox_work_not_taken";
+/// Error code of a machine that started without a required protection and was
+/// stopped.
+pub const SANDBOX_NOT_APPLIED_CODE: &str = "sandbox_not_applied";
+/// Error code of a launch on the host of a session whose project requires a
+/// sandbox.
+pub const SANDBOX_REQUIRED_CODE: &str = "sandbox_required";
+/// Error code of a session that asks for something a sandbox cannot run.
+pub const SANDBOX_AGENT_UNSUPPORTED_CODE: &str = "sandbox_agent_unsupported";
 /// Error code of a `session.new` with `skip_repo_hooks` whose `hooks.required`
 /// names an event that only the skipped in-repo layer could run.
 pub const HOOK_REQUIRED_SKIPPED_CODE: &str = "hook_required_skipped";
@@ -1937,6 +1952,23 @@ impl ProtocolError {
             format!(
                 "{target} predates skip_repo_hooks and would run the repository's hooks; nothing was sent"
             ),
+            Some("upgrade the daemon, then retry".to_owned()),
+        )
+    }
+
+    /// The `daemon/session_new_sandbox_unsupported` error a client raises
+    /// before it sends `session.new` to a daemon that would drop `sandbox` and
+    /// start the agent on the host.
+    #[must_use]
+    pub fn session_new_sandbox_unsupported(host: Option<&str>) -> Self {
+        let target = host.map_or_else(
+            || "the local daemon".to_owned(),
+            |route| format!("host '{route}'"),
+        );
+        Self::new(
+            ErrorClass::Daemon,
+            SESSION_NEW_SANDBOX_UNSUPPORTED_CODE,
+            format!("{target} cannot run sandboxed sessions; nothing was sent"),
             Some("upgrade the daemon, then retry".to_owned()),
         )
     }

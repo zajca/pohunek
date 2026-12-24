@@ -124,6 +124,9 @@ impl Host {
                 .join(instance)
                 .join("session.ext4"),
             session_disk_mib: 256,
+            checkout: None,
+            user: None,
+            tool_disks: Vec::new(),
             network: None::<Policy>,
             vsock: vec![VsockPort::Control, VsockPort::Terminal, VsockPort::Hooks],
             cpus: 1,
@@ -388,6 +391,8 @@ async fn a_killed_worker_leaves_no_process_and_a_refused_launch_no_session() {
 
     println!("own template: {}", guest_report(&host, session).2);
 
+    a_stop_ends_the_worker_of_a_failed_launch(&host).await;
+
     // The template of the other vendor. Intel's leaves SVM visible on AMD, so
     // the guest reports and is not let on. AMD's names CPUID leaf 0x8000000a,
     // and the monitor does not start on a processor without it. Which Intel
@@ -425,6 +430,12 @@ async fn a_killed_worker_leaves_no_process_and_a_refused_launch_no_session() {
                 "{refused}"
             );
             assert_ne!(exit_code(&worker).await, Some(0));
+            let page = worker
+                .read_output(None, 64 * 1024, Duration::from_millis(100))
+                .await
+                .expect("read output");
+            let output = String::from_utf8_lossy(page.data.expose()).into_owned();
+            assert!(!output.contains("ran"), "{output}");
             if amd {
                 let (_, svm, seen) = guest_report(&host, session);
                 println!("the other vendor's template: {seen}");
@@ -453,6 +464,29 @@ async fn a_killed_worker_leaves_no_process_and_a_refused_launch_no_session() {
         }
     }
     process.kill().await.expect("end the worker");
+}
+
+/// A launch that fails before anything runs leaves a worker that a stop of
+/// its job ends at once.
+async fn a_stop_ends_the_worker_of_a_failed_launch(host: &Host) {
+    let session = "s-2929004";
+    let mut launch = host.prepare(session);
+    launch.supervisor = host.provider.state_directory.join("no-such-supervisor");
+    let (mut process, worker, _root) = host.worker(session).await;
+    let request = initialize(&worker, session, "echo ran", launch).await;
+    worker
+        .initialize(request)
+        .await
+        .expect_err("nothing to run");
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &process.id().expect("worker pid").to_string()])
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "{status}");
+    tokio::time::timeout(Duration::from_secs(20), process.wait())
+        .await
+        .expect("the worker ends on the signal")
+        .expect("wait for the worker");
 }
 
 /// Where the supervisor records what the guest of `session` reported.

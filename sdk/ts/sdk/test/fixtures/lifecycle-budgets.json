@@ -1,4 +1,5 @@
 {
+  "sandbox_take_request_budget_ms": 900000,
   "lifecycle_step_bound_ms": 600000,
   "resume_sweep_passes": 3,
   "session_new_request_budget_ms": 3600000,

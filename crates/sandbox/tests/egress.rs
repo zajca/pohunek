@@ -296,6 +296,7 @@ fn a_malformed_request_gets_no_answer_and_a_refused_one_says_no() {
         .args(["egress", "--policy", r#"{"ports":[443],"names":null}"#])
         .env_clear()
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(stdin)))
+        .stdout(Stdio::piped())
         .spawn()
         .expect("start egress");
     hand_over(&handover, &listener).expect("hand over");
@@ -330,9 +331,31 @@ fn a_malformed_request_gets_no_answer_and_a_refused_one_says_no() {
         br#"{"type":"resolve","name":"no-such-name.invalid"}
 "#
         .to_vec(),
+        br#"{"type":"connect","host":"a\u001b[31m","port":443}
+"#
+        .to_vec(),
     ] {
         assert_eq!(ask(&refused), b"-");
     }
+    // What a policy refused is reported; a name without an address is not.
+    let mut reports = BufReader::new(egress.stdout.take().expect("piped output")).lines();
+    let mut report = || -> serde_json::Value {
+        let line = reports.next().expect("a report").expect("read a report");
+        serde_json::from_str(&line).expect("a report is JSON")
+    };
+    let loopback = report();
+    assert_eq!(loopback["host"], "127.0.0.1");
+    assert_eq!(loopback["port"], 443);
+    assert_eq!(loopback["reason"], "loopback addresses are refused");
+    let closed = report();
+    assert_eq!(
+        (&closed["host"], &closed["port"]),
+        (&"45.0.0.9".into(), &22.into())
+    );
+    assert_eq!(closed["reason"], "port 22 is not open");
+    let written = report();
+    assert_eq!(written["host"], "a\u{1b}[31m");
+    assert_eq!(written["reason"], "not a name or an address");
     // The process that answered runs under the filter: mode 2 is a filter.
     let status = std::fs::read_to_string(format!("/proc/{}/status", egress.id()))
         .expect("read the status of egress");

@@ -158,6 +158,18 @@ impl Scene {
         command
     }
 
+    /// The CLI with `args`, over the same overlay as [`Self::command`].
+    fn command_of(&self, args: &[&str]) -> std::process::Command {
+        let mut command = self.env.command(pohunek_test_support::bin_exe("pohunek"));
+        command
+            .env("PATH", &self.path)
+            .env("LD_PRELOAD", &self.library)
+            .env("POHUNEK_TEST_CONNECT_CAPTURE", &self.capture)
+            .env("POHUNEK_REMOTE_PORT", self.port.to_string())
+            .args(args);
+        command
+    }
+
     fn served(&self) -> Vec<String> {
         self.served.lock().expect("served requests").clone()
     }
@@ -265,6 +277,13 @@ fn serve_connection(
             .expect("write the fixture response");
             continue;
         }
+        if let Some(refusal) = refusal_of(request.method()) {
+            let response = Response::err(PROTOCOL_VERSION, request.id(), refusal)
+                .expect("valid fixture response");
+            let line = serde_json::to_string(&response).expect("serialize the response");
+            writeln!(reader.get_mut(), "{line}").expect("write the fixture response");
+            continue;
+        }
         let response = Response::ok(PROTOCOL_VERSION, request.id(), result_for(&request))
             .expect("valid fixture response");
         writeln!(
@@ -280,6 +299,91 @@ fn serve_connection(
             return;
         }
     }
+}
+
+/// What the fixture daemon refuses `method` with, each naming commands.
+fn refusal_of(method: &str) -> Option<protocol::ProtocolError> {
+    let (class, code, message, remedy) = match method {
+        protocol::method::SESSION_REMOVE => (
+            protocol::ErrorClass::Runtime,
+            protocol::SANDBOX_WORK_NOT_TAKEN_CODE,
+            "the sandbox holds work",
+            format!(
+                "take it with `pohunek sandbox take {SESSION_ID}`, or delete it with \
+                 `pohunek session rm --discard-work {SESSION_ID}`"
+            ),
+        ),
+        protocol::method::SANDBOX_TAKE => (
+            protocol::ErrorClass::Runtime,
+            protocol::SANDBOX_TAKE_NEEDS_CONFIRMATION_CODE,
+            "the commits hold files that tools run by themselves",
+            format!(
+                "read them under `pohunek session diff {SESSION_ID}`; \
+                 `pohunek sandbox take {SESSION_ID} --expect a::` takes them"
+            ),
+        ),
+        protocol::method::SESSION_RESUME => (
+            protocol::ErrorClass::Daemon,
+            protocol::SANDBOX_REQUIRED_CODE,
+            "this repository requires a sandbox",
+            "run `rm /w/.pohunek/sandbox.toml`, or `git -C /w show HEAD:p` to fetch it, or \
+             run `pohunek project set p --sandbox off` after `pohunek sandbox status`"
+                .to_owned(),
+        ),
+        protocol::method::SESSION_RENAME => (
+            protocol::ErrorClass::Runtime,
+            "not_a_git_repo",
+            "git does not open /w",
+            "if you trust that directory, run `git config --global --add safe.directory /w`"
+                .to_owned(),
+        ),
+        protocol::method::SESSION_INPUT => (
+            protocol::ErrorClass::Runtime,
+            protocol::SANDBOX_UNAVAILABLE_CODE,
+            "the host cannot run a sandbox",
+            "run `pohunek doctor`".to_owned(),
+        ),
+        protocol::method::PROJECT_REMOVE => (
+            protocol::ErrorClass::Runtime,
+            "git_failed",
+            "git cannot read the policy",
+            "run `pohunek project set p --sandbox off`".to_owned(),
+        ),
+        protocol::method::SESSION_SCREEN => (
+            protocol::ErrorClass::Runtime,
+            "session_cwd_missing",
+            "working directory does not exist: /d/assistant",
+            "the working directory /d/assistant does not exist; nothing was started; \
+             `pohunek assistant` creates it (run `pohunek assistant setup` first if the \
+             assistant is not installed)"
+                .to_owned(),
+        ),
+        protocol::method::SESSION_STOP => (
+            protocol::ErrorClass::Daemon,
+            "assistant_package_missing",
+            "the assistant has no package",
+            "run `pohunek assistant setup` (or `pohunek setup`) on that host".to_owned(),
+        ),
+        protocol::method::PROJECT_SHOW => (
+            protocol::ErrorClass::Daemon,
+            "runtime_package_missing",
+            "the runtime has no package",
+            "install it with `pohunek plugin install codex.tar.zst`".to_owned(),
+        ),
+        protocol::method::PROJECT_LIST => (
+            protocol::ErrorClass::Runtime,
+            protocol::SANDBOX_UNAVAILABLE_CODE,
+            "bubblewrap could not make a jail",
+            "save the profile and run: sudo apparmor_parser -r /etc/apparmor.d/bwrap".to_owned(),
+        ),
+        _ => return None,
+    };
+    Some(protocol::ProtocolError::new(
+        class,
+        code,
+        message,
+        Some(remedy),
+    ))
 }
 
 fn session() -> Value {
@@ -315,6 +419,29 @@ fn result_for(request: &Request) -> Value {
         protocol::method::SESSION_ATTACH => json!({ "stream_id": STREAM_ID }),
         protocol::method::SESSION_DETACH => json!({ "detached": true, "error": null }),
         protocol::method::SESSION_INSPECT => session(),
+        protocol::method::SANDBOX_STATUS => {
+            json!({"state": "not_set_up", "what": "the host kernel changed", "downloads": []})
+        }
+        protocol::method::HOST_INSPECT => json!({
+            "daemon_version": "fixture",
+            "protocol_version": PROTOCOL_VERSION.get(),
+            "supported_agents": ["shell"],
+            "runtimes": [],
+            "git_available": true,
+            "worktree_supported": true,
+            "terminal_read_supported": true,
+            "output_read_supported": true,
+            "session_wait_supported": true,
+            "session_new_sandbox_supported": true
+        }),
+        protocol::method::SESSION_DIFF => json!({
+            "diff": "",
+            "base": "base",
+            "truncated": false,
+            "note": format!("to take what is shown here: `pohunek sandbox take {SESSION_ID} --expect a::`"),
+            "sandbox": {"commit": "a"}
+        }),
+        protocol::method::SESSION_LIST => json!([session()]),
         protocol::method::SESSION_STOP => json!({ "stopped": true }),
         protocol::method::SUBSCRIBE => json!({ "subscribed": true }),
         // Terminal resize and the like: acknowledged, and recorded by method.
@@ -514,4 +641,161 @@ fn wait_for_count(scene: &Scene, method: &str, count: usize) {
             >= count)
             .then_some(())
     });
+}
+
+/// The command a remote refusal says to run would change this machine's
+/// projects without the host in it, however the host was named.
+#[test]
+fn a_sandbox_refusal_of_a_remote_host_names_the_host_in_its_step() {
+    let scene = Scene::new(false);
+    let target = format!("peer-a/{SESSION_ID}");
+    for args in [
+        vec!["--host", "peer-a", "session", "resume", SESSION_ID],
+        vec!["session", "resume", target.as_str()],
+    ] {
+        let output = scene
+            .command_of(&args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run pohunek session resume");
+        let shown = String::from_utf8_lossy(&output.stderr);
+        for step in [
+            "run (on peer-a) `rm /w/.pohunek/sandbox.toml`",
+            "or (on peer-a) `git -C /w show HEAD:p`",
+            "`pohunek --host peer-a project set p --sandbox off`",
+            "`pohunek --host peer-a sandbox status`",
+        ] {
+            assert!(shown.contains(step), "{args:?}: {shown}");
+        }
+    }
+}
+
+#[test]
+fn steps_of_other_programs_say_which_host_they_are_for() {
+    let scene = Scene::new(false);
+    let target = format!("peer-a/{SESSION_ID}");
+    for (args, step) in [
+        (
+            vec!["session", "rename", target.as_str(), "other"],
+            "run (on peer-a) `git config --global --add safe.directory /w`",
+        ),
+        (
+            vec!["session", "input", target.as_str(), "text"],
+            "run `pohunek doctor` on peer-a",
+        ),
+        (
+            vec!["session", "stop", target.as_str()],
+            "run `pohunek assistant setup` (or `pohunek setup`) on that host\n",
+        ),
+        (
+            vec!["session", "screen", target.as_str()],
+            "`pohunek assistant` on peer-a creates it (run `pohunek assistant setup` on peer-a \
+             first if the assistant is not installed)",
+        ),
+        (
+            vec!["project", "show", "p", "--host", "peer-a"],
+            "install it with `pohunek plugin install codex.tar.zst` on peer-a",
+        ),
+        (
+            vec!["project", "rm", "p", "--host", "peer-a"],
+            "run `pohunek --host peer-a project set p --sandbox off`",
+        ),
+        (
+            vec!["project", "list", "--host", "peer-a"],
+            "on peer-a: save the profile and run: sudo apparmor_parser",
+        ),
+    ] {
+        let output = scene
+            .command_of(&args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run pohunek");
+        let shown = String::from_utf8_lossy(&output.stderr);
+        assert!(shown.contains(step), "{args:?}: {shown}");
+    }
+}
+
+#[test]
+fn a_sandbox_diff_of_a_remote_host_names_the_host_in_the_take_it_offers() {
+    let scene = Scene::new(false);
+    let target = format!("peer-a/{SESSION_ID}");
+    let output = scene
+        .command_of(&["session", "diff", target.as_str()])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pohunek session diff");
+    let shown = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        shown.contains(&format!("`pohunek sandbox take {target} --expect a::`")),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_take_refusal_of_a_remote_host_names_the_host_in_both_commands() {
+    let scene = Scene::new(false);
+    let target = format!("peer-a/{SESSION_ID}");
+    let output = scene
+        .command_of(&["sandbox", "take", target.as_str()])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pohunek sandbox take");
+    let shown = String::from_utf8_lossy(&output.stderr);
+    for command in ["session diff", "sandbox take"] {
+        assert!(
+            shown.contains(&format!("`pohunek {command} {target}")),
+            "{command}: {shown}"
+        );
+    }
+}
+
+#[test]
+fn a_removal_refusal_of_a_remote_host_names_the_host_in_both_commands() {
+    let scene = Scene::new(false);
+    let target = format!("peer-a/{SESSION_ID}");
+    let output = scene
+        .command_of(&["session", "rm", target.as_str()])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pohunek session rm");
+    let shown = String::from_utf8_lossy(&output.stderr);
+    for command in ["sandbox take", "session rm --discard-work"] {
+        assert!(
+            shown.contains(&format!("`pohunek {command} {target}`")),
+            "{command}: {shown}"
+        );
+    }
+}
+
+/// A remote host whose setup went stale with nothing to fetch is left to check
+/// itself: the create is sent.
+#[test]
+fn a_sandboxed_create_on_a_stale_remote_host_is_sent_to_it() {
+    let scene = Scene::new(false);
+    let output = scene
+        .command_of(&[
+            "--host",
+            "peer-a",
+            "session",
+            "new",
+            "--sandbox",
+            "--agent",
+            "shell",
+            "--repo",
+            "/workspace/pohunek",
+            "--yes",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run pohunek session new");
+
+    assert!(
+        scene
+            .served()
+            .iter()
+            .any(|method| method == protocol::method::SESSION_NEW),
+        "{:?}: {}",
+        scene.served(),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

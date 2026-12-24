@@ -19,6 +19,7 @@ use std::process::ExitCode;
 
 use pohunek_client::ClientError as SdkClientError;
 use protocol::{ErrorClass, ProtocolError};
+use protocol::{SANDBOX_REQUIRED_CODE, SANDBOX_UNAVAILABLE_CODE};
 
 /// CLI error.
 #[derive(Debug, thiserror::Error)]
@@ -1036,6 +1037,103 @@ pub(crate) fn human_error_text(err: &CliError) -> String {
         let _ = writeln!(text, "hint: {hint}");
     }
     text
+}
+
+/// The daemon's code for a path git opens no repository at.
+const NOT_A_GIT_REPO_CODE: &str = "not_a_git_repo";
+
+/// `err` of a command that reached `host`, with the host in what its step says
+/// to run: without it the command would change this machine.
+pub(crate) fn for_host(err: CliError, host: &str) -> CliError {
+    let mut protocol = err.to_protocol_error();
+    // Whatever that daemon refused with, its step is one for its own host.
+    let of_the_daemon = matches!(
+        err,
+        CliError::Client(SdkClientError::Protocol(_) | SdkClientError::RemoteProtocol { .. })
+    );
+    // These also come from the command line itself, about the same host.
+    let about_the_host = matches!(
+        protocol.code.as_str(),
+        SANDBOX_REQUIRED_CODE | SANDBOX_UNAVAILABLE_CODE | NOT_A_GIT_REPO_CODE
+    );
+    let Some(step) = protocol
+        .recover
+        .take()
+        .filter(|_step| of_the_daemon || about_the_host)
+    else {
+        return err;
+    };
+    protocol.recover = Some(step_for_host(&step, host));
+    CliError::Protocol(protocol)
+}
+
+/// The `pohunek` commands that act on the machine they run on.
+const ACTS_WHERE_IT_RUNS: [&str; 8] = [
+    "assistant",
+    "daemon",
+    "doctor",
+    "integration",
+    "plugin",
+    "sandbox setup",
+    "service",
+    "setup",
+];
+
+/// Whether `command`, what follows `pohunek`, is one of them.
+fn acts_where_it_runs(command: &str) -> bool {
+    ACTS_WHERE_IT_RUNS.iter().any(|local| {
+        command
+            .strip_prefix(local)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    })
+}
+
+/// `step` with `host` at each command between backticks. A `pohunek` command
+/// reaches the host with `--host`; one that acts where it runs, and a command
+/// of another program, have to be run on it, which the words beside them say.
+/// So has a step that takes root without backticks.
+fn step_for_host(step: &str, host: &str) -> String {
+    let there = format!(" on {host}");
+    let other_there = format!("(on {host}) ");
+    let parts: Vec<&str> = step.split('`').collect();
+    let mut shown = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        // The text between an odd and an even backtick is a command.
+        if index % 2 == 0 {
+            shown.push_str(part);
+        } else if part
+            .strip_prefix("pohunek ")
+            .is_some_and(acts_where_it_runs)
+        {
+            let _ = write!(shown, "`{part}`");
+            let said = step.contains("on that host")
+                || parts
+                    .get(index + 1)
+                    .is_some_and(|after| after.starts_with(&there));
+            if !said {
+                shown.push_str(&there);
+            }
+        } else if let Some(command) = part.strip_prefix("pohunek ") {
+            // A target written `host:session` or `host/session` reaches the
+            // host by itself.
+            if command.contains(&format!("{host}/")) || command.contains("--host ") {
+                let _ = write!(shown, "`{part}`");
+            } else {
+                let _ = write!(shown, "`pohunek --host {host} {command}`");
+            }
+        } else if part.starts_with("git ") || part.starts_with("rm ") {
+            if !shown.ends_with(&other_there) {
+                shown.push_str(&other_there);
+            }
+            let _ = write!(shown, "`{part}`");
+        } else {
+            let _ = write!(shown, "`{part}`");
+        }
+    }
+    if parts.len() == 1 && step.contains("sudo ") {
+        return format!("on {host}: {shown}");
+    }
+    shown
 }
 
 /// Render a CLI error for the user.

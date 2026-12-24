@@ -476,9 +476,9 @@ const RULES: &[Rule] = &[
         Pattern::File(".github/workflows/ci.yml"),
         Effect::Tests(&[readers(
             "xtask",
-            "test(/^affected_ci::/)"
+            "test(/^(affected_ci|sandbox_lane)::/)"
         )]),
-        "CI workflow whose test-job scripts the affected scenarios require to select every test",
+        "CI workflow whose test-job scripts the affected scenarios require to select every test, and whose machine lane the sandbox_lane test checks",
     ),
     rule(
         Pattern::File("crates/xtask/src/affected/mod.rs"),
@@ -574,6 +574,11 @@ const RULES: &[Rule] = &[
         Pattern::File("packaging/plugin-index-channel.json"),
         Effect::AlsoTests(&[readers("pohunek-plugin-kit", "test(/^kit::/)")]),
         "release channel read by the kit refusal scenario",
+    ),
+    rule(
+        Pattern::File("scripts/sandbox-vm.pin.toml"),
+        Effect::Packages(&["pohunek-daemon"]),
+        "pins of the sandbox files, embedded by the daemon's sandbox setup",
     ),
     rule(
         Pattern::File("compat/matrix.json"),

@@ -271,6 +271,15 @@ pub struct HostCapabilities {
     /// omitted on the wire.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session_new_skip_repo_hooks_supported: bool,
+    /// Whether the daemon runs sessions in a sandbox when `session.new` asks
+    /// for one.
+    ///
+    /// A daemon that predates the field omits it, which decodes as `false`; it
+    /// would drop `sandbox` silently and start the agent on the host, so a
+    /// client refuses to send the switch without it. `false` is likewise
+    /// omitted on the wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_new_sandbox_supported: bool,
     /// Whether the daemon isolates the attention of descendants of a session
     /// carrying the reserved [`crate::session::ATTENTION_CHILDREN_METADATA_KEY`]
     /// metadata key set to

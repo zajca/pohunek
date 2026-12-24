@@ -154,6 +154,16 @@ export type HostCapabilities = {
    */
   session_new_skip_repo_hooks_supported?: boolean;
   /**
+   * Whether the daemon runs sessions in a sandbox when `session.new` asks
+   * for one.
+   *
+   * A daemon that predates the field omits it, which decodes as `false`; it
+   * would drop `sandbox` silently and start the agent on the host, so a
+   * client refuses to send the switch without it. `false` is likewise
+   * omitted on the wire.
+   */
+  session_new_sandbox_supported?: boolean;
+  /**
    * Whether the daemon isolates the attention of descendants of a session
    * carrying the reserved [`crate::session::ATTENTION_CHILDREN_METADATA_KEY`]
    * metadata key set to

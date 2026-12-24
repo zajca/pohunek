@@ -6,7 +6,7 @@
  * A sweep is unattended, so it removes a pohunek-owned worktree only when it
  * can prove the checkout holds nothing that removal would destroy. Every hold
  * below keeps the session and its worktree until an operator removes them
- * deliberately with `session rm`, which is unaffected by these rules.
+ * deliberately with `session rm`, which refuses only a sandbox holding work.
  */
 export type SessionRetentionHold =
-  "worktree_uncommitted" | "worktree_untracked" | "worktree_unpushed" | "worktree_unknown";
+  "worktree_uncommitted" | "worktree_untracked" | "worktree_unpushed" | "worktree_unknown" | "sandbox_work";

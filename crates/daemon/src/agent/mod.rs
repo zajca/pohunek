@@ -198,6 +198,9 @@ pub struct LaunchCommand {
     /// File the session worker writes before it starts the agent; it receives
     /// the path as the handshake file of its launch plan.
     pub worker_file: Option<PathBuf>,
+    /// The sandbox the program runs in; without it the program runs on the
+    /// host.
+    pub sandbox: Option<Box<pohunek_worker_protocol::SandboxLaunch>>,
 }
 
 /// Input framing rules for programmatic prompt injection.
@@ -413,6 +416,7 @@ pub fn build_pty_command(
             .and_then(ValidatedLaunchProgram::version)
             .cloned(),
         worker_file: opts.worker_file.clone(),
+        sandbox: None,
     })
 }
 

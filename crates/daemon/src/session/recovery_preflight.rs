@@ -27,7 +27,7 @@ use super::resume::{
 use super::target::PtyRegistration;
 use super::{
     agent_not_resumable, is_terminal, runtime_error, session_not_found, Generation, ResumeBinding,
-    SessionRegistry,
+    SessionEntry, SessionRegistry,
 };
 use crate::agent::host::{self, RuntimeDefinition};
 use crate::agent::ValidatedLaunchProgram;
@@ -195,16 +195,16 @@ impl SessionRegistry {
         })
     }
 
-    async fn recovery_snapshot(&self, id: &SessionId) -> Result<RecoverySnapshot, ProtocolError> {
-        let sessions = self.inner.sessions.read().await;
-        let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
-        let binding = Self::resume_binding_from_entry(id, entry);
-        // The runtime is resolved before the capability gate: a session whose
-        // runtime is not installed reports that, and its binding stays as is.
-        let definition = self.binding_definition(&binding)?;
-        if !entry.info.capabilities.resume {
-            return Err(agent_not_resumable(&entry.info.agent));
-        }
+    /// What a recovery of `entry` replaces, once its runtime is terminal or
+    /// lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns `session_runtime_not_recoverable` for any other runtime.
+    pub(super) fn recovery_seed(
+        id: &SessionId,
+        entry: &SessionEntry,
+    ) -> Result<RecoverySeed, ProtocolError> {
         let runtime_state = entry.info.runtime.as_ref().map(|runtime| runtime.state);
         let eligible = matches!(
             runtime_state,
@@ -224,7 +224,7 @@ impl SessionRegistry {
             ));
         }
         let runtime = entry.info.runtime.as_ref();
-        let seed = RecoverySeed {
+        Ok(RecoverySeed {
             previous_worker_id: runtime.and_then(|runtime| runtime.worker_id.clone()),
             previous_worker_instance_id: runtime
                 .and_then(|runtime| runtime.worker_instance_id.clone()),
@@ -241,7 +241,21 @@ impl SessionRegistry {
             created_at: entry.info.created_at.clone(),
             previous_native_report: entry.last_native_report.clone().map(Box::new),
             runtime_watch_cancel: entry.runtime_watch_cancel.clone(),
-        };
+        })
+    }
+
+    async fn recovery_snapshot(&self, id: &SessionId) -> Result<RecoverySnapshot, ProtocolError> {
+        let sessions = self.inner.sessions.read().await;
+        let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
+        let binding = Self::resume_binding_from_entry(id, entry);
+        // The runtime is resolved before the capability gate: a session whose
+        // runtime is not installed reports that, and its binding stays as is.
+        let definition = self.binding_definition(&binding)?;
+        if !entry.info.capabilities.resume {
+            return Err(agent_not_resumable(&entry.info.agent));
+        }
+        let seed = Self::recovery_seed(id, entry)?;
+        let runtime_state = entry.info.runtime.as_ref().map(|runtime| runtime.state);
         let record = Self::session_record(id, entry, entry.desired_state, None);
         Ok(RecoverySnapshot {
             binding,
@@ -284,16 +298,42 @@ impl SessionRegistry {
         probes: &ProbeMemo,
     ) -> Result<RecoveryVerdict, ProtocolError> {
         self.ensure_not_external(id).await?;
+        if self.registered_with_sandbox(id).await == Some(true) {
+            return self.would_resume_sandboxed(id).await;
+        }
         let prepared = self
             .recovery_preflight(id, change, search_path, Some(probes))
             .await?;
         verify_recovery_reference(&prepared.binding, &prepared.relaunch).await?;
+        // The launch asks the same of the directory it resumes in.
+        self.refuse_where_required(
+            &prepared.binding.cwd,
+            prepared.binding.project_id.as_deref(),
+            false,
+            search_path,
+        )
+        .await?;
         Ok(RecoveryVerdict {
             advisory: prepared
                 .seed
                 .cleanup_unconfirmed()
                 .then(|| super::supervision::RUNTIME_LOST_CLEANUP_UNCONFIRMED.to_owned()),
         })
+    }
+
+    /// [`Self::would_resume`] of a sandboxed session, which needs no native
+    /// reference.
+    async fn would_resume_sandboxed(
+        &self,
+        id: &SessionId,
+    ) -> Result<RecoveryVerdict, ProtocolError> {
+        if self.sandbox_host().is_none() {
+            return Err(super::sandbox::not_startable());
+        }
+        let sessions = self.inner.sessions.read().await;
+        let entry = sessions.get(id).ok_or_else(|| session_not_found(&id.0))?;
+        Self::recovery_seed(id, entry)?;
+        Ok(RecoveryVerdict { advisory: None })
     }
 
     /// Lists the lost sessions by loss group and, when asked, reports for each

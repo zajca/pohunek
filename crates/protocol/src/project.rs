@@ -284,6 +284,16 @@ pub struct ProjectInfo {
     pub added_at: String,
     /// Last-used timestamp (RFC3339).
     pub last_used_at: String,
+    /// Whether the owner requires every session of the project to run in a
+    /// sandbox. Omitted from the wire form when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+    pub sandbox_required: bool,
+    /// Whether the owner turned the requirement off, so that the repository's
+    /// own policy file does not apply either. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+    pub sandbox_waived: bool,
 }
 
 /// Parameters for `project.list`.
@@ -373,6 +383,19 @@ pub struct ProjectRenameParams {
     pub reference: String,
     /// The new custom display name.
     pub name: String,
+}
+
+/// Parameters for `project.set_sandbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export, export_to = "ProjectSetSandboxParams.ts"))]
+pub struct ProjectSetSandboxParams {
+    /// The `<id|label>` reference to resolve.
+    pub reference: String,
+    /// Whether the project's sessions must run in a sandbox. A repository's
+    /// own `.pohunek/sandbox.toml` can require one whatever this says.
+    pub required: bool,
 }
 
 /// Parameters for `project.remove`.

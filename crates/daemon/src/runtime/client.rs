@@ -19,6 +19,8 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, Mutex, OwnedMutexGuard};
 use tokio::task::JoinSet;
 
+use super::answer_deadline::{answer_deadline, answer_is_bounded};
+
 // Rust guideline compliant 2026-10-13
 
 /// Prefix for daemon-generated, producer-scoped control input identifiers.
@@ -490,9 +492,8 @@ enum StreamState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Abandoned {
     request_id: RequestId,
-    /// Whether the answer is bounded by the answer deadline; an input write's
-    /// is not.
-    bounded: bool,
+    /// How long the worker has to answer; an input write has no such bound.
+    bound: Option<Duration>,
 }
 
 /// The shared control connection is not being written to.
@@ -2303,8 +2304,9 @@ where
     drain_marked(inner, ABANDONED_ANSWER_LIMIT).await?;
     let expected = request.request_id.clone();
     let label = request.kind.label();
-    let bounded = answer_is_bounded(&request.kind);
     let deadlines = inner.current_deadlines();
+    let answer_bound =
+        answer_is_bounded(&request.kind).then(|| answer_deadline(&request.kind, deadlines.answer));
     let guard = SendGuard::arm(Arc::clone(&inner.send_state));
     send_started();
     match tokio::time::timeout(deadlines.send, send_request(&mut inner.writer, request)).await {
@@ -2320,28 +2322,16 @@ where
     // caller can only abandon the response, never tear the stream.
     inner.stream_state = StreamState::Unread(Abandoned {
         request_id: expected.clone(),
-        bounded,
+        bound: answer_bound,
     });
     inner.send_state.store(SEND_IDLE, Ordering::Release);
     drop(guard);
-    let answer_bound = bounded.then(|| inner.current_deadlines().answer);
     let response = read_bounded_response(inner, &expected, answer_bound, label).await;
     inner.stream_state = match response {
         Ok(_) => StreamState::Ready,
         Err(_) => StreamState::Torn,
     };
     response.map(|response| response.kind)
-}
-
-/// Whether the worker's answer to `kind` is bounded by the answer deadline.
-///
-/// An input write is delivered on the worker's own stall policy and a stop has
-/// its own bound, so neither is cut short by the generic deadline.
-const fn answer_is_bounded(kind: &RequestKind) -> bool {
-    !matches!(
-        kind,
-        RequestKind::WritePlan { .. } | RequestKind::Stop { .. }
-    )
 }
 
 /// Reads the response to `expected`, closing the connection when `bound`
@@ -2374,11 +2364,7 @@ async fn drain_marked(inner: &mut Inner, unbounded_limit: Duration) -> Result<()
         StreamState::Torn => Err(inner.expired.map_or(WorkerError::TornStream, Expiry::error)),
         StreamState::Ready => Ok(()),
         StreamState::Unread(abandoned) => {
-            let bound = if abandoned.bounded {
-                inner.current_deadlines().answer
-            } else {
-                unbounded_limit
-            };
+            let bound = abandoned.bound.unwrap_or(unbounded_limit);
             if let Err(error) = read_bounded_response(
                 inner,
                 &abandoned.request_id,

@@ -280,6 +280,7 @@ async fn a_daemon_started_over_rejected_lines_keeps_them_through_write_rpcs() {
             fetch_ref: None,
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
+            sandbox: false,
         })
         .await
         .expect("create a session over a store holding rejected lines");

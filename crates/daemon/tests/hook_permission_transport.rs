@@ -29,7 +29,7 @@ async fn the_hook_permission_is_changed_on_the_local_socket_only() {
         r#""sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],"#,
         r#""git_common_dir":"/repo/.git","is_bare":false,"kind":"project","#,
         r#""last_used_at":"2026-01-01T00:00:00Z","repo_root":"/repo","#,
-        r#""schema_version":25,"source":"manual"}"#,
+        r#""schema_version":26,"source":"manual"}"#,
         "\n",
     );
     let log = DaemonLog::start();

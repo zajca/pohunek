@@ -65,6 +65,22 @@ static METHODS: &[MethodDescriptor] = &[
         description: "Diagnose Codex and Claude hook installations, runtime, and socket path without mutation.",
     },
     MethodDescriptor {
+        wire_name: protocol::method::SESSION_REMOVE_DISCARDING_WORK,
+        description: "Remove a session and delete work of its sandbox that was not taken out.",
+    },
+    MethodDescriptor {
+        wire_name: protocol::method::SANDBOX_SETUP,
+        description: "Check and install the files of sandboxed sessions on the daemon's host.",
+    },
+    MethodDescriptor {
+        wire_name: protocol::method::SANDBOX_TAKE,
+        description: "Create or fast-forward a branch with the work that came out of a sandboxed session.",
+    },
+    MethodDescriptor {
+        wire_name: protocol::method::SANDBOX_STATUS,
+        description: "Report whether this host can run sandboxed sessions and what a setup needs.",
+    },
+    MethodDescriptor {
         wire_name: "notification.create",
         description: "Create or dedupe a durable host-local attention record; turn reports are accepted and not stored.",
     },
@@ -111,6 +127,10 @@ static METHODS: &[MethodDescriptor] = &[
     MethodDescriptor {
         wire_name: "project.rename",
         description: "Set a project's custom display name.",
+    },
+    MethodDescriptor {
+        wire_name: "project.set_sandbox",
+        description: "Set whether a project's sessions must run in a sandbox.",
     },
     MethodDescriptor {
         wire_name: "project.show",

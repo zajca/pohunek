@@ -1,6 +1,7 @@
 //! `pohunek-sandbox`: the host processes of a sandboxed session.
 //!
 //! `relay` is its jailed reader of the guest.
+//! `host` answers one request of the daemon about this host.
 //! `run` is the supervisor the worker starts in its terminal. It never starts
 //! a session's agent on the host. The arguments after `--` and the supervisor's
 //! own environment are what the guest runs, so neither is written anywhere.
@@ -28,6 +29,11 @@ fn main() -> ExitCode {
     let parsed = match arguments.next() {
         Some(role) if role == "run" => parse_run(arguments),
         Some(role) if role == "relay" => return relay(arguments),
+        Some(role) if role == "host" => return host(),
+        // The inside of the import jail.
+        Some(role) if role == "import" => return import(arguments),
+        // The installer checks each program it copies by this answer.
+        Some(role) if role == "--version" => return version(),
         Some(role) if role == "egress" => return egress(arguments),
         // Lets the provider see that this program starts in a jail that holds
         // nothing else.
@@ -39,6 +45,54 @@ fn main() -> ExitCode {
     };
     match pohunek_sandbox::firecracker::run(&state, &instance, session) {
         Ok(status) => ExitCode::from(status),
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+fn import(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
+    let (mut base, mut known, mut git, mut limits) = (None, Vec::new(), None, None);
+    while let Some(name) = arguments.next() {
+        let Some(value) = arguments.next().and_then(|value| value.into_string().ok()) else {
+            return fail(USAGE);
+        };
+        if name == "--base" {
+            base = Some(value);
+        } else if name == "--known" {
+            known.push(value);
+        } else if name == "--git" {
+            git = Some(PathBuf::from(value));
+        } else if name == "--limits" {
+            limits = serde_json::from_str(&value).ok();
+        } else {
+            return fail(USAGE);
+        }
+    }
+    let (Some(base), Some(git), Some(limits)) = (base, git, limits) else {
+        return fail(USAGE);
+    };
+    let task = pohunek_sandbox::import::worker::Task {
+        base,
+        known,
+        git,
+        limits,
+    };
+    match pohunek_sandbox::import::worker::run(&task) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+fn version() -> ExitCode {
+    let version = env!("CARGO_PKG_VERSION");
+    match writeln!(std::io::stdout(), "pohunek-sandbox {version}") {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_closed) => ExitCode::FAILURE,
+    }
+}
+
+fn host() -> ExitCode {
+    match pohunek_sandbox::host_command::serve(std::io::stdin().lock(), std::io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&error.to_string()),
     }
 }

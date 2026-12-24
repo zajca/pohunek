@@ -20,9 +20,11 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 
 use nix::fcntl::{fcntl, FcntlArg};
+use pohunek_sandbox::import::GitProgram;
 use pohunek_sandbox::jail::{
     Access, BindMethod, Bubblewrap, Jail, JailError, JailKeeper, Mount, Network, OpenedFile, Source,
 };
+use pohunek_sandbox::SandboxError;
 use rustix::fs::{flock, FlockOperation};
 use rustix::io::{fcntl_setfd, FdFlags};
 
@@ -462,4 +464,71 @@ fn supervisor_child() {
     println!("supervising");
     // The holder never exits, so this waits until the supervisor is killed.
     child.wait().expect("wait for the jail");
+}
+
+/// A `bwrap` in `directory` that has every option a jail needs and then fails
+/// as `says`.
+fn failing_bubblewrap(directory: &Path, name: &str, says: &str) -> Bubblewrap {
+    let path = directory.join(name);
+    let script = format!(
+        "#!/bin/sh\nif [ \"$1\" = --help ]; then\n  echo --sync-fd --disable-userns \
+         --die-with-parent --new-session --info-fd --block-fd --ro-bind-fd\n  exit 0\nfi\n\
+         echo '{says}' >&2\nexit 1\n"
+    );
+    pohunek_test_support::fs::write_file(&path, script.as_bytes()).expect("write the stand-in");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stand-in runnable");
+    Bubblewrap::at(path).expect("the stand-in has the options")
+}
+
+/// A host that keeps bubblewrap from its namespaces is told how to allow it,
+/// not to install a git that is there.
+#[test]
+fn the_git_probe_tells_a_host_without_jails_from_a_git_that_does_not_run() {
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let switch = directory
+        .path()
+        .join("proc/sys/kernel/apparmor_restrict_unprivileged_userns");
+    std::fs::create_dir_all(switch.parent().expect("a folder")).expect("create");
+    std::fs::write(&switch, "1\n").expect("restrict the host");
+    let git = GitProgram::of([PathBuf::from("/usr/bin/git")]).expect("the host's git");
+    let refusal = |name: &str, says: &str| {
+        let bubblewrap = failing_bubblewrap(directory.path(), name, says);
+        match git.check(directory.path(), &bubblewrap) {
+            Err(SandboxError::Unavailable { what, remedy }) => (what, remedy),
+            other => panic!("{name}: {other:?}"),
+        }
+    };
+
+    let (what, remedy) = refusal(
+        "restricted",
+        "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted",
+    );
+    assert!(
+        what.contains("apparmor_restrict_unprivileged_userns=1"),
+        "{what}"
+    );
+    assert!(what.contains("RTM_NEWADDR"), "{what}");
+    assert!(
+        remedy.contains("apparmor_parser -r /etc/apparmor.d/bwrap"),
+        "{remedy}"
+    );
+
+    for (name, says) in [
+        (
+            "without-the-program",
+            "bwrap: execvp /usr/bin/git: No such file or directory",
+        ),
+        (
+            "broken",
+            "git: error while loading shared libraries: libz.so.1",
+        ),
+    ] {
+        let (what, remedy) = refusal(name, says);
+        assert!(
+            what.starts_with("git does not run in the import jail"),
+            "{what}"
+        );
+        assert!(remedy.starts_with("Install git"), "{remedy}");
+    }
 }

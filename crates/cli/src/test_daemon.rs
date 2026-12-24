@@ -7,7 +7,7 @@
 //! after the capability check.
 
 use pohunek_test_support::env::TestEnv;
-use protocol::{Request, Response, PROTOCOL_VERSION};
+use protocol::{ProtocolError, Request, Response, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -47,21 +47,7 @@ impl HeldDaemon {
     }
 
     fn bind(result: Value, inspect: Option<Value>) -> Self {
-        let env = TestEnv::new().expect("create the hermetic test environment");
-        let socket = env
-            .socket_path("daemon.sock")
-            .expect("socket path fits the sun_path limit");
-        let root = socket.parent().expect("socket parent").to_path_buf();
-        let paths = Paths {
-            runtime_dir: root.clone(),
-            socket: socket.clone(),
-            data_dir: root.join("data"),
-            log_dir: root.join("logs"),
-            cache_dir: root.join("cache"),
-            config_home: root.join("config-home"),
-            config_dir: root.join("config"),
-            origin_source: pohunek_client::OriginSource::Omitted,
-        };
+        let (env, paths, socket) = private_paths();
         // Binding before the command runs is the readiness signal.
         let listener = UnixListener::bind(&socket).expect("bind fixture daemon");
         let (received_tx, received) = mpsc::unbounded_channel();
@@ -116,6 +102,107 @@ impl Drop for HeldDaemon {
     }
 }
 
+/// A private environment with the paths of a daemon whose socket is not bound
+/// yet.
+fn private_paths() -> (TestEnv, Paths, std::path::PathBuf) {
+    let env = TestEnv::new().expect("create the hermetic test environment");
+    let socket = env
+        .socket_path("daemon.sock")
+        .expect("socket path fits the sun_path limit");
+    let root = socket.parent().expect("socket parent").to_path_buf();
+    let paths = Paths {
+        runtime_dir: root.clone(),
+        socket: socket.clone(),
+        data_dir: root.join("data"),
+        log_dir: root.join("logs"),
+        cache_dir: root.join("cache"),
+        config_home: root.join("config-home"),
+        config_dir: root.join("config"),
+        origin_source: pohunek_client::OriginSource::Omitted,
+    };
+    (env, paths, socket)
+}
+
+/// A fixture daemon that answers each request at once with what `answer` gives
+/// for it; `daemon.health` is answered by the fixture itself.
+pub(crate) struct ScriptedDaemon {
+    pub(crate) paths: Paths,
+    accept: JoinHandle<()>,
+    _env: TestEnv,
+}
+
+impl ScriptedDaemon {
+    pub(crate) fn start(answer: impl Fn(&Request) -> Value + Send + Sync + 'static) -> Self {
+        Self::start_refusing(move |request| Ok(answer(request)))
+    }
+
+    /// [`Self::start`] for a fixture that also refuses requests.
+    pub(crate) fn start_refusing(
+        answer: impl Fn(&Request) -> Result<Value, ProtocolError> + Send + Sync + 'static,
+    ) -> Self {
+        let (env, paths, socket) = private_paths();
+        let listener = UnixListener::bind(&socket).expect("bind fixture daemon");
+        let answer = std::sync::Arc::new(answer);
+        let accept = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.expect("accept control client");
+                let answer = std::sync::Arc::clone(&answer);
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    while stream.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let request: Request = serde_json::from_str(&line).expect("decode request");
+                        line.clear();
+                        let value = if request.method() == protocol::method::DAEMON_HEALTH {
+                            Ok(health())
+                        } else {
+                            answer(&request)
+                        };
+                        reply(&mut stream, &request, value).await;
+                    }
+                });
+            }
+        });
+        Self {
+            paths,
+            accept,
+            _env: env,
+        }
+    }
+}
+
+impl Drop for ScriptedDaemon {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+fn health() -> Value {
+    json!({
+        "status": "ok",
+        "daemon_version": "fixture",
+        "protocol_version": PROTOCOL_VERSION.get()
+    })
+}
+
+/// Answers `request` with `value`; the client may have closed the connection.
+async fn reply(
+    stream: &mut BufReader<UnixStream>,
+    request: &Request,
+    value: Result<Value, ProtocolError>,
+) {
+    let version = request.version_range().maximum();
+    let id = request.id().to_owned();
+    let response = match value {
+        Ok(value) => Response::ok(version, id, value),
+        Err(error) => Response::err(version, id, error),
+    }
+    .expect("valid response");
+    let mut encoded = serde_json::to_vec(&response).expect("encode response");
+    encoded.push(b'\n');
+    let _ = stream.get_mut().write_all(&encoded).await;
+}
+
 async fn serve_connection(
     stream: UnixStream,
     shared: bool,
@@ -133,11 +220,7 @@ async fn serve_connection(
         }
         let request: Request = serde_json::from_str(&line).expect("decode request");
         let value = if request.method() == protocol::method::DAEMON_HEALTH {
-            json!({
-                "status": "ok",
-                "daemon_version": "fixture",
-                "protocol_version": PROTOCOL_VERSION.get()
-            })
+            health()
         } else if let (protocol::method::HOST_INSPECT, Some(inspect)) = (request.method(), &inspect)
         {
             inspect.clone()

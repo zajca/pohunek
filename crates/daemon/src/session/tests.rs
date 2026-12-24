@@ -225,6 +225,7 @@ pub(super) fn params() -> SessionNewParams {
         fetch_ref: None,
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
+        sandbox: false,
     }
 }
 
@@ -4266,6 +4267,7 @@ fn pty_command<'a>(program: &str, args: impl IntoIterator<Item = &'a str>) -> La
         rows: 24,
         runtime_version: None,
         worker_file: None,
+        sandbox: None,
     }
 }
 
@@ -20190,7 +20192,7 @@ fn temp_resumable_agents_dir(tag: &str) -> PathBuf {
 /// agents: dropping it releases every waiting agent. Each run appends its argv
 /// to `marker`.
 #[cfg(unix)]
-fn temp_agent_that_exits_then_resumes(
+pub(super) fn temp_agent_that_exits_then_resumes(
     tag: &str,
     marker: &std::path::Path,
     reference: &str,
@@ -20412,7 +20414,7 @@ async fn wait_for_hermes_native_reference(
     .await;
 }
 
-fn resumable_params() -> SessionNewParams {
+pub(super) fn resumable_params() -> SessionNewParams {
     SessionNewParams {
         name: None,
         agent: "resumable".to_owned(),
@@ -27144,7 +27146,7 @@ async fn failed_commit_stop_and_retire_keep_the_session_reconnecting() {
     let _ = fs::remove_dir_all(&root);
 }
 
-async fn terminal_resumable_session(
+pub(super) async fn terminal_resumable_session(
     registry: &SessionRegistry,
     exit_gate: &mut fs::File,
     claude_home: &std::path::Path,
@@ -27163,8 +27165,7 @@ async fn terminal_resumable_session(
         ))
         .await;
     assert!(recorded.recorded, "native id captured");
-    // A native reference the fixture reports for the created session needs a
-    // transcript in the fixture config home before the recovery preflight.
+    // The recovery preflight needs a transcript of the reported reference.
     write_claude_transcript(claude_home, &reference);
     exit_gate
         .write_all(b"go\n")
@@ -34307,7 +34308,6 @@ async fn managed_search_skips_a_worker_that_predates_output_search() {
     .await
     .expect("negotiate below the search version");
     assert_reconnect_transition_applied(&registry, &created.id, &identity, &previous).await;
-
     let search_params = protocol::SessionSearchParams::new(
         "needle".to_owned(),
         vec![created.id.clone()],

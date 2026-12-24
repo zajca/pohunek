@@ -845,6 +845,19 @@ pub struct Initialize {
     pub sandbox: Option<SandboxLaunch>,
 }
 
+/// How long a supervisor has to confirm its launch: its guest has 30 seconds to
+/// report, after every file of the machine was checked.
+///
+/// A worker answers a sandboxed `initialize` only after the confirmation, so
+/// whoever sends one waits at least this much longer than for another request.
+pub const SANDBOX_CONFIRM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Part of the stop grace of a sandboxed generation that the guest has to
+/// export its work, sync its disk and power off after its program ended, before
+/// the worker may kill the supervisor. The rest of the grace is the program's.
+/// A stop ends as soon as the machine is gone.
+pub const SANDBOX_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Longest line a supervisor writes about its launch.
 pub const MAX_SANDBOX_CONFIRMATION_BYTES: usize = 8 * 1024;
 

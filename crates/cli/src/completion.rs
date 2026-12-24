@@ -162,10 +162,36 @@ fn render_script(shell: CompletionShell, dynamic: bool) -> Vec<u8> {
         return dynamic_bootstrap(shell).as_bytes().to_vec();
     }
 
-    let mut command = Cli::command();
+    let mut command = offered(&Cli::command());
     let mut output = Vec::new();
     clap_complete::aot::generate(shell.aot(), &mut command, "pohunek", &mut output);
     output
+}
+
+/// `command` without its hidden subcommands, which the script generators
+/// would offer like any other.
+fn offered(command: &clap::Command) -> clap::Command {
+    let shown = command
+        .get_subcommands()
+        .filter(|subcommand| !subcommand.is_hide_set())
+        .map(offered);
+    let mut copy = clap::Command::new(command.get_name().to_owned())
+        .args(command.get_arguments().cloned())
+        .groups(command.get_groups().cloned())
+        .disable_help_flag(command.is_disable_help_flag_set())
+        .disable_help_subcommand(command.is_disable_help_subcommand_set())
+        .disable_version_flag(command.is_disable_version_flag_set())
+        .subcommands(shown);
+    if let Some(about) = command.get_about() {
+        copy = copy.about(about.clone());
+    }
+    if let Some(version) = command.get_version() {
+        copy = copy.version(version.to_owned());
+    }
+    for alias in command.get_visible_aliases() {
+        copy = copy.visible_alias(alias.to_owned());
+    }
+    copy
 }
 
 fn dynamic_bootstrap(shell: CompletionShell) -> &'static str {

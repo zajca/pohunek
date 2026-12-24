@@ -19,6 +19,7 @@ PACKAGING = ROOT / "packaging"
 EPOCH = "1700000000"
 TARGET = "x86_64-unknown-linux-gnu"
 VERSION = "1.2.3"
+SANDBOX_HELPERS = ("pohunek-sandbox", "pohunek-sandbox-guest")
 # The repository documents stage-archive copies next to the README and license.
 RELEASE_PAGES = (
     "docs/features.md",
@@ -71,7 +72,7 @@ class Workspace:
             directory.mkdir(parents=True)
         (self.docs / "offline" / "index.html").write_text("<html></html>\n")
         (self.docs / "manifest.json").write_text("{}\n")
-        for name in ("pohunekd", "pohunek-sessiond"):
+        for name in ("pohunekd", "pohunek-sessiond", *SANDBOX_HELPERS):
             self.executable(name, "#!/bin/sh\nexit 0\n")
         self.executable("pohunek", FAKE_POHUNEK)
         (self.root / "README.md").write_text("readme\n")
@@ -299,6 +300,7 @@ class StageArchiveTest(unittest.TestCase):
             "pohunek",
             "pohunekd",
             "pohunek-sessiond",
+            *SANDBOX_HELPERS,
             "packaging/install-daemon.sh",
             "packaging/verify-archive",
             "packaging/smoke-hermes-plugin-release",
@@ -315,6 +317,24 @@ class StageArchiveTest(unittest.TestCase):
         for page in RELEASE_PAGES:
             self.assertEqual((staging / page).read_text(), "%s\n" % page)
         self.assertEqual((staging / "completions/_pohunek").read_text(), "completion for zsh\n")
+
+    def test_sandbox_helpers_are_required_on_x86_64_linux_and_absent_elsewhere(self):
+        ws = Workspace(self)
+        name = ws.stage("daemon", target="x86_64-unknown-linux-musl")
+        for helper in SANDBOX_HELPERS:
+            self.assertTrue((ws.out / name / helper).is_file(), helper)
+        name = ws.stage("daemon", target="aarch64-unknown-linux-musl")
+        for helper in SANDBOX_HELPERS:
+            self.assertFalse((ws.out / name / helper).exists(), helper)
+
+        (ws.bindir / "pohunek-sandbox-guest").unlink()
+        refused = run(
+            [PACKAGING / "stage-archive", "daemon", VERSION, TARGET, ws.bindir, ws.docs, ws.out],
+            cwd=ws.root,
+            check=False,
+        )
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("built binary is missing", refused.stderr)
 
     def test_daemon_archive_carries_the_catalog_anchor_unmodified_and_not_executable(self):
         ws = Workspace(self)

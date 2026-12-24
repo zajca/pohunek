@@ -63,6 +63,7 @@ mod remote;
 mod removal;
 mod repo_hook_permission;
 mod repo_hooks;
+mod sandbox_start;
 mod stderr_drain;
 mod stderr_tail;
 mod submodules;
@@ -82,11 +83,14 @@ pub(crate) use hook_review::{
 pub(crate) use remote::note_backup;
 use remote::{create_remote_worktree, plan_remote_branch, verify_start, RemotePlan};
 pub(crate) use removal::{PruneRequest, RemovalLimit, RemoveOne};
+pub(crate) use repo_hook_permission::shell_word;
 use repo_hook_permission::RepoHook;
+pub(crate) use repo_hook_permission::RequiredHookFailure;
 use repo_hooks::{check_required_layer, host_hook_script};
 pub(crate) use repo_hooks::{
     git_config_count, git_hooks_env_conflict, git_hooks_off_pairs, host_hook_scripts, RepoHookLayer,
 };
+pub(crate) use sandbox_start::{start_point, StartPoint};
 use stderr_tail::{CaptureSettings, HookOrigin, StderrCapture};
 
 /// Interpreter used to run the setup script, so a script without an executable
@@ -417,11 +421,9 @@ impl WorktreeManager {
         )?;
         let repository = canonical_or_original(&req.repo);
         if !is_git_repo(&repository, git) {
-            return Err(error(
-                ErrorClass::Runtime,
-                "not_a_git_repo",
-                format!("{} is not a git repository", repository.display()),
-                Some("pass --repo pointing at a git working tree".to_owned()),
+            return Err(crate::project::not_a_git_repo(
+                &repository,
+                &git.search_path,
             ));
         }
 
@@ -587,12 +589,19 @@ impl WorktreeManager {
         let gate = self.create_gate(req);
         let existed = branch_exists(&repository, git, &req.branch);
         let new_branch = matches!(existed, Ok(false)).then_some(req.branch.as_str());
+        let revision = match &remote {
+            Some(plan) => plan.source(&req.branch).commit,
+            None if matches!(existed, Ok(true)) => format!("refs/heads/{}", req.branch),
+            None => start_point.clone(),
+        };
+        crate::sandbox_policy::refuse_required_commit(
+            &self.store,
+            req.project_id.as_deref(),
+            &repository,
+            &revision,
+            &git.search_path,
+        )?;
         if let Some(gate) = &gate {
-            let revision = match &remote {
-                Some(plan) => plan.source(&req.branch).commit,
-                None if matches!(existed, Ok(true)) => format!("refs/heads/{}", req.branch),
-                None => start_point.clone(),
-            };
             let held = matches!(existed, Ok(true)).then_some(req.branch.as_str());
             gate.before_checkout(&repository, &revision, git)
                 .map_err(|refusal| remote::unless_held(refusal, &repository, git, held))?;
@@ -690,8 +699,7 @@ impl WorktreeManager {
                 )
             })
             .transpose()?;
-        // The host script the preflight found may be gone by now; the
-        // checkout and its binding stay for the session's compensation.
+        // The preflight's host script may be gone; compensation takes the rest.
         check_required_layer(
             HookEvent::PostCreate,
             &self.required_hooks,
@@ -2129,25 +2137,6 @@ pub(crate) fn run_hook(
     );
 }
 
-/// Why a required hook did not succeed.
-#[derive(Debug)]
-pub(crate) enum RequiredHookFailure {
-    /// A script ran, or could not be started, and did not succeed.
-    Failed {
-        layer: HookLayer,
-        /// The failing script's warning detail: its path and how it ended. It
-        /// never carries the hook's output.
-        detail: String,
-        /// Scripts of the later layer that did not run because of the failure.
-        not_run: Vec<PathBuf>,
-    },
-    /// The checkout has a script that may not run; no script of the event ran.
-    NotAllowed {
-        script: PathBuf,
-        reason: repo_hook_permission::Off,
-    },
-}
-
 /// [`run_hook`], stopping at the first script that does not succeed when
 /// `required` is set and returning its failure.
 // Same inputs as `run_hook` plus the `required` switch.
@@ -2170,6 +2159,8 @@ fn run_hook_layers(
     // Resolved once, before any script of the event runs: the bytes that pass
     // the permission are the bytes that run.
     let repo_hook = repo_hook_permission::resolve(event, in_repo_dir, ctx);
+    let repo_hook =
+        repo_hook_permission::without_host_hooks(event, repo_hook, in_repo_dir, ctx, warnings);
     if required {
         if let RepoHook::Off { path, reason } = &repo_hook {
             return Some(RequiredHookFailure::NotAllowed {
@@ -2752,19 +2743,23 @@ impl GitScope {
 /// or overflows returns its message: the command does not run with a driver
 /// or hook left on.
 pub(crate) fn git_command(repo: &Path, git: &GitScope) -> Result<Command, String> {
-    scoped_git_command(repo, git, false)
+    scoped_git_command(repo, git, None)
 }
 
-/// [`git_command`]; `own_git_dir` pins the repository to the `.git` entry of
-/// `repo`, so a submodule whose entry is broken fails instead of answering
-/// with the repository around it.
-fn scoped_git_command(repo: &Path, git: &GitScope, own_git_dir: bool) -> Result<Command, String> {
+/// [`git_command`]; `git_dir` pins the repository below `repo`, so a submodule
+/// whose `.git` entry is broken fails instead of answering with the repository
+/// around it.
+pub(crate) fn scoped_git_command(
+    repo: &Path,
+    git: &GitScope,
+    git_dir: Option<&str>,
+) -> Result<Command, String> {
     let scoped = || -> Result<Command, String> {
         let mut cmd = crate::git::command(&git.search_path)?;
         cmd.args(git.layer.git_options());
         cmd.arg("-C").arg(repo);
-        if own_git_dir {
-            cmd.arg("--git-dir=.git");
+        if let Some(git_dir) = git_dir {
+            cmd.arg(format!("--git-dir={git_dir}"));
         }
         Ok(cmd)
     };

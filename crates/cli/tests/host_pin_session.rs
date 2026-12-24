@@ -65,11 +65,12 @@ fn session() -> Value {
     })
 }
 
-/// Answers `session.list` with the one session; every other method gets an
-/// empty result, which the CLI may reject after the request was served.
+/// Answers `session.list` and `session.inspect` with the one session; every other
+/// method gets an empty result, which the CLI may reject after the request was served.
 fn result_for(request: &Request) -> Value {
     match request.method() {
         protocol::method::SESSION_LIST => json!([session()]),
+        protocol::method::SESSION_INSPECT => session(),
         _ => json!({}),
     }
 }
@@ -372,6 +373,12 @@ fn the_rename_command_reaches_the_peer_the_name_first_selected() {
 
 #[test]
 fn the_diff_command_reaches_the_peer_the_name_first_selected() {
+    // A diff asks what the session is first; both requests stay with the peer.
+    assert_pinned(
+        "diff",
+        &["diff", SESSION_NAME, "--json"],
+        protocol::method::SESSION_INSPECT,
+    );
     assert_pinned(
         "diff",
         &["diff", SESSION_NAME, "--json"],

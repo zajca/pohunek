@@ -4,6 +4,7 @@
 
 mod discovery;
 mod error;
+mod export_calls;
 mod integration;
 mod local_socket;
 mod notifications;
@@ -11,6 +12,7 @@ mod overlay_config;
 mod paging;
 mod recover;
 mod resolution_notes;
+mod session_new_gate;
 mod ssh;
 mod transport;
 
@@ -21,6 +23,7 @@ pub use discovery::{
     DEFAULT_PROBE_TIMEOUT, DISCOVERY_CACHE_TTL, DISCOVERY_LOCK_WAIT_MARGIN, MAX_DISCOVERY_DEADLINE,
 };
 pub use error::ClientError;
+pub use export_calls::SANDBOX_TAKE_REQUEST_BUDGET_MS;
 pub use local_socket::{local_socket_path, local_socket_path_for};
 /// One provider snapshot a caller shares across resolutions of one invocation.
 pub use netbird::{MonotonicClock, SharedStatus};

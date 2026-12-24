@@ -1,0 +1,931 @@
+//! What a sandboxed session sees of the owner's tool folders and of
+//! `[sandbox] read`, looked at from inside its machine.
+//!
+//! The scenarios need KVM and the `POHUNEK_SANDBOX_*` files of the machine
+//! scenarios, and say when they were skipped. Every file they read is made up
+//! by the scenario itself.
+
+// Rust guideline compliant 2026-12-23
+
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::io::IoSliceMut;
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use pohunek_daemon::sandbox_host::{SandboxHost, Work, TOOL_SPARE_BYTES};
+use pohunek_sandbox::Checkout;
+use pohunek_test_support::process_env::{in_own_process, ProcessEnv};
+use protocol::{method, SessionNewResult, SessionWarningKind};
+use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
+use serde_json::json;
+
+use crate::package_methods::{call, connect_unix, refused, spawn_servers_configured};
+use crate::sandbox_setup::{config, host_repository, machine_files, read_screen, set_up};
+
+/// What a file holds that must not reach a guest.
+const WITHHELD: &str = "withheld-marker";
+/// What a file beside it holds, which must arrive.
+const ARRIVES: &str = "arriving-marker";
+/// Size of a sparse file that leaves its folder just within its limit.
+const NEARLY_A_FOLDER: u64 = 3900 * 1024 * 1024;
+/// Longest path the system opens, without its NUL.
+const PATH_LIMIT: usize = 4095;
+/// Longest `daemon.doctor` may take beside a folder that never answers: less
+/// than its client waits.
+const DOCTOR_ANSWERS: Duration = Duration::from_secs(20);
+
+/// Every place a credential can be, below the home. Written out here rather
+/// than taken from the daemon, so that a place it stops leaving out is seen.
+const CREDENTIAL_PLACES: &[&str] = &[
+    ".cargo/credentials.toml",
+    ".cargo/credentials",
+    ".cargo/config.toml",
+    ".cargo/config",
+    ".nvm/versions/node/v1.0.0/etc/npmrc",
+    ".nvm/versions/node/v1.0.0/.npmrc",
+    ".nvm/versions/node/v0.9.0/etc/npmrc",
+    ".nvm/versions/node/v0.9.0/.npmrc",
+    ".bun/install/global/.npmrc",
+    ".bun/install/global/bunfig.toml",
+    ".bunfig.toml",
+    ".local/share/uv/credentials/credentials.toml",
+    ".local/share/uv/tools/ruff/uv-receipt.toml",
+    ".config/mise/config.toml",
+    ".local/share/mise/installs/node/22.0.0/etc/npmrc",
+    ".local/share/mise/installs/node/22.0.0/.npmrc",
+    ".local/share/mise/installs/pipx-black/1.0.0/black/uv-receipt.toml",
+    ".local/share/mise/installs/pipx-black/1.0.0/venvs/black/pipx_metadata.json",
+    ".local/share/uv/python/cpython-3/pip.conf",
+    ".local/share/uv/tools/ruff/pip.conf",
+    ".local/share/mise/installs/node/22.0.0/pip.conf",
+    ".local/share/mise/installs/pipx-black/1.0.0/black/pip.conf",
+    ".local/share/mise/installs/pipx-black/1.0.0/venvs/black/pip.conf",
+    ".config/pip/pip.conf",
+    ".pip/pip.conf",
+    ".config/git/credentials",
+];
+
+/// Files of the same folders that are part of the tools.
+const TOOL_FILES: &[&str] = &[
+    ".cargo/bin/control",
+    ".cargo/registry/control",
+    ".nvm/versions/node/v1.0.0/etc/control",
+    ".nvm/versions/node/v0.9.0/etc/control",
+    ".bun/install/global/control",
+    ".local/share/uv/tools/ruff/control",
+    ".local/share/uv/python/cpython-3/control",
+    ".config/pip/control",
+    ".pip/control",
+    ".config/git/control",
+    ".local/share/mise/installs/node/22.0.0/etc/control",
+    ".local/share/mise/installs/pipx-black/1.0.0/black/control",
+    ".local/share/mise/installs/pipx-black/1.0.0/venvs/black/control",
+];
+
+fn write(path: &Path, content: &str) {
+    std::fs::create_dir_all(path.parent().expect("a file has a folder")).expect("create a folder");
+    std::fs::write(path, content).expect("write a file");
+}
+
+/// A session on a daemon whose `[sandbox] read` is `read`, which ran `script`
+/// until it showed every one of `wanted`. Returns the warnings of the create
+/// about what was left out, and the copies of tool folders there were while the
+/// session lived: its removal prunes them.
+async fn session_reading(
+    name: &str,
+    directory: &Path,
+    read: Vec<PathBuf>,
+    files: &[PathBuf; 6],
+    tool_spare_bytes: u64,
+    script: &str,
+    wanted: &[&str],
+) -> (Vec<String>, Vec<String>) {
+    let [kernel, rootfs, monitor, helper, guest, supervisor] = files;
+    let worktrees = directory.join("worktrees");
+    let servers = spawn_servers_configured(name, Some(""), |config| {
+        config.worktree_root = Some(worktrees);
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    let mut host = config(directory, supervisor.clone(), guest.clone());
+    host.read = read;
+    host.tool_spare_bytes = tool_spare_bytes;
+    servers.registry.enable_sandbox(host);
+    set_up(&mut local, directory, [monitor, helper, rootfs, kernel]).await;
+    let repository = host_repository(directory);
+    let created: SessionNewResult = call(
+        &mut local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true, "repo": repository,
+               "name": name}),
+    )
+    .await;
+    let session = created.session;
+    let _: serde_json::Value = call(
+        &mut local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id, "text": script}),
+    )
+    .await;
+    // The script's last line: everything it has to say is on the screen then.
+    let screen = pohunek_test_support::wait::wait_until("the end of the script", || {
+        read_screen(&servers.socket, &session.id, &["\nlooked"])
+    })
+    .await;
+    let copies = std::fs::read_dir(directory.join("sandbox/tools"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.expect("an entry").file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tree-"))
+        .collect();
+    let _: serde_json::Value = call(
+        &mut local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session.id}),
+    )
+    .await;
+    for seen in wanted {
+        assert!(
+            screen.contains(seen),
+            "the guest does not show {seen:?}: {screen}"
+        );
+    }
+    let notes = session
+        .warnings
+        .iter()
+        .filter(|warning| warning.kind == SessionWarningKind::SandboxToolLeftOut)
+        .map(|warning| warning.message.clone())
+        .collect();
+    (notes, copies)
+}
+
+/// Writes tool homes and agent homes further down `settings`, what only looks
+/// like a Cargo home and folders named from inside a tool home; returns the
+/// folders to name beside `settings`.
+fn lookalike_layouts(directory: &Path, settings: &Path) -> [PathBuf; 3] {
+    // Tool homes and agent homes further down, moved there by what only a
+    // shell knows.
+    for place in [
+        "opt/cargo/credentials.toml",
+        "opt/cargo/config.toml",
+        // What a link at a place of credentials names.
+        "opt/cargo/kept",
+        "opt/nvm/versions/node/20/etc/npmrc",
+        "agents/codex/auth.json",
+        "agents/claude/.credentials.json",
+        "agents/claude/.claude.json",
+        // A copy the agent made of its file.
+        "agents/claude/backups/.claude.json.backup.1",
+        "agents/gemini/oauth_creds.json",
+        // A version of a tool home further down that is a link to where it
+        // was installed.
+        "opt/node-21/etc/npmrc",
+    ] {
+        write(&settings.join(place), WITHHELD);
+    }
+    std::os::unix::fs::symlink("kept", settings.join("opt/cargo/config"))
+        .expect("link a settings file");
+    write(&settings.join("opt/cargo/bin/cargo"), ARRIVES);
+    write(&settings.join("deeper/config.toml"), ARRIVES);
+    write(&settings.join("opt/node-21/etc/control"), ARRIVES);
+    let installs = settings.join("opt/mise/installs/node");
+    std::fs::create_dir_all(&installs).expect("create a folder");
+    std::os::unix::fs::symlink(settings.join("opt/node-21"), installs.join("21"))
+        .expect("link a version");
+    // A folder that only looks like a Cargo home: its `config` is a folder.
+    let office = directory.join("office");
+    for folder in [&office, &settings.join("lib/share")] {
+        write(&folder.join("registry/entry"), ARRIVES);
+        write(&folder.join("config/item"), ARRIVES);
+    }
+    // Folders named from inside a tool home.
+    let inside = directory.join("inside");
+    let version = inside.join("nvm/versions/node/22");
+    let venv = inside.join("venv");
+    for place in [version.join("etc/npmrc"), venv.join("pip.conf")] {
+        write(&place, WITHHELD);
+    }
+    write(&version.join("etc/control"), ARRIVES);
+    write(&venv.join("control"), ARRIVES);
+    [office, version, venv]
+}
+
+/// Writes layouts that only links show: a tool's version that the named folder
+/// is reached through, one link after another, one such way with a `..` behind
+/// a link, and a settings file of a Cargo home that is itself a link. Returns
+/// the links to name and where each of them ends.
+fn linked_layouts(directory: &Path, cargo: &Path) -> ([PathBuf; 2], [PathBuf; 2]) {
+    let installs = directory.join("chain/installs/node");
+    std::fs::create_dir_all(&installs).expect("create a folder");
+    let installed = ["20", "22"].map(|version| {
+        let installed = directory.join(format!("srv-node-{version}"));
+        write(&installed.join("etc/npmrc"), WITHHELD);
+        write(&installed.join("etc/control"), ARRIVES);
+        std::os::unix::fs::symlink(&installed, installs.join(version)).expect("link a version");
+        installed
+    });
+    let alias = directory.join("alias");
+    std::os::unix::fs::symlink(installs.join("20"), &alias).expect("link the version again");
+    // `..` leads above the folder `current` ends at, not above `current`.
+    std::os::unix::fs::symlink(&installs, directory.join("current")).expect("link the versions");
+    let around = directory.join("around");
+    std::os::unix::fs::symlink("current/../node/22", &around).expect("link a version around");
+    write(&cargo.join("config.work.toml"), WITHHELD);
+    std::fs::remove_file(cargo.join("config.toml")).expect("the settings written before");
+    std::os::unix::fs::symlink("config.work.toml", cargo.join("config.toml"))
+        .expect("link the settings");
+    ([alias, around], installed)
+}
+
+/// No file at a place a credential can be reaches the guest, also when
+/// `[sandbox] read` names the folder around it and when a tool's folder is a
+/// link to another place.
+#[tokio::test]
+async fn no_credential_place_of_a_tool_folder_reaches_the_guest() {
+    if !in_own_process() {
+        return;
+    }
+    let Some(files) = machine_files() else {
+        return;
+    };
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let home = directory.path().join("home");
+    // Homes that are links, as an owner who keeps them on another disk has.
+    for (link, target) in [(".cargo", "cargo"), (".config/mise", "mise-config")] {
+        let target = directory.path().join("elsewhere").join(target);
+        std::fs::create_dir_all(&target).expect("create a folder");
+        let link = home.join(link);
+        std::fs::create_dir_all(link.parent().expect("below the home")).expect("create a folder");
+        std::os::unix::fs::symlink(&target, &link).expect("make a link");
+    }
+    for place in CREDENTIAL_PLACES {
+        write(&home.join(place), WITHHELD);
+    }
+    for file in TOOL_FILES {
+        write(&home.join(file), ARRIVES);
+    }
+    // A tool home that only a shell's settings moved out of the home: nothing
+    // names it to the daemon.
+    let moved = directory.path().join("moved-cargo");
+    for file in ["credentials.toml", "config.toml"] {
+        write(&moved.join(file), WITHHELD);
+    }
+    write(&moved.join("bin/control"), ARRIVES);
+    // What makes it a Cargo home.
+    write(&moved.join("bin/cargo"), ARRIVES);
+    // A folder that is no tool's home: its settings are the owner's own, and
+    // a file named for credentials stays out of it too.
+    let settings = directory.path().join("settings");
+    for file in ["config", "config.toml"] {
+        write(&settings.join(file), ARRIVES);
+    }
+    write(&settings.join("credentials.toml"), WITHHELD);
+    let [office, version, venv] = lookalike_layouts(directory.path(), &settings);
+    let mut environment = ProcessEnv::lock();
+    environment.remove("CARGO_HOME");
+    // A version that is a link to where it was installed.
+    let linked = directory.path().join("opt-node");
+    write(&linked.join("etc/npmrc"), WITHHELD);
+    write(&linked.join("etc/control"), ARRIVES);
+    std::os::unix::fs::symlink(&linked, home.join(".local/share/mise/installs/node/20"))
+        .expect("link a version");
+    let mut read = [
+        ".config/git",
+        ".config/pip",
+        ".pip",
+        ".cargo",
+        ".nvm",
+        ".bun",
+        ".local/share/uv",
+        ".local/share/mise",
+        ".config/mise",
+    ]
+    .map(|folder| home.join(folder))
+    .to_vec();
+    read.push(moved.clone());
+    read.push(linked.clone());
+    read.push(settings.clone());
+    read.extend([office.clone(), version, venv]);
+    // A version named beside the folder whose link says what it is.
+    read.push(settings.join("opt/node-21"));
+    let (names, [installed, installed_around]) =
+        linked_layouts(directory.path(), &home.join(".cargo"));
+    read.extend(names);
+
+    let marker = |text: &str| {
+        let (first, rest) = text.split_at(4);
+        // Split, so that the typed command does not read as its answer.
+        format!("{first}\"\"{rest}")
+    };
+    let script = format!(
+        "cd $HOME; echo withheld:$(grep -rl {} $HOME/.. {moved} {linked} {settings} {inside} \
+         {installed} {installed_around} 2>/dev/null | wc -l); m=0; for f in {} {moved}/bin/control \
+         {linked}/etc/control {installed}/etc/control {installed_around}/etc/control \
+         {settings}/opt/node-21/etc/control {settings}/lib/share/config/item \
+         {office}/config/item {inside}/nvm/versions/node/22/etc/control \
+         {inside}/venv/control \
+         {settings}/config {settings}/config.toml {settings}/deeper/config.toml \
+         {settings}/opt/cargo/bin/cargo; do \
+         grep -q {} $f || {{ echo gone $f; m=$((m+1)); }}; done; echo missing:$m; echo look\"\"ed",
+        marker(WITHHELD),
+        TOOL_FILES.join(" "),
+        marker(ARRIVES),
+        moved = moved.display(),
+        linked = linked.display(),
+        settings = settings.display(),
+        office = office.display(),
+        inside = directory.path().join("inside").display(),
+        installed = installed.display(),
+        installed_around = installed_around.display(),
+    );
+    let _ = session_reading(
+        "credentials",
+        directory.path(),
+        read,
+        &files,
+        TOOL_SPARE_BYTES,
+        &script,
+        &["withheld:0\n", "missing:0\n"],
+    )
+    .await;
+}
+
+/// A folder of secrets that an XDG variable moved is refused where it is now.
+#[tokio::test]
+async fn a_secret_folder_an_xdg_variable_moved_is_not_read() {
+    if !in_own_process() {
+        return;
+    }
+    let Some([kernel, rootfs, monitor, helper, guest, supervisor]) = machine_files() else {
+        return;
+    };
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let mut environment = ProcessEnv::lock();
+    environment.set("XDG_CONFIG_HOME", directory.path().join("config"));
+    environment.set("XDG_DATA_HOME", directory.path().join("data"));
+    for (number, secret) in [
+        "config/gh",
+        "config/gcloud",
+        "config/muse",
+        "config/opencode",
+        "data/opencode",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let secret = directory.path().join(secret);
+        write(&secret.join("token"), WITHHELD);
+        // Each variant installs its own copy of the root image, so its files
+        // are removed before the next variant writes another.
+        let own = pohunek_test_support::tempdir().expect("variant directory");
+        let fixture = own.path().to_path_buf();
+        let worktrees = fixture.join("worktrees");
+        let servers = spawn_servers_configured(&format!("moved-{number}"), Some(""), |config| {
+            config.worktree_root = Some(worktrees);
+        })
+        .await;
+        let mut local = connect_unix(&servers.socket).await;
+        let mut host = config(&fixture, supervisor.clone(), guest.clone());
+        host.read = vec![secret.clone()];
+        servers.registry.enable_sandbox(host);
+        set_up(&mut local, &fixture, [&monitor, &helper, &rootfs, &kernel]).await;
+        let repository = host_repository(&fixture);
+        let refusal = refused(
+            &mut local,
+            method::SESSION_NEW,
+            json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true,
+                   "repo": repository, "name": "moved"}),
+        )
+        .await;
+        assert_eq!(refusal.code, "sandbox_unavailable", "{refusal:?}");
+        assert!(
+            refusal.msg.contains(&secret.display().to_string()),
+            "{refusal:?}"
+        );
+    }
+}
+
+/// A folder on a mount that does not answer is left out and named: the tool and
+/// every other folder go inside as on a host without it.
+#[tokio::test]
+async fn a_folder_that_does_not_answer_costs_no_other() {
+    let Some([kernel, rootfs, monitor, helper, guest, supervisor]) = machine_files() else {
+        return;
+    };
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    write(
+        &directory.path().join("home/.cargo/bin/tool"),
+        "tool-arrived",
+    );
+    let good = directory.path().join("shared");
+    write(&good.join("note"), "good-arrived");
+    let servers = spawn_servers_configured("unanswered", Some(""), |_config| {}).await;
+    let mut local = connect_unix(&servers.socket).await;
+    servers
+        .registry
+        .enable_sandbox(config(directory.path(), supervisor.clone(), guest.clone()));
+    set_up(
+        &mut local,
+        directory.path(),
+        [&monitor, &helper, &rootfs, &kernel],
+    )
+    .await;
+    let repository = host_repository(directory.path());
+    let work = Work {
+        git: PathBuf::from("/usr/bin/git"),
+        checkout: Checkout {
+            path: "/home/owner/work".to_owned(),
+            commit: head_of(&repository),
+            branch: "sandbox/scenario".to_owned(),
+            author_name: "Owner".to_owned(),
+            author_email: "owner@example.invalid".to_owned(),
+            started: 0,
+            extra_ref: None,
+        },
+        repository,
+    };
+    // The disks are built here, with the ordinary deadline.
+    let whole = SandboxHost::new(config(directory.path(), supervisor.clone(), guest.clone()));
+    let prepared = whole
+        .prepare("s-01WHOLE", &work)
+        .await
+        .expect("an instance without the mount");
+    assert!(prepared.notes.is_empty(), "{:?}", prepared.notes);
+
+    let mount = Unanswered::mount(&directory.path().join("mount"));
+    let stalled = mount.at.join("folder");
+    // A daemon of the same host, set up above, which reads the folder.
+    let asked = spawn_servers_configured("unanswered-doctor", Some(""), |_config| {}).await;
+    let mut asking = connect_unix(&asked.socket).await;
+    let mut reading = config(directory.path(), supervisor.clone(), guest.clone());
+    reading.read = vec![stalled.clone()];
+    asked.registry.enable_sandbox(reading);
+    let report = tokio::time::timeout(
+        DOCTOR_ANSWERS,
+        call::<_, protocol::DaemonDoctorResult>(&mut asking, method::DAEMON_DOCTOR, json!(null)),
+    )
+    .await;
+    let mut settings = config(directory.path(), supervisor, guest);
+    settings.read = vec![stalled.clone(), good];
+    // Ends the wait for the folder that never answers. What else this host
+    // does is to look at a few small files and at disks that are there.
+    settings.build_deadline = Duration::from_secs(30);
+    let prepared = SandboxHost::new(settings)
+        .prepare("s-01UNANSWERED", &work)
+        .await;
+    // Ahead of the runtime, which waits for the threads held in the mount.
+    drop(mount);
+    let notes = prepared.expect("an instance beside the mount").notes;
+    let named = format!("names {}, which is left out", stalled.display());
+    assert!(notes.iter().any(|note| note.contains(&named)), "{notes:?}");
+    let report = report.expect("`doctor` answers beside the mount");
+    let check = report
+        .report
+        .checks
+        .iter()
+        .find(|check| check.name == "sandbox")
+        .expect("the check of the sandbox");
+    assert!(check.detail.contains(&named), "{}", check.detail);
+    let disks = |id: &str| -> serde_json::Value {
+        let record = directory
+            .path()
+            .join("sandbox/state/instances")
+            .join(id)
+            .join("instance.json");
+        let record = std::fs::read(record).expect("read the record");
+        let record: serde_json::Value = serde_json::from_slice(&record).expect("a record");
+        record["plan"]["tool_disks"].clone()
+    };
+    let expected = disks("s-01WHOLE");
+    // The Rust tool and the other folder.
+    assert_eq!(expected.as_array().map(Vec::len), Some(2), "{expected}");
+    assert_eq!(disks("s-01UNANSWERED"), expected);
+}
+
+/// The commit `HEAD` of `repository` names.
+fn head_of(repository: &Path) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "{}", output.status);
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A mounted file system whose requests nobody answers, as one of a server that
+/// is gone: whatever looks into it waits until it is dropped.
+struct Unanswered {
+    at: PathBuf,
+    device: Option<OwnedFd>,
+    /// `fusermount3` unmounts when this closes.
+    watched: Option<UnixStream>,
+    helper: std::process::Child,
+}
+
+impl Unanswered {
+    fn mount(at: &Path) -> Self {
+        assert!(
+            Path::new("/dev/fuse").exists(),
+            "there is no /dev/fuse: load the fuse kernel module (`modprobe fuse`)"
+        );
+        std::fs::create_dir(at).expect("create the mount point");
+        let (watched, theirs) = UnixStream::pair().expect("a socket pair");
+        rustix::io::fcntl_setfd(&theirs, rustix::io::FdFlags::empty()).expect("pass the socket on");
+        let helper = std::process::Command::new("fusermount3")
+            .args(["-o", "auto_unmount", "--"])
+            .arg(at)
+            .env("_FUSE_COMMFD", theirs.as_raw_fd().to_string())
+            .spawn()
+            .unwrap_or_else(|error| {
+                panic!("cannot run fusermount3: install the fuse3 package ({error})")
+            });
+        drop(theirs);
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let mut byte = [0_u8; 1];
+        recvmsg(
+            &watched,
+            &mut [IoSliceMut::new(&mut byte)],
+            &mut control,
+            RecvFlags::CMSG_CLOEXEC,
+        )
+        .expect("receive the device of the mount");
+        let device = control.drain().find_map(|message| match message {
+            RecvAncillaryMessage::ScmRights(mut fds) => fds.next(),
+            _ => None,
+        });
+        assert!(device.is_some(), "fusermount3 mounted nothing");
+        Self {
+            at: at.to_path_buf(),
+            device,
+            watched: Some(watched),
+            helper,
+        }
+    }
+}
+
+impl Drop for Unanswered {
+    fn drop(&mut self) {
+        // Ends every request that waits.
+        drop(self.device.take());
+        // Unmounted by name: the helper's own unmount of a dead mount does not
+        // happen on every host, and the fixture cannot be removed under it.
+        let unmounted = std::process::Command::new("fusermount3")
+            .args(["-u", "-z", "--"])
+            .arg(&self.at)
+            .status();
+        if !unmounted
+            .as_ref()
+            .is_ok_and(std::process::ExitStatus::success)
+        {
+            eprintln!("left mounted: {}: {unmounted:?}", self.at.display());
+        }
+        drop(self.watched.take());
+        let _ = self.helper.wait();
+    }
+}
+
+/// A folder `[sandbox] read` names arrives when it can: one inside a tool's
+/// folder beside what the tool brings, and each whatever becomes of another,
+/// which is named with why.
+#[tokio::test]
+async fn each_folder_the_owner_adds_arrives_or_is_named_alone() {
+    let Some(files) = machine_files() else {
+        return;
+    };
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let home = directory.path().join("home");
+    write(&home.join(".cargo/bin/tool"), "tool-arrived");
+    write(&home.join(".cargo/registry/crate"), "registry-arrived");
+    let shared = directory.path().join("shared");
+    write(&shared.join("good/note"), "good-arrived");
+    write(&shared.join("big/huge"), "");
+    // Sparse: its size is past the limit of a folder and it takes no room.
+    std::fs::File::options()
+        .write(true)
+        .open(shared.join("big/huge"))
+        .and_then(|file| file.set_len(5 * 1024 * 1024 * 1024))
+        .expect("make a large file");
+    write(&shared.join("locked/file"), "unreadable");
+    std::fs::set_permissions(
+        shared.join("locked/file"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .expect("make the file unreadable");
+    // A toolchain linked from elsewhere is in its tool as a link only.
+    write(&shared.join("linked/note"), "linked-arrived");
+    write(
+        &home.join(".rustup/settings.toml"),
+        "default_toolchain = \"linked\"\n",
+    );
+    std::fs::create_dir_all(home.join(".rustup/toolchains")).expect("create a folder");
+    std::os::unix::fs::symlink(
+        shared.join("linked"),
+        home.join(".rustup/toolchains/linked"),
+    )
+    .expect("link a toolchain");
+    // A tool that is left out for its size, with a folder of it that fits.
+    let python = home.join(".local/share/uv/python");
+    write(&python.join("small/note"), "small-arrived");
+    sparse(&python.join("huge/file"), 5 * 1024 * 1024 * 1024);
+    // A link to what stays outside, in the tool and in a folder added to it.
+    std::os::unix::fs::symlink(home.join("notes"), home.join(".cargo/bin/outward"))
+        .expect("make a link");
+    let read = vec![
+        home.join(".cargo"),
+        shared.join("linked"),
+        python.join("small"),
+        home.join(".cargo/registry"),
+        shared.join("big"),
+        shared.join("locked"),
+        shared.join("good"),
+        shared.join("closed/inner"),
+    ];
+    // A folder in one that may not be searched: it cannot be looked at.
+    write(&shared.join("closed/inner/note"), "closed-arrived");
+    let closed = shared.join("closed");
+    let mode = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode;
+    std::fs::set_permissions(&closed, mode(0)).expect("close the folder");
+    let script = format!(
+        "cat $HOME/.cargo/bin/tool; echo; cat $HOME/.cargo/registry/crate; echo; \
+         cat {shared}/good/note; echo; cat {shared}/linked/note; echo; \
+         cat {python}/small/note; echo; echo look\"\"ed",
+        python = python.display(),
+        shared = shared.display(),
+    );
+    let (notes, _) = session_reading(
+        "added",
+        directory.path(),
+        read,
+        &files,
+        TOOL_SPARE_BYTES,
+        &script,
+        &[
+            "\ntool-arrived",
+            "\nregistry-arrived",
+            "\ngood-arrived",
+            "\nlinked-arrived",
+            "\nsmall-arrived",
+        ],
+    )
+    .await;
+    std::fs::set_permissions(&closed, mode(0o755)).expect("open the folder");
+    let inner = shared.join("closed/inner").display().to_string();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains(&inner) && note.contains("cannot be read")),
+        "{notes:?}"
+    );
+    for (folder, file) in [("big", "big/huge"), ("locked", "locked/file")] {
+        let named = shared.join(folder).display().to_string();
+        let file = shared.join(file).display().to_string();
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains(&named) && note.contains(&file)),
+            "{folder}: {notes:?}"
+        );
+    }
+    assert!(!notes.iter().any(|note| note.contains("good")), "{notes:?}");
+    let outward = notes.join("\n").matches("bin/outward (a link to").count();
+    assert_eq!(outward, 1, "{notes:?}");
+    assert!(
+        notes.iter().any(|note| note.starts_with("uv is left out")),
+        "{notes:?}"
+    );
+}
+
+/// A file of `length` bytes that takes no room.
+fn sparse(path: &Path, length: u64) {
+    write(path, "");
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_len(length))
+        .expect("make a large file");
+}
+
+/// A file below `folder` whose path is just within what the system opens, so
+/// that no copy of the folder has room for its name.
+fn at_the_path_limit(folder: &Path) -> PathBuf {
+    let mut path = folder.join("aa");
+    let length = |path: &Path| path.as_os_str().len();
+    while length(&path) + 201 < PATH_LIMIT - 100 {
+        path = path.join("d".repeat(200));
+    }
+    let rest = PATH_LIMIT - length(&path) - 1;
+    path = path.join("f".repeat(rest));
+    write(&path, "deep");
+    path
+}
+
+/// A folder the owner adds that does not fit beside its tool, or cannot be
+/// copied, is dropped and named: the tool and every other folder arrive, and no
+/// copy stays behind.
+#[tokio::test]
+async fn an_added_folder_that_does_not_go_never_costs_the_tool() {
+    let Some(files) = machine_files() else {
+        return;
+    };
+    // In memory, where the builds of other work take none of the room.
+    // hermetic-allowed: #2933 the scenario measures the free room of its file system
+    let directory = tempfile::Builder::new()
+        .prefix("ph-tools-")
+        .tempdir_in("/dev/shm")
+        .expect("a fixture directory in memory");
+    let room = rustix::fs::statvfs(directory.path()).expect("the free space");
+    // Whatever the size of the host, a tool disk has at most the room of one
+    // nearly full folder: too little to hold that folder twice, as a build does,
+    // and enough for the tool.
+    let spare = (room.f_bavail * room.f_frsize).saturating_sub(NEARLY_A_FOLDER);
+    let home = directory.path().join("home");
+    write(&home.join(".cargo/bin/tool"), "tool-arrived");
+    let registry = home.join(".cargo/registry");
+    write(&registry.join("good/note"), "good-arrived");
+    let shared = directory.path().join("shared");
+    write(&shared.join("fine/note"), "fine-arrived");
+    // Each fits and cannot be copied: one of its own, one below the tool.
+    let mut added = vec![shared.join("deep"), registry.join("deep")];
+    for number in 0..2 {
+        let folder = registry.join(format!("big-{number:02}"));
+        sparse(&folder.join("zz-huge"), NEARLY_A_FOLDER);
+        added.push(folder);
+    }
+    let deep: Vec<PathBuf> = added
+        .iter()
+        .map(|folder| at_the_path_limit(folder))
+        .collect();
+    let mut read = added.clone();
+    read.push(registry.join("good"));
+    read.push(shared.join("fine"));
+    // What a daemon that ended during a build left behind.
+    let tools = directory.path().join("sandbox/tools");
+    write(&tools.join("rust-0.tree-1-0/0/bin/tool"), "left behind");
+    std::fs::set_permissions(
+        directory.path().join("sandbox"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("keep the sandbox directory private");
+    std::fs::set_permissions(&tools, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .expect("keep the tools private");
+
+    let script = format!(
+        "cat $HOME/.cargo/bin/tool; echo; cat {registry}/good/note; echo; \
+         cat {shared}/fine/note; echo; echo look\"\"ed",
+        registry = registry.display(),
+        shared = shared.display(),
+    );
+    let (notes, copies) = session_reading(
+        "unfit",
+        directory.path(),
+        read,
+        &files,
+        spare,
+        &script,
+        &["\ntool-arrived", "\ngood-arrived", "\nfine-arrived"],
+    )
+    .await;
+    for folder in &added {
+        let named = folder.display().to_string();
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains(&format!("names {named}, which is left out"))),
+            "{named}: {notes:?}"
+        );
+    }
+    assert!(
+        notes.iter().any(|note| note.contains("MiB are free")),
+        "{notes:?}"
+    );
+    // A copy that fails names the file.
+    let shared_deep = deep[0].display().to_string();
+    assert!(
+        notes.iter().any(|note| note.contains(&shared_deep)),
+        "{notes:?}"
+    );
+    assert!(copies.is_empty(), "{copies:?}");
+}
+
+/// The owner moves a folder away and leaves a link to it while a tool disk is
+/// built: the copy writes through no link, so the owner's files stay whole.
+#[tokio::test]
+async fn a_folder_that_became_a_link_is_not_written_through() {
+    let Some([kernel, rootfs, monitor, helper, guest, supervisor]) = machine_files() else {
+        return;
+    };
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let home = directory.path().join("home");
+    write(&home.join(".cargo/bin/tool"), "tool-arrived");
+    let registry = home.join(".cargo/registry");
+    write(&registry.join("crate"), "owners-own-content");
+    // Larger than the registry, so that it is the one dropped for the disk
+    // that could not be written.
+    let ballast = home.join(".cargo/ballast");
+    write(&ballast.join("weight"), &"w".repeat(4096));
+    let moved = directory.path().join("moved-registry");
+    let swapped = directory.path().join("swapped");
+    // The first disk of the Rust tool is refused, after the owner moved the
+    // folder; the next one is copied from what was read before that.
+    let wrapper = directory.path().join("supervisor");
+    write(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = host ] || exec {supervisor} \"$@\"\n\
+             request=$(cat)\n\
+             case \"$request\" in *'\"seed\"'*/rust-*)\n\
+             if [ ! -e {swapped} ]; then touch {swapped}; mv {registry} {moved}; \
+             ln -s {moved} {registry}; exit 1; fi ;;\n\
+             esac\n\
+             printf %s \"$request\" | {supervisor} \"$@\"\n",
+            supervisor = supervisor.display(),
+            swapped = swapped.display(),
+            registry = registry.display(),
+            moved = moved.display(),
+        ),
+    );
+    std::fs::set_permissions(
+        &wrapper,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("make the wrapper run");
+
+    let servers = spawn_servers_configured("swapped", Some(""), |_config| {}).await;
+    let mut local = connect_unix(&servers.socket).await;
+    let mut host = config(directory.path(), wrapper, guest);
+    host.read = vec![registry.clone(), ballast];
+    servers.registry.enable_sandbox(host);
+    // The setup builds the tool disks ahead of any session.
+    set_up(
+        &mut local,
+        directory.path(),
+        [&monitor, &helper, &rootfs, &kernel],
+    )
+    .await;
+    assert!(swapped.exists(), "the folder was not moved");
+    assert_eq!(
+        std::fs::read_to_string(moved.join("crate")).expect("read the owner's file"),
+        "owners-own-content"
+    );
+    let status: protocol::SandboxStatus =
+        call(&mut local, method::SANDBOX_STATUS, json!(null)).await;
+    let named = registry.display().to_string();
+    assert!(
+        status
+            .tools_left_out
+            .iter()
+            .any(|note| note.contains(&named) && note.contains("changed while")),
+        "{:?}",
+        status.tools_left_out
+    );
+}
+
+/// A tool that does not fit is dropped without the folder the owner names
+/// inside it: that folder arrives on its own, and nothing calls it covered.
+#[tokio::test]
+async fn a_folder_inside_a_tool_that_does_not_fit_arrives() {
+    let Some(files) = machine_files() else {
+        return;
+    };
+    // hermetic-allowed: #2933 the scenario measures the free room of its file system
+    let directory = tempfile::Builder::new()
+        .prefix("ph-inside-")
+        .tempdir_in("/dev/shm")
+        .expect("a fixture directory in memory");
+    let room = rustix::fs::statvfs(directory.path()).expect("the free space");
+    let spare = (room.f_bavail * room.f_frsize).saturating_sub(NEARLY_A_FOLDER);
+    let home = directory.path().join("home");
+    let kept = home.join(".cargo/bin/kept");
+    write(&kept.join("note"), "kept-arrived");
+    sparse(&home.join(".cargo/bin/zz-huge"), NEARLY_A_FOLDER);
+    let script = format!("cat {}/note; echo; echo look\"\"ed", kept.display());
+    let (notes, _) = session_reading(
+        "inside",
+        directory.path(),
+        vec![kept.clone()],
+        &files,
+        spare,
+        &script,
+        &["\nkept-arrived"],
+    )
+    .await;
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.starts_with("rust is left out")),
+        "{notes:?}"
+    );
+    assert!(
+        !notes.iter().any(|note| note.contains("covers already")),
+        "{notes:?}"
+    );
+}

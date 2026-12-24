@@ -4,8 +4,10 @@
 //! values. These shared types define the JSON shape both sides should use inside
 //! those values for session lifecycle methods and events.
 
+use crate::session_warning::{SessionWarning, SessionWarningKind};
 use std::{collections::BTreeMap, path::PathBuf};
 
+use crate::SessionRetentionHold;
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -615,6 +617,16 @@ pub struct SessionNewParams {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[cfg_attr(feature = "ts", ts(optional, as = "Option<BTreeMap<String, String>>"))]
     pub agent_options: BTreeMap<String, String>,
+    /// Run the session in a sandbox: a virtual machine with no network card
+    /// and no shared folder, on a private copy of the repository. A daemon
+    /// that does not advertise
+    /// `HostCapabilities::session_new_sandbox_supported` would drop the field
+    /// silently and start the agent on the host, so a client checks the flag
+    /// before sending it. `false` is omitted on the wire and asks for what the
+    /// project's policy says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
+    pub sandbox: bool,
     /// Skip the in-repo hook layer (`.pohunek/hooks/<event>` and the legacy
     /// `.pohunek/setup`) for every lifecycle hook of the session, for its
     /// whole life: create, session, agent-state and remove events. The
@@ -3572,79 +3584,6 @@ impl SessionState {
     }
 }
 
-/// The kind of a non-fatal session warning.
-///
-/// The worktree variants mirror a Kandev worktree warning field (see
-/// `docs/architecture.md` "Projects and Worktree Isolation"): none of them aborts session
-/// creation — the worktree is kept, the warning is surfaced, and the user
-/// decides whether to intervene.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "SessionWarningKind.ts"))]
-#[serde(rename_all = "snake_case")]
-pub enum SessionWarningKind {
-    /// A `git fetch` from the configured remote failed; the worktree was bound
-    /// from the local base ref instead, which may be out of date.
-    Fetch,
-    /// The requested base branch was not used: it did not exist and the
-    /// worktree was bound from the repository's default branch, or the
-    /// session's branch already existed locally at another commit and was
-    /// checked out as it is. The `message` says which.
-    BaseBranchFallback,
-    /// The repository setup script failed; the worktree was kept without it.
-    SetupScript,
-    /// A lifecycle hook (worktree pre/post-create or -remove, or a session-level
-    /// hook) failed, timed out, or could not be run, or the managed hook assets
-    /// of the session's agent are installed but outdated (the `message` then
-    /// names the `pohunek integration install` command). Non-fatal: the session
-    /// proceeds and the worktree is kept. The failing event name + reason ride in
-    /// the warning's `message`/`detail`, not the kind (a **unit** variant, so the
-    /// enum stays `Copy` and serializes to the bare string `"hook"`).
-    /// `session.list` also uses it, without storing it, for a session launched
-    /// from a package digest that a recorded catalog revoked: the `detail`
-    /// then starts with `package_revoked digest=`.
-    Hook,
-    /// The session's stored native recovery record could not be completed
-    /// after an upgrade, so it cannot resume natively. The session
-    /// stays listed; start a new session and resume the native conversation
-    /// from the reference in the warning's `detail`.
-    NativeRecovery,
-    /// A `remote` worktree session started at the local head of a branch that
-    /// is ahead of `origin/<branch>`, so commits not on the remote are in the
-    /// worktree. The `detail` names both heads.
-    BranchAheadOfRemote,
-    /// The launched runtime release is newer than its package declares but
-    /// forward-compatible (at or beyond `below`, in the same major as
-    /// `min`), so it launches untested (#2917). The `message` names the
-    /// probed release and the declared `[min, below)` range.
-    RuntimeVersionUntested,
-    /// A kind this build does not know, sent by a newer daemon. Decoding a
-    /// [`SessionInfo`] drops warnings of this kind, and serializing it fails,
-    /// so it never reaches a display or a re-emitted document.
-    #[serde(other, skip_serializing)]
-    #[cfg_attr(feature = "ts", ts(skip))]
-    Unknown,
-}
-
-/// A non-fatal warning surfaced for a session.
-///
-/// Carries a machine-readable [`kind`](Self::kind), a human-readable summary,
-/// and optional raw detail (e.g. trimmed git output) for debugging. Never
-/// contains secrets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "SessionWarning.ts"))]
-pub struct SessionWarning {
-    /// Machine-readable warning kind.
-    pub kind: SessionWarningKind,
-    /// Human-readable summary of what happened and what was done instead.
-    pub message: String,
-    /// Optional longer detail (e.g. trimmed git stderr) for diagnostics.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
-    pub detail: Option<String>,
-}
-
 /// Decodes [`SessionInfo::warnings`], dropping the warnings of a kind this
 /// build does not know.
 fn known_warnings<'de, D>(deserializer: D) -> Result<Vec<SessionWarning>, D::Error>
@@ -4167,6 +4106,13 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts", ts(optional, as = "Option<bool>"))]
     pub skip_repo_hooks: bool,
+    /// The sandbox the session runs in, for its whole life; absent for a
+    /// session on the host. While it is present, [`Self::cwd`] is a path
+    /// inside the machine. Boxed, because `SessionInfo` is held across many
+    /// awaits and most sessions have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional, as = "Option<crate::SessionSandbox>"))]
+    pub sandbox: Option<Box<crate::SessionSandbox>>,
     /// Nearest flagged ancestor isolating this session's attention, set only
     /// on `session.list` responses. `Some` names the ancestor carrying
     /// [`ATTENTION_CHILDREN_METADATA_KEY`] set to [`ATTENTION_CHILDREN_ISOLATE`];
@@ -4883,52 +4829,6 @@ impl SessionRetentionReason {
     }
 }
 
-/// Why a retention sweep refused a session whose age already matched the policy.
-///
-/// A sweep is unattended, so it removes a pohunek-owned worktree only when it
-/// can prove the checkout holds nothing that removal would destroy. Every hold
-/// below keeps the session and its worktree until an operator removes them
-/// deliberately with `session rm`, which is unaffected by these rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "SessionRetentionHold.ts"))]
-#[serde(rename_all = "snake_case", remote = "Self")]
-pub enum SessionRetentionHold {
-    /// The owned worktree has uncommitted changes to tracked files.
-    WorktreeUncommitted,
-    /// The owned worktree has untracked files.
-    WorktreeUntracked,
-    /// The owned worktree's commits are contained in no other branch, remote
-    /// branch or tag.
-    WorktreeUnpushed,
-    /// The owned worktree's state could not be determined, so the sweep fails
-    /// closed and keeps it.
-    WorktreeUnknown,
-    /// A value a newer daemon sent that this build does not know. Only the
-    /// client's [`tolerant`](crate::tolerant) decode produces it; plain decoding
-    /// rejects the value and the daemon never holds or emits one.
-    #[doc(hidden)]
-    #[serde(rename = "unknown", skip_deserializing)]
-    #[cfg_attr(feature = "ts", ts(skip))]
-    Unknown,
-}
-
-crate::tolerant_enum!(SessionRetentionHold);
-
-impl SessionRetentionHold {
-    /// Returns the stable wire string.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::WorktreeUncommitted => "worktree_uncommitted",
-            Self::WorktreeUntracked => "worktree_untracked",
-            Self::WorktreeUnpushed => "worktree_unpushed",
-            Self::WorktreeUnknown => "worktree_unknown",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
 /// One session a retention sweep matched, whether it removed it or held it back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -5095,37 +4995,6 @@ pub struct SessionAdoptResult {
     pub session: SessionInfo,
 }
 
-/// Parameters for `session.diff`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "SessionDiffParams.ts"))]
-pub struct SessionDiffParams {
-    /// Session whose worktree should be diffed against its base.
-    pub session_id: SessionId,
-    /// Explicit base ref to diff against. `None` defers to the worktree
-    /// binding's recorded base branch, then the repository's default branch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts", ts(optional))]
-    pub base: Option<String>,
-}
-
-/// Result returned by `session.diff`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[cfg_attr(feature = "ts", ts(export, export_to = "SessionDiffResult.ts"))]
-pub struct SessionDiffResult {
-    /// Unified diff text of the session's worktree against `base`. May be
-    /// truncated at a file boundary; see [`Self::truncated`].
-    pub diff: String,
-    /// Base ref the diff was actually computed against: the caller's explicit
-    /// `base` when given, otherwise the resolved worktree/repository default.
-    pub base: String,
-    /// Whether `diff` was cut short at a file boundary to stay within
-    /// [`crate::MAX_SESSION_DIFF_BYTES`]. When `true`, later files in the
-    /// change set are omitted from `diff` entirely.
-    pub truncated: bool,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5189,6 +5058,7 @@ mod tests {
             exit_code: None,
             agent_options: std::collections::BTreeMap::new(),
             skip_repo_hooks: false,
+            sandbox: None,
         }
     }
 
@@ -5432,55 +5302,5 @@ mod tests {
             serde_json::to_string(&typed).expect("typed json string"),
             serde_json::to_string(&legacy).expect("legacy json string")
         );
-    }
-
-    #[test]
-    fn diff_params_omit_base_when_absent() {
-        // Without an explicit base the wire form carries only the session id,
-        // so an older daemon that predates `base` still parses the request.
-        let bare = SessionDiffParams {
-            session_id: SessionId("s-1".to_owned()),
-            base: None,
-        };
-        let value = serde_json::to_value(&bare).expect("serialize");
-        assert_eq!(value, serde_json::json!({ "session_id": "s-1" }));
-        let parsed: SessionDiffParams =
-            serde_json::from_value(serde_json::json!({ "session_id": "s-1" })).expect("parse");
-        assert_eq!(parsed, bare);
-    }
-
-    #[test]
-    fn diff_params_round_trip_with_explicit_base() {
-        let with_base = SessionDiffParams {
-            session_id: SessionId("s-1".to_owned()),
-            base: Some("main".to_owned()),
-        };
-        let value = serde_json::to_value(&with_base).expect("serialize");
-        assert_eq!(
-            value,
-            serde_json::json!({ "session_id": "s-1", "base": "main" })
-        );
-        let parsed: SessionDiffParams = serde_json::from_value(value).expect("parse");
-        assert_eq!(parsed, with_base);
-    }
-
-    #[test]
-    fn diff_result_round_trips_all_fields() {
-        let result = SessionDiffResult {
-            diff: "diff --git a/f b/f\n".to_owned(),
-            base: "main".to_owned(),
-            truncated: true,
-        };
-        let value = serde_json::to_value(&result).expect("serialize");
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "diff": "diff --git a/f b/f\n",
-                "base": "main",
-                "truncated": true,
-            })
-        );
-        let parsed: SessionDiffResult = serde_json::from_value(value).expect("parse");
-        assert_eq!(parsed, result);
     }
 }
