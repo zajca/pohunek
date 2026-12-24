@@ -577,6 +577,20 @@ impl SessionRegistry {
         Ok(staged)
     }
 
+    /// Refuses to hand the staged move `move_id` to this host where a sandbox
+    /// is required by now, by the project or by what arrived.
+    pub(super) async fn refuse_sandboxed_staged(&self, move_id: &str) -> Result<(), ProtocolError> {
+        let directory = self.move_root()?.join(move_id);
+        let prepared = blocking(move || read_file::<Prepared>(&directory, PREPARED_FILE)).await?;
+        let Some(Prepared { worktree, .. }) = prepared else {
+            return Err(refused("move_blocked", "the staged move cannot be read"));
+        };
+        let project = worktree.project_id.as_deref().unwrap_or_default();
+        self.refuse_sandboxed_arrival(project, &worktree.repository)
+            .await?;
+        self.refuse_sandboxed_arrival(project, &worktree.path).await
+    }
+
     /// Refuses a moved session where `directory` requires a sandbox.
     async fn refuse_sandboxed_arrival(
         &self,

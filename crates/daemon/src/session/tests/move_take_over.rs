@@ -1970,3 +1970,91 @@ async fn a_later_revoked_move_hides_neither_an_expired_archive_nor_its_end() {
         stop.cancel();
     }
 }
+
+/// A taken copy removed before the owner heard of the take-over withdraws it:
+/// the owner keeps the session, however far its own move had come.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_take_over_of_a_staged_move_leaves_the_owner_its_session() {
+    for halt in [Halt::Releasing, Halt::Staged] {
+        let mut pair = prepared(&format!("withdrawn-{halt:?}")).await;
+        let moved = dies_moving(&pair, halt).await;
+        take(&pair, &silent(), true).await.expect("take over");
+        started(&pair.target, &moved).await;
+        pair.target.registry.stop(&session()).await.expect("stop");
+        pair.target
+            .registry
+            .remove_with_consent(&session(), UnconfirmedCleanup::Refuse, false)
+            .await
+            .expect("remove the taken copy");
+
+        source_returns(&mut pair).await;
+
+        assert_eq!(
+            custody(&pair.source),
+            Some((CustodyState::Owner, 1)),
+            "{halt:?}"
+        );
+        pair.stop.cancel();
+    }
+}
+
+/// A staged move waits for days; what the owner set here meanwhile holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_move_is_not_taken_over_where_a_sandbox_is_now_required() {
+    let pair = prepared("staged-sandbox").await;
+    dies_moving(&pair, Halt::Staged).await;
+    super::move_preflight::require_sandbox(&pair.target.repo);
+
+    let refused = take(&pair, &silent(), true)
+        .await
+        .expect_err("the session would run on the host");
+
+    assert!(refused.contains("sandbox_required"), "{refused}");
+    assert_eq!(custody(&pair.target), None, "nothing was taken over");
+    pair.stop.cancel();
+}
+
+/// The worktree a move is arriving in stays until the move is settled.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_worktree_a_move_is_arriving_in_is_not_removed() {
+    let pair = prepared("arriving-worktree").await;
+    let kept = worktree(&pair.source).await;
+    let project = pair
+        .source
+        .registry
+        .inspect(&session())
+        .await
+        .expect("session")
+        .project_id
+        .expect("a project");
+    let away = driver(&pair.source, &pair.target_id, pair.port)
+        .move_session(session(), &pair.target_id, false, owner(false, false))
+        .await
+        .expect("move")
+        .move_id
+        .expect("a move");
+    assert_eq!(ended(&pair.source, &away).await, MoveStep::Away);
+    started(&pair.target, &away).await;
+    pair.target.registry.stop(&session()).await.expect("stop");
+    let back = moves_home(&pair, Some(Halt::Staged)).await;
+    wait_until("the move to be staged here", || async {
+        (record_of(&pair.source, &back).step == MoveStep::Staged).then_some(())
+    })
+    .await;
+
+    let refused = pair
+        .source
+        .registry
+        .remove_worktree(&kept)
+        .await
+        .expect_err("a move is arriving in it");
+    assert_eq!(refused.code, "session_moving");
+    pair.source
+        .registry
+        .remove_project(&project, true)
+        .await
+        .expect("prune");
+
+    assert!(kept.exists(), "the worktree stays");
+    pair.stop.cancel();
+}

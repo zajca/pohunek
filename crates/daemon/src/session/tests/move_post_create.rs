@@ -94,6 +94,30 @@ async fn a_kept_worktree_is_not_prepared_again() {
     stop.cancel();
 }
 
+/// The hook a moved session still owes does not run where a sandbox is now
+/// required: it would run on the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owed_post_create_does_not_run_where_a_sandbox_is_now_required() {
+    let source = Target::new("hook-sandbox-source");
+    let target = Target::with_host_post_create("hook-sandbox-target", true);
+    fs::write(target.root.join("fail"), "").expect("make the hook fail");
+    let stop = CancellationToken::new();
+    let moved = move_over(&source, &target, &stop).await;
+    assert_eq!(started(&target, &moved).await, MoveStep::StartFailed);
+    fs::remove_file(target.root.join("fail")).expect("mend the hook");
+    super::move_preflight::require_sandbox(&target.repo);
+
+    let refused = target
+        .registry
+        .resume(&session())
+        .await
+        .expect_err("nothing of it runs on the host");
+
+    assert_eq!(refused.code, "sandbox_required", "{refused:?}");
+    assert_eq!(prepared(&target), 1, "the hook did not run again");
+    stop.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_required_post_create_that_fails_holds_the_agent_until_a_resume_runs_it() {
     let source = Target::new("hook-fail-source");

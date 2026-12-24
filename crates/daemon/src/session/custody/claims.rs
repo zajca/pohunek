@@ -348,7 +348,7 @@ fn known_claim(held: Held<'_>, moves: &[MoveRecord], own: &HostRef) -> OwnerClai
     }
     let committed = moves
         .iter()
-        .filter(|record| record.outcome == Some(MoveOutcome::Committed))
+        .filter(|record| record.answered() == Some(MoveOutcome::Committed))
         .map(|record| OwnerClaim {
             epoch: record.epoch_to,
             owner: match record.role {

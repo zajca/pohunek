@@ -52,9 +52,6 @@ impl SessionRegistry {
             return Ok(nothing);
         };
         let interrupted = record.post_create == Some(PostCreate::Started);
-        self.write_post_create(&move_id, PostCreate::Started)
-            .await?;
-
         let Some(manager) = self.inner.worktree.clone() else {
             return Err(runtime_error(
                 "worktree_unsupported",
@@ -72,6 +69,16 @@ impl SessionRegistry {
                 )
             })?;
         let search_path = self.refreshed_search_path().await;
+        // The hook runs on the host, which a required sandbox does not allow.
+        self.refuse_where_required(
+            &binding.path,
+            binding.project_id.as_deref(),
+            false,
+            &search_path,
+        )
+        .await?;
+        self.write_post_create(&move_id, PostCreate::Started)
+            .await?;
         let ran = tokio::task::spawn_blocking(move || {
             let layer = RepoHookLayer::of_session(binding.skip_repo_hooks);
             manager.run_moved_post_create(&binding, layer, &search_path)

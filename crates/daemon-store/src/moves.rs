@@ -197,6 +197,27 @@ pub struct MoveRecord {
     pub post_create: Option<PostCreate>,
 }
 
+impl MoveRecord {
+    /// A take-over whose copy was removed before the owner heard of it: the
+    /// commit it recorded stands for nothing.
+    #[must_use]
+    pub fn withdrawn(&self) -> bool {
+        self.role == MoveRole::Target
+            && self.step == MoveStep::Revoked
+            && self.outcome == Some(MoveOutcome::Committed)
+    }
+
+    /// The outcome this host answers for the move, `None` while it is open.
+    #[must_use]
+    pub fn answered(&self) -> Option<MoveOutcome> {
+        if self.withdrawn() {
+            Some(MoveOutcome::Revoked)
+        } else {
+            self.outcome
+        }
+    }
+}
+
 /// Result of [`Store::commit_move`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitResult {
@@ -422,7 +443,7 @@ impl Store {
         else {
             return Ok(CommitResult::Refused(CommitRefusal::Unknown));
         };
-        if let Some(outcome) = current.outcome {
+        if let Some(outcome) = current.answered() {
             return Ok(if self.resync(&snapshot)? {
                 CommitResult::Settled(outcome)
             } else {
@@ -527,7 +548,7 @@ impl Store {
                 "a move is resolved by its target only",
             ));
         }
-        if let Some(outcome) = settled.outcome {
+        if let Some(outcome) = settled.answered() {
             return Ok(if self.resync(&snapshot)? {
                 ResolveResult::Settled(outcome)
             } else {
@@ -685,10 +706,7 @@ fn highest_epoch(records: &Records, session_id: &str) -> u64 {
         .iter()
         .filter(|entry| {
             entry.record.session_id == session_id
-                && entry.record.outcome == Some(MoveOutcome::Committed)
-                // A take-over that was withdrawn before its owner heard of it.
-                && !(entry.record.role == MoveRole::Target
-                    && entry.record.step == MoveStep::Revoked)
+                && entry.record.answered() == Some(MoveOutcome::Committed)
         })
         .map(|entry| entry.record.epoch_to);
     let taken_back = records

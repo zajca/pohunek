@@ -12,6 +12,7 @@ use tracing::warn;
 use super::custody::unnamed_host;
 use super::rights::descends_from;
 use super::{custody, runtime_error, SessionRegistry};
+use crate::store::MoveRole;
 use crate::worktree::{canonical_or_original, PruneRequest, RemovalLimit, RemoveOne};
 
 /// Why a removal did not happen.
@@ -120,12 +121,39 @@ impl SessionRegistry {
             .collect()
     }
 
+    /// The worktrees of sessions that a move is arriving in: it may commit into
+    /// them, so each stays until the move is settled.
+    async fn arriving_worktrees(&self) -> Result<Vec<(PathBuf, String)>, ProtocolError> {
+        // A registry without a store has never recorded a move.
+        if self.inner.store.is_none() {
+            return Ok(Vec::new());
+        }
+        let arriving: HashSet<String> = self
+            .load_moves()
+            .await?
+            .into_iter()
+            .filter(|record| record.role == MoveRole::Target && record.outcome.is_none())
+            .map(|record| record.session_id)
+            .collect();
+        Ok(self
+            .list_raw()
+            .await
+            .into_iter()
+            .filter(|session| arriving.contains(&session.id.0))
+            .filter_map(|session| {
+                session
+                    .worktree_path
+                    .map(|path| (canonical_or_original(&path), session.id.0))
+            })
+            .collect())
+    }
+
     /// What a prune leaves in place, canonical so that it matches the binder's
     /// paths.
-    async fn prune_holds(&self) -> Holds {
+    async fn prune_holds(&self) -> Result<Holds, ProtocolError> {
         // A live session, also one still starting up, holds its worktree; one
         // that runs in place has none.
-        let live = self
+        let mut live: Vec<(PathBuf, String)> = self
             .list_raw()
             .await
             .into_iter()
@@ -136,13 +164,14 @@ impl SessionRegistry {
                     .map(|path| (canonical_or_original(&path), session.id.0))
             })
             .collect();
+        live.extend(self.arriving_worktrees().await?);
         let newer = self
             .newer_work_worktrees()
             .await
             .into_iter()
             .map(|(path, session)| (path, session.id.0))
             .collect();
-        Holds { live, newer }
+        Ok(Holds { live, newer })
     }
 
     /// [`Self::remove_project`] for the process tree of `caller`; `None` is the
@@ -181,7 +210,7 @@ impl SessionRegistry {
         // Gathered up front: the session map is an async lock that cannot be
         // taken inside `spawn_blocking`.
         let holds = if prune_worktrees {
-            self.prune_holds().await
+            self.prune_holds().await?
         } else {
             Holds::default()
         };
@@ -303,6 +332,14 @@ impl SessionRegistry {
             .any(|worktree_path| canonical_or_original(&worktree_path) == target);
         if in_use {
             return Err(ProtocolError::worktree_in_use().into());
+        }
+        if self
+            .arriving_worktrees()
+            .await?
+            .iter()
+            .any(|(held, _)| *held == target)
+        {
+            return Err(ProtocolError::session_moving().into());
         }
         // Work only this copy of a moved session holds goes with the session,
         // when a person says so, and no other way.

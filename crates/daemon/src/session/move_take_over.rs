@@ -448,6 +448,8 @@ impl SessionRegistry {
         if self.take_over_plan(id).await?.from != held.from {
             return Err(refused("preparation_changed"));
         }
+        // The move may have waited for days: what the owner set since holds.
+        self.refuse_sandboxed_staged(move_id).await?;
         let Some(mut record) = self.find_move(move_id).await? else {
             return Err(refused("preparation_changed"));
         };
