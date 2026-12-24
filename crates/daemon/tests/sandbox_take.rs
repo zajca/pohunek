@@ -258,6 +258,26 @@ async fn a_crash_after_an_export_keeps_the_disk(
     let held = refused(local, method::SESSION_REMOVE, json!(id)).await;
     let step = held.recover.clone().unwrap_or_default();
     assert!(!step.contains("session resume"), "{held:?}");
+
+    // The next run is cut before anything comes out of it: every process of
+    // the session at once, so that nothing is left to export.
+    let _: protocol::SessionResumeResult = call(local, method::SESSION_RESUME, json!(id)).await;
+    type_line(
+        local,
+        socket,
+        id,
+        "echo lost > lost; printf wr-%s lost",
+        "wr-lost",
+    )
+    .await;
+    let every: Vec<String> = processes_naming(&id.0)
+        .into_iter()
+        .map(|(pid, _)| pid.to_string())
+        .collect();
+    kill(&every, &id.0).await;
+    let held = refused(local, method::SESSION_REMOVE, json!(id)).await;
+    let step = held.recover.clone().unwrap_or_default();
+    assert!(step.contains("session resume"), "{held:?}");
     let _: protocol::SessionResumeResult = call(local, method::SESSION_RESUME, json!(id)).await;
     type_line(
         local,
@@ -283,26 +303,29 @@ async fn a_crash_after_an_export_keeps_the_disk(
         .find(|(_, arguments)| arguments.iter().any(|argument| argument == "--session-id"))
         .expect("the worker of the session")
         .0;
-    let status = std::process::Command::new("kill")
-        .args(["-KILL", &worker.to_string()])
-        .status()
-        .expect("run kill");
-    assert!(status.success(), "{status}");
-    pohunek_test_support::wait::wait_until("no process of the session", || async {
-        processes_naming(&id.0).is_empty().then_some(())
-    })
-    .await;
+    kill(&[worker.to_string()], &id.0).await;
 
     let held = refused(local, method::SESSION_REMOVE, json!(id)).await;
     assert_eq!(held.code, "sandbox_work_not_taken", "{held:?}");
-    // The disk has more than the run before the crash ended with.
-    let step = held.recover.clone().unwrap_or_default();
-    assert!(step.contains("session resume"), "{held:?}");
     let _: protocol::SessionRemoveResult = call(
         local,
         method::SESSION_REMOVE_DISCARDING_WORK,
         json!({"session_id": id}),
     )
+    .await;
+}
+
+/// Kills `processes` of session `id` and waits until none of it is left.
+async fn kill(processes: &[String], id: &str) {
+    let status = std::process::Command::new("kill")
+        .arg("-KILL")
+        .args(processes)
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "{status}");
+    pohunek_test_support::wait::wait_until("no process of the session", || async {
+        processes_naming(id).is_empty().then_some(())
+    })
     .await;
 }
 
