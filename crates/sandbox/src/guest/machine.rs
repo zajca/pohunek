@@ -133,6 +133,7 @@ fn run() -> io::Result<()> {
             program,
             size,
             network,
+            login,
             checkout,
             user,
             tools,
@@ -141,7 +142,7 @@ fn run() -> io::Result<()> {
                 &mut control,
                 &program,
                 size,
-                network,
+                Ports { network, login },
                 checkout.as_ref(),
                 user.as_ref(),
                 &tools,
@@ -489,13 +490,22 @@ pub(crate) fn dial(port: VsockPort) -> io::Result<File> {
     Ok(File::from(stream))
 }
 
+/// The guest ports the host asked it to use.
+#[derive(Clone, Copy)]
+struct Ports {
+    /// Carry the program's network to the host.
+    network: bool,
+    /// Forward the login listener to the host.
+    login: bool,
+}
+
 /// Runs `program` on a new terminal and returns its exit status and the bytes
 /// of terminal output sent to the host.
 fn serve(
     control: &mut File,
     program: &Program,
     size: Size,
-    network: bool,
+    ports: Ports,
     checkout: Option<&Checkout>,
     user: Option<&GuestUser>,
     tools: &[ToolFolders],
@@ -519,8 +529,11 @@ fn serve(
     if let Some(checkout) = checkout {
         check_out(checkout, user)?;
     }
-    if network {
+    if ports.network {
         crate::network::start(dial)?;
+    }
+    if ports.login {
+        crate::login::start(dial)?;
     }
     if let Some((_, path)) = program
         .env

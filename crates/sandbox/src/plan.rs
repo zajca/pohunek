@@ -174,6 +174,16 @@ impl VsockPort {
     }
 }
 
+/// Where the guest reaches the host's login service, and what names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginUse {
+    /// Path of the host's login service socket.
+    pub path: PathBuf,
+    /// Name of the login service.
+    pub id: String,
+}
+
 /// The machine of one instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,6 +212,9 @@ pub struct Plan {
     pub user: Option<GuestUser>,
     /// What the guest reaches on the network; without it there is none.
     pub network: Option<Policy>,
+    /// The host's login service the guest reaches; without it there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<LoginUse>,
     /// Ports the guest reaches.
     pub vsock: Vec<VsockPort>,
     /// Virtual processors.
@@ -270,6 +283,15 @@ impl Plan {
         if self.network.is_some() != self.vsock.contains(&VsockPort::Net) {
             return Err(PlanError::NetworkPort);
         }
+        if self.login.is_some() != self.vsock.contains(&VsockPort::Login) {
+            return Err(PlanError::LoginPort);
+        }
+        if let Some(login) = &self.login {
+            check_path(&login.path)?;
+            if login.id.is_empty() {
+                return Err(PlanError::LoginId);
+            }
+        }
         for (index, port) in self.vsock.iter().enumerate() {
             if self.vsock[..index].contains(port) {
                 return Err(PlanError::RepeatedPort(*port));
@@ -337,7 +359,101 @@ pub enum PlanError {
     /// A network policy without its port, or the other way round.
     #[error("the plan needs both a network policy and the net port, or neither")]
     NetworkPort,
+    /// A login use without its port, or the other way round.
+    #[error("the plan needs both a login use and the login port, or neither")]
+    LoginPort,
+    /// The login use names no service.
+    #[error("the login use has no id")]
+    LoginId,
     /// A port is listed twice.
     #[error("port {0:?} is listed twice")]
     RepeatedPort(VsockPort),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest() -> Digest {
+        Digest::new("a".repeat(DIGEST_HEX_BYTES)).expect("digest")
+    }
+
+    fn artifact(path: &str) -> Artifact {
+        Artifact {
+            path: PathBuf::from(path),
+            sha256: digest(),
+        }
+    }
+
+    fn plan() -> Plan {
+        Plan {
+            instance: InstanceId::new("instance").expect("instance id"),
+            kernel: artifact("/images/kernel"),
+            initrd: artifact("/images/initrd"),
+            read_only_disks: vec![artifact("/images/root.img")],
+            session_disk: PathBuf::from("/state/session.ext4"),
+            session_disk_mib: 256,
+            checkout: None,
+            tool_disks: Vec::new(),
+            user: None,
+            network: None,
+            login: None,
+            vsock: vec![VsockPort::Control, VsockPort::Terminal],
+            cpus: 1,
+            memory_mib: 512,
+        }
+    }
+
+    fn login(path: &str, id: &str) -> LoginUse {
+        LoginUse {
+            path: PathBuf::from(path),
+            id: id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_login_use_needs_its_port() {
+        let mut with_login = plan();
+        with_login.login = Some(login("/state/login.sock", "service"));
+        assert_eq!(with_login.validate(), Err(PlanError::LoginPort));
+
+        let mut with_port = plan();
+        with_port.vsock.push(VsockPort::Login);
+        assert_eq!(with_port.validate(), Err(PlanError::LoginPort));
+    }
+
+    #[test]
+    fn a_login_use_with_its_port_validates() {
+        let mut plan = plan();
+        plan.login = Some(login("/state/login.sock", "service"));
+        plan.vsock.push(VsockPort::Login);
+        assert_eq!(plan.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_login_use_needs_an_id() {
+        let mut plan = plan();
+        plan.login = Some(login("/state/login.sock", ""));
+        plan.vsock.push(VsockPort::Login);
+        assert_eq!(plan.validate(), Err(PlanError::LoginId));
+    }
+
+    #[test]
+    fn a_login_use_needs_a_direct_absolute_path() {
+        let mut plan = plan();
+        plan.login = Some(login("state/login.sock", "service"));
+        plan.vsock.push(VsockPort::Login);
+        assert_eq!(
+            plan.validate(),
+            Err(PlanError::Path(PathBuf::from("state/login.sock")))
+        );
+    }
+
+    #[test]
+    fn a_login_use_is_optional_in_a_plan() {
+        let json = serde_json::to_value(plan()).expect("serialize");
+        assert!(json.get("login").is_none());
+        let read: Plan = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(read, plan());
+    }
 }

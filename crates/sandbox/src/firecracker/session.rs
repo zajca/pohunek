@@ -196,6 +196,7 @@ pub(super) fn serve(
             program,
             size: size(),
             network,
+            login: false,
             checkout,
             user,
             tools,

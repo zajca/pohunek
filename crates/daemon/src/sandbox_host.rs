@@ -490,6 +490,7 @@ impl SandboxHost {
             user: self.guest_user(),
             tool_disks,
             network: Some(self.config.network.clone()),
+            login: None,
             vsock: vec![
                 VsockPort::Control,
                 VsockPort::Terminal,

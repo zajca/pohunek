@@ -73,6 +73,7 @@ impl Program {
                 cols: u16::MAX,
             },
             network: false,
+            login: false,
             checkout: None,
             user: Some(GuestUser {
                 name: "a".repeat(MAX_USER_NAME_BYTES),
@@ -179,6 +180,9 @@ pub enum HostMessage {
         size: Size,
         /// Whether the guest sets up its network.
         network: bool,
+        /// Whether the guest forwards a login listener to the login port.
+        #[serde(default)]
+        login: bool,
         /// The repository it works in, from the seed disk.
         checkout: Option<Checkout>,
         /// Who it runs as; absent for the guest's root.
@@ -236,6 +240,15 @@ pub enum GuestMessage {
         /// The programs that did not start.
         failed: Vec<ToolProbeFailure>,
     },
+}
+
+/// How much of the login port a session used so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginUsage {
+    /// Requests the host service carried.
+    pub requests: u64,
+    /// Requests the host service refused.
+    pub refused: u64,
 }
 
 /// Writes `message`, refusing one longer than `limit`.

@@ -37,6 +37,6 @@ pub use contract::{
 };
 pub use host::{jail_refusal, Vendor};
 pub use plan::{
-    Artifact, Digest, InstanceId, Plan, PlanError, VsockPort, MAX_CPUS, MAX_MEMORY_MIB,
+    Artifact, Digest, InstanceId, LoginUse, Plan, PlanError, VsockPort, MAX_CPUS, MAX_MEMORY_MIB,
     MIN_MEMORY_MIB,
 };

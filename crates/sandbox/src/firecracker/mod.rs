@@ -384,6 +384,7 @@ impl Firecracker {
             user: None,
             tool_disks: Vec::new(),
             network: None,
+            login: None,
             vsock: vec![crate::VsockPort::Control, crate::VsockPort::Terminal],
             cpus: CHECK_CPUS,
             memory_mib: CHECK_MEMORY_MIB,
