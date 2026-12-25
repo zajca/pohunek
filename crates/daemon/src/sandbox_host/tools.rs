@@ -26,9 +26,9 @@ use sha2::{Digest as _, Sha256};
 use super::{create_private_directory, unavailable, Budget, SandboxHost, Work};
 
 /// What the last build of tool disks left out, in their directory.
-const NOTES: &str = "left-out.json";
+pub(super) const NOTES: &str = "left-out.json";
 /// Directory of the tool disks, under the sandbox directory.
-const TOOLS: &str = "tools";
+pub(super) const TOOLS: &str = "tools";
 /// Marks the tree a tool disk is written from, ahead of the process and the
 /// number of its build.
 const TREE: &str = ".tree-";
@@ -1326,14 +1326,19 @@ impl SandboxHost {
 
     /// Builds the disks of the known tools ahead of the first session, which
     /// then waits only for what changed. What is left out is said at a create.
-    pub(super) async fn build_known_tools(&self, images: &Images) {
+    pub(super) async fn build_known_tools(&self, images: &Images) -> Vec<ToolDisk> {
         let mut notes = Vec::new();
-        if let Err(error) = self.tool_disks(images, None, &mut notes, None).await {
-            tracing::warn!(error = %error.msg, "the tool disks are not built");
+        let mut disks = Vec::new();
+        match self.tool_disks(images, None, &mut notes, None).await {
+            Ok(built) => disks = built,
+            Err(error) => {
+                tracing::warn!(error = %error.msg, "the tool disks are not built");
+            }
         }
         for note in notes {
             tracing::info!(note = %note.escape_debug(), "a tool folder is not in the sandbox");
         }
+        disks
     }
 
     /// What `doctor` says about the folders of `[sandbox] read`: the refusal
@@ -1792,14 +1797,6 @@ impl SandboxHost {
             Ok(reply) => Err((None, format!("its disk cannot be written: {reply:?}"))),
             Err(error) => Err((None, error.msg)),
         }
-    }
-
-    /// What of the owner's tools the last build left out.
-    pub(super) fn left_out_tools(&self) -> Vec<String> {
-        fs::read(self.config.directory.join(TOOLS).join(NOTES))
-            .ok()
-            .and_then(|notes| serde_json::from_slice(&notes).ok())
-            .unwrap_or_default()
     }
 
     /// The toolchain the project pins at the commit `work` starts from.

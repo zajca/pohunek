@@ -10,6 +10,7 @@ pub(crate) mod budget;
 mod config;
 mod kernel;
 mod pins;
+mod probe;
 mod results;
 mod seed;
 mod tools;
@@ -254,7 +255,11 @@ impl SandboxHost {
     /// Returns a `sandbox_unavailable` error when the host cannot be asked.
     pub async fn status(&self) -> Result<SandboxStatus, ProtocolError> {
         let status = self.standing(None).await?;
-        Ok(self.described(status))
+        if status.state != SandboxSetupState::Ready {
+            return Ok(self.described(status));
+        }
+        let images = self.files().await.ok().map(|files| files.images);
+        Ok(self.described_with(status, images.as_ref()))
     }
 
     /// [`Self::status_for_launch_with_budget`] without a create budget.
@@ -283,14 +288,16 @@ impl SandboxHost {
         if let Some(status) = self.refused() {
             return Ok(self.described(status));
         }
+        let mut images = None;
         {
             let _turn = lock_within(&self.turn, budget, "the sandbox turn lock").await?;
             if let Ok(files) = self.files().await {
                 self.recheck(&files, budget).await?;
+                images = Some(files.images);
             }
         }
         let status = self.standing(budget).await?;
-        Ok(self.described(status))
+        Ok(self.described_with(status, images.as_ref()))
     }
 
     /// Runs the checks of the setup again when the host was set up and they no
@@ -340,6 +347,22 @@ impl SandboxHost {
         }
     }
 
+    /// `described`, with what the tool disks leave out as the cache and the
+    /// disks give it. Reads files only.
+    fn described_with(&self, status: SandboxStatus, images: Option<&Images>) -> SandboxStatus {
+        let status = self.described(status);
+        if status.state != SandboxSetupState::Ready {
+            return status;
+        }
+        let Some(images) = images else {
+            return status;
+        };
+        SandboxStatus {
+            tools_left_out: self.left_out_tools(images),
+            ..status
+        }
+    }
+
     async fn standing(&self, budget: Option<Budget>) -> Result<SandboxStatus, ProtocolError> {
         if let Some(status) = self.refused() {
             return Ok(status);
@@ -353,12 +376,7 @@ impl SandboxHost {
         let mut found = None;
         if missing.is_empty() {
             match self.ask(&files.images, Action::Probe, budget).await? {
-                Reply::Ready { version } => {
-                    return Ok(SandboxStatus {
-                        tools_left_out: self.left_out_tools(),
-                        ..ready(version)
-                    })
-                }
+                Reply::Ready { version } => return Ok(ready(version)),
                 // A damaged file has to be fetched again.
                 reply => {
                     found = Some(reply);
@@ -787,12 +805,16 @@ impl SandboxHost {
             return Ok(self.described(status));
         }
         let build = self.build.lock().await;
-        self.build_known_tools(&files.images).await;
+        let disks = self.build_known_tools(&files.images).await;
+        self.probe_tools(&files.images, &disks).await;
         drop(build);
-        Ok(self.described(SandboxStatus {
-            tools_left_out: self.left_out_tools(),
-            ..status
-        }))
+        Ok(self.described_with(
+            SandboxStatus {
+                tools_left_out: Vec::new(),
+                ..status
+            },
+            Some(&files.images),
+        ))
     }
 
     /// Writes the ramdisk and runs the provider's setup over the installed
