@@ -86,6 +86,8 @@ pub(crate) fn config(directory: &Path, supervisor: PathBuf, guest: PathBuf) -> S
             memory_mib: 512,
             disk_mib: 256,
         },
+        network: pohunek_sandbox::egress::Policy::default(),
+        config_error: None,
     }
 }
 

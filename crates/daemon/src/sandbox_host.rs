@@ -7,6 +7,7 @@
 // Rust guideline compliant 2026-12-22
 
 pub(crate) mod budget;
+mod config;
 mod kernel;
 mod pins;
 mod results;
@@ -104,6 +105,12 @@ pub struct SandboxHostConfig {
     pub tool_spare_bytes: u64,
     /// Root of the host's file system, below which its kernel release is read.
     pub host_root: PathBuf,
+    /// What a session may reach, as the `[sandbox]` section of the service
+    /// file says.
+    pub network: Policy,
+    /// Why the `[sandbox]` section of the service file was refused, naming
+    /// the offending key. A host with a reason runs no sandboxed session.
+    pub config_error: Option<String>,
 }
 
 /// What a session's machine is given.
@@ -273,6 +280,9 @@ impl SandboxHost {
         &self,
         budget: Option<Budget>,
     ) -> Result<SandboxStatus, ProtocolError> {
+        if let Some(status) = self.refused() {
+            return Ok(self.described(status));
+        }
         {
             let _turn = lock_within(&self.turn, budget, "the sandbox turn lock").await?;
             if let Ok(files) = self.files().await {
@@ -331,6 +341,9 @@ impl SandboxHost {
     }
 
     async fn standing(&self, budget: Option<Budget>) -> Result<SandboxStatus, ProtocolError> {
+        if let Some(status) = self.refused() {
+            return Ok(status);
+        }
         let _turn = lock_within(&self.turn, budget, "the sandbox turn lock").await?;
         let files = match self.files().await {
             Ok(files) => files,
@@ -401,6 +414,9 @@ impl SandboxHost {
         work: &Work,
         budget: Budget,
     ) -> Result<Prepared, ProtocolError> {
+        if let Some(refusal) = self.refusal() {
+            return Err(refusal);
+        }
         let turn = lock_within(&self.turn, Some(budget), "the sandbox turn lock").await?;
         let not_ready = |status: Box<SandboxStatus>| {
             unavailable(
@@ -448,7 +464,7 @@ impl SandboxHost {
             checkout: Some(work.checkout.clone()),
             user: self.guest_user(),
             tool_disks,
-            network: Some(Policy::default()),
+            network: Some(self.config.network.clone()),
             vsock: vec![
                 VsockPort::Control,
                 VsockPort::Terminal,
@@ -665,6 +681,33 @@ impl SandboxHost {
         .await
         .map_err(|error| failed(error.to_string()))?
         .map_err(|error| failed(error.to_string()))
+    }
+
+    /// The status of a host whose `[sandbox]` section was refused, naming the
+    /// offending key, or `None` for a host that may run a sandbox.
+    fn refused(&self) -> Option<SandboxStatus> {
+        let error = self.refusal()?;
+        Some(SandboxStatus {
+            state: SandboxSetupState::Unavailable,
+            what: Some(error.msg),
+            remedy: error.recover,
+            version: None,
+            tools_left_out: Vec::new(),
+            downloads: Vec::new(),
+            limits: None,
+            image: None,
+            kernel_warning: None,
+        })
+    }
+
+    /// The refusal of a host whose `[sandbox]` section was refused, naming the
+    /// offending key.
+    fn refusal(&self) -> Option<ProtocolError> {
+        let reason = self.config.config_error.as_deref()?;
+        Some(unavailable(
+            &format!("the sandbox is not available: {reason}"),
+            "fix the [sandbox] section of the service file, then start the session again",
+        ))
     }
 
     /// The home of the owner, whose tools a sandbox gets.
