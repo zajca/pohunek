@@ -159,7 +159,7 @@ impl SandboxHost {
             seed,
             packs: results.join("objects/pack"),
         };
-        let (answer, complete) = match self.ask(&files.images, request).await? {
+        let (answer, complete) = match self.ask(&files.images, request, None).await? {
             Reply::Imported { answer, complete } => (answer, complete),
             Reply::NothingExported => return Ok(None),
             reply => return Err(refused(reply)),
@@ -205,7 +205,10 @@ impl SandboxHost {
     /// Returns a `sandbox_unavailable` error when the machine cannot be asked.
     pub async fn request_export(&self, id: &str) -> Result<bool, ProtocolError> {
         let (files, instance) = self.addressed(id).await?;
-        match self.ask(&files.images, Action::Export { instance }).await? {
+        match self
+            .ask(&files.images, Action::Export { instance }, None)
+            .await?
+        {
             Reply::Exported { published } => Ok(published),
             reply => Err(refused(reply)),
         }

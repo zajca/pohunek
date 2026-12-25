@@ -1722,7 +1722,7 @@ impl SandboxHost {
             repository: staged.0.clone(),
             disk: disk.to_path_buf(),
         };
-        let built = self.ask(images, request).await;
+        let built = self.ask(images, request, None).await;
         // The copy is of no use once the disk is written, or could not be.
         remove_staged(staged).await;
         match built {

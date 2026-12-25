@@ -4944,6 +4944,7 @@ impl SessionRegistry {
     /// Returns the committed session and the initial input still to deliver.
     #[expect(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "the create transaction receives the resolved agent, its frozen revision, the validated program and the launch-only secrets as separate owned values"
     )]
     async fn create_transaction(
@@ -4977,7 +4978,7 @@ impl SessionRegistry {
         if let Some(digest) = params.context_package_digest.as_ref() {
             self.verify_context_pin(digest).await?;
         }
-        self.require_ready_sandbox(&params).await?;
+        let sandbox_budget = self.require_ready_sandbox(&params).await?;
         let guard = self.lock_lifecycle(&id).await;
         let intent = create_intent_record(
             &id,
@@ -4992,7 +4993,14 @@ impl SessionRegistry {
         let mut worktree_source = None;
         let mut fetched_ref = None;
         let prepared = match self
-            .target_of(&id, &params, fallback_cwd, search_path, ask_repo_hooks)
+            .target_of(
+                &id,
+                &params,
+                fallback_cwd,
+                search_path,
+                ask_repo_hooks,
+                sandbox_budget,
+            )
             .await
         {
             Ok(mut target) => {

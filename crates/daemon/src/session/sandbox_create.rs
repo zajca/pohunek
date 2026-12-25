@@ -20,7 +20,7 @@ use super::sandbox::refuse_head_as_branch;
 use super::target::TargetResolution;
 use super::{runtime_error, SessionRegistry};
 use crate::agent::ResolvedAgent;
-use crate::sandbox_host::Work;
+use crate::sandbox_host::{Budget, Work};
 use crate::store::ProjectRecord;
 use crate::worktree::{StartPoint, WorktreeRequest};
 
@@ -161,9 +161,11 @@ impl SessionRegistry {
         fallback_cwd: PathBuf,
         search_path: &crate::runtime::SearchPath,
         ask_repo_hooks: bool,
+        sandbox_budget: Option<Budget>,
     ) -> Result<TargetResolution, ProtocolError> {
         if params.sandbox {
-            self.sandbox_target(id, params, search_path).await
+            self.sandbox_target(id, params, search_path, sandbox_budget)
+                .await
         } else {
             self.resolve_target(id, params, fallback_cwd, search_path, ask_repo_hooks)
                 .await
@@ -179,13 +181,14 @@ impl SessionRegistry {
     pub(super) async fn require_ready_sandbox(
         &self,
         params: &SessionNewParams,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Option<Budget>, ProtocolError> {
         let Some(host) = self.sandbox_host().filter(|_| params.sandbox) else {
-            return Ok(());
+            return Ok(None);
         };
-        let status = host.status_for_launch().await?;
+        let budget = host.start_budget();
+        let status = host.status_for_launch_with_budget(Some(budget)).await?;
         if status.state == protocol::SandboxSetupState::Ready {
-            return Ok(());
+            return Ok(Some(budget));
         }
         Err(unavailable(
             status.what.as_deref().unwrap_or("the sandbox is not ready"),
@@ -237,6 +240,7 @@ impl SessionRegistry {
         id: &SessionId,
         params: &SessionNewParams,
         search_path: &crate::runtime::SearchPath,
+        budget: Option<Budget>,
     ) -> Result<TargetResolution, ProtocolError> {
         let host = self.sandbox_host().ok_or_else(|| {
             unavailable(
@@ -280,13 +284,14 @@ impl SessionRegistry {
         let path = path_of.worktree_path(&id.0, &repo, &branch)?;
         let checkout = guest_checkout(&git, &repo, &path, &branch, &start).await?;
         let prepared = host
-            .prepare(
+            .prepare_with_budget(
                 &id.0,
                 &Work {
                     git: git.clone(),
                     repository: repo.clone(),
                     checkout,
                 },
+                budget.unwrap_or_else(|| host.start_budget()),
             )
             .await?;
         let mut warnings = start.warnings.clone();

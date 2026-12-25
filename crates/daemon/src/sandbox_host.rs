@@ -165,6 +165,37 @@ struct Files {
     ramdisk: Vec<u8>,
 }
 
+/// Locks `mutex`, waiting no longer than `budget` leaves when one is given.
+///
+/// # Errors
+///
+/// Returns a `sandbox_unavailable` error when the budget is spent or the lock
+/// is not free before it runs out.
+async fn lock_within<'a, T>(
+    mutex: &'a tokio::sync::Mutex<T>,
+    budget: Option<Budget>,
+    what: &str,
+) -> Result<tokio::sync::MutexGuard<'a, T>, ProtocolError> {
+    let Some(budget) = budget else {
+        return Ok(mutex.lock().await);
+    };
+    let left = budget.remaining();
+    if left.is_zero() {
+        return Err(unavailable(
+            &format!("sandbox create timed out waiting for {what}"),
+            "retry once the other sandbox operation finishes",
+        ));
+    }
+    tokio::time::timeout(left, mutex.lock())
+        .await
+        .map_err(|_elapsed| {
+            unavailable(
+                &format!("sandbox create timed out waiting for {what}"),
+                "retry once the other sandbox operation finishes",
+            )
+        })
+}
+
 impl SandboxHost {
     /// The owner as the program is inside: the daemon's own user, under the
     /// home the configuration names.
@@ -203,7 +234,6 @@ impl SandboxHost {
     }
 
     /// Starts the create budget this host was configured with.
-    #[expect(dead_code, reason = "create paths take the budget in the next commit")]
     #[must_use]
     pub(crate) fn start_budget(&self) -> Budget {
         Budget::start(self.config.create_budget, self.config.part_deadline)
@@ -216,36 +246,52 @@ impl SandboxHost {
     ///
     /// Returns a `sandbox_unavailable` error when the host cannot be asked.
     pub async fn status(&self) -> Result<SandboxStatus, ProtocolError> {
-        let status = self.standing().await?;
+        let status = self.standing(None).await?;
         Ok(self.described(status))
     }
 
-    /// [`Self::status`] of a host about to start a session: one that was set up
-    /// has its checks run again first, where they no longer hold.
+    /// [`Self::status_for_launch_with_budget`] without a create budget.
     ///
     /// # Errors
     ///
     /// Returns a `sandbox_unavailable` error when the host cannot be asked or
     /// a check fails.
+    #[expect(dead_code, reason = "kept for callers without a create budget")]
     pub(crate) async fn status_for_launch(&self) -> Result<SandboxStatus, ProtocolError> {
+        self.status_for_launch_with_budget(None).await
+    }
+
+    /// [`Self::status`] of a host about to start a session: one that was set up
+    /// has its checks run again first, where they no longer hold, with every
+    /// wait bounded by `budget`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error when the host cannot be asked, a
+    /// check fails, or the budget runs out.
+    pub(crate) async fn status_for_launch_with_budget(
+        &self,
+        budget: Option<Budget>,
+    ) -> Result<SandboxStatus, ProtocolError> {
         {
-            let _turn = self.turn.lock().await;
+            let _turn = lock_within(&self.turn, budget, "the sandbox turn lock").await?;
             if let Ok(files) = self.files().await {
-                self.recheck(&files).await?;
+                self.recheck(&files, budget).await?;
             }
         }
-        self.status().await
+        let status = self.standing(budget).await?;
+        Ok(self.described(status))
     }
 
     /// Runs the checks of the setup again when the host was set up and they no
     /// longer hold, as after an update of its kernel or of Pohunek. Nothing is
     /// fetched: the files are those that are installed.
-    async fn recheck(&self, files: &Files) -> Result<(), ProtocolError> {
+    async fn recheck(&self, files: &Files, budget: Option<Budget>) -> Result<(), ProtocolError> {
         if !self.state_directory().join(SETUP_RECORD).is_file() || !self.absent().is_empty() {
             return Ok(());
         }
         if matches!(
-            self.ask(&files.images, Action::Probe).await?,
+            self.ask(&files.images, Action::Probe, budget).await?,
             Reply::Ready { .. }
         ) {
             return Ok(());
@@ -284,8 +330,8 @@ impl SandboxHost {
         }
     }
 
-    async fn standing(&self) -> Result<SandboxStatus, ProtocolError> {
-        let _turn = self.turn.lock().await;
+    async fn standing(&self, budget: Option<Budget>) -> Result<SandboxStatus, ProtocolError> {
+        let _turn = lock_within(&self.turn, budget, "the sandbox turn lock").await?;
         let files = match self.files().await {
             Ok(files) => files,
             Err(status) => return Ok(*status),
@@ -293,7 +339,7 @@ impl SandboxHost {
         let mut missing = self.absent();
         let mut found = None;
         if missing.is_empty() {
-            match self.ask(&files.images, Action::Probe).await? {
+            match self.ask(&files.images, Action::Probe, budget).await? {
                 Reply::Ready { version } => {
                     return Ok(SandboxStatus {
                         tools_left_out: self.left_out_tools(),
@@ -310,7 +356,7 @@ impl SandboxHost {
         let preflight = Action::Preflight {
             needed_bytes: needed_bytes(&missing),
         };
-        match self.ask(&files.images, preflight).await? {
+        match self.ask(&files.images, preflight, budget).await? {
             Reply::Done => {}
             reply => return stopped(reply),
         }
@@ -338,7 +384,24 @@ impl SandboxHost {
     /// Returns a `sandbox_unavailable` error for a host that is not ready or a
     /// file that cannot be written.
     pub async fn prepare(&self, id: &str, work: &Work) -> Result<Prepared, ProtocolError> {
-        let turn = self.turn.lock().await;
+        self.prepare_with_budget(id, work, self.start_budget())
+            .await
+    }
+
+    /// [`Self::prepare`] under `budget`: every lock wait, the seed build and
+    /// the provider request are bounded by it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error for a host that is not ready, a
+    /// file that cannot be written, or a budget that runs out.
+    pub(crate) async fn prepare_with_budget(
+        &self,
+        id: &str,
+        work: &Work,
+        budget: Budget,
+    ) -> Result<Prepared, ProtocolError> {
+        let turn = lock_within(&self.turn, Some(budget), "the sandbox turn lock").await?;
         let not_ready = |status: Box<SandboxStatus>| {
             unavailable(
                 status.what.as_deref().unwrap_or("the sandbox is not ready"),
@@ -355,14 +418,15 @@ impl SandboxHost {
                 "run `pohunek sandbox setup`",
             ));
         }
-        self.recheck(&files).await?;
+        self.recheck(&files, Some(budget)).await?;
         drop(turn);
-        let _build = self.build.lock().await;
+        let _build =
+            lock_within(&self.build, Some(budget), "another sandbox build to finish").await?;
         let failed = |what: String| {
             unavailable(&what, "run `pohunek sandbox status` to see what is missing")
         };
         let instance = InstanceId::new(id).map_err(|error| failed(error.to_string()))?;
-        let seed = self.seed(&files.images, work).await?;
+        let seed = self.seed(&files.images, work, budget).await?;
         let mut notes = Vec::new();
         let pinned = self.pinned_toolchain(work).await;
         let tool_disks = self.tool_disks(&files.images, pinned, &mut notes).await?;
@@ -396,7 +460,7 @@ impl SandboxHost {
         let prepare = Action::Prepare {
             plan: Box::new(plan),
         };
-        match self.ask(&files.images, prepare).await? {
+        match self.ask(&files.images, prepare, Some(budget)).await? {
             Reply::Prepared { arguments } => Ok(Prepared {
                 launch: SandboxLaunch {
                     instance: instance.as_str().to_owned(),
@@ -412,7 +476,12 @@ impl SandboxHost {
 
     /// The disk of the seed of `work`, built where the host has none. The
     /// caller holds `build`.
-    async fn seed(&self, images: &Images, work: &Work) -> Result<Artifact, ProtocolError> {
+    async fn seed(
+        &self,
+        images: &Images,
+        work: &Work,
+        budget: Budget,
+    ) -> Result<Artifact, ProtocolError> {
         let failed = |what: String| {
             unavailable(&what, "run `pohunek sandbox status` to see what is missing")
         };
@@ -426,14 +495,18 @@ impl SandboxHost {
             .as_ref()
             .map(|extra| extra.commit.as_str());
         let built = seed::repository(&work.git, &seeds, &work.repository, commit, extra);
-        let repository = tokio::time::timeout(self.config.part_deadline, built)
+        let allowed = budget.part();
+        if allowed.is_zero() {
+            return Err(unavailable(
+                "sandbox create ran out of budget before building the seed",
+                "start the session again",
+            ));
+        }
+        let repository = tokio::time::timeout(allowed, built)
             .await
             .map_err(|_elapsed| {
                 unavailable(
-                    &format!(
-                        "the seed was not built within {} s",
-                        self.config.part_deadline.as_secs()
-                    ),
+                    &format!("the seed was not built within {} s", allowed.as_secs()),
                     &format!(
                         "see that `git -C {} rev-list --objects {commit}` ends, then start the \
                          session again",
@@ -447,7 +520,7 @@ impl SandboxHost {
             repository,
             disk: disk.clone(),
         };
-        match self.ask(images, request).await? {
+        match self.ask(images, request, Some(budget)).await? {
             Reply::Done => self.hashed(disk).await,
             reply => Err(refused(reply)),
         }
@@ -462,11 +535,11 @@ impl SandboxHost {
     pub async fn resume(&self, id: &str) -> Result<SandboxLaunch, ProtocolError> {
         let _turn = self.turn.lock().await;
         let (files, instance) = self.addressed(id).await?;
-        self.recheck(&files).await?;
+        self.recheck(&files, None).await?;
         let request = Action::Resume {
             instance: instance.clone(),
         };
-        match self.ask(&files.images, request).await? {
+        match self.ask(&files.images, request, None).await? {
             Reply::Prepared { arguments } => Ok(SandboxLaunch {
                 instance: instance.as_str().to_owned(),
                 supervisor: self.config.supervisor.clone(),
@@ -489,7 +562,7 @@ impl SandboxHost {
         let Ok(files) = self.files().await else {
             return Ok(Vec::new());
         };
-        match self.ask(&files.images, Action::Running).await? {
+        match self.ask(&files.images, Action::Running, None).await? {
             Reply::Running { instances } => Ok(instances),
             reply => Err(refused(reply)),
         }
@@ -560,7 +633,7 @@ impl SandboxHost {
     }
 
     async fn end(&self, images: &Images, action: Action) -> Result<(), ProtocolError> {
-        match self.ask(images, action).await? {
+        match self.ask(images, action, None).await? {
             Reply::Gone => Ok(()),
             Reply::Uncertain { reason } => Err(unavailable(
                 &format!("the sandbox may still run: {reason}"),
@@ -635,7 +708,7 @@ impl SandboxHost {
         let preflight = Action::Preflight {
             needed_bytes: needed_bytes(&missing),
         };
-        match self.ask(&files.images, preflight).await? {
+        match self.ask(&files.images, preflight, None).await? {
             Reply::Done => {}
             reply => return stopped(reply).map(|status| self.described(status)),
         }
@@ -689,11 +762,11 @@ impl SandboxHost {
             write_checked(&path, DATA_MODE, |output| output.write_all(&ramdisk))
         })
         .await?;
-        match self.ask(&files.images, Action::Setup).await? {
+        match self.ask(&files.images, Action::Setup, None).await? {
             Reply::Done => {}
             reply => return stopped(reply),
         }
-        match self.ask(&files.images, Action::Probe).await? {
+        match self.ask(&files.images, Action::Probe, None).await? {
             Reply::Ready { version } => Ok(ready(version)),
             reply => stopped(reply),
         }
@@ -803,7 +876,19 @@ impl SandboxHost {
     }
 
     /// Runs one request in `pohunek-sandbox host`.
-    async fn ask(&self, images: &Images, action: Action) -> Result<Reply, ProtocolError> {
+    async fn ask(
+        &self,
+        images: &Images,
+        action: Action,
+        budget: Option<Budget>,
+    ) -> Result<Reply, ProtocolError> {
+        let deadline = budget.map_or(REQUEST_DEADLINE, |b| b.cap(REQUEST_DEADLINE));
+        if deadline.is_zero() {
+            return Err(unavailable(
+                "sandbox create ran out of budget before calling the provider",
+                "start the session again",
+            ));
+        }
         let request = Request {
             state_directory: self.state_directory(),
             images: images.clone(),
@@ -826,7 +911,7 @@ impl SandboxHost {
             }
             child.wait_with_output().await
         };
-        let output = tokio::time::timeout(REQUEST_DEADLINE, exchange)
+        let output = tokio::time::timeout(deadline, exchange)
             .await
             .map_err(|_elapsed| failed("pohunek-sandbox did not answer in time".to_owned()))?
             .map_err(|error| failed(format!("pohunek-sandbox cannot run: {error}")))?;
