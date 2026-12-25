@@ -898,3 +898,7 @@ fn git_failure(output: &Output) -> ProtocolError {
             .to_string(),
     )
 }
+
+#[cfg(test)]
+#[path = "take_tests.rs"]
+mod tests;
