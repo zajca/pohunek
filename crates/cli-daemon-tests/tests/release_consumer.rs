@@ -135,6 +135,17 @@ fn consume(inputs: &Inputs) {
     assert_ne!(code, 0, "{sandbox}");
     assert_eq!(sandbox["ok"]["state"], "off", "{sandbox}");
 
+    // The setup of a sandbox is refused as well, and it leaves nothing of a
+    // sandbox behind.
+    let (code, setup) = host.json(&["sandbox", "setup"]);
+    assert_ne!(code, 0, "{setup}");
+    let sandbox_directory = host.env.data_home().join("sandbox");
+    assert!(
+        !sandbox_directory.exists(),
+        "the setup of a sandbox left {} behind",
+        sandbox_directory.display()
+    );
+
     install_official(&host, &inputs.package, &catalog, &facts);
     let prepared = (driver.prepare)(&host.env);
     let outcome = run_scenario(&host, &facts, driver, &prepared, &upstream);

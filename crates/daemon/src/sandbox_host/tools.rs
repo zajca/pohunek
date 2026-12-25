@@ -36,7 +36,7 @@ const TREE: &str = ".tree-";
 const PIN_FILES: [&str; 2] = ["rust-toolchain", "rust-toolchain.toml"];
 
 /// Largest one disk's files may be; a larger tool is left out and named.
-const MAX_TOOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const MAX_TOOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// How much of a file is copied between two looks at the deadline.
 const COPY_CHUNK_BYTES: u64 = 8 * MIB;
 /// Room left free beyond what a tool disk takes.
@@ -1281,6 +1281,10 @@ fn copy(from: &Path, to: &Path, metadata: &Metadata, deadline: Deadline) -> io::
     let mut output = fs::File::options().write(true).create_new(true).open(to)?;
     loop {
         deadline.check()?;
+        // A test holds the copy of one file, so that a stalled copy can be
+        // seen. A release build has no hold and copies without one.
+        #[cfg(feature = "test-util")]
+        super::hold::wait(from);
         let copied = io::copy(
             &mut io::Read::take(&mut input, COPY_CHUNK_BYTES),
             &mut output,
@@ -1794,8 +1798,14 @@ impl SandboxHost {
         remove_staged(staged).await;
         match built {
             Ok(Reply::Done) => Ok(()),
-            Ok(reply) => Err((None, format!("its disk cannot be written: {reply:?}"))),
-            Err(error) => Err((None, error.msg)),
+            Ok(reply) => {
+                remove_disk(directory, disk);
+                Err((None, format!("its disk cannot be written: {reply:?}")))
+            }
+            Err(error) => {
+                remove_disk(directory, disk);
+                Err((None, error.msg))
+            }
         }
     }
 
@@ -1938,6 +1948,35 @@ fn remove_tree(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
+    }
+}
+
+/// Removes what a failed write of the disk left, so that no half-written disk
+/// is taken for a built one.
+///
+/// The disk itself and the file the provider wrote it under are removed: the
+/// provider names the second one after the first, and the daemon owns the
+/// directory both lie in.
+fn remove_disk(directory: &Path, disk: &Path) {
+    let Some(stem) = disk
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+    else {
+        return;
+    };
+    for path in entries(directory).unwrap_or_default() {
+        let Some(name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        if !name.starts_with(stem.as_str()) {
+            continue;
+        }
+        if let Err(error) = fs::remove_file(&path) {
+            tracing::warn!(disk = %path.display(), %error, "the disk of a tool that failed is kept");
+        }
     }
 }
 

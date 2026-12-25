@@ -8,6 +8,10 @@
 
 pub(crate) mod budget;
 mod config;
+/// The hold a test takes of the copy of one file, so that a stalled copy can
+/// be seen. Only a build with the `test-util` feature has it.
+#[cfg(feature = "test-util")]
+pub mod hold;
 mod kernel;
 mod pins;
 mod probe;
@@ -18,7 +22,7 @@ mod tools;
 pub use budget::{Budget, DEFAULT_CREATE_BUDGET, DEFAULT_PART_DEADLINE, INSTANCE_RESERVE};
 pub(crate) use results::{limit_result_git, ResultsHold};
 pub use results::{Imported, RESULT_REF, SNAPSHOT_REF};
-pub use tools::TOOL_SPARE_BYTES;
+pub use tools::{MAX_TOOL_BYTES, TOOL_SPARE_BYTES};
 
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, Read as _, Write as _};
@@ -226,6 +230,14 @@ impl SandboxHost {
     #[cfg(feature = "test-util")]
     pub(crate) fn idle_export_interval(&self) -> std::time::Duration {
         self.config.idle_export_interval
+    }
+
+    /// The downloads of the files this host installs, which a scenario sets to
+    /// the files it wrote itself. Only a build with the `test-util` feature
+    /// has this.
+    #[cfg(feature = "test-util")]
+    pub fn set_downloads(&mut self, downloads: Vec<SandboxDownload>) {
+        self.downloads = downloads;
     }
 
     /// The sandbox that keeps its files as `config` says.

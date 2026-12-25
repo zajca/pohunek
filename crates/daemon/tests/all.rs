@@ -122,6 +122,9 @@ mod sandbox_setup;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "sandbox_take.rs"]
 mod sandbox_take;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "sandbox_tool_scenarios.rs"]
+mod sandbox_tool_scenarios;
 #[path = "sandbox_tools.rs"]
 mod sandbox_tools;
 #[path = "sandbox_worker.rs"]
