@@ -17,7 +17,6 @@
 # raised: crates/daemon/tests/package_methods.rs 7089 #2917 the forward-compatible and deny-listed scenarios drive the probe end to end; #2937 the resume helpers serve a hook scenario too
 # raised: crates/protocol/src/session.rs 5318 #1563 the session view shows what was sent ahead of a move
 # raised: crates/protocol/tests/roundtrip.rs 6911 #1563 the roundtrip fixture names the preparation
-# raised: crates/service-config/src/lib.rs 4358 #1563 the [move] table lives in move_limits.rs; these lines wire its field
 # raised: crates/service-config/tests/service_config.rs 3539 #1563 one required ConfigSpec field
 crates/cli-daemon-tests/tests/claude_package.rs 6311
 crates/cli-daemon-tests/tests/codex_package.rs 5540
@@ -50,7 +49,7 @@ crates/daemon/tests/upgrade_preflight.rs 3999
 crates/platform/src/filesystem.rs 5810
 crates/protocol/src/session.rs 5318
 crates/protocol/tests/roundtrip.rs 6911
-crates/service-config/src/lib.rs 4358
+crates/service-config/src/lib.rs 4307
 crates/service-config/tests/service_config.rs 3539
 crates/session-worker/src/pty.rs 5341
 crates/session-worker/src/server.rs 11209
