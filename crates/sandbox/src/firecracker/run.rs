@@ -410,7 +410,7 @@ fn listen_for_requests(directory: &Path) -> io::Result<UnixListener> {
 }
 
 /// Listens for the guest's `port` in the socket directory.
-fn listen_on(sockets: &Path, port: VsockPort) -> Result<UnixListener, SandboxError> {
+pub(super) fn listen_on(sockets: &Path, port: VsockPort) -> Result<UnixListener, SandboxError> {
     let failed = |source| io_error(sockets, source);
     // Bound through the open directory, so a long state path does not exceed
     // the length limit of a socket address.

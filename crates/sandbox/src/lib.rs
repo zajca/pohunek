@@ -25,6 +25,7 @@ pub mod import;
 pub mod initrd;
 pub mod jail;
 mod plan;
+pub mod probe;
 pub mod relay;
 pub mod tools;
 

@@ -50,7 +50,28 @@ fn disk_path(index: usize) -> String {
 /// order, the writable one last, a vsock device, the CPU template and no
 /// network card.
 pub(super) fn configuration(plan: &Plan) -> Value {
-    let read_only = plan.read_only_disks.len() + plan.tool_disks.len();
+    machine_configuration(
+        plan.read_only_disks.len() + plan.tool_disks.len(),
+        plan.cpus,
+        plan.memory_mib,
+    )
+}
+
+/// The configuration of a probe machine: the root image and the tool disks,
+/// read-only, and one writable disk for the overlay the guest builds on the
+/// root image.
+///
+/// The machine has no network card, no seed and no login: it reads the disks
+/// and starts the programs of their folders.
+pub(super) fn probe_configuration(tool_disks: usize, cpus: u8, memory_mib: u32) -> Value {
+    // The root image comes first, the tool disks follow it.
+    machine_configuration(tool_disks + 1, cpus, memory_mib)
+}
+
+/// The configuration of a machine with `read_only` read-only disks and one
+/// writable disk: the disks in that order, a vsock device, the CPU template
+/// and no network card.
+fn machine_configuration(read_only: usize, cpus: u8, memory_mib: u32) -> Value {
     let drives: Vec<Value> = (0..=read_only)
         .map(|index| {
             let writable = index == read_only;
@@ -76,7 +97,7 @@ pub(super) fn configuration(plan: &Plan) -> Value {
             "boot_args": BOOT_ARGUMENTS,
         },
         "drives": drives,
-        "machine-config": {"vcpu_count": plan.cpus, "mem_size_mib": plan.memory_mib},
+        "machine-config": {"vcpu_count": cpus, "mem_size_mib": memory_mib},
         "vsock": {"guest_cid": GUEST_CID, "uds_path": VSOCK},
         "cpu-config": TEMPLATE,
     })

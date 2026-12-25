@@ -198,7 +198,8 @@ pub fn serve(hook_socket: Option<PathBuf>) -> io::Result<()> {
             io::stdout().write_all(&line)?;
             Status::Failed
         }
-        Err(_) => Status::Lost,
+        // A probe answer belongs to no session: the guest said something else.
+        Ok(GuestMessage::ToolsProbed { .. }) | Err(_) => Status::Lost,
     };
     status.write_all(&outcome.encode())?;
     // The terminal connection ends with the machine.
