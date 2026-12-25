@@ -142,13 +142,7 @@ impl SessionRegistry {
             .await
             .map_err(|error| failed(format!("the task panicked: {error}")))??;
         if let Some(taken) = taken {
-            // The branch is written already: an error would deny that.
-            if let Err(error) = self.record_taken(&id, taken).await {
-                result.notes.push(format!(
-                    "that this was taken is not recorded: {}",
-                    error.msg.escape_debug()
-                ));
-            }
+            apply_record_taken(&mut result, self.record_taken(&id, taken).await);
         }
         result.notes.extend(stale);
         Ok(result)
@@ -875,6 +869,17 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(text, "{byte:02x}");
         text
     })
+}
+
+/// Notes in `result` that recording a take failed: the branch is written
+/// already, so an error would deny that.
+fn apply_record_taken(result: &mut SandboxTakeResult, recorded: Result<(), ProtocolError>) {
+    if let Err(error) = recorded {
+        result.notes.push(format!(
+            "that this was taken is not recorded: {}",
+            error.msg.escape_debug()
+        ));
+    }
 }
 
 fn changed() -> ProtocolError {

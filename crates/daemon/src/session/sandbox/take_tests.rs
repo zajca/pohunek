@@ -448,3 +448,300 @@ fn k5_refuses_when_branch_is_held_by_worktree_bisect_or_update_refs() {
     assert_eq!(held().code, SANDBOX_BRANCH_CHECKED_OUT_CODE);
     std::fs::remove_dir_all(&rebase).expect("the rebase state is removed");
 }
+
+/// The repository pair of K1: a `base` commit on `main`, a commit `C` and a
+/// snapshot `S` on top of it in the result repository, `S` fetched to
+/// `refs/heads/sandbox/test`, and the result repository advanced to `T`.
+fn taken_pair(
+    tmp: &Path,
+) -> (
+    std::path::PathBuf,
+    std::path::PathBuf,
+    String,
+    String,
+    String,
+) {
+    let (owner, results, base) = repo_pair(tmp);
+    let c = commit(&results, "a.txt", "a\n", "C");
+    let s = commit(&results, "loose.txt", "loose\n", "S");
+    git(&results, &["update-ref", SNAPSHOT_REF, &s]);
+    git(
+        &owner,
+        &[
+            "fetch",
+            "-q",
+            results.to_str().expect("utf-8 path"),
+            &format!("{s}:refs/heads/sandbox/test"),
+        ],
+    );
+    (owner, results, base, c, s)
+}
+
+#[test]
+fn k6_refuses_when_branch_moves_between_check_and_write() {
+    let tmp = tempdir().expect("temp dir");
+    let (owner, results, base, c, s) = taken_pair(tmp.path());
+
+    // results advances from C to T; the last export has no uncommitted files.
+    let t = commit(&results, "b.txt", "b\n", "T");
+    git(&results, &["update-ref", RESULT_REF, &t]);
+    git(&results, &["update-ref", "-d", SNAPSHOT_REF]);
+
+    // The owner moves the branch to O after the check would have seen S.
+    git(&owner, &["checkout", "-q", "sandbox/test"]);
+    let o = commit(&owner, "owner.txt", "owner\n", "O");
+    git(&owner, &["checkout", "-q", "main"]);
+
+    let take = take_of(
+        &owner,
+        &results,
+        &base,
+        result(&t, None, SandboxSnapshotState::Clean),
+        Some(SandboxTaken {
+            commit: c,
+            snapshot: Some(s.clone()),
+        }),
+    );
+
+    // The write names S as the old tip, which no longer matches.
+    let err = take
+        .replace_tip(&s, &t, false)
+        .expect_err("the branch moved before the write");
+
+    assert_eq!(err.code, SANDBOX_RESULT_CHANGED_CODE);
+    assert_eq!(git(&owner, &["rev-parse", "refs/heads/sandbox/test"]), o);
+}
+
+#[test]
+fn k7_replaces_without_uncommitted_when_loose_files_remain_and_notes_flag() {
+    let tmp = tempdir().expect("temp dir");
+    let (owner, results, base) = repo_pair(tmp.path());
+
+    let c = commit(&results, "a.txt", "a\n", "C");
+    let s = commit(&results, "loose.txt", "loose\n", "S");
+    git(&results, &["update-ref", SNAPSHOT_REF, &s]);
+    git(
+        &owner,
+        &[
+            "fetch",
+            "-q",
+            results.to_str().expect("utf-8 path"),
+            &format!("{s}:refs/heads/sandbox/test"),
+        ],
+    );
+
+    // The guest commits T on top of C and still has loose files, snapshot S2.
+    let t = commit(&results, "b.txt", "b\n", "T");
+    let s2 = commit(&results, "loose2.txt", "loose2\n", "S2");
+    git(&results, &["update-ref", RESULT_REF, &t]);
+    git(&results, &["update-ref", SNAPSHOT_REF, &s2]);
+
+    let take = take_of(
+        &owner,
+        &results,
+        &base,
+        result(&t, Some(&s2), SandboxSnapshotState::Taken),
+        Some(SandboxTaken {
+            commit: c,
+            snapshot: Some(s.clone()),
+        }),
+    );
+
+    let (result, taken) = take
+        .run(&params(false))
+        .expect("the branch is replaced with the commit");
+
+    assert_eq!(result.outcome, SandboxTakeOutcome::Replaced);
+    assert_eq!(git(&owner, &["rev-parse", "refs/heads/sandbox/test"]), t);
+    assert!(
+        result
+            .notes
+            .iter()
+            .any(|note| note.contains(&s) && note.contains("--uncommitted")),
+        "{:?}",
+        result.notes
+    );
+    assert_eq!(
+        taken,
+        Some(SandboxTaken {
+            commit: t,
+            snapshot: None,
+        })
+    );
+}
+
+#[test]
+fn k8_refuses_first_branch_after_later_take_to_second_branch() {
+    let tmp = tempdir().expect("temp dir");
+    let (owner, results, base) = repo_pair(tmp.path());
+
+    // First take --uncommitted writes snapshot S1 to sandbox/first.
+    let c1 = commit(&results, "a.txt", "a\n", "C1");
+    let s1 = commit(&results, "loose.txt", "loose\n", "S1");
+    git(
+        &owner,
+        &[
+            "fetch",
+            "-q",
+            results.to_str().expect("utf-8 path"),
+            &format!("{s1}:refs/heads/sandbox/first"),
+        ],
+    );
+
+    // A later take --uncommitted writes snapshot S2 to sandbox/second.
+    git(&results, &["reset", "--hard", "-q", &c1]);
+    let t = commit(&results, "b.txt", "b\n", "T");
+    let s2 = commit(&results, "loose2.txt", "loose2\n", "S2");
+    git(&results, &["update-ref", RESULT_REF, &t]);
+    git(&results, &["update-ref", SNAPSHOT_REF, &s2]);
+    git(
+        &owner,
+        &[
+            "fetch",
+            "-q",
+            results.to_str().expect("utf-8 path"),
+            &format!("{s2}:refs/heads/sandbox/second"),
+        ],
+    );
+
+    let mut take = take_of(
+        &owner,
+        &results,
+        &base,
+        result(&t, Some(&s2), SandboxSnapshotState::Taken),
+        Some(SandboxTaken {
+            commit: t,
+            snapshot: Some(s2),
+        }),
+    );
+    take.branch = "sandbox/first".to_owned();
+
+    // The record holds one take and no branch name, so the first branch is
+    // no longer the snapshot recorded.
+    let err = take
+        .run(&params(true))
+        .expect_err("the first branch diverged");
+
+    assert_eq!(err.code, SANDBOX_BRANCH_DIVERGED_CODE);
+    assert_eq!(git(&owner, &["rev-parse", "refs/heads/sandbox/first"]), s1);
+}
+
+#[test]
+fn k9_succeeds_with_note_when_recording_taken_fails() {
+    let tmp = tempdir().expect("temp dir");
+    let (owner, results, base, c, s) = taken_pair(tmp.path());
+
+    let t = commit(&results, "b.txt", "b\n", "T");
+    git(&results, &["update-ref", RESULT_REF, &t]);
+    git(&results, &["update-ref", "-d", SNAPSHOT_REF]);
+
+    let take = take_of(
+        &owner,
+        &results,
+        &base,
+        result(&t, None, SandboxSnapshotState::Clean),
+        Some(SandboxTaken {
+            commit: c,
+            snapshot: Some(s),
+        }),
+    );
+
+    let (mut result, taken) = take.run(&params(false)).expect("the branch is written");
+    assert!(taken.is_some());
+
+    apply_record_taken(
+        &mut result,
+        Err(runtime_error("sandbox_take_failed", "store read-only")),
+    );
+
+    assert_eq!(result.outcome, SandboxTakeOutcome::Replaced);
+    assert!(
+        result
+            .notes
+            .iter()
+            .any(|note| note.contains("not recorded") && note.contains("store read-only")),
+        "{:?}",
+        result.notes
+    );
+}
+
+#[test]
+fn k10_never_runs_owner_hooks_including_reference_transaction() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempdir().expect("temp dir");
+    let (owner, results, base, c, s) = taken_pair(tmp.path());
+
+    let t = commit(&results, "b.txt", "b\n", "T");
+    git(&results, &["update-ref", RESULT_REF, &t]);
+    git(&results, &["update-ref", "-d", SNAPSHOT_REF]);
+
+    // A hook of the owner would leave a mark and refuse the update.
+    let mark = owner.join("hook-ran");
+    let hook = owner.join(".git/hooks/reference-transaction");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nexit 1\n",
+            mark.to_str().expect("utf-8 path")
+        ),
+    )
+    .expect("the hook is written");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+        .expect("the hook is executable");
+
+    let take = take_of(
+        &owner,
+        &results,
+        &base,
+        result(&t, None, SandboxSnapshotState::Clean),
+        Some(SandboxTaken {
+            commit: c,
+            snapshot: Some(s),
+        }),
+    );
+
+    let (result, _) = take.run(&params(false)).expect("the branch is replaced");
+
+    assert_eq!(result.outcome, SandboxTakeOutcome::Replaced);
+    assert_eq!(git(&owner, &["rev-parse", "refs/heads/sandbox/test"]), t);
+    assert!(!mark.exists(), "a hook of the owner ran");
+}
+
+#[test]
+fn k11_replaces_hand_made_branch_pointing_at_snapshot() {
+    let tmp = tempdir().expect("temp dir");
+    let (owner, results, base, c, s) = taken_pair(tmp.path());
+
+    let t = commit(&results, "b.txt", "b\n", "T");
+    git(&results, &["update-ref", RESULT_REF, &t]);
+    git(&results, &["update-ref", "-d", SNAPSHOT_REF]);
+
+    // The owner made branch `x` pointing exactly at the snapshot S.
+    git(&owner, &["branch", "x", &s]);
+
+    let mut take = take_of(
+        &owner,
+        &results,
+        &base,
+        result(&t, None, SandboxSnapshotState::Clean),
+        Some(SandboxTaken {
+            commit: c,
+            snapshot: Some(s.clone()),
+        }),
+    );
+    take.branch = "x".to_owned();
+
+    let (result, _) = take.run(&params(false)).expect("branch x is replaced");
+
+    assert_eq!(result.outcome, SandboxTakeOutcome::Replaced);
+    assert_eq!(git(&owner, &["rev-parse", "refs/heads/x"]), t);
+    assert_eq!(
+        result
+            .state
+            .as_ref()
+            .and_then(|state| state.branch_at.as_deref()),
+        Some(s.as_str())
+    );
+    assert!(result.notes.iter().any(|note| note.contains(&s)));
+}
