@@ -1,0 +1,1154 @@
+// Rust guideline compliant 2026-12-25
+
+//! Owner-only sandbox login store: add, list and remove login files.
+//!
+//! Login files live in `<data-dir>/sandbox/logins`, one file per login, written
+//! atomically with mode 0600 by [`pohunek_sandbox::login::store`]. The service
+//! validates the request, resolves the origin to the addresses the owner
+//! confirms, and never returns the credential or its length.
+//!
+//! A login without a credential (`no_key`) is stored with `secret: None` and
+//! `AuthHeader::Default`: the sandbox crate recognizes that mode by the absent
+//! secret and sends no credential header upstream.
+
+use std::fs;
+use std::net::{IpAddr, ToSocketAddrs as _};
+use std::path::{Path, PathBuf};
+
+use ::time::format_description::well_known::Rfc3339;
+use ::time::OffsetDateTime;
+use pohunek_sandbox::login::store;
+use pohunek_sandbox::login::{
+    AuthHeader, LoginError, LoginFile, Protocol, RouteDecision, RouteMatcher,
+    SandboxSecret as StoreSecret, Source,
+};
+use protocol::{
+    ErrorClass, ProtocolError, SandboxLoginAddParams, SandboxLoginAddResult, SandboxLoginAuth,
+    SandboxLoginListResult, SandboxLoginProposal, SandboxLoginProtocol, SandboxLoginRemoveParams,
+    SandboxLoginRemoveResult, SandboxLoginSource, SandboxLoginSummary, SANDBOX_LOGIN_EXISTS_CODE,
+    SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE, SANDBOX_LOGIN_REFUSED_CODE,
+};
+use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
+
+/// Version of the Claude subscription risk disclosure.
+pub(crate) const CLAUDE_TERMS_VERSION: &str = "1";
+
+/// Concise risk disclosure shown before a personal Claude subscription is
+/// stored for use inside an isolated sandbox.
+pub(crate) const CLAUDE_TERMS_TEXT: &str = "Using a personal Claude subscription inside an \
+isolated sandbox sends your session credential through a local login proxy. The provider \
+may treat this use as unusual and restrict or close the account. Only continue if you \
+accept that risk.";
+
+/// Default origin of the Claude subscription login.
+const CLAUDE_ORIGIN: &str = "https://api.anthropic.com";
+
+/// Directory under the sandbox directory that holds the login files.
+pub(crate) const LOGINS_DIRECTORY: &str = "logins";
+
+/// Longest accepted login name, matching the sandbox store's file-stem rule.
+const MAX_NAME_BYTES: usize = 128;
+
+/// Prefix of the acknowledgement marker saved for an accepted disclosure.
+const CLAUDE_ACKNOWLEDGEMENT_PREFIX: &str = "claude-terms-v";
+
+/// Routes the sandbox exists to serve, per source and protocol.
+///
+/// Only used to name the paths in a proposal; the sandbox crate's
+/// [`RouteMatcher`] stays the authority on what is actually allowed.
+const RESPONSES_PATHS: &[(&str, &str)] = &[("POST", "/v1/responses"), ("GET", "/v1/models")];
+const CHAT_PATHS: &[(&str, &str)] = &[("POST", "/v1/chat/completions"), ("GET", "/v1/models")];
+const ANTHROPIC_PATHS: &[(&str, &str)] = &[
+    ("POST", "/v1/messages"),
+    ("POST", "/v1/messages?beta=true"),
+    ("POST", "/v1/messages/count_tokens"),
+    ("POST", "/v1/messages/count_tokens?beta=true"),
+    ("GET", "/v1/models"),
+];
+const GEMINI_PATHS: &[(&str, &str)] = &[
+    ("POST", "/v1beta/models/model:generateContent"),
+    ("POST", "/v1beta/models/model:streamGenerateContent?alt=sse"),
+    ("GET", "/v1beta/models"),
+];
+const CLAUDE_SUBSCRIPTION_PATHS: &[(&str, &str)] = &[
+    ("POST", "/v1/messages?beta=true"),
+    ("POST", "/v1/messages/count_tokens?beta=true"),
+];
+
+/// Prefix of the digest domain separator.
+const DIGEST_DOMAIN: &[u8] = b"pohunek-sandbox-login-v1\0";
+
+/// Adds one sandbox login, asking the owner to confirm the resolved origin
+/// before anything is written.
+///
+/// # Errors
+///
+/// Returns a `sandbox_login_refused` error for an unsupported source, an
+/// invalid name or origin, or a non-public origin for an API key or Claude
+/// subscription; `sandbox_login_exists` for an existing name without
+/// `replace`; `sandbox_login_needs_confirmation` when the caller has to
+/// confirm the proposal digest first; and a store error when the file cannot
+/// be written.
+pub(crate) fn add(
+    dir: &Path,
+    params: SandboxLoginAddParams,
+) -> Result<SandboxLoginAddResult, ProtocolError> {
+    add_with_resolver(dir, params, resolve_host_addrs)
+}
+
+/// [`add`] with the host name resolver supplied by the caller, so tests run
+/// without DNS.
+///
+/// # Errors
+///
+/// See [`add`].
+pub(crate) fn add_with_resolver<F>(
+    dir: &Path,
+    params: SandboxLoginAddParams,
+    resolve: F,
+) -> Result<SandboxLoginAddResult, ProtocolError>
+where
+    F: Fn(&str, u16) -> Result<Vec<IpAddr>, String>,
+{
+    let source = store_source(params.source)?;
+    validate_name(&params.name)?;
+    if path_exists(&login_path(dir, &params.name))? && !params.replace {
+        return Err(ProtocolError::new(
+            ErrorClass::Daemon,
+            SANDBOX_LOGIN_EXISTS_CODE,
+            format!("a sandbox login named `{}` already exists", params.name),
+            Some("choose another name or pass --replace".to_owned()),
+        ));
+    }
+
+    let plan = prepare(&params, source, &resolve)?;
+    if !confirmed(&params, source, &plan)? {
+        return Ok(SandboxLoginAddResult::Proposed(plan.proposal));
+    }
+    let secret = store_secret(params.no_key, params.secret)?;
+
+    let terms = plan.terms();
+    let file = LoginFile {
+        format: 1,
+        id: Uuid::now_v7().to_string(),
+        name: params.name,
+        source,
+        protocol: plan.protocol,
+        origin: plan.origin.canonical,
+        base_path: plan.origin.base_path,
+        extra_paths: plan.extra_paths,
+        addresses: plan.addresses,
+        auth: plan.auth,
+        models: plan.models,
+        secret,
+        created_at: timestamp()?,
+        acknowledgement: terms
+            .map(|(version, _)| format!("{CLAUDE_ACKNOWLEDGEMENT_PREFIX}{version}")),
+        #[cfg(feature = "stand-in-origins")]
+        test_origin: None,
+        #[cfg(feature = "stand-in-origins")]
+        test_ca: None,
+    };
+    store::write(dir, &file).map_err(|error| store_error(&error))?;
+    Ok(SandboxLoginAddResult::Saved(summary(&file)))
+}
+
+/// Lists every saved sandbox login, sorted by name, never carrying a secret.
+///
+/// # Errors
+///
+/// Returns a `sandbox_login_refused` error when the store directory or a login
+/// file in it cannot be read.
+pub(crate) fn list(dir: &Path) -> Result<SandboxLoginListResult, ProtocolError> {
+    let files = store::list(dir).map_err(|error| store_error(&error))?;
+    Ok(SandboxLoginListResult {
+        logins: files.iter().map(summary).collect(),
+    })
+}
+
+/// Removes one sandbox login by name.
+///
+/// # Errors
+///
+/// Returns a `sandbox_login_refused` error for an invalid name or a store that
+/// cannot remove the file.
+pub(crate) fn remove(
+    dir: &Path,
+    params: &SandboxLoginRemoveParams,
+) -> Result<SandboxLoginRemoveResult, ProtocolError> {
+    validate_name(&params.name)?;
+    let removed = match store::remove(dir, &params.name) {
+        Ok(()) => true,
+        Err(LoginError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(store_error(&error)),
+    };
+    Ok(SandboxLoginRemoveResult {
+        name: params.name.clone(),
+        removed,
+    })
+}
+
+/// The file of one login inside `dir`.
+fn login_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.json"))
+}
+
+/// Everything the owner confirms about one candidate login.
+struct Plan {
+    /// Store protocol of the login.
+    protocol: Protocol,
+    /// The parsed upstream origin.
+    origin: Origin,
+    /// The resolved addresses the login may reach.
+    addresses: Vec<IpAddr>,
+    /// The credential header selection.
+    auth: AuthHeader,
+    /// Extra allowed paths beyond the protocol routes.
+    extra_paths: Vec<String>,
+    /// Models the login advertises.
+    models: Vec<String>,
+    /// The proposal handed to the owner.
+    proposal: SandboxLoginProposal,
+    /// The disclosure shown for a Claude subscription login.
+    terms: Option<(String, String)>,
+}
+
+impl Plan {
+    /// The disclosure shown for a Claude subscription login, when any.
+    fn terms(&self) -> Option<(String, String)> {
+        self.terms.clone()
+    }
+}
+
+/// Validates the credential of the confirmed request.
+fn store_secret(
+    no_key: bool,
+    secret: Option<protocol::SandboxSecret>,
+) -> Result<Option<StoreSecret>, ProtocolError> {
+    match (secret, no_key) {
+        (None, true) => Ok(None),
+        (Some(secret), false) => StoreSecret::new(secret.as_str().to_owned())
+            .map(Some)
+            .map_err(|error| {
+                refused_error(
+                    &format!("the secret is refused: {error}"),
+                    "use 6 to 8192 visible ASCII characters",
+                )
+            }),
+        (Some(_), true) => Err(refused_error(
+            "--no-key and --secret cannot be combined",
+            "pass one of them",
+        )),
+        (None, false) => Err(ProtocolError::new(
+            ErrorClass::Daemon,
+            SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE,
+            "the login has no secret",
+            Some("pass the secret or use --no-key for a gateway login".to_owned()),
+        )),
+    }
+}
+
+/// Validates the request and builds the candidate plan, without writing.
+fn prepare<F>(
+    params: &SandboxLoginAddParams,
+    source: Source,
+    resolve: &F,
+) -> Result<Plan, ProtocolError>
+where
+    F: Fn(&str, u16) -> Result<Vec<IpAddr>, String>,
+{
+    let protocol = store_protocol(params.protocol.unwrap_or_else(|| default_protocol(source)))?;
+    let raw_origin = params.origin.as_deref().unwrap_or(match source {
+        Source::ClaudeSubscription => CLAUDE_ORIGIN,
+        Source::ApiKey | Source::Gateway => "",
+    });
+    let origin = parse_origin(source, raw_origin)?;
+    let addresses = resolve_addresses(source, &origin, resolve)?;
+    let auth = auth_header(source, protocol, params)?;
+    let extra_paths = normalized_paths(params.extra_paths.clone())?;
+    let matcher = RouteMatcher::compile(source, protocol, auth).map_err(|error| {
+        refused_error(
+            &format!("the login is refused: {error}"),
+            "check the login source and protocol",
+        )
+    })?;
+    let paths = proposal_paths(source, protocol, &matcher, &extra_paths);
+    let digest = proposal_digest(&DigestInput {
+        source,
+        protocol,
+        origin: &origin.canonical,
+        base_path: &origin.base_path,
+        extra_paths: &extra_paths,
+        addresses: &addresses,
+        auth,
+        models: &params.models,
+        no_key: params.no_key,
+    });
+    let terms = (source == Source::ClaudeSubscription).then(|| {
+        (
+            CLAUDE_TERMS_VERSION.to_owned(),
+            CLAUDE_TERMS_TEXT.to_owned(),
+        )
+    });
+    let proposal = SandboxLoginProposal {
+        origin: origin.canonical.clone(),
+        addresses: addresses.iter().map(ToString::to_string).collect(),
+        paths,
+        digest,
+        terms_version: terms.as_ref().map(|(version, _)| version.clone()),
+        terms_text: terms.as_ref().map(|(_, text)| text.clone()),
+    };
+    Ok(Plan {
+        protocol,
+        origin,
+        addresses,
+        auth,
+        extra_paths,
+        models: params.models.clone(),
+        proposal,
+        terms,
+    })
+}
+
+/// Whether the owner confirmed the candidate login, before any write.
+///
+/// Returns `Ok(false)` when the caller has to show the proposal first: a
+/// Claude subscription before its terms risk is accepted, or a request that
+/// names neither a secret nor a confirmation digest. A request that names a
+/// digest other than the candidate's is refused, not proposed again.
+fn confirmed(
+    params: &SandboxLoginAddParams,
+    source: Source,
+    plan: &Plan,
+) -> Result<bool, ProtocolError> {
+    if source == Source::ClaudeSubscription && !params.accept_claude_terms_risk {
+        return Ok(false);
+    }
+    if params.expect.is_none() && params.secret.is_none() && !params.no_key {
+        return Ok(false);
+    }
+    if params.expect.as_deref() == Some(plan.proposal.digest.as_str()) {
+        return Ok(true);
+    }
+    Err(confirmation_error(&plan.proposal))
+}
+
+/// Resolves one host name to the addresses the login may reach.
+fn resolve_host_addrs(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
+    let resolved: Vec<IpAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| error.to_string())?
+        .map(|address| address.ip().to_canonical())
+        .collect();
+    Ok(resolved)
+}
+
+/// A parsed origin of one login.
+struct Origin {
+    /// The origin exactly as stored in the login file.
+    canonical: String,
+    /// The host name without brackets, for resolution.
+    host: String,
+    /// The port, or the scheme's default.
+    port: u16,
+    /// The optional path prefix below the origin.
+    base_path: String,
+}
+
+/// Parses and validates the origin of a login.
+fn parse_origin(source: Source, raw: &str) -> Result<Origin, ProtocolError> {
+    if raw.is_empty() {
+        return Err(refused_error(
+            "the origin is missing",
+            "pass an origin such as https://api.example.com",
+        ));
+    }
+    if raw.contains('@') {
+        return Err(refused_error(
+            "the origin must not carry user information",
+            "remove anything before the host name",
+        ));
+    }
+    if raw.contains('?') || raw.contains('#') {
+        return Err(refused_error(
+            "the origin must not carry a query or a fragment",
+            "use a bare origin",
+        ));
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return Err(refused_error(
+            "the origin has no scheme",
+            "use an origin such as https://api.example.com",
+        ));
+    };
+    if !matches!(scheme, "https" | "http") {
+        return Err(refused_error(
+            "the origin scheme is not supported",
+            "use https",
+        ));
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    if source != Source::Gateway && scheme != "https" {
+        return Err(refused_error(
+            "an API key or Claude subscription login requires https",
+            "use an https origin",
+        ));
+    }
+
+    let (authority, base_path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() {
+        return Err(refused_error(
+            "the origin has no host",
+            "use an origin such as https://api.example.com",
+        ));
+    }
+    let (host, port) = split_authority(authority, default_port)?;
+    if host.is_empty() {
+        return Err(refused_error(
+            "the origin has no host",
+            "use an origin such as https://api.example.com",
+        ));
+    }
+    let with_port = if authority.ends_with(&format!(":{port}")) {
+        authority.to_owned()
+    } else {
+        format!("{authority}:{port}")
+    };
+    Ok(Origin {
+        canonical: format!("{scheme}://{with_port}{base_path}"),
+        host,
+        port,
+        base_path,
+    })
+}
+
+/// Splits one origin authority into the host and the port.
+fn split_authority(authority: &str, default_port: u16) -> Result<(String, u16), ProtocolError> {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, tail)) = bracketed.split_once(']') else {
+            return Err(refused_error(
+                "the origin host is malformed",
+                "use a bracketed IPv6 literal or a name",
+            ));
+        };
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let Some(port) = tail.strip_prefix(':') else {
+                return Err(refused_error(
+                    "the origin authority is malformed",
+                    "use an origin such as https://[::1]:443",
+                ));
+            };
+            parse_port(port)?
+        };
+        return Ok((host.to_owned(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) => Ok((host.to_owned(), parse_port(port)?)),
+        None => Ok((authority.to_owned(), default_port)),
+    }
+}
+
+/// Parses one explicit port.
+fn parse_port(port: &str) -> Result<u16, ProtocolError> {
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(refused_error(
+            "the origin port is not a number",
+            "use a numeric port between 1 and 65535",
+        ));
+    }
+    let parsed: u16 = port.parse().map_err(|_unparsed| {
+        refused_error(
+            "the origin port is out of range",
+            "use a numeric port between 1 and 65535",
+        )
+    })?;
+    if parsed == 0 {
+        return Err(refused_error(
+            "the origin port is zero",
+            "use a numeric port between 1 and 65535",
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Resolves the origin, sorts and deduplicates the addresses, and refuses
+/// non-public addresses for an API key or Claude subscription.
+fn resolve_addresses<F>(
+    source: Source,
+    origin: &Origin,
+    resolve: &F,
+) -> Result<Vec<IpAddr>, ProtocolError>
+where
+    F: Fn(&str, u16) -> Result<Vec<IpAddr>, String>,
+{
+    let resolved = resolve(&origin.host, origin.port).map_err(|what| {
+        refused_error(
+            &format!(
+                "the origin {} could not be resolved: {what}",
+                origin.canonical
+            ),
+            "use an origin whose name resolves to an address",
+        )
+    })?;
+    let mut addresses: Vec<IpAddr> = resolved.iter().map(IpAddr::to_canonical).collect();
+    addresses.sort();
+    addresses.dedup();
+    if addresses.is_empty() {
+        return Err(refused_error(
+            "the origin resolved to no address",
+            "use an origin whose name resolves to an address",
+        ));
+    }
+    if source != Source::Gateway {
+        for address in &addresses {
+            if let Err(refusal) = pohunek_sandbox::egress::check_class(*address) {
+                return Err(refused_error(
+                    &format!("the origin address {address} is refused: {refusal}"),
+                    "use a public origin address",
+                ));
+            }
+        }
+    }
+    Ok(addresses)
+}
+
+/// The protocol a login speaks when the request names none.
+fn default_protocol(source: Source) -> SandboxLoginProtocol {
+    match source {
+        Source::ClaudeSubscription => SandboxLoginProtocol::Anthropic,
+        Source::ApiKey | Source::Gateway => SandboxLoginProtocol::OpenaiResponses,
+    }
+}
+
+/// Maps a wire source onto the store source, refusing unsupported ones.
+fn store_source(source: SandboxLoginSource) -> Result<Source, ProtocolError> {
+    match source {
+        SandboxLoginSource::ApiKey => Ok(Source::ApiKey),
+        SandboxLoginSource::Gateway => Ok(Source::Gateway),
+        SandboxLoginSource::ClaudeSubscription => Ok(Source::ClaudeSubscription),
+        SandboxLoginSource::OpenaiPlan => Err(refused_error(
+            "the ChatGPT plan is not available in this release: it could not be tested with a \
+paid plan. Use --api-key or --gateway",
+            "pass --api-key or --gateway",
+        )),
+        SandboxLoginSource::Unknown => Err(refused_error(
+            "the login source is not known to this daemon",
+            "upgrade Pohunek or pass --api-key or --gateway",
+        )),
+    }
+}
+
+/// Maps a wire protocol onto the store protocol, refusing unknown ones.
+fn store_protocol(protocol: SandboxLoginProtocol) -> Result<Protocol, ProtocolError> {
+    match protocol {
+        SandboxLoginProtocol::Anthropic => Ok(Protocol::Anthropic),
+        SandboxLoginProtocol::OpenaiResponses => Ok(Protocol::Responses),
+        SandboxLoginProtocol::OpenaiChat => Ok(Protocol::Chat),
+        SandboxLoginProtocol::Unknown => Err(refused_error(
+            "the login protocol is not known to this daemon",
+            "upgrade Pohunek or pass a supported protocol",
+        )),
+    }
+}
+
+/// Maps the store protocol of a login file back for the summary.
+fn wire_protocol(protocol: Protocol) -> SandboxLoginProtocol {
+    match protocol {
+        Protocol::Anthropic => SandboxLoginProtocol::Anthropic,
+        Protocol::Responses => SandboxLoginProtocol::OpenaiResponses,
+        Protocol::Chat => SandboxLoginProtocol::OpenaiChat,
+        Protocol::Gemini => SandboxLoginProtocol::Unknown,
+    }
+}
+
+/// Maps the store source of a login file back for the summary.
+fn wire_source(source: Source) -> SandboxLoginSource {
+    match source {
+        Source::ApiKey => SandboxLoginSource::ApiKey,
+        Source::Gateway => SandboxLoginSource::Gateway,
+        Source::ClaudeSubscription => SandboxLoginSource::ClaudeSubscription,
+    }
+}
+
+/// Whether the name is a safe file stem.
+///
+/// Mirrors the sandbox store's private `valid_login_name`: 1 to 128 bytes, no
+/// leading dot, only ASCII letters, digits, dots, underscores and dashes.
+fn validate_name(name: &str) -> Result<(), ProtocolError> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(refused_error(
+            &format!("`{name}` is not a valid sandbox login name"),
+            "use 1 to 128 ASCII letters, digits, dots, underscores or dashes without a leading dot",
+        ))
+    }
+}
+
+/// Whether the login file exists, without following a symbolic link.
+fn path_exists(path: &Path) -> Result<bool, ProtocolError> {
+    match fs::symlink_metadata(path) {
+        Ok(_metadata) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(refused_error(
+            &format!("the existing login could not be checked: {error}"),
+            "check the logins directory permissions",
+        )),
+    }
+}
+
+/// The credential header selection of a login.
+fn auth_header(
+    source: Source,
+    protocol: Protocol,
+    params: &SandboxLoginAddParams,
+) -> Result<AuthHeader, ProtocolError> {
+    if params.no_key {
+        if source != Source::Gateway {
+            return Err(refused_error(
+                "--no-key is only allowed for a gateway login",
+                "pass a secret or use --gateway",
+            ));
+        }
+        if params.secret.is_some() {
+            return Err(refused_error(
+                "--no-key and --secret cannot be combined",
+                "pass one of them",
+            ));
+        }
+        return Ok(AuthHeader::Default);
+    }
+    match params.auth {
+        Some(SandboxLoginAuth::XApiKey) => Ok(AuthHeader::Default),
+        Some(SandboxLoginAuth::Bearer) => Ok(AuthHeader::Bearer),
+        Some(SandboxLoginAuth::None) => {
+            if source != Source::Gateway {
+                return Err(refused_error(
+                    "the `none` auth mode is only allowed for a gateway login",
+                    "pass a credential header mode or use --gateway",
+                ));
+            }
+            if params.secret.is_some() {
+                return Err(refused_error(
+                    "the `none` auth mode cannot carry a secret",
+                    "pass no secret or use --no-key",
+                ));
+            }
+            Ok(AuthHeader::Default)
+        }
+        Some(SandboxLoginAuth::Unknown) => Err(refused_error(
+            "the credential header mode is not known to this daemon",
+            "upgrade Pohunek or pass bearer or x_api_key",
+        )),
+        None => Ok(default_auth(source, protocol)),
+    }
+}
+
+/// The credential header a login uses when the request names none.
+fn default_auth(source: Source, protocol: Protocol) -> AuthHeader {
+    match (source, protocol) {
+        (Source::ClaudeSubscription, _) | (_, Protocol::Responses | Protocol::Chat) => {
+            AuthHeader::Bearer
+        }
+        (_, Protocol::Anthropic | Protocol::Gemini) => AuthHeader::Default,
+    }
+}
+
+/// Validates the extra allowed paths.
+fn normalized_paths(paths: Vec<String>) -> Result<Vec<String>, ProtocolError> {
+    for path in &paths {
+        if !path.starts_with('/') {
+            return Err(refused_error(
+                &format!("`{path}` is not an absolute path"),
+                "pass paths that start with /",
+            ));
+        }
+    }
+    Ok(paths)
+}
+
+/// The paths a proposal names for one candidate login.
+fn proposal_paths(
+    source: Source,
+    protocol: Protocol,
+    matcher: &RouteMatcher,
+    extra_paths: &[String],
+) -> Vec<String> {
+    let templates = match (source, protocol) {
+        (Source::ClaudeSubscription, _) => CLAUDE_SUBSCRIPTION_PATHS,
+        (_, Protocol::Responses) => RESPONSES_PATHS,
+        (_, Protocol::Chat) => CHAT_PATHS,
+        (_, Protocol::Anthropic) => ANTHROPIC_PATHS,
+        (_, Protocol::Gemini) => GEMINI_PATHS,
+    };
+    let mut paths = Vec::new();
+    for (method, target) in templates {
+        if matches!(matcher.classify(method, target), RouteDecision::Allowed(_))
+            && !paths.iter().any(|path: &String| path == target)
+        {
+            paths.push((*target).to_owned());
+        }
+    }
+    for path in extra_paths {
+        if !paths.iter().any(|known| known == path) {
+            paths.push(path.clone());
+        }
+    }
+    paths
+}
+
+/// The fields that take part in the proposal digest.
+struct DigestInput<'a> {
+    source: Source,
+    protocol: Protocol,
+    origin: &'a str,
+    base_path: &'a str,
+    extra_paths: &'a [String],
+    addresses: &'a [IpAddr],
+    auth: AuthHeader,
+    models: &'a [String],
+    no_key: bool,
+}
+
+/// A deterministic SHA-256 digest over everything the owner confirms.
+fn proposal_digest(input: &DigestInput<'_>) -> String {
+    let mut hash = Sha256::new();
+    hash.update(DIGEST_DOMAIN);
+    update_field(&mut hash, "source", source_name(input.source));
+    update_field(&mut hash, "protocol", protocol_name(input.protocol));
+    update_field(&mut hash, "origin", input.origin);
+    update_field(&mut hash, "base_path", input.base_path);
+    update_list(&mut hash, "extra_paths", input.extra_paths);
+    update_field(
+        &mut hash,
+        "addresses",
+        &input
+            .addresses
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    update_field(&mut hash, "auth", auth_name(input.auth));
+    update_list(&mut hash, "models", input.models);
+    update_field(&mut hash, "no_key", if input.no_key { "1" } else { "0" });
+    hexadecimal(&hash.finalize())
+}
+
+/// The stable name of one login source in the digest.
+fn source_name(source: Source) -> &'static str {
+    match source {
+        Source::ApiKey => "api-key",
+        Source::Gateway => "gateway",
+        Source::ClaudeSubscription => "claude-subscription",
+    }
+}
+
+/// The stable name of one protocol in the digest.
+fn protocol_name(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Responses => "responses",
+        Protocol::Chat => "chat",
+        Protocol::Anthropic => "anthropic",
+        Protocol::Gemini => "gemini",
+    }
+}
+
+/// The stable name of one credential header selection in the digest.
+fn auth_name(auth: AuthHeader) -> &'static str {
+    match auth {
+        AuthHeader::Default => "default",
+        AuthHeader::Bearer => "bearer",
+    }
+}
+
+/// Appends one named field to the digest with a length prefix.
+fn update_field(hash: &mut Sha256, name: &str, value: &str) {
+    hash.update(name.as_bytes());
+    hash.update(b"=");
+    hash.update(value.len().to_string().as_bytes());
+    hash.update(b":");
+    hash.update(value.as_bytes());
+    hash.update(b"\n");
+}
+
+/// Appends one list field to the digest.
+fn update_list(hash: &mut Sha256, name: &str, values: &[String]) {
+    hash.update(name.as_bytes());
+    hash.update(b"=[");
+    for value in values {
+        hash.update(value.len().to_string().as_bytes());
+        hash.update(b":");
+        hash.update(value.as_bytes());
+        hash.update(b",");
+    }
+    hash.update(b"]\n");
+}
+
+/// A hexadecimal SHA-256 digest.
+fn hexadecimal(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+/// Builds the confirmation error naming what the owner would approve.
+fn confirmation_error(proposal: &SandboxLoginProposal) -> ProtocolError {
+    let addresses = proposal.addresses.join(", ");
+    let paths = proposal.paths.join(", ");
+    ProtocolError::new(
+        ErrorClass::Daemon,
+        SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE,
+        format!(
+            "confirm the login for {} with addresses {addresses} and paths {paths}",
+            proposal.origin
+        ),
+        Some(format!("pass --expect {}", proposal.digest)),
+    )
+}
+
+/// A `sandbox_login_refused` error with its one remedy.
+fn refused_error(what: &str, remedy: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorClass::Daemon,
+        SANDBOX_LOGIN_REFUSED_CODE,
+        what,
+        Some(remedy.to_owned()),
+    )
+}
+
+/// The protocol error of a failed store operation.
+fn store_error(error: &LoginError) -> ProtocolError {
+    refused_error(
+        &format!("the sandbox login store failed: {error}"),
+        "check the logins directory and try again",
+    )
+}
+
+/// The summary of one stored login.
+fn summary(file: &LoginFile) -> SandboxLoginSummary {
+    SandboxLoginSummary {
+        id: file.id.clone(),
+        name: file.name.clone(),
+        source: wire_source(file.source),
+        protocol: wire_protocol(file.protocol),
+        origin: file.origin.clone(),
+        models: file.models.clone(),
+        created_at: file.created_at.clone(),
+        last_used_at: None,
+    }
+}
+
+/// The current time as an RFC 3339 UTC timestamp.
+fn timestamp() -> Result<String, ProtocolError> {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .map_err(|_format| {
+            refused_error(
+                "the timestamp could not be formatted",
+                "report this request",
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const SECRET: &str = "sk-test-0123456789abcdef";
+    const PUBLIC_ADDRESS: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
+
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "the resolver contract is fallible; an offline fixture never fails"
+    )]
+    fn offline(host: &str, _port: u16) -> Result<Vec<IpAddr>, String> {
+        if let Ok(address) = host.parse::<IpAddr>() {
+            return Ok(vec![address]);
+        }
+        Ok(vec![IpAddr::V4(PUBLIC_ADDRESS)])
+    }
+
+    fn params(name: &str, source: SandboxLoginSource) -> SandboxLoginAddParams {
+        SandboxLoginAddParams {
+            name: name.to_owned(),
+            source,
+            protocol: None,
+            origin: None,
+            extra_paths: Vec::new(),
+            auth: None,
+            models: Vec::new(),
+            no_key: false,
+            replace: false,
+            secret: None,
+            expect: None,
+            accept_claude_terms_risk: false,
+        }
+    }
+
+    fn api_key_params(name: &str) -> SandboxLoginAddParams {
+        let mut params = params(name, SandboxLoginSource::ApiKey);
+        params.origin = Some("https://api.example.com".to_owned());
+        params.secret = Some(protocol::SandboxSecret::new(SECRET).expect("valid secret"));
+        params
+    }
+
+    /// The digest the daemon names in a confirmation error.
+    fn digest_from_error(error: &ProtocolError) -> String {
+        let recover = error.recover.as_deref().expect("a remedy names the digest");
+        recover
+            .strip_prefix("pass --expect ")
+            .expect("the remedy names --expect")
+            .to_owned()
+    }
+
+    fn login_dir(temp: &tempfile::TempDir) -> PathBuf {
+        temp.path().join("logins")
+    }
+
+    fn save(dir: &Path, mut params: SandboxLoginAddParams) -> SandboxLoginSummary {
+        let error = add_with_resolver(dir, params.clone(), offline)
+            .expect_err("the first add asks for confirmation");
+        assert_eq!(error.code, SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE);
+        params.expect = Some(digest_from_error(&error));
+        match add_with_resolver(dir, params, offline).expect("saved") {
+            SandboxLoginAddResult::Saved(summary) => summary,
+            other @ SandboxLoginAddResult::Proposed(_) => {
+                panic!("expected a saved login, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn add_with_matching_digest_writes_private_file() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let error = add_with_resolver(&dir, api_key_params("work"), offline)
+            .expect_err("missing expect asks for confirmation");
+        assert_eq!(error.code, SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE);
+        let message = error.msg.clone();
+        assert!(message.contains("https://api.example.com:443"), "{message}");
+        assert!(message.contains(&PUBLIC_ADDRESS.to_string()), "{message}");
+        assert!(message.contains("/v1/responses"), "{message}");
+        let mut params = api_key_params("work");
+        params.expect = Some(digest_from_error(&error));
+        let saved = add_with_resolver(&dir, params, offline).expect("saved");
+        assert!(matches!(saved, SandboxLoginAddResult::Saved(_)));
+        let path = dir.join("work.json");
+        assert_eq!(
+            fs::symlink_metadata(&dir)
+                .expect("dir exists")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&path)
+                .expect("file exists")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn add_without_secret_or_expect_proposes_the_login() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut request = api_key_params("work");
+        request.secret = None;
+        let result = add_with_resolver(&dir, request, offline).expect("proposal");
+        let SandboxLoginAddResult::Proposed(proposal) = result else {
+            panic!("expected a proposal, got {result:?}");
+        };
+        assert_eq!(proposal.origin, "https://api.example.com:443");
+        assert_eq!(proposal.addresses, vec![PUBLIC_ADDRESS.to_string()]);
+        assert_eq!(proposal.paths, vec!["/v1/responses", "/v1/models"]);
+        assert!(proposal.terms_version.is_none());
+        assert!(!dir.join("work.json").exists());
+    }
+
+    #[test]
+    fn list_never_carries_the_secret_or_its_length() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let saved = save(&dir, api_key_params("work"));
+        assert_eq!(saved.name, "work");
+        assert_eq!(saved.source, SandboxLoginSource::ApiKey);
+        let listed = list(&dir).expect("list");
+        assert_eq!(listed.logins.len(), 1);
+        let json = serde_json::to_string(&listed).expect("json");
+        assert!(!json.contains(SECRET));
+        assert!(!json.contains(&SECRET.len().to_string()));
+        assert!(!format!("{listed:?}").contains(SECRET));
+    }
+
+    #[test]
+    fn add_with_stale_expect_refuses_and_writes_nothing() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut params = api_key_params("work");
+        params.expect = Some("stale".to_owned());
+        let error = add_with_resolver(&dir, params, offline).expect_err("stale expect");
+        assert_eq!(error.code, SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE);
+        assert!(!dir.join("work.json").exists());
+    }
+
+    #[test]
+    fn add_confirming_a_different_resolved_address_refuses_and_writes_nothing() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let error = add_with_resolver(&dir, api_key_params("work"), offline)
+            .expect_err("missing expect asks for confirmation");
+        let digest = digest_from_error(&error);
+        let mut params = api_key_params("work");
+        params.expect = Some(digest);
+        let moved = |_: &str, _: u16| Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35))]);
+        let error = add_with_resolver(&dir, params, moved).expect_err("address changed");
+        assert_eq!(error.code, SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE);
+        assert!(!dir.join("work.json").exists());
+    }
+
+    #[test]
+    fn add_existing_name_refuses_without_replace_and_replaces_with_new_id() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let first = save(&dir, api_key_params("work"));
+        let error = add_with_resolver(&dir, api_key_params("work"), offline)
+            .expect_err("an existing name without replace is refused");
+        assert_eq!(error.code, SANDBOX_LOGIN_EXISTS_CODE);
+        let mut params = api_key_params("work");
+        params.replace = true;
+        let replaced = save(&dir, params);
+        assert_ne!(first.id, replaced.id);
+        assert_eq!(list(&dir).expect("list").logins.len(), 1);
+    }
+
+    #[test]
+    fn api_key_refuses_non_public_and_malformed_origins() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        for origin in [
+            "http://api.example.com",
+            "https://10.0.0.1",
+            "https://127.0.0.1",
+            "https://user@api.example.com",
+            "https://api.example.com?query=1",
+            "https://api.example.com#fragment",
+        ] {
+            let mut params = api_key_params("work");
+            params.origin = Some(origin.to_owned());
+            let error = add_with_resolver(&dir, params, offline).expect_err(origin);
+            assert_eq!(error.code, SANDBOX_LOGIN_REFUSED_CODE, "{origin}");
+        }
+        for name in ["", ".hidden", "spaces here", "slash/name"] {
+            let mut params = api_key_params("work");
+            params.name = name.to_owned();
+            let error = add_with_resolver(&dir, params, offline).expect_err(name);
+            assert_eq!(error.code, SANDBOX_LOGIN_REFUSED_CODE, "{name}");
+        }
+    }
+
+    #[test]
+    fn openai_plan_is_refused_naming_the_alternatives() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let error = add_with_resolver(
+            &dir,
+            params("plan", SandboxLoginSource::OpenaiPlan),
+            offline,
+        )
+        .expect_err("openai plan");
+        assert_eq!(error.code, SANDBOX_LOGIN_REFUSED_CODE);
+        assert!(error.msg.contains("--api-key"), "{}", error.msg);
+        assert!(error.msg.contains("--gateway"), "{}", error.msg);
+    }
+
+    #[test]
+    fn gateway_without_key_saves_a_login_without_a_secret() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut request = params("gateway", SandboxLoginSource::Gateway);
+        request.origin = Some("https://gateway.internal:8443".to_owned());
+        request.no_key = true;
+        let error = add_with_resolver(&dir, request.clone(), offline)
+            .expect_err("missing expect asks for confirmation");
+        assert_eq!(error.code, SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE);
+        request.expect = Some(digest_from_error(&error));
+        let saved = add_with_resolver(&dir, request, offline).expect("saved");
+        assert!(matches!(saved, SandboxLoginAddResult::Saved(_)));
+        let file = store::read(&dir, "gateway").expect("read");
+        assert!(file.secret.is_none());
+        assert_eq!(file.auth, AuthHeader::Default);
+        assert_eq!(file.addresses, vec![IpAddr::V4(PUBLIC_ADDRESS)]);
+    }
+
+    #[test]
+    fn gateway_without_key_is_refused_for_an_api_key() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut request = api_key_params("work");
+        request.secret = None;
+        request.no_key = true;
+        let error = add_with_resolver(&dir, request, offline).expect_err("no-key api-key");
+        assert_eq!(error.code, SANDBOX_LOGIN_REFUSED_CODE);
+    }
+
+    #[test]
+    fn claude_subscription_proposes_terms_until_risk_is_accepted() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut request = params("claude", SandboxLoginSource::ClaudeSubscription);
+        request.secret = Some(protocol::SandboxSecret::new(SECRET).expect("valid secret"));
+        let result = add_with_resolver(&dir, request.clone(), offline).expect("terms proposal");
+        let SandboxLoginAddResult::Proposed(proposal) = result else {
+            panic!("expected a proposal, got {result:?}");
+        };
+        assert_eq!(
+            proposal.terms_version.as_deref(),
+            Some(CLAUDE_TERMS_VERSION)
+        );
+        assert_eq!(proposal.terms_text.as_deref(), Some(CLAUDE_TERMS_TEXT));
+        assert_eq!(proposal.origin, "https://api.anthropic.com:443");
+        request.accept_claude_terms_risk = true;
+        request.expect = Some(proposal.digest);
+        let saved = add_with_resolver(&dir, request, offline).expect("saved");
+        assert!(matches!(saved, SandboxLoginAddResult::Saved(_)));
+        let file = store::read(&dir, "claude").expect("read");
+        assert_eq!(file.acknowledgement.as_deref(), Some("claude-terms-v1"));
+    }
+
+    #[test]
+    fn remove_reports_whether_a_login_was_removed() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        save(&dir, api_key_params("work"));
+        let params = SandboxLoginRemoveParams {
+            name: "work".to_owned(),
+        };
+        let removed = remove(&dir, &params).expect("removed");
+        assert_eq!(removed.name, "work");
+        assert!(removed.removed);
+        let missing = remove(&dir, &params).expect("missing is not a store error");
+        assert!(!missing.removed);
+        assert!(list(&dir).expect("list").logins.is_empty());
+    }
+}

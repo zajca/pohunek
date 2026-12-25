@@ -13,6 +13,12 @@ mod config;
 #[cfg(feature = "test-util")]
 pub mod hold;
 mod kernel;
+// The sandbox.login.* RPC handlers of the next commit call this module.
+#[allow(
+    dead_code,
+    reason = "wired to the sandbox.login.* RPC handlers in the next commit"
+)]
+pub(crate) mod login;
 mod pins;
 mod probe;
 mod results;
@@ -224,6 +230,12 @@ impl SandboxHost {
             nix::unistd::getgid().as_raw(),
             self.config.home.to_str()?,
         )
+    }
+
+    /// Owner-only directory storing sandbox login files (`<data-dir>/sandbox/logins`).
+    #[must_use]
+    pub fn logins_dir(&self) -> PathBuf {
+        self.config.directory.join(login::LOGINS_DIRECTORY)
     }
 
     /// [`SandboxHostConfig::idle_export_interval`].
