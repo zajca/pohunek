@@ -13,11 +13,6 @@ mod config;
 #[cfg(feature = "test-util")]
 pub mod hold;
 mod kernel;
-// The sandbox.login.* RPC handlers of the next commit call this module.
-#[allow(
-    dead_code,
-    reason = "wired to the sandbox.login.* RPC handlers in the next commit"
-)]
 pub(crate) mod login;
 mod pins;
 mod probe;

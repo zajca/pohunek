@@ -31,26 +31,27 @@ use crate::{
     ProjectAddParams, ProjectAnswerHooksParams, ProjectCandidatesParams, ProjectCandidatesResult,
     ProjectHookScriptsParams, ProjectInfo, ProjectListParams, ProjectPromptParams,
     ProjectPromptResult, ProjectRemoveParams, ProjectRemoveResult, ProjectRenameParams,
-    ProjectSetSandboxParams, ProjectShowParams, ProjectShowResult, SandboxSetupParams,
-    SandboxStatus, SandboxTakeParams, SandboxTakeResult, SessionAdoptParams, SessionAdoptResult,
-    SessionAttachParams, SessionAttachResult, SessionClaimOwnershipParams,
-    SessionClaimOwnershipResult, SessionDetachParams, SessionDetachResult, SessionDetectionParams,
-    SessionDetectionResult, SessionDiffParams, SessionDiffResult, SessionId, SessionInfo,
-    SessionInputParams, SessionInputResult, SessionKeepResult, SessionListParams,
-    SessionLossGroupsParams, SessionLossGroupsResult, SessionMoveCancelParams,
-    SessionMoveCancelResult, SessionMoveParams, SessionMoveResult, SessionNewParams,
-    SessionNewResult, SessionOutputParams, SessionOutputResult, SessionPreparedResult,
-    SessionReadParams, SessionReadResult, SessionReleaseAgentParams, SessionReleaseAgentResult,
-    SessionRemoveDiscardingWorkParams, SessionRemoveParams, SessionRemoveResult,
-    SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult,
-    SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
-    SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
-    SessionResumeResult, SessionRetentionParams, SessionRetentionResult, SessionScreenParams,
-    SessionScreenResult, SessionSearchParams, SessionSearchResult, SessionSetMetadataParams,
-    SessionSetMetadataResult, SessionStopResult, SessionTakeBackParams, SessionTakeBackResult,
-    SessionTakeOverParams, SessionTakeOverResult, SessionWaitParams, SessionWaitResult,
-    SessionWaitTurnParams, SessionWaitTurnResult, SetupResolveParams, SetupResolveResult,
-    WorktreeRemoveParams, WorktreeRemoveResult,
+    ProjectSetSandboxParams, ProjectShowParams, ProjectShowResult, SandboxLoginAddParams,
+    SandboxLoginAddResult, SandboxLoginListResult, SandboxLoginRemoveParams,
+    SandboxLoginRemoveResult, SandboxSetupParams, SandboxStatus, SandboxTakeParams,
+    SandboxTakeResult, SessionAdoptParams, SessionAdoptResult, SessionAttachParams,
+    SessionAttachResult, SessionClaimOwnershipParams, SessionClaimOwnershipResult,
+    SessionDetachParams, SessionDetachResult, SessionDetectionParams, SessionDetectionResult,
+    SessionDiffParams, SessionDiffResult, SessionId, SessionInfo, SessionInputParams,
+    SessionInputResult, SessionKeepResult, SessionListParams, SessionLossGroupsParams,
+    SessionLossGroupsResult, SessionMoveCancelParams, SessionMoveCancelResult, SessionMoveParams,
+    SessionMoveResult, SessionNewParams, SessionNewResult, SessionOutputParams,
+    SessionOutputResult, SessionPreparedResult, SessionReadParams, SessionReadResult,
+    SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveDiscardingWorkParams,
+    SessionRemoveParams, SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult,
+    SessionRenameParams, SessionRenameResult, SessionReportAgentParams, SessionReportAgentResult,
+    SessionReportNativeIdParams, SessionReportNativeIdResult, SessionResizeParams,
+    SessionResizeResult, SessionResumeParams, SessionResumeResult, SessionRetentionParams,
+    SessionRetentionResult, SessionScreenParams, SessionScreenResult, SessionSearchParams,
+    SessionSearchResult, SessionSetMetadataParams, SessionSetMetadataResult, SessionStopResult,
+    SessionTakeBackParams, SessionTakeBackResult, SessionTakeOverParams, SessionTakeOverResult,
+    SessionWaitParams, SessionWaitResult, SessionWaitTurnParams, SessionWaitTurnResult,
+    SetupResolveParams, SetupResolveResult, WorktreeRemoveParams, WorktreeRemoveResult,
 };
 
 /// A typed control-protocol method contract.
@@ -670,6 +671,33 @@ method_table!(
     SandboxTakeResult,
     "SandboxTakeParams",
     "SandboxTakeResult";
+
+    /// Propose or save one sandbox login credential.
+    SandboxLoginAdd,
+    SANDBOX_LOGIN_ADD,
+    "sandbox.login.add",
+    SandboxLoginAddParams,
+    SandboxLoginAddResult,
+    "SandboxLoginAddParams",
+    "SandboxLoginAddResult";
+
+    /// List saved sandbox logins, never their secrets.
+    SandboxLoginList,
+    SANDBOX_LOGIN_LIST,
+    "sandbox.login.list",
+    (),
+    SandboxLoginListResult,
+    "null",
+    "SandboxLoginListResult";
+
+    /// Remove one saved sandbox login by name.
+    SandboxLoginRemove,
+    SANDBOX_LOGIN_REMOVE,
+    "sandbox.login.remove",
+    SandboxLoginRemoveParams,
+    SandboxLoginRemoveResult,
+    "SandboxLoginRemoveParams",
+    "SandboxLoginRemoveResult";
 
     /// Inspect live host capabilities.
     HostInspect,

@@ -81,6 +81,18 @@ static METHODS: &[MethodDescriptor] = &[
         description: "Report whether this host can run sandboxed sessions and what a setup needs.",
     },
     MethodDescriptor {
+        wire_name: protocol::method::SANDBOX_LOGIN_ADD,
+        description: "Propose or save one sandbox login credential on the daemon's host.",
+    },
+    MethodDescriptor {
+        wire_name: protocol::method::SANDBOX_LOGIN_LIST,
+        description: "List saved sandbox logins without their secrets.",
+    },
+    MethodDescriptor {
+        wire_name: protocol::method::SANDBOX_LOGIN_REMOVE,
+        description: "Remove one saved sandbox login by name.",
+    },
+    MethodDescriptor {
         wire_name: "notification.create",
         description: "Create or dedupe a durable host-local attention record; turn reports are accepted and not stored.",
     },

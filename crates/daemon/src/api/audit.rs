@@ -100,6 +100,8 @@ fn changes_session(method: &str) -> bool {
             | method::SESSION_RETENTION_SWEEP
             | method::SANDBOX_TAKE
             | method::SANDBOX_SETUP
+            | method::SANDBOX_LOGIN_ADD
+            | method::SANDBOX_LOGIN_REMOVE
             | method::PROJECT_SET_SANDBOX
     )
 }
