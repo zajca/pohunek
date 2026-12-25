@@ -351,7 +351,14 @@ fn start_login(
     super::login::hand_over(&handover, &listener, &child_control)?;
     drop(child_control);
     super::login::write_init(&mut parent_control, &init)?;
-    let watcher = super::login::spawn_watcher(login, secret, parent_control);
+    let watcher = match super::login::spawn_watcher(login, secret, parent_control) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
     Ok((child, watcher, usage))
 }
 

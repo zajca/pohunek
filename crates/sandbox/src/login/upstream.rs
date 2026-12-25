@@ -67,6 +67,34 @@ impl Config {
             test_ca: file.test_ca.clone(),
         })
     }
+
+    /// Builds the proxy configuration from a verified file and a credential
+    /// obtained outside the file, as for a Claude subscription handover.
+    ///
+    /// # Errors
+    ///
+    /// Returns the login error when the file is invalid.
+    pub fn from_login_with_credential(
+        file: &LoginFile,
+        credential: SandboxSecret,
+    ) -> Result<Self, LoginError> {
+        file.validate()?;
+        Ok(Self {
+            source: file.source,
+            protocol: file.protocol,
+            grant: Grant {
+                origin: file.origin.clone(),
+                base_path: file.base_path.clone(),
+                routes: file.route_matcher()?,
+                credential,
+                addresses: file.addresses.clone(),
+            },
+            #[cfg(feature = "stand-in-origins")]
+            test_origin: file.test_origin.clone(),
+            #[cfg(feature = "stand-in-origins")]
+            test_ca: file.test_ca.clone(),
+        })
+    }
 }
 
 /// Wire form of [`Config`] for the supervisor-to-role hand-over.

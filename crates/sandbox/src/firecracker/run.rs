@@ -173,6 +173,9 @@ fn run_session(
     let command = jail
         .command(&bubblewrap)
         .map_err(|error| jail_error(&error))?;
+    // Prepared before the machine boots, so a Claude subscription handover
+    // runs first and a refused launch leaves no machine behind.
+    let session_jails = jails(plan, &bubblewrap, &directory, &claim)?;
     let keeper = JailKeeper::new().map_err(|source| io_error(&directory, source))?;
     let mut machine = keeper
         .spawn(command)
@@ -200,7 +203,6 @@ fn run_session(
     // A report has a way to the host only when the plan has the port.
     let hook_socket = hook_socket.filter(|_| ports.hooks.is_some());
     let relay = relay_command(state, hook_socket.as_deref(), &bubblewrap, &claim)?;
-    let session_jails = jails(plan, &bubblewrap, &directory, &claim)?;
     let export = ports
         .export
         .map(|port| export_of(port, &directory))

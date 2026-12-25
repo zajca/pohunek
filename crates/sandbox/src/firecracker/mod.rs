@@ -5,6 +5,8 @@
 //! per instance.
 
 mod export;
+#[cfg(feature = "roles")]
+mod handover;
 mod instance;
 #[cfg(feature = "roles")]
 pub(super) mod login;

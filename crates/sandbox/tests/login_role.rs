@@ -834,6 +834,46 @@ fn renewal_is_coalesced_for_30s_and_not_used_for_api_keys() {
 }
 
 #[test]
+fn renewed_token_identical_to_current_is_not_retried() {
+    let server = MockServer::start(Box::new(|_, _| {
+        Reply::Bytes(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec())
+    }));
+    let renewal = Arc::new(RenewalCounter {
+        calls: AtomicUsize::new(0),
+        next: secret(REAL_SECRET),
+    });
+    let proxy = subscription_server(&server, Arc::clone(&renewal));
+    let request = simple_request(
+        "POST",
+        "/v1/messages?beta=true",
+        "Content-Type: application/json\r\n",
+        "{}",
+    );
+    let answer = send(&proxy, &request);
+    assert_eq!(status_of(&answer), 401, "{answer:?}");
+    assert_eq!(renewal.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(server.request_count(), 1);
+}
+
+#[test]
+fn malformed_and_refused_requests_never_ask_for_renewal() {
+    let server = MockServer::start(Box::new(|_, _| {
+        Reply::Bytes(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec())
+    }));
+    let renewal = Arc::new(RenewalCounter {
+        calls: AtomicUsize::new(0),
+        next: secret(NEW_SECRET),
+    });
+    let proxy = subscription_server(&server, Arc::clone(&renewal));
+    let malformed = send(&proxy, b"not http at all\r\n\r\n");
+    assert_eq!(status_of(&malformed), 400, "{malformed:?}");
+    let refused = send(&proxy, &simple_request("GET", "/v1/models", "", ""));
+    assert_eq!(status_of(&refused), 403, "{refused:?}");
+    assert_eq!(renewal.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
 fn gateway_without_key_sends_no_credential_and_skips_scan() {
     let body = format!("echo-{REAL_SECRET}");
     let reply_body = body;

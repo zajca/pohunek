@@ -177,6 +177,25 @@ impl VsockPort {
     }
 }
 
+/// The host program and environment a Claude subscription handover runs with.
+///
+/// The supervisor's own environment belongs to the guest program, so the
+/// daemon passes these host values through the plan instead. They never enter
+/// the guest's environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeHandover {
+    /// Absolute path of the owner's `claude` program.
+    pub program: PathBuf,
+    /// Absolute path of the owner's home.
+    pub home: PathBuf,
+    /// Absolute path of the configured Claude directory, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<PathBuf>,
+    /// The PATH the handover child searches for helpers.
+    pub path: String,
+}
+
 /// Where the guest reaches the host's login service, and what names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -195,6 +214,9 @@ pub struct LoginUse {
     pub base_path: String,
     /// The addresses the login may reach.
     pub addresses: Vec<IpAddr>,
+    /// The host handover of a Claude subscription login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<ClaudeHandover>,
 }
 
 impl LoginUse {
@@ -355,6 +377,13 @@ impl Plan {
             if login.id.is_empty() {
                 return Err(PlanError::LoginId);
             }
+            if let Some(handover) = &login.handover {
+                check_path(&handover.program)?;
+                check_path(&handover.home)?;
+                if let Some(config_dir) = &handover.config_dir {
+                    check_path(config_dir)?;
+                }
+            }
         }
         for (index, port) in self.vsock.iter().enumerate() {
             if self.vsock[..index].contains(port) {
@@ -477,6 +506,7 @@ mod tests {
             origin: "https://api.example.com:443".to_owned(),
             base_path: String::new(),
             addresses: vec![IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))],
+            handover: None,
         }
     }
 

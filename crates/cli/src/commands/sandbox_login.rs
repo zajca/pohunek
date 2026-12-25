@@ -320,8 +320,7 @@ async fn run_add(host: &str, paths: &Paths, args: AddArgs) -> Result<ExitCode, C
     params.expect = Some(digest);
     params.accept_claude_terms_risk = accepted_terms;
     params.secret = match (params.source, params.no_key) {
-        (SandboxLoginSource::ApiKey | SandboxLoginSource::ClaudeSubscription, _)
-        | (SandboxLoginSource::Gateway, false) => {
+        (SandboxLoginSource::ApiKey, _) | (SandboxLoginSource::Gateway, false) => {
             let key = read_secret(args.key_stdin, interactive, params.source)?;
             Some(SandboxSecret::new(key).map_err(|error| {
                 refusal(

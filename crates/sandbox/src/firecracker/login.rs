@@ -1,10 +1,10 @@
-use std::io::{self, BufRead as _, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -12,10 +12,10 @@ use crate::artifact::io_error;
 use crate::control::LoginUsage;
 use crate::handoff;
 use crate::jail::{Access, Jail, Mount, Network, Source};
-use crate::login::serve::{Options, RoleCommand, RoleInit};
+use crate::login::serve::{Options, RoleCommand, RoleInit, RoleRequest};
 use crate::login::store;
 use crate::login::upstream::Config;
-use crate::login::{LoginFile, SandboxSecret};
+use crate::login::{LoginFile, SandboxSecret, Source as LoginSource};
 use crate::plan::LoginUse;
 use crate::SandboxError;
 
@@ -27,6 +27,8 @@ pub(super) const USAGE_RECORD: &str = "login.json";
 
 /// Longest line of a usage report.
 const MAX_USAGE_LINE_BYTES: u64 = 64;
+/// Largest line of the proxy control requests.
+const CONTROL_LINE_LIMIT: usize = 64 * 1024;
 
 #[allow(
     clippy::unnecessary_wraps,
@@ -67,6 +69,20 @@ pub(super) fn init_from_file(
             ),
         ));
     }
+    if file.source == LoginSource::ClaudeSubscription {
+        let secret =
+            super::handover::acquire(login).map_err(|error| SandboxError::Unavailable {
+                what: error.to_string(),
+                remedy: super::handover::HANDOVER_REMEDY.to_owned(),
+            })?;
+        let config = Config::from_login_with_credential(&file, secret.clone())
+            .map_err(|error| io_error(&login.path, io::Error::other(error.to_string())))?;
+        let options = Options {
+            leak_check: true,
+            no_key: false,
+        };
+        return Ok((RoleInit { config, options }, Some(secret)));
+    }
     let config = Config::from_login(&file)
         .map_err(|error| io_error(&login.path, io::Error::other(error.to_string())))?;
     let options = Options {
@@ -95,6 +111,14 @@ pub(super) fn write_init(control: &mut UnixStream, init: &RoleInit) -> io::Resul
 pub(super) struct LoginWatcher {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    renew: Option<JoinHandle<()>>,
+    state: Arc<Mutex<ControlState>>,
+}
+
+/// The control writer and the credential last sent over it.
+struct ControlState {
+    writer: UnixStream,
+    last_secret: Option<SandboxSecret>,
 }
 
 /// The thread that keeps the counters of one login proxy.
@@ -158,7 +182,14 @@ fn parse_usage(line: &[u8]) -> Option<LoginUsage> {
 impl LoginWatcher {
     pub(super) fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = state.writer.shutdown(std::net::Shutdown::Both);
+        }
         if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.renew.take() {
             let _ = handle.join();
         }
     }
@@ -168,45 +199,124 @@ pub(super) fn spawn_watcher(
     login: LoginUse,
     initial_secret: Option<SandboxSecret>,
     control: UnixStream,
-) -> LoginWatcher {
+) -> io::Result<LoginWatcher> {
+    let reader = control.try_clone()?;
     let stop = Arc::new(AtomicBool::new(false));
+    let state = Arc::new(Mutex::new(ControlState {
+        writer: control,
+        last_secret: initial_secret,
+    }));
+    let watcher_state = Arc::clone(&state);
+    let watcher_login = login.clone();
     let stop_flag = Arc::clone(&stop);
     let handle = thread::spawn(move || {
-        let mut last_secret = initial_secret;
         while !stop_flag.load(Ordering::Relaxed) {
             thread::sleep(POLL_INTERVAL);
             if stop_flag.load(Ordering::Relaxed) {
                 break;
             }
-            let current = read_current_secret(&login);
-            match current {
-                Some(secret) => {
-                    if last_secret.as_ref() != Some(&secret) {
-                        let mut writer = &control;
-                        if send_command(&mut writer, &RoleCommand::SetToken(secret.clone()))
-                            .is_err()
-                        {
-                            break;
-                        }
-                        last_secret = Some(secret);
-                    }
-                }
-                None => {
-                    if last_secret.is_some() {
-                        let mut writer = &control;
-                        if send_command(&mut writer, &RoleCommand::DropToken).is_err() {
-                            break;
-                        }
-                        last_secret = None;
-                    }
-                }
+            let mut state = watcher_state.lock().unwrap_or_else(PoisonError::into_inner);
+            if watch_login_file(&watcher_login, &mut state).is_err() {
+                break;
             }
         }
     });
-    LoginWatcher {
+    let renew = (login.source == LoginSource::ClaudeSubscription).then(|| {
+        let renew_state = Arc::clone(&state);
+        thread::spawn(move || watch_renewals(&login, &renew_state, reader))
+    });
+    Ok(LoginWatcher {
         stop,
         handle: Some(handle),
+        renew,
+        state,
+    })
+}
+
+/// Sends what the login file changed to the proxy.
+fn watch_login_file(login: &LoginUse, state: &mut ControlState) -> io::Result<()> {
+    if login.source == LoginSource::ClaudeSubscription {
+        let fresh = read_login(login).is_ok_and(|file| file.id == login.id);
+        if !fresh && state.last_secret.is_some() {
+            send_command(&state.writer, &RoleCommand::DropToken)?;
+            state.last_secret = None;
+        }
+        return Ok(());
     }
+    let current = read_current_secret(login);
+    if current == state.last_secret {
+        return Ok(());
+    }
+    if let Some(secret) = current {
+        send_command(&state.writer, &RoleCommand::SetToken(secret.clone()))?;
+        state.last_secret = Some(secret);
+    } else {
+        if state.last_secret.is_some() {
+            send_command(&state.writer, &RoleCommand::DropToken)?;
+        }
+        state.last_secret = None;
+    }
+    Ok(())
+}
+
+/// Runs each renewal the proxy asks for and answers on the same control
+/// stream.
+fn watch_renewals(login: &LoginUse, state: &Arc<Mutex<ControlState>>, reader: UnixStream) {
+    let mut reader = BufReader::new(reader);
+    while let Ok(Some(line)) = read_request_line(&mut reader) {
+        let Ok(RoleRequest::Renew) = serde_json::from_str::<RoleRequest>(&line) else {
+            break;
+        };
+        let outcome = super::handover::acquire(login);
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        match outcome {
+            Ok(secret) => {
+                let command = RoleCommand::SetToken(secret.clone());
+                if send_command(&state.writer, &command).is_err() {
+                    break;
+                }
+                state.last_secret = Some(secret);
+            }
+            Err(_error) => {
+                if send_command(&state.writer, &RoleCommand::RenewalFailed).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Reads one newline-terminated request line of at most `CONTROL_LINE_LIMIT`
+/// bytes.
+fn read_request_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let (taken, ended) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(position) => (position, true),
+            None => (available.len(), false),
+        };
+        if line.len() + taken > CONTROL_LINE_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "control line is too long",
+            ));
+        }
+        line.extend_from_slice(&available[..taken]);
+        reader.consume(taken + usize::from(ended));
+        if ended {
+            break;
+        }
+    }
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|_utf8| io::Error::new(io::ErrorKind::InvalidData, "control line is not UTF-8"))
 }
 
 fn read_login(login: &LoginUse) -> Result<LoginFile, SandboxError> {
@@ -248,11 +358,12 @@ fn read_current_secret(login: &LoginUse) -> Option<SandboxSecret> {
     file.secret
 }
 
-fn send_command(control: &mut &UnixStream, command: &RoleCommand) -> io::Result<()> {
+fn send_command(control: &UnixStream, command: &RoleCommand) -> io::Result<()> {
+    let mut control = control;
     let mut line = serde_json::to_string(command).map_err(io::Error::other)?;
     line.push('\n');
-    (*control).write_all(line.as_bytes())?;
-    (*control).flush()
+    control.write_all(line.as_bytes())?;
+    control.flush()
 }
 
 #[cfg(test)]
@@ -297,6 +408,7 @@ mod tests {
             origin: "https://api.openai.com".to_string(),
             base_path: String::new(),
             addresses: Vec::new(),
+            handover: None,
         };
         let (init, secret) = init_from_file(&login).unwrap();
         assert!(init.options.leak_check);
@@ -311,6 +423,7 @@ mod tests {
             origin: "https://api.openai.com".to_string(),
             base_path: String::new(),
             addresses: Vec::new(),
+            handover: None,
         };
         let _error = init_from_file(&mismatch).unwrap_err();
     }
@@ -330,13 +443,14 @@ mod tests {
             origin: "https://api.openai.com".to_string(),
             base_path: String::new(),
             addresses: Vec::new(),
+            handover: None,
         };
         let (observer, control) = UnixStream::pair().unwrap();
         observer
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let mut reader = std::io::BufReader::new(observer);
-        let watcher = spawn_watcher(login, file.secret, control);
+        let watcher = spawn_watcher(login, file.secret, control).expect("watcher");
 
         let updated = api_key_login("login-1", "secret-2");
         store::write(dir.path(), &updated).unwrap();

@@ -15,6 +15,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use super::http::{self, ResponseHead};
 use super::leak::{self, Scanner};
 use super::upstream::{Config, Connection, Upstream};
-use super::{filter_request_headers, RouteDecision, SandboxSecret};
+use super::{filter_request_headers, RouteDecision, SandboxSecret, Source};
 use crate::deadline::Deadlined;
 
 /// Connections served at once; further ones are closed.
@@ -41,6 +42,8 @@ pub const RENEWAL_COOLDOWN: Duration = Duration::from_secs(30);
 const COPY_CHUNK: usize = 8 * 1024;
 /// Largest line of the supervisor control channel.
 const CONTROL_LINE_LIMIT: usize = 64 * 1024;
+/// Longest the proxy waits for the supervisor's renewal answer.
+const RENEWAL_ANSWER_DEADLINE: Duration = Duration::from_secs(35);
 
 /// How often the proxy reports its counters.
 const USAGE_INTERVAL: Duration = Duration::from_millis(250);
@@ -309,6 +312,69 @@ pub enum RoleCommand {
     DropToken,
     /// Replaces the credential of the live session.
     SetToken(SandboxSecret),
+    /// The supervisor could not renew the subscription credential.
+    RenewalFailed,
+}
+
+/// Request sent by the proxy to the supervisor over the same control stream.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(tag = "command", rename_all = "kebab-case")]
+pub enum RoleRequest {
+    /// Asks for a fresh Claude subscription credential.
+    Renew,
+}
+
+/// Waiters for a renewal answer sent by the supervisor.
+type PendingRenewal = Arc<Mutex<Option<Sender<Option<SandboxSecret>>>>>;
+
+/// Renewal callback that asks the supervisor over the control channel.
+struct SupervisorRenewal {
+    writer: Mutex<UnixStream>,
+    pending: PendingRenewal,
+}
+
+impl Renewal for SupervisorRenewal {
+    fn renew(&self) -> Option<SandboxSecret> {
+        let (sender, receiver) = mpsc::channel();
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+        let written = (|| -> io::Result<()> {
+            let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut line = serde_json::to_string(&RoleRequest::Renew).map_err(io::Error::other)?;
+            line.push('\n');
+            writer.write_all(line.as_bytes())?;
+            writer.flush()
+        })();
+        if written.is_err() {
+            self.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            return None;
+        }
+        match receiver.recv_timeout(RENEWAL_ANSWER_DEADLINE) {
+            Ok(answer) => answer,
+            Err(_timeout_or_closed) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                None
+            }
+        }
+    }
+}
+
+/// Hands the supervisor's renewal answer to the waiting request, if any.
+fn answer_renewal(pending: Option<&PendingRenewal>, answer: Option<SandboxSecret>) {
+    let Some(waiting) = pending.and_then(|pending| {
+        pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }) else {
+        return;
+    };
+    let _ = waiting.send(answer);
 }
 
 /// Reports the counters of `server` on the standard output, whenever they
@@ -356,7 +422,8 @@ pub fn serve_role() -> io::Result<()> {
         .ok_or_else(|| io::Error::other("no listener was handed over"))?;
     let listener = UnixListener::from(listener);
     listener.set_nonblocking(false)?;
-    let mut reader = io::BufReader::new(UnixStream::from(control));
+    let control = UnixStream::from(control);
+    let mut reader = io::BufReader::new(control.try_clone()?);
     let init: RoleInit = read_control_line(&mut reader)?
         .ok_or_else(|| io::Error::other("the supervisor sent no role initialization"))
         .and_then(|line| {
@@ -367,14 +434,21 @@ pub fn serve_role() -> io::Result<()> {
                 )
             })
         })?;
-    let server = Server::with_options(&init.config, init.options).map_err(io::Error::other)?;
+    let mut server = Server::with_options(&init.config, init.options).map_err(io::Error::other)?;
+    let pending: PendingRenewal = Arc::new(Mutex::new(None));
+    if init.config.source == Source::ClaudeSubscription {
+        server = server.with_renewal(Arc::new(SupervisorRenewal {
+            writer: Mutex::new(control.try_clone()?),
+            pending: Arc::clone(&pending),
+        }));
+    }
     // Before the first thread, so every thread has the filter.
     super::jail::restrict()?;
     // The counters of the proxy, for the answer of `session inspect`.
     let reporter = server.clone();
     thread::spawn(move || report_usage(&reporter));
     let control = server.control();
-    thread::spawn(move || follow_control(&control, &mut reader));
+    thread::spawn(move || follow_control(&control, &mut reader, Some(&pending)));
     server.serve_listener(&listener)
 }
 
@@ -413,15 +487,23 @@ fn read_control_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
 
 /// Applies every supervisor command to `control` until the control channel
 /// ends or fails, then drops the token.
-fn follow_control(control: &Control, reader: &mut impl BufRead) {
+fn follow_control(control: &Control, reader: &mut impl BufRead, pending: Option<&PendingRenewal>) {
     while let Ok(Some(line)) = read_control_line(reader) {
         match serde_json::from_str::<RoleCommand>(&line) {
-            Ok(RoleCommand::DropToken) => control.drop_token(),
-            Ok(RoleCommand::SetToken(secret)) => control.set_token(secret),
+            Ok(RoleCommand::DropToken) => {
+                control.drop_token();
+                answer_renewal(pending, None);
+            }
+            Ok(RoleCommand::SetToken(secret)) => {
+                control.set_token(secret.clone());
+                answer_renewal(pending, Some(secret));
+            }
+            Ok(RoleCommand::RenewalFailed) => answer_renewal(pending, None),
             Err(_invalid) => break,
         }
     }
     control.drop_token();
+    answer_renewal(pending, None);
 }
 
 fn exchange(shared: &Arc<Shared>, mut guest: UnixStream) -> io::Result<()> {
@@ -495,6 +577,9 @@ fn exchange(shared: &Arc<Shared>, mut guest: UnixStream) -> io::Result<()> {
         if response.status == 401 && !retried && upstream.renews_on_401() {
             retried = true;
             if let Some(secret) = renew(shared) {
+                if upstream.credential() == Some(&secret) {
+                    break (connection, response, leftover);
+                }
                 let mut stored = shared
                     .upstream
                     .write()
@@ -1004,7 +1089,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use super::*;
-    use crate::login::{AuthHeader, Grant, Protocol, RouteMatcher, Source};
+    use crate::login::{AuthHeader, Grant, Protocol, RouteMatcher};
 
     const SECRET: &str = "sk-real-0123456789abcdef";
     const NEW_SECRET: &str = "sk-new-0123456789abcdef";
@@ -1064,7 +1149,7 @@ mod tests {
         let (mut supervisor, control_side) = UnixStream::pair().expect("socket pair");
         let reader = thread::spawn(move || {
             let mut reader = BufReader::new(control_side);
-            follow_control(&control, &mut reader);
+            follow_control(&control, &mut reader, None);
         });
         assert_eq!(credential_of(&server).as_deref(), Some(SECRET));
         supervisor

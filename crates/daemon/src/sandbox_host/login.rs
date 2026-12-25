@@ -11,8 +11,10 @@
 //! `AuthHeader::Default`: the sandbox crate recognizes that mode by the absent
 //! secret and sends no credential header upstream.
 
+use std::env;
 use std::fs;
 use std::net::{IpAddr, ToSocketAddrs as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use ::time::format_description::well_known::Rfc3339;
@@ -22,7 +24,7 @@ use pohunek_sandbox::login::{
     AuthHeader, LoginError, LoginFile, Protocol, RouteDecision, RouteMatcher,
     SandboxSecret as StoreSecret, Source,
 };
-use pohunek_sandbox::LoginUse;
+use pohunek_sandbox::{ClaudeHandover, LoginUse};
 use protocol::{
     ErrorClass, ProtocolError, SandboxLoginAddParams, SandboxLoginAddResult, SandboxLoginAuth,
     SandboxLoginListResult, SandboxLoginProposal, SandboxLoginProtocol, SandboxLoginRemoveParams,
@@ -128,7 +130,7 @@ where
     if !confirmed(&params, source, &plan)? {
         return Ok(SandboxLoginAddResult::Proposed(plan.proposal));
     }
-    let secret = store_secret(params.no_key, params.secret)?;
+    let secret = store_secret(source, params.no_key, params.secret)?;
 
     let terms = plan.terms();
     let file = LoginFile {
@@ -219,6 +221,10 @@ pub(crate) fn use_of(dir: &Path, name: &str) -> Result<LoginUse, ProtocolError> 
         }
         Err(error) => return Err(store_error(&error)),
     };
+    let handover = match file.source {
+        Source::ClaudeSubscription => Some(claude_handover()?),
+        Source::ApiKey | Source::Gateway => None,
+    };
     Ok(LoginUse {
         path: login_path(dir, name),
         id: file.id,
@@ -227,7 +233,46 @@ pub(crate) fn use_of(dir: &Path, name: &str) -> Result<LoginUse, ProtocolError> 
         origin: file.origin,
         base_path: file.base_path,
         addresses: file.addresses,
+        handover,
     })
+}
+
+/// The host program and environment a Claude subscription handover runs with.
+///
+/// The supervisor's own environment belongs to the guest, so these values are
+/// taken from the daemon's host here and passed through the plan instead of
+/// the guest environment.
+fn claude_handover() -> Result<ClaudeHandover, ProtocolError> {
+    let refusal = |what: &str| {
+        crate::sandbox_host::unavailable(what, "run `claude` on this computer and sign in")
+    };
+    let home = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| refusal("the Claude handover cannot find the owner's home"))?;
+    let path = env::var("PATH").unwrap_or_default();
+    let program = find_program("claude", &path)
+        .ok_or_else(|| refusal("the Claude handover cannot find `claude` on this computer"))?;
+    let config_dir = env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    Ok(ClaudeHandover {
+        program,
+        home,
+        config_dir,
+        path,
+    })
+}
+
+/// Finds an executable program in the given search path.
+fn find_program(name: &str, path: &str) -> Option<PathBuf> {
+    path.split(':')
+        .filter(|entry| !entry.is_empty() && Path::new(entry).is_absolute())
+        .find_map(|entry| {
+            let candidate = Path::new(entry).join(name);
+            let metadata = fs::metadata(&candidate).ok()?;
+            (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0).then_some(candidate)
+        })
 }
 
 /// Whether the name is a safe file stem.
@@ -272,9 +317,25 @@ impl Plan {
 
 /// Validates the credential of the confirmed request.
 fn store_secret(
+    source: Source,
     no_key: bool,
     secret: Option<protocol::SandboxSecret>,
 ) -> Result<Option<StoreSecret>, ProtocolError> {
+    if source == Source::ClaudeSubscription {
+        if no_key {
+            return Err(refused_error(
+                "--no-key is only allowed for a gateway login",
+                "pass a secret or use --gateway",
+            ));
+        }
+        if secret.is_some() {
+            return Err(refused_error(
+                "a Claude subscription login holds no secret",
+                "accept the terms without passing a key",
+            ));
+        }
+        return Ok(None);
+    }
     match (secret, no_key) {
         (None, true) => Ok(None),
         (Some(secret), false) => StoreSecret::new(secret.as_str().to_owned())
@@ -924,7 +985,6 @@ fn timestamp() -> Result<String, ProtocolError> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
-    use std::os::unix::fs::PermissionsExt as _;
 
     const SECRET: &str = "sk-test-0123456789abcdef";
     const PUBLIC_ADDRESS: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
@@ -1184,7 +1244,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let mut request = params("claude", SandboxLoginSource::ClaudeSubscription);
-        request.secret = Some(protocol::SandboxSecret::new(SECRET).expect("valid secret"));
+        request.secret = None;
         let result = add_with_resolver(&dir, request.clone(), offline).expect("terms proposal");
         let SandboxLoginAddResult::Proposed(proposal) = result else {
             panic!("expected a proposal, got {result:?}");
@@ -1200,6 +1260,7 @@ mod tests {
         let saved = add_with_resolver(&dir, request, offline).expect("saved");
         assert!(matches!(saved, SandboxLoginAddResult::Saved(_)));
         let file = store::read(&dir, "claude").expect("read");
+        assert!(file.secret.is_none());
         assert_eq!(file.acknowledgement.as_deref(), Some("claude-terms-v1"));
     }
 

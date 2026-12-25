@@ -23,6 +23,7 @@ fn login(id: &str, addresses: &[&str]) -> LoginUse {
             .iter()
             .map(|address| address.parse::<IpAddr>().expect("an address"))
             .collect(),
+        handover: None,
     }
 }
 
