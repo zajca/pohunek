@@ -428,8 +428,10 @@ impl SandboxHost {
         let instance = InstanceId::new(id).map_err(|error| failed(error.to_string()))?;
         let seed = self.seed(&files.images, work, budget).await?;
         let mut notes = Vec::new();
-        let pinned = self.pinned_toolchain(work).await;
-        let tool_disks = self.tool_disks(&files.images, pinned, &mut notes).await?;
+        let pinned = self.pinned_toolchain(work, Some(budget)).await;
+        let tool_disks = self
+            .tool_disks(&files.images, pinned, &mut notes, Some(budget))
+            .await?;
         let image = files.images.root_disk.sha256.as_str().to_owned();
         let size = self.config.machine;
         let plan = Plan {

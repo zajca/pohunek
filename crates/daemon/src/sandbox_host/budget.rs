@@ -184,4 +184,45 @@ mod tests {
         let budget = Budget::start(Duration::from_secs(4), Duration::from_secs(2));
         assert!(budget.tools_remaining() > Duration::ZERO);
     }
+
+    #[tokio::test]
+    async fn t2_build_lock_wait_times_out_within_budget() {
+        let held = tokio::sync::Mutex::new(());
+        let _guard = held.lock().await;
+        let budget = Budget::start(Duration::from_millis(50), Duration::from_millis(50));
+        let started = std::time::Instant::now();
+        let error =
+            super::super::lock_within(&held, Some(budget), "another sandbox build to finish")
+                .await
+                .expect_err("the held build lock times out");
+        assert_eq!(error.code, super::super::SANDBOX_UNAVAILABLE_CODE);
+        assert!(
+            error.msg.contains("another sandbox build to finish"),
+            "{}",
+            error.msg
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn t15_turn_lock_wait_times_out_within_budget() {
+        let held = tokio::sync::Mutex::new(());
+        let _guard = held.lock().await;
+        let budget = Budget::start(Duration::from_millis(50), Duration::from_millis(50));
+        let started = std::time::Instant::now();
+        let error = super::super::lock_within(&held, Some(budget), "the sandbox turn lock")
+            .await
+            .expect_err("the held turn lock times out");
+        assert_eq!(error.code, super::super::SANDBOX_UNAVAILABLE_CODE);
+        assert!(error.msg.contains("the sandbox turn lock"), "{}", error.msg);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 }

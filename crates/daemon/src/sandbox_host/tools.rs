@@ -23,7 +23,7 @@ use pohunek_sandbox::tools::{ToolDisk, ToolFolders, MAX_TOOL_FOLDERS};
 use protocol::ProtocolError;
 use sha2::{Digest as _, Sha256};
 
-use super::{create_private_directory, unavailable, SandboxHost, Work};
+use super::{create_private_directory, unavailable, Budget, SandboxHost, Work};
 
 /// What the last build of tool disks left out, in their directory.
 const NOTES: &str = "left-out.json";
@@ -1319,11 +1319,16 @@ pub(super) fn pinned_channel(content: &str) -> Option<String> {
 }
 
 impl SandboxHost {
+    /// The longest one part of the tool work may take under `budget`.
+    fn part_limit(&self, budget: Option<Budget>) -> Duration {
+        budget.map_or(self.config.part_deadline, |budget| budget.tools_part())
+    }
+
     /// Builds the disks of the known tools ahead of the first session, which
     /// then waits only for what changed. What is left out is said at a create.
     pub(super) async fn build_known_tools(&self, images: &Images) {
         let mut notes = Vec::new();
-        if let Err(error) = self.tool_disks(images, None, &mut notes).await {
+        if let Err(error) = self.tool_disks(images, None, &mut notes, None).await {
             tracing::warn!(error = %error.msg, "the tool disks are not built");
         }
         for note in notes {
@@ -1410,10 +1415,17 @@ impl SandboxHost {
         images: &Images,
         pinned: Option<String>,
         notes: &mut Vec<String>,
+        budget: Option<Budget>,
     ) -> Result<Vec<ToolDisk>, ProtocolError> {
         let home = self.config.home.clone();
-        let allowed = self.config.part_deadline;
-        let (folders, below) = self.added_folders(notes).await?;
+        if out_of_tools(budget) {
+            notes.push(
+                "no tool is inside: the create budget ran out before the tool folders were read"
+                    .to_owned(),
+            );
+            return Ok(Vec::new());
+        }
+        let (folders, below) = self.added_folders(notes, budget).await?;
         let directory = self.config.directory.join(TOOLS);
         let leftovers = directory.clone();
         let found = tokio::task::spawn_blocking(move || {
@@ -1425,7 +1437,9 @@ impl SandboxHost {
         });
         // This bounds a call into a mount that does not answer, whose thread is
         // left behind.
-        let Ok(found) = tokio::time::timeout(allowed.saturating_mul(2), found).await else {
+        let allowed = self.part_limit(budget);
+        let backstop = backstop_limit(budget, allowed);
+        let Ok(found) = tokio::time::timeout(backstop, found).await else {
             notes.push(format!(
                 "no tool is inside: the folders were not read within {} s",
                 allowed.as_secs()
@@ -1445,16 +1459,23 @@ impl SandboxHost {
         }
         let sources: Vec<Arc<Source>> = sources.into_iter().map(Arc::new).collect();
         // What a link of one folder keeps out, no other folder brings in.
-        let (linked, unread) = self.linked(&sources).await;
+        let (linked, unread) = self.linked(&sources, budget).await;
         let excluded = Excluded {
             all: excluded.into_iter().chain(linked.clone()).collect(),
             below: below.into_iter().chain(linked).collect(),
         };
         let mut disks = Vec::new();
         for (source, unread) in sources.into_iter().zip(unread) {
-            let parts = self.parts(&source, &excluded, &unread, notes).await;
+            if out_of_tools(budget) {
+                notes.push(format!(
+                    "{} is left out: the create budget ran out before it was read",
+                    source.name
+                ));
+                continue;
+            }
+            let parts = self.parts(&source, &excluded, &unread, notes, budget).await;
             if let Some(disk) = self
-                .tool_disk(images, &directory, &source, parts, notes)
+                .tool_disk(images, &directory, &source, parts, notes, budget)
                 .await
             {
                 disks.push(disk);
@@ -1469,11 +1490,22 @@ impl SandboxHost {
     async fn added_folders(
         &self,
         notes: &mut Vec<String>,
+        budget: Option<Budget>,
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ProtocolError> {
-        let allowed = self.config.part_deadline;
+        let allowed = self.part_limit(budget);
         let mut folders = Vec::new();
         let mut below = Vec::new();
-        for (named, found) in self.look_at_read(allowed.saturating_mul(2)).await {
+        if out_of_tools(budget) {
+            for named in &self.config.read {
+                notes.push(left_out(
+                    named,
+                    "the create budget ran out before it was read",
+                ));
+            }
+            return Ok((folders, below));
+        }
+        let wait = backstop_limit(budget, allowed);
+        for (named, found) in self.look_at_read(wait).await {
             match found {
                 Found::Folder(folder, places) => {
                     folders.push(folder);
@@ -1498,18 +1530,29 @@ impl SandboxHost {
     /// Where the links of the added folders of all `sources` lead that nothing
     /// may arrive from, and for each added folder why its links were not read,
     /// which leaves it out. Read before any folder is walked.
-    async fn linked(&self, sources: &[Arc<Source>]) -> (Vec<PathBuf>, Vec<Vec<Option<String>>>) {
-        let allowed = self.config.part_deadline;
+    async fn linked(
+        &self,
+        sources: &[Arc<Source>],
+        budget: Option<Budget>,
+    ) -> (Vec<PathBuf>, Vec<Vec<Option<String>>>) {
         let mut linked = Vec::new();
         let mut unread = Vec::new();
         for source in sources {
             let mut reasons = Vec::new();
             for added in &source.added {
+                if out_of_tools(budget) {
+                    reasons.push(Some(
+                        "the create budget ran out before its links were read".to_owned(),
+                    ));
+                    continue;
+                }
+                let allowed = self.part_limit(budget);
                 let root = source.folders[added.folder].0.join(&added.entry);
                 let read = tokio::task::spawn_blocking(move || {
                     linked_places(&root, Deadline::after(allowed))
                 });
-                let read = match tokio::time::timeout(allowed.saturating_mul(2), read).await {
+                let backstop = backstop_limit(budget, allowed);
+                let read = match tokio::time::timeout(backstop, read).await {
                     Ok(Ok(read)) => read,
                     Ok(Err(error)) => Err(io::Error::other(error)),
                     Err(_elapsed) => Err(io::Error::other(format!(
@@ -1539,8 +1582,8 @@ impl SandboxHost {
         excluded: &Excluded,
         unread: &[Option<String>],
         notes: &mut Vec<String>,
+        budget: Option<Budget>,
     ) -> Vec<Part> {
-        let allowed = self.config.part_deadline;
         let tool = source
             .folders
             .iter()
@@ -1555,8 +1598,13 @@ impl SandboxHost {
                 Arc::clone(source),
                 excluded.clone(),
             );
+            let allowed = self.part_limit(budget);
             let walked = if let Some(reason) = refused {
                 Err(io::Error::other(reason))
+            } else if out_of_tools(budget) {
+                Err(io::Error::other(
+                    "the create budget ran out before it was read",
+                ))
             } else {
                 let walk = tokio::task::spawn_blocking(move || {
                     let added = added.map(|at| &source_of.added[at]);
@@ -1568,7 +1616,8 @@ impl SandboxHost {
                         Deadline::after(allowed),
                     )
                 });
-                match tokio::time::timeout(allowed.saturating_mul(2), walk).await {
+                let backstop = backstop_limit(budget, allowed);
+                match tokio::time::timeout(backstop, walk).await {
                     Ok(Ok(walked)) => walked,
                     Ok(Err(error)) => Err(io::Error::other(error)),
                     Err(_elapsed) => Err(io::Error::other(format!(
@@ -1614,6 +1663,7 @@ impl SandboxHost {
         source: &Source,
         mut parts: Vec<Part>,
         notes: &mut Vec<String>,
+        budget: Option<Budget>,
     ) -> Option<ToolDisk> {
         loop {
             let tool = parts.iter().any(|part| part.added.is_none());
@@ -1635,7 +1685,7 @@ impl SandboxHost {
             let failure = if disk.is_file() {
                 None
             } else {
-                self.build_disk(images, directory, source, &parts, planned, &disk)
+                self.build_disk(images, directory, source, &parts, planned, &disk, budget)
                     .await
                     .err()
             };
@@ -1669,6 +1719,10 @@ impl SandboxHost {
 
     /// Writes the disk of `planned`. An error names the part that caused it,
     /// when one did.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the disk takes its host inputs plus the create budget"
+    )]
     async fn build_disk(
         &self,
         images: &Images,
@@ -1677,6 +1731,7 @@ impl SandboxHost {
         parts: &[Part],
         planned: Planned,
         disk: &Path,
+        budget: Option<Budget>,
     ) -> Result<(), (Option<usize>, String)> {
         let free = free_bytes(directory).map_err(|error| (None, error.to_string()))?;
         let spare = self.config.tool_spare_bytes;
@@ -1696,15 +1751,22 @@ impl SandboxHost {
         let stem = format!("{}-{}", source.name, planned.digest);
         let mut staged =
             Staged(directory.join(format!("{stem}{TREE}{}-{number}", std::process::id())));
-        let allowed = self.config.part_deadline;
         let folders = Arc::new(planned.folders);
         for (at, entries) in planned.entries.into_iter().enumerate() {
+            if out_of_tools(budget) {
+                return Err((
+                    None,
+                    "the create budget ran out before it was copied".to_owned(),
+                ));
+            }
+            let allowed = self.part_limit(budget);
             let folders = Arc::clone(&folders);
             let copy = tokio::task::spawn_blocking(move || {
                 let copied = stage(&folders, &entries, &staged.0, Deadline::after(allowed));
                 (staged, copied)
             });
-            let copied = match tokio::time::timeout(allowed.saturating_mul(2), copy).await {
+            let backstop = backstop_limit(budget, allowed);
+            let copied = match tokio::time::timeout(backstop, copy).await {
                 Ok(Ok(copied)) => copied,
                 Ok(Err(error)) => return Err((Some(at), error.to_string())),
                 Err(_elapsed) => {
@@ -1722,7 +1784,7 @@ impl SandboxHost {
             repository: staged.0.clone(),
             disk: disk.to_path_buf(),
         };
-        let built = self.ask(images, request, None).await;
+        let built = self.ask(images, request, budget).await;
         // The copy is of no use once the disk is written, or could not be.
         remove_staged(staged).await;
         match built {
@@ -1741,10 +1803,17 @@ impl SandboxHost {
     }
 
     /// The toolchain the project pins at the commit `work` starts from.
-    pub(super) async fn pinned_toolchain(&self, work: &Work) -> Option<String> {
+    pub(super) async fn pinned_toolchain(
+        &self,
+        work: &Work,
+        budget: Option<Budget>,
+    ) -> Option<String> {
         for name in PIN_FILES {
+            if out_of_tools(budget) {
+                return None;
+            }
             let file = format!("{}:{name}", work.checkout.commit);
-            let allowed = self.config.part_deadline;
+            let allowed = self.part_limit(budget);
             let size = git_blob(work, allowed, &["cat-file", "-s", &file]).await;
             let Some(size) = size.and_then(|size| size.trim().parse::<u64>().ok()) else {
                 continue;
@@ -1819,6 +1888,17 @@ fn say_left_out(name: &str, parts: &[Part], notes: &mut Vec<String>) {
         said = format!("{said} and {more} more");
     }
     notes.push(format!("not in the sandbox, of {name}: {said}"));
+}
+
+/// The doubled backstop of a part of `allowed`, capped by `budget`.
+fn backstop_limit(budget: Option<Budget>, allowed: Duration) -> Duration {
+    let doubled = allowed.saturating_mul(2);
+    budget.map_or(doubled, |budget| budget.tools_cap(doubled))
+}
+
+/// Whether `budget` leaves no time for more tool work.
+fn out_of_tools(budget: Option<Budget>) -> bool {
+    budget.is_some_and(|budget| budget.tools_remaining().is_zero())
 }
 
 /// What `git` prints of the repository of `work`, or nothing when it has none
