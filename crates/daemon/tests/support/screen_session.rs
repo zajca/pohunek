@@ -3,7 +3,6 @@
 
 // Rust guideline compliant 2026-11-26
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pohunek_daemon::runtime::{
@@ -94,28 +93,12 @@ pub(crate) async fn screen_of_script(body: &str, setup: Setup) -> Value {
         process_env.remove(ENV_DAEMON_ID).remove(ENV_SESSION_ID);
         registry
             .create(SessionNewParams {
-                client_request_id: None,
                 name: Some("screen-links".to_owned()),
                 agent: "shell".to_owned(),
                 cwd: Some(env.cwd().to_path_buf()),
                 cols: setup.cols,
                 rows: setup.rows,
-                project: None,
-                repo: None,
-                branch: None,
-                base_branch: None,
-                input: None,
-                extended_input_ready_wait: None,
-                branch_source: None,
-                on_diverged: None,
-                input_ack_timeout_ms: None,
-                metadata: BTreeMap::new(),
-                secret_env: protocol::SessionSecretEnv::default(),
-                context_package_digest: None,
-                fetch_ref: None,
-                agent_options: BTreeMap::new(),
-                skip_repo_hooks: false,
-                sandbox: false,
+                ..Default::default()
             })
             .await
             .expect("create the session")

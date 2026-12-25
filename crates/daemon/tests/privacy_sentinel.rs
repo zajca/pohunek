@@ -25,7 +25,7 @@ mod official_runtimes;
 mod root_reporter;
 mod support;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -857,27 +857,12 @@ async fn worker_backed_session_never_persists_secrets_or_terminal_bytes() {
         method::SESSION_NEW,
         serde_json::to_value(SessionNewParams {
             client_request_id: Some("privacy-request-1".to_owned()),
-            name: None,
             agent: "sentinelclaude".to_owned(),
             cwd: Some(session_cwd.clone()),
             cols: 80,
             rows: 24,
-            project: None,
-            repo: None,
-            branch: None,
-            base_branch: None,
             input: Some(PROMPT.to_owned()),
-            extended_input_ready_wait: None,
-            branch_source: None,
-            on_diverged: None,
-            input_ack_timeout_ms: None,
-            metadata: BTreeMap::new(),
-            secret_env: protocol::SessionSecretEnv::default(),
-            context_package_digest: None,
-            fetch_ref: None,
-            agent_options: std::collections::BTreeMap::new(),
-            skip_repo_hooks: false,
-            sandbox: false,
+            ..Default::default()
         })
         .expect("serialize session.new params"),
     );
@@ -1393,28 +1378,11 @@ impl SecretEnvHost {
 
     fn new_params(&self, agent: &str, secret_env: serde_json::Value) -> serde_json::Value {
         let mut params = serde_json::to_value(SessionNewParams {
-            name: None,
             agent: agent.to_owned(),
             cwd: Some(self.root.path().join("work")),
             cols: 80,
             rows: 24,
-            project: None,
-            repo: None,
-            branch: None,
-            base_branch: None,
-            input: None,
-            extended_input_ready_wait: None,
-            branch_source: None,
-            on_diverged: None,
-            input_ack_timeout_ms: None,
-            metadata: BTreeMap::new(),
-            secret_env: protocol::SessionSecretEnv::default(),
-            client_request_id: None,
-            context_package_digest: None,
-            fetch_ref: None,
-            agent_options: std::collections::BTreeMap::new(),
-            skip_repo_hooks: false,
-            sandbox: false,
+            ..Default::default()
         })
         .expect("serialize session.new params");
         params["secret_env"] = secret_env;

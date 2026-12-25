@@ -673,28 +673,11 @@ fn notification_deleted_event_carries_id_in_flattened_payload() {
 #[test]
 fn session_new_params_json_shape_roundtrips() {
     let params = SessionNewParams {
-        client_request_id: None,
         agent: "shell".to_owned(),
-        name: None,
         cwd: Some(PathBuf::from("/workspace/project")),
         cols: 120,
         rows: 40,
-        project: None,
-        repo: None,
-        branch: None,
-        base_branch: None,
-        input: None,
-        extended_input_ready_wait: None,
-        branch_source: None,
-        on_diverged: None,
-        input_ack_timeout_ms: None,
-        metadata: BTreeMap::new(),
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: None,
-        agent_options: std::collections::BTreeMap::new(),
-        skip_repo_hooks: false,
-        sandbox: false,
+        ..Default::default()
     };
 
     let value = serde_json::to_value(&params).expect("serialize params");
@@ -715,28 +698,12 @@ fn session_new_params_json_shape_roundtrips() {
 #[test]
 fn session_new_params_roundtrips_with_metadata() {
     let params = SessionNewParams {
-        client_request_id: None,
         agent: "shell".to_owned(),
-        name: None,
         cwd: Some(PathBuf::from("/workspace/project")),
         cols: 120,
         rows: 40,
-        project: None,
-        repo: None,
-        branch: None,
-        base_branch: None,
-        input: None,
-        extended_input_ready_wait: None,
-        branch_source: None,
-        on_diverged: None,
-        input_ack_timeout_ms: None,
         metadata: metadata(&[("owner", "cli"), ("ticket", "DMD-1356")]),
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: None,
-        agent_options: std::collections::BTreeMap::new(),
-        skip_repo_hooks: false,
-        sandbox: false,
+        ..Default::default()
     };
 
     let value = serde_json::to_value(&params).expect("serialize params");
@@ -761,28 +728,13 @@ fn session_new_params_roundtrips_with_metadata() {
 #[test]
 fn session_new_params_roundtrips_with_worktree_fields() {
     let params = SessionNewParams {
-        client_request_id: None,
         agent: "claude".to_owned(),
-        name: None,
-        cwd: None,
         cols: 80,
         rows: 24,
-        project: None,
         repo: Some(PathBuf::from("/workspace/project")),
         branch: Some("feature/login".to_owned()),
         base_branch: Some("main".to_owned()),
-        input: None,
-        extended_input_ready_wait: None,
-        branch_source: None,
-        on_diverged: None,
-        input_ack_timeout_ms: None,
-        metadata: BTreeMap::new(),
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: None,
-        agent_options: std::collections::BTreeMap::new(),
-        skip_repo_hooks: false,
-        sandbox: false,
+        ..Default::default()
     };
 
     let value = serde_json::to_value(&params).expect("serialize params");
@@ -832,28 +784,12 @@ fn session_initial_input_drop_roundtrips_every_reason() {
 #[test]
 fn session_new_params_roundtrips_with_initial_input() {
     let params = SessionNewParams {
-        client_request_id: None,
         agent: "shell".to_owned(),
-        name: None,
         cwd: Some(PathBuf::from("/workspace/project")),
         cols: 120,
         rows: 40,
-        project: None,
-        repo: None,
-        branch: None,
-        base_branch: None,
         input: Some("run tests".to_owned()),
-        extended_input_ready_wait: None,
-        branch_source: None,
-        on_diverged: None,
-        input_ack_timeout_ms: None,
-        metadata: BTreeMap::new(),
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: None,
-        agent_options: std::collections::BTreeMap::new(),
-        skip_repo_hooks: false,
-        sandbox: false,
+        ..Default::default()
     };
 
     let value = serde_json::to_value(&params).expect("serialize params");

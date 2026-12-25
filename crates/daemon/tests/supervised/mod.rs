@@ -477,28 +477,12 @@ impl Installation {
     /// Parameters of a `session.new` for the fixture's agent profile.
     pub(crate) fn new_params(&self, name: &str) -> SessionNewParams {
         SessionNewParams {
-            client_request_id: None,
             agent: AGENT.to_owned(),
             name: Some(name.to_owned()),
             cwd: Some(self.home()),
             cols: 80,
             rows: 24,
-            project: None,
-            repo: None,
-            branch: None,
-            base_branch: None,
-            input: None,
-            extended_input_ready_wait: None,
-            branch_source: None,
-            on_diverged: None,
-            input_ack_timeout_ms: None,
-            metadata: BTreeMap::new(),
-            secret_env: protocol::SessionSecretEnv::default(),
-            context_package_digest: None,
-            fetch_ref: None,
-            agent_options: std::collections::BTreeMap::new(),
-            skip_repo_hooks: false,
-            sandbox: false,
+            ..Default::default()
         }
     }
 

@@ -16,9 +16,7 @@ use std::os::unix::net::UnixStream;
 
 use pohunek_client::Client;
 use pohunek_test_support::tempdir;
-use protocol::{
-    method, Request, Response, SessionNewParams, SessionSecretEnv, MAX_CONTROL_LINE_BYTES,
-};
+use protocol::{method, Request, Response, SessionNewParams, MAX_CONTROL_LINE_BYTES};
 use serde_json::{json, Value};
 
 #[path = "support/plugin_harness.rs"]
@@ -63,28 +61,13 @@ async fn start_sessions(
             .collect();
         let created = client
             .call::<method::SessionNew>(SessionNewParams {
-                client_request_id: None,
                 agent: "shell".to_owned(),
                 name: Some(format!("paging-{index}")),
                 cwd: Some(cwd.path().to_path_buf()),
                 cols: 80,
                 rows: 24,
-                project: None,
-                repo: None,
-                branch: None,
-                base_branch: None,
-                input: None,
-                extended_input_ready_wait: None,
-                branch_source: None,
-                on_diverged: None,
-                input_ack_timeout_ms: None,
                 metadata,
-                secret_env: SessionSecretEnv::default(),
-                context_package_digest: None,
-                fetch_ref: None,
-                agent_options: BTreeMap::new(),
-                skip_repo_hooks: false,
-                sandbox: false,
+                ..Default::default()
             })
             .await
             .expect("start a session");

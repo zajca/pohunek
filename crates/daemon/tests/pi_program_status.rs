@@ -14,7 +14,6 @@
 #[path = "support/official_runtimes.rs"]
 mod official_runtimes;
 
-use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -423,28 +422,11 @@ impl Fixture {
         process_env.remove(ENV_DAEMON_ID).remove(ENV_SESSION_ID);
         self.registry
             .create(SessionNewParams {
-                client_request_id: None,
-                name: None,
                 agent: profile.to_owned(),
                 cwd: Some(self.env.cwd().to_path_buf()),
                 cols: TEST_COLS,
                 rows: TEST_ROWS,
-                project: None,
-                repo: None,
-                branch: None,
-                base_branch: None,
-                input: None,
-                extended_input_ready_wait: None,
-                branch_source: None,
-                on_diverged: None,
-                input_ack_timeout_ms: None,
-                metadata: BTreeMap::new(),
-                secret_env: protocol::SessionSecretEnv::default(),
-                context_package_digest: None,
-                fetch_ref: None,
-                agent_options: std::collections::BTreeMap::new(),
-                skip_repo_hooks: false,
-                sandbox: false,
+                ..Default::default()
             })
             .await
             .expect("create the stand-in agent session")

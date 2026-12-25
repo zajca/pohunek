@@ -12,7 +12,6 @@
 //! `session.new` arrives from the surviving session's tree carrying the launch
 //! instance in its markers.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pohunek_test_support::env::TestEnv;
@@ -75,28 +74,12 @@ async fn create(registry: &SessionRegistry, env: &TestEnv, name: &str) -> Sessio
     process_env.remove(ENV_DAEMON_ID).remove(ENV_SESSION_ID);
     let created = registry
         .create(SessionNewParams {
-            client_request_id: None,
             name: Some(name.to_owned()),
             agent: AGENT.to_owned(),
             cwd: Some(env.cwd().to_path_buf()),
             cols: SIZE.0,
             rows: SIZE.1,
-            project: None,
-            repo: None,
-            branch: None,
-            base_branch: None,
-            input: None,
-            extended_input_ready_wait: None,
-            branch_source: None,
-            on_diverged: None,
-            input_ack_timeout_ms: None,
-            metadata: BTreeMap::new(),
-            secret_env: protocol::SessionSecretEnv::default(),
-            context_package_digest: None,
-            fetch_ref: None,
-            agent_options: BTreeMap::new(),
-            skip_repo_hooks: false,
-            sandbox: false,
+            ..Default::default()
         })
         .await
         .expect("create the session");

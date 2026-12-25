@@ -2718,28 +2718,11 @@ async fn replacement_registry_allocates_a_new_ulid_session_id() {
         .expect("replacement daemon reconciles store");
     let created = replacement
         .create(SessionNewParams {
-            client_request_id: None,
-            name: None,
             agent: "shell".to_owned(),
             cwd: Some(root.to_path_buf()),
             cols: 80,
             rows: 24,
-            project: None,
-            repo: None,
-            branch: None,
-            base_branch: None,
-            input: None,
-            extended_input_ready_wait: None,
-            branch_source: None,
-            on_diverged: None,
-            input_ack_timeout_ms: None,
-            metadata: BTreeMap::new(),
-            secret_env: protocol::SessionSecretEnv::default(),
-            context_package_digest: None,
-            fetch_ref: None,
-            agent_options: std::collections::BTreeMap::new(),
-            skip_repo_hooks: false,
-            sandbox: false,
+            ..Default::default()
         })
         .await
         .expect("create after daemon replacement");
@@ -5443,28 +5426,11 @@ async fn a_session_with_a_live_worker_and_an_uninstalled_runtime_is_stopped_then
 /// A plain-shell `session.new` launched in `cwd`.
 fn shell_params(cwd: &Path) -> SessionNewParams {
     SessionNewParams {
-        client_request_id: None,
-        name: None,
         agent: "shell".to_owned(),
         cwd: Some(cwd.to_path_buf()),
         cols: 80,
         rows: 24,
-        project: None,
-        repo: None,
-        branch: None,
-        base_branch: None,
-        input: None,
-        extended_input_ready_wait: None,
-        branch_source: None,
-        on_diverged: None,
-        input_ack_timeout_ms: None,
-        metadata: BTreeMap::new(),
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: None,
-        agent_options: std::collections::BTreeMap::new(),
-        skip_repo_hooks: false,
-        sandbox: false,
+        ..Default::default()
     }
 }
 
@@ -14132,28 +14098,11 @@ mod running_loss {
             let created = self
                 .registry
                 .create(protocol::SessionNewParams {
-                    client_request_id: None,
-                    name: None,
                     agent: agent.to_owned(),
                     cwd: Some(self.root.clone()),
                     cols: 80,
                     rows: 24,
-                    project: None,
-                    repo: None,
-                    branch: None,
-                    base_branch: None,
-                    input: None,
-                    extended_input_ready_wait: None,
-                    branch_source: None,
-                    on_diverged: None,
-                    input_ack_timeout_ms: None,
-                    metadata: std::collections::BTreeMap::new(),
-                    secret_env: protocol::SessionSecretEnv::default(),
-                    context_package_digest: None,
-                    fetch_ref: None,
-                    agent_options: std::collections::BTreeMap::new(),
-                    skip_repo_hooks: false,
-                    sandbox: false,
+                    ..Default::default()
                 })
                 .await
                 .expect("create a supervised session");

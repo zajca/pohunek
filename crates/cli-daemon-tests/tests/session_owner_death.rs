@@ -20,7 +20,6 @@
 
 #![cfg(unix)]
 
-use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -35,7 +34,7 @@ use pohunek_test_support::owner;
 use pohunek_test_support::process_env::{in_own_process, ProcessEnv};
 use pohunek_test_support::wait::{poll_until, wait_for_child, HANG_GUARD};
 use pohunek_test_support::workers;
-use protocol::{method, SessionNewParams, SessionSecretEnv};
+use protocol::{method, SessionNewParams};
 
 #[path = "support/plugin_harness.rs"]
 mod plugin_harness;
@@ -86,28 +85,12 @@ fn report(line: &str) {
 async fn start_session(client: &mut Client, cwd: PathBuf, name: &str) -> String {
     let created = client
         .call::<method::SessionNew>(SessionNewParams {
-            client_request_id: None,
             agent: "shell".to_owned(),
             name: Some(name.to_owned()),
             cwd: Some(cwd),
             cols: 80,
             rows: 24,
-            project: None,
-            repo: None,
-            branch: None,
-            base_branch: None,
-            input: None,
-            extended_input_ready_wait: None,
-            branch_source: None,
-            on_diverged: None,
-            input_ack_timeout_ms: None,
-            metadata: BTreeMap::new(),
-            secret_env: SessionSecretEnv::default(),
-            context_package_digest: None,
-            fetch_ref: None,
-            agent_options: BTreeMap::new(),
-            skip_repo_hooks: false,
-            sandbox: false,
+            ..Default::default()
         })
         .await
         .expect("start a session");

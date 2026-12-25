@@ -462,7 +462,7 @@ pub struct WorktreeSource {
 /// The daemon fingerprints a keyed request (`client_request_id`) from these
 /// fields, so a new field must leave the fingerprint unchanged when unset, or
 /// the fingerprint version must change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export, export_to = "SessionNewParams.ts"))]
 pub struct SessionNewParams {

@@ -18,7 +18,6 @@
 
 #![cfg(target_os = "linux")]
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -436,28 +435,12 @@ impl Scenario {
             process_env.remove(ENV_DAEMON_ID).remove(ENV_SESSION_ID);
             registry
                 .create(SessionNewParams {
-                    client_request_id: None,
                     name: Some("forced-close".to_owned()),
                     agent: "shell".to_owned(),
                     cwd: Some(self.env.cwd().to_path_buf()),
                     cols: 80,
                     rows: 24,
-                    project: None,
-                    repo: None,
-                    branch: None,
-                    base_branch: None,
-                    input: None,
-                    extended_input_ready_wait: None,
-                    branch_source: None,
-                    on_diverged: None,
-                    input_ack_timeout_ms: None,
-                    metadata: BTreeMap::new(),
-                    secret_env: protocol::SessionSecretEnv::default(),
-                    context_package_digest: None,
-                    fetch_ref: None,
-                    agent_options: std::collections::BTreeMap::new(),
-                    skip_repo_hooks: false,
-                    sandbox: false,
+                    ..Default::default()
                 })
                 .await
                 .expect("create the session")

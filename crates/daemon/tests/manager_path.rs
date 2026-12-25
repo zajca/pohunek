@@ -332,28 +332,11 @@ impl Started {
     /// store variable the agent process recorded.
     async fn launched(&self) -> (Vec<PathBuf>, String) {
         let params = SessionNewParams {
-            client_request_id: None,
-            name: None,
             agent: PROFILE.to_owned(),
             cwd: Some(self.root.path().to_path_buf()),
             cols: 80,
             rows: 24,
-            project: None,
-            repo: None,
-            branch: None,
-            base_branch: None,
-            input: None,
-            extended_input_ready_wait: None,
-            branch_source: None,
-            on_diverged: None,
-            input_ack_timeout_ms: None,
-            metadata: std::collections::BTreeMap::new(),
-            secret_env: protocol::SessionSecretEnv::default(),
-            context_package_digest: None,
-            fetch_ref: None,
-            agent_options: std::collections::BTreeMap::new(),
-            skip_repo_hooks: false,
-            sandbox: false,
+            ..Default::default()
         };
         let request = Request::new(
             "manager-path",
@@ -614,10 +597,6 @@ fn repository() -> pohunek_test_support::env::TestEnv {
 /// one more directory, so a hook that took the other registry's value records a
 /// different `PATH`.
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario: two registries, two managers and the hook each runs"
-)]
 async fn a_worktree_hook_runs_on_its_own_registrys_manager_path() {
     if !in_own_process() {
         return;
@@ -685,28 +664,12 @@ async fn a_worktree_hook_runs_on_its_own_registrys_manager_path() {
     }
     let (name, manager_path, recorded, _root, state) = &daemons[0];
     let params = SessionNewParams {
-        client_request_id: None,
-        name: None,
         agent: PROFILE.to_owned(),
-        cwd: None,
         cols: 80,
         rows: 24,
-        project: None,
         repo: Some(repo.cwd().to_path_buf()),
         branch: Some("c2".to_owned()),
-        base_branch: None,
-        input: None,
-        extended_input_ready_wait: None,
-        branch_source: None,
-        on_diverged: None,
-        input_ack_timeout_ms: None,
-        metadata: std::collections::BTreeMap::new(),
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: None,
-        agent_options: std::collections::BTreeMap::new(),
-        skip_repo_hooks: false,
-        sandbox: false,
+        ..Default::default()
     };
     let request = Request::new(
         "manager-path",
