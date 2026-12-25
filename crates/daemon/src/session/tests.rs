@@ -15269,8 +15269,14 @@ async fn settle_procwatch_scans(registry: &SessionRegistry) {
 /// rather than a timer, so the paused clock never moves on its account.
 async fn wait_for_scans_started(inspector: &MockInspector, total: usize) {
     guard("the due procwatch scans started", async {
-        while inspector.descendant_scans().0 < total {
-            inspector.scan_started.notified().await;
+        loop {
+            let notified = inspector.scan_started.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable(); // before the read, so no wakeup is lost
+            if inspector.descendant_scans().0 >= total {
+                return;
+            }
+            notified.await;
         }
     })
     .await;
@@ -15331,23 +15337,21 @@ async fn advance_settling(
 async fn quiet_sessions_with_a_stable_tree_are_scanned_at_the_backoff_rate_off_the_executor() {
     const SESSIONS: usize = 3;
     let (registry, inspector) = backoff_registry();
-    let mut created = Vec::new();
-    for _ in 0..SESSIONS {
-        created.push(registry.create(params()).await.expect("create session"));
-    }
-    wait_until("every loop's first scan", || async {
-        (inspector.descendant_scans().0 >= SESSIONS).then_some(())
-    })
-    .await;
-    inspector.count_scans_on_current_thread();
     // From here the clock moves only through `advance`: the inhibitor keeps
     // auto-advance from jumping the clock to the next periodic timer while a
     // scan loop parked on a loaded host leaves the runtime idle, so the
     // backoff math below observes scans through counts and signals, never
-    // through scheduler delay.
+    // through scheduler delay; paused before the creates, so none falls due yet.
     let _inhibitor = AutoAdvanceInhibitor::new();
     tokio::time::pause();
+    let mut created = Vec::new();
+    for _ in 0..SESSIONS {
+        created.push(registry.create(params()).await.expect("create session"));
+    }
+    tokio::time::advance(TIMER_TICK).await;
+    wait_for_scans_started(&inspector, SESSIONS).await;
     settle_procwatch_scans(&registry).await;
+    inspector.count_scans_on_current_thread();
     let (before, _, in_task_before) = inspector.descendant_scans();
 
     advance_settling(&registry, &inspector, SESSIONS, 0, BACKOFF_SETTLE_SECS).await;
@@ -15375,15 +15379,13 @@ async fn quiet_sessions_with_a_stable_tree_are_scanned_at_the_backoff_rate_off_t
 #[tokio::test]
 async fn a_working_transition_rescans_a_backed_off_session_at_once() {
     let (registry, inspector) = backoff_registry();
-    let created = registry.create(params()).await.expect("create session");
-    wait_until("the first scan", || async {
-        (inspector.descendant_scans().0 >= 1).then_some(())
-    })
-    .await;
     // The clock moves only through `advance` from here: see the first
     // backoff test for why the inhibitor is required on a loaded host.
     let _inhibitor = AutoAdvanceInhibitor::new();
     tokio::time::pause();
+    let created = registry.create(params()).await.expect("create session");
+    tokio::time::advance(TIMER_TICK).await;
+    wait_for_scans_started(&inspector, 1).await;
     settle_procwatch_scans(&registry).await;
     advance_settling(&registry, &inspector, 1, 0, BACKOFF_SETTLE_SECS).await;
     let before = inspector.descendant_scans().0;
@@ -15430,15 +15432,13 @@ async fn a_working_transition_rescans_a_backed_off_session_at_once() {
 #[tokio::test]
 async fn a_child_of_a_backed_off_session_is_observed_within_the_ceiling() {
     let (registry, inspector) = backoff_registry();
-    let created = registry.create(params()).await.expect("create session");
-    wait_until("the first scan", || async {
-        (inspector.descendant_scans().0 >= 1).then_some(())
-    })
-    .await;
     // The clock moves only through `advance` from here: see the first
     // backoff test for why the inhibitor is required on a loaded host.
     let _inhibitor = AutoAdvanceInhibitor::new();
     tokio::time::pause();
+    let created = registry.create(params()).await.expect("create session");
+    tokio::time::advance(TIMER_TICK).await;
+    wait_for_scans_started(&inspector, 1).await;
     settle_procwatch_scans(&registry).await;
     advance_settling(&registry, &inspector, 1, 0, BACKOFF_SETTLE_SECS).await;
     let observed = |registry: &SessionRegistry| {
