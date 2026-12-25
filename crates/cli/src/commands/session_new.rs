@@ -33,6 +33,6 @@ pub(crate) fn new_params(args: &NewArgs) -> Result<SessionNewParams, CliError> {
         agent_options: args.agent_options.clone(),
         skip_repo_hooks: args.skip_repo_hooks,
         sandbox: args.sandbox,
-        sandbox_login: None,
+        sandbox_login: args.sandbox_login.clone(),
     })
 }

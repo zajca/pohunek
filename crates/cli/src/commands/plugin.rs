@@ -2403,7 +2403,6 @@ sessions already running from it keep running. Select another installed version 
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser as _;
     use protocol::PackageFinding;
 
     use super::*;

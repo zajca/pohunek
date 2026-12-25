@@ -15,7 +15,7 @@ crates/cli-daemon-tests/tests/claude_package.rs 6311
 crates/cli-daemon-tests/tests/hermes_package.rs 3947
 crates/cli-daemon-tests/tests/pi_package.rs 3682
 crates/cli/src/commands/attach.rs 3792
-crates/cli/src/commands/session.rs 4860
+crates/cli/src/commands/session.rs 4817
 crates/cli/src/service/engine.rs 4799
 crates/cli/src/service/engine_tests.rs 13442
 crates/cli/tests/session_process_api.rs 3758

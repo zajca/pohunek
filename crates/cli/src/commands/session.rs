@@ -34,6 +34,7 @@ use protocol::{
 use serde::Serialize;
 
 mod launch_dir;
+mod new_caps;
 mod remove;
 
 pub(super) use launch_dir::{connect_for_new, prepare_new_args};
@@ -474,6 +475,8 @@ pub(crate) struct NewArgs {
     pub skip_repo_hooks: bool,
     /// `--sandbox`: run the session in a sandbox.
     pub sandbox: bool,
+    /// `--login NAME`: the sandbox login the session may use; needs `--sandbox`.
+    pub sandbox_login: Option<String>,
     /// Initial text to inject into the spawned PTY.
     pub input: Option<String>,
     /// Acknowledgement window for the initial input; the result then reports
@@ -789,72 +792,6 @@ pub(crate) fn require_confirmation_for_stdin_input(host: &str, yes: bool) -> Res
     }
 }
 
-/// Refuses a `session new` the host's daemon predates the behavior of, before
-/// the request is sent.
-///
-/// A daemon that predates a behavior would start the session in the checkout
-/// root or the project checkout, or drop the option silently. Only the
-/// capability flags are needed, so the daemon is asked to skip its runtime
-/// inventory.
-async fn check_new_capabilities(
-    client: &mut Client,
-    host: &str,
-    cwd_requested: bool,
-    args: &NewArgs,
-) -> Result<(), CliError> {
-    if !(cwd_requested
-        || args.sandbox
-        || args.from_remote
-        || args.input_ack_timeout_ms.is_some()
-        || args
-            .meta
-            .iter()
-            .any(|(key, _)| key == protocol::ATTENTION_CHILDREN_METADATA_KEY))
-    {
-        return Ok(());
-    }
-    let capabilities = client
-        .host_inspect_with(protocol::HostInspectParams {
-            skip_runtime_probes: Some(true),
-        })
-        .await?;
-    if cwd_requested && !capabilities.session_new_cwd_supported {
-        return Err(CliError::SessionNewCwdUnsupported {
-            host: host.to_owned(),
-            daemon_version: capabilities.daemon_version,
-        });
-    }
-    if args.sandbox && !capabilities.session_new_sandbox_supported {
-        return Err(CliError::Protocol(
-            protocol::ProtocolError::session_new_sandbox_unsupported(Some(host)),
-        ));
-    }
-    if args.from_remote && !capabilities.session_new_branch_source_supported {
-        return Err(CliError::SessionNewBranchSourceUnsupported {
-            host: host.to_owned(),
-            daemon_version: capabilities.daemon_version,
-        });
-    }
-    if args.input_ack_timeout_ms.is_some() && !capabilities.session_new_input_ack_supported {
-        return Err(CliError::SessionNewInputAckUnsupported {
-            host: host.to_owned(),
-            daemon_version: capabilities.daemon_version,
-        });
-    }
-    if args
-        .meta
-        .iter()
-        .any(|(key, _)| key == protocol::ATTENTION_CHILDREN_METADATA_KEY)
-        && !capabilities.session_attention_isolation_supported
-    {
-        return Err(CliError::SessionAttentionIsolationUnsupported {
-            host: host.to_owned(),
-            daemon_version: capabilities.daemon_version,
-        });
-    }
-    Ok(())
-}
-
 /// Decide on the requested `fetched_ref` outcome, or `None` when no extra
 /// ref was requested. A daemon that advertises the capability but omits it
 /// from a first (non-replayed) response breaks the contract: the session
@@ -944,7 +881,7 @@ pub(crate) async fn run_new(
     }
 
     let mut client = connect_for_new(host, paths, &args).await?;
-    check_new_capabilities(&mut client, host, cwd_requested, &args).await?;
+    new_caps::check(&mut client, host, cwd_requested, &args).await?;
     // A setup takes as long as its download, so the create gets a connection of
     // its own after one.
     if args.sandbox
@@ -3643,12 +3580,31 @@ mod tests {
             agent_options: BTreeMap::new(),
             skip_repo_hooks: false,
             sandbox: false,
+            sandbox_login: None,
             input: None,
             input_ack_timeout_ms: None,
             request_timeout_ms: None,
             request_id: None,
             meta: Vec::new(),
         }
+    }
+
+    #[test]
+    fn new_params_carries_the_sandbox_login() {
+        let mut args = new_args("shell", None);
+        assert_eq!(
+            super::super::session_new::new_params(&args)
+                .expect("params")
+                .sandbox_login,
+            None
+        );
+        args.sandbox_login = Some("work".to_owned());
+        assert_eq!(
+            super::super::session_new::new_params(&args)
+                .expect("params")
+                .sandbox_login,
+            Some("work".to_owned())
+        );
     }
 
     #[test]
@@ -3744,6 +3700,7 @@ mod tests {
             agent_options: BTreeMap::new(),
             skip_repo_hooks: false,
             sandbox: false,
+            sandbox_login: None,
             input: Some("Fix #1234".to_owned()),
             input_ack_timeout_ms: None,
             request_timeout_ms: None,

@@ -95,6 +95,7 @@ fn arguments() -> NewArgs {
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
         sandbox: true,
+        sandbox_login: None,
         input: None,
         input_ack_timeout_ms: None,
         request_timeout_ms: None,

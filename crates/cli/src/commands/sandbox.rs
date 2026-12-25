@@ -126,6 +126,13 @@ pub(crate) enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Register, list or remove the credentials a sandboxed session may use.
+    Login {
+        #[command(subcommand)]
+        action: super::sandbox_login::Action,
+    },
+    /// Alias for `sandbox login rm`.
+    Logout(super::sandbox_login::RemoveArgs),
 }
 
 impl Action {
@@ -133,13 +140,15 @@ impl Action {
         match self {
             Self::Status { json } | Self::Setup { json } => *json,
             Self::Take(args) => args.json,
+            Self::Login { action } => action.wants_json(),
+            Self::Logout(args) => args.json,
         }
     }
 
     /// The session the action names, whose host it then runs on.
     pub(crate) fn target(&self) -> Option<&Target> {
         match self {
-            Self::Status { .. } | Self::Setup { .. } => None,
+            Self::Status { .. } | Self::Setup { .. } | Self::Login { .. } | Self::Logout(_) => None,
             Self::Take(args) => Some(&args.target),
         }
     }
@@ -160,6 +169,8 @@ pub(crate) async fn run(host: &str, paths: &Paths, action: Action) -> Result<Exi
             report(&status, json)
         }
         Action::Take(args) => take::run(host, paths, args).await,
+        Action::Login { action } => super::sandbox_login::run(host, paths, action).await,
+        Action::Logout(args) => super::sandbox_login::run(host, paths, args.into_action()).await,
         Action::Setup { json } => {
             if !crate::target::is_local_host(host) {
                 return Err(unavailable(

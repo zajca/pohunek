@@ -3,8 +3,6 @@
 
 use std::process::ExitCode;
 
-use clap::Parser as _;
-
 use super::{
     args_request_host, command_line_hosts, commands, completion, error, run,
     session_wait_usage_error, setup_dry_run_usage_error, usage_conflict, Cli, CliError, Commands,
