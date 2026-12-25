@@ -5,14 +5,17 @@
 //! refused when a plan is read.
 
 use crate::control::GuestUser;
+use crate::login::{Protocol, Source};
 use crate::tools::{ToolDisk, MAX_TOOL_DISKS};
 use std::fmt;
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::checkout::Checkout;
 use crate::egress::Policy;
+use crate::SandboxError;
 
 /// Most virtual processors a machine is given.
 pub const MAX_CPUS: u8 = 32;
@@ -178,10 +181,71 @@ impl VsockPort {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoginUse {
-    /// Path of the host's login service socket.
+    /// Path of the login file on the host.
     pub path: PathBuf,
     /// Name of the login service.
     pub id: String,
+    /// Where the credential comes from.
+    pub source: Source,
+    /// The protocol the login speaks.
+    pub protocol: Protocol,
+    /// The upstream origin the login reaches.
+    pub origin: String,
+    /// The path prefix below the origin.
+    pub base_path: String,
+    /// The addresses the login may reach.
+    pub addresses: Vec<IpAddr>,
+}
+
+impl LoginUse {
+    /// Whether the two logins reach the same upstream in the same way.
+    ///
+    /// The identity of a login is its source, its protocol, its origin, its
+    /// base path and the addresses it may reach: a session that runs with one
+    /// of them may not run with the other.
+    #[must_use]
+    pub fn same_grant(&self, other: &LoginUse) -> bool {
+        self.source == other.source
+            && self.protocol == other.protocol
+            && self.origin == other.origin
+            && self.base_path == other.base_path
+            && self.addresses == other.addresses
+    }
+
+    /// The addresses the login may reach, as one text.
+    #[must_use]
+    pub fn address_list(&self) -> String {
+        self.addresses
+            .iter()
+            .map(IpAddr::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The login an instance runs with after a resume.
+    ///
+    /// The stored login says what the session was created with; the current
+    /// login says what the store holds now. The instance runs with the current
+    /// one, because the credential of the stored one may be gone, but only when
+    /// the current one reaches the same upstream in the same way.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::LoginRefused`] when the two logins do not reach
+    /// the same upstream, naming the addresses of both.
+    pub fn resumed(stored: &LoginUse, current: &LoginUse) -> Result<LoginUse, SandboxError> {
+        if !stored.same_grant(current) {
+            return Err(SandboxError::LoginRefused {
+                message: format!(
+                    "the session was created with a login that reaches {}, but the login of the \
+                     store reaches {}",
+                    stored.address_list(),
+                    current.address_list()
+                ),
+            });
+        }
+        Ok(current.clone())
+    }
 }
 
 /// The machine of one instance.
@@ -408,6 +472,11 @@ mod tests {
         LoginUse {
             path: PathBuf::from(path),
             id: id.to_owned(),
+            source: Source::ApiKey,
+            protocol: Protocol::Responses,
+            origin: "https://api.example.com:443".to_owned(),
+            base_path: String::new(),
+            addresses: vec![IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))],
         }
     }
 
@@ -455,5 +524,35 @@ mod tests {
         assert!(json.get("login").is_none());
         let read: Plan = serde_json::from_value(json).expect("deserialize");
         assert_eq!(read, plan());
+    }
+
+    #[test]
+    fn two_logins_match_only_when_they_reach_the_same_upstream() {
+        let one = login("/state/logins/work.json", "one");
+        let mut same = one.clone();
+        same.id = "two".to_owned();
+        assert!(one.same_grant(&same));
+        assert_eq!(one.address_list(), "93.184.216.34");
+
+        let mut moved = one.clone();
+        moved.addresses = vec![IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 35))];
+        assert!(!one.same_grant(&moved));
+        assert_eq!(moved.address_list(), "93.184.216.35");
+
+        let mut other_origin = one.clone();
+        other_origin.origin = "https://api.other.example:443".to_owned();
+        assert!(!one.same_grant(&other_origin));
+
+        let mut other_protocol = one.clone();
+        other_protocol.protocol = Protocol::Anthropic;
+        assert!(!one.same_grant(&other_protocol));
+
+        let mut other_source = one.clone();
+        other_source.source = Source::Gateway;
+        assert!(!one.same_grant(&other_source));
+
+        let mut other_base = one.clone();
+        other_base.base_path = "/v1".to_owned();
+        assert!(!one.same_grant(&other_base));
     }
 }

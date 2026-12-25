@@ -209,7 +209,7 @@ async fn instance_for_a_repository(directory: &Path, config: SandboxHostConfig) 
     };
     let host = SandboxHost::new(config);
     let prepared = host
-        .prepare("s-01PREPARED", &work)
+        .prepare("s-01PREPARED", &work, None)
         .await
         .expect("prepare an instance");
     assert_eq!(prepared.launch.instance, "s-01PREPARED");

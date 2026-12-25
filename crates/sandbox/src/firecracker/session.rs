@@ -153,6 +153,8 @@ pub(super) struct PreparedLogin {
     pub(super) init: crate::login::serve::RoleInit,
     /// The credential the login file held when the session started.
     pub(super) secret: Option<crate::login::SandboxSecret>,
+    /// Where the counters of the proxy are kept.
+    pub(super) usage: PathBuf,
 }
 
 /// What a session needs beside the machine.
@@ -290,10 +292,11 @@ pub(super) fn serve(
         refusals.finish();
     }
     #[cfg(feature = "roles")]
-    if let Some((mut login_child, watcher)) = login {
+    if let Some((mut login_child, watcher, usage)) = login {
         watcher.stop();
         login_child.kill()?;
         login_child.wait()?;
+        usage.finish();
     }
     exit
 }
@@ -325,23 +328,31 @@ fn start_egress(
 fn start_login(
     keeper: &JailKeeper,
     prepared: PreparedLogin,
-) -> io::Result<(Child, super::login::LoginWatcher)> {
+) -> io::Result<(Child, super::login::LoginWatcher, super::login::UsageKeeper)> {
     let PreparedLogin {
         mut command,
         listener,
         login,
         init,
         secret,
+        usage,
     } = prepared;
     let (handover, stdin) = UnixStream::pair()?;
-    command.stdin(Stdio::from(OwnedFd::from(stdin)));
-    let child = keeper.spawn(command)?;
+    command
+        .stdin(Stdio::from(OwnedFd::from(stdin)))
+        .stdout(Stdio::piped());
+    let mut child = keeper.spawn(command)?;
+    let reports = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("the login proxy has no standard output"))?;
+    let usage = super::login::keep_usage(reports, usage);
     let (mut parent_control, child_control) = UnixStream::pair()?;
     super::login::hand_over(&handover, &listener, &child_control)?;
     drop(child_control);
     super::login::write_init(&mut parent_control, &init)?;
     let watcher = super::login::spawn_watcher(login, secret, parent_control);
-    Ok((child, watcher))
+    Ok((child, watcher, usage))
 }
 
 fn watch_requests(requests: UnixListener, events: Sender<Event>) {

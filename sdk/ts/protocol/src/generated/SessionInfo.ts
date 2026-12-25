@@ -305,7 +305,7 @@ export type SessionInfo = {
    * hooks and none of git's own hooks (hooks directory and configured
    * hooks) or fsmonitor hook, and whose daemon git applies no filter
    * driver, as
-   * [`SessionNewParams::skip_repo_hooks`] requested. Set at
+   * [`SessionNewParams::skip_repo_hooks`](crate::SessionNewParams::skip_repo_hooks) requested. Set at
    * creation and never changed; persisted, so a resume and a daemon
    * restart keep it. Omitted from the wire form when false.
    */
@@ -320,7 +320,7 @@ export type SessionInfo = {
   /**
    * Nearest flagged ancestor isolating this session's attention, set only
    * on `session.list` responses. `Some` names the ancestor carrying
-   * [`ATTENTION_CHILDREN_METADATA_KEY`] set to [`ATTENTION_CHILDREN_ISOLATE`];
+   * [`ATTENTION_CHILDREN_METADATA_KEY`](crate::ATTENTION_CHILDREN_METADATA_KEY) set to [`ATTENTION_CHILDREN_ISOLATE`](crate::ATTENTION_CHILDREN_ISOLATE);
    * absent means not isolated or unknown. Clients skip roll-up, `Needs you`
    * and tray counting for a session that carries it. Like
    * [`Self::capability_refusals`], stored records, events and inspect

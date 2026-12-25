@@ -643,6 +643,7 @@ fn assert_every_field_is_reviewed(
         network,
         attestation,
         login: _,
+        login_use: _,
         image: _,
         base_commit: _,
         branch: _,

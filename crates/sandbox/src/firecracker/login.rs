@@ -1,13 +1,15 @@
-use std::io::{self, Write};
+use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::artifact::io_error;
+use crate::control::LoginUsage;
 use crate::handoff;
 use crate::jail::{Access, Jail, Mount, Network, Source};
 use crate::login::serve::{Options, RoleCommand, RoleInit};
@@ -19,6 +21,12 @@ use crate::SandboxError;
 
 const PROGRAM: &str = "/pohunek-sandbox";
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The counters of the login proxy, in the instance's directory.
+pub(super) const USAGE_RECORD: &str = "login.json";
+
+/// Longest line of a usage report.
+const MAX_USAGE_LINE_BYTES: u64 = 64;
 
 #[allow(
     clippy::unnecessary_wraps,
@@ -87,6 +95,64 @@ pub(super) fn write_init(control: &mut UnixStream, init: &RoleInit) -> io::Resul
 pub(super) struct LoginWatcher {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+}
+
+/// The thread that keeps the counters of one login proxy.
+#[derive(Debug)]
+pub(super) struct UsageKeeper {
+    done: Receiver<()>,
+}
+
+impl UsageKeeper {
+    /// Waits for the last report to be written.
+    pub(super) fn finish(self) {
+        // Counters that cannot be written in time are left as they are.
+        let _ = self.done.recv_timeout(FINISH_DEADLINE);
+    }
+}
+
+/// Longest time the last report may take after the proxy ended.
+const FINISH_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Keeps what `reports` says in the file at `record` until the reports end.
+///
+/// The reports come from the proxy, which serves what a guest writes, so they
+/// are taken as untrusted: a line is bounded, parsed strictly, and a line that
+/// is not a pair of counters is ignored.
+pub(super) fn keep_usage(reports: impl Read + Send + 'static, record: PathBuf) -> UsageKeeper {
+    let (finished, done) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reports = BufReader::new(reports);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match (&mut reports)
+                .take(MAX_USAGE_LINE_BYTES)
+                .read_until(b'\n', &mut line)
+            {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let Some(usage) = parse_usage(&line) else {
+                continue;
+            };
+            let _ = super::write_json(&record, &usage);
+        }
+        let _ = finished.send(());
+    });
+    UsageKeeper { done }
+}
+
+/// The counters of one report line, or `None` when the line is not one.
+fn parse_usage(line: &[u8]) -> Option<LoginUsage> {
+    let text = std::str::from_utf8(line).ok()?.trim();
+    let mut parts = text.split_whitespace();
+    let requests = parts.next()?.parse().ok()?;
+    let refused = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(LoginUsage { requests, refused })
 }
 
 impl LoginWatcher {
@@ -226,6 +292,11 @@ mod tests {
         let login = LoginUse {
             path: path.clone(),
             id: "login-1".to_string(),
+            source: crate::login::Source::ApiKey,
+            protocol: crate::login::Protocol::Responses,
+            origin: "https://api.openai.com".to_string(),
+            base_path: String::new(),
+            addresses: Vec::new(),
         };
         let (init, secret) = init_from_file(&login).unwrap();
         assert!(init.options.leak_check);
@@ -235,6 +306,11 @@ mod tests {
         let mismatch = LoginUse {
             path,
             id: "login-2".to_string(),
+            source: crate::login::Source::ApiKey,
+            protocol: crate::login::Protocol::Responses,
+            origin: "https://api.openai.com".to_string(),
+            base_path: String::new(),
+            addresses: Vec::new(),
         };
         let _error = init_from_file(&mismatch).unwrap_err();
     }
@@ -249,6 +325,11 @@ mod tests {
         let login = LoginUse {
             path: path.clone(),
             id: "login-1".to_string(),
+            source: crate::login::Source::ApiKey,
+            protocol: crate::login::Protocol::Responses,
+            origin: "https://api.openai.com".to_string(),
+            base_path: String::new(),
+            addresses: Vec::new(),
         };
         let (observer, control) = UnixStream::pair().unwrap();
         observer
@@ -273,5 +354,27 @@ mod tests {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         serde_json::from_str(line.trim()).unwrap()
+    }
+
+    /// The reports of the proxy are kept in the record, and a report that is
+    /// not a pair of counters is ignored.
+    #[test]
+    fn the_reports_of_the_proxy_are_kept_in_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("login.json");
+        let reports: &[u8] = b"3 1\nnot a report\n7 2\n";
+
+        let keeper = keep_usage(reports, record.clone());
+        keeper.finish();
+
+        let content = std::fs::read(&record).expect("the usage record");
+        let usage: LoginUsage = serde_json::from_slice(&content).expect("the counters");
+        assert_eq!(
+            usage,
+            LoginUsage {
+                requests: 7,
+                refused: 2
+            }
+        );
     }
 }

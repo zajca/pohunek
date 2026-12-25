@@ -278,6 +278,10 @@ impl Upstream {
     }
 
     #[cfg(not(feature = "stand-in-origins"))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the signature of the variant that knows no stand-in origin"
+    )]
     fn effective_origin(config: &Config) -> Result<(String, ClientConfig), String> {
         Ok((config.grant.origin.clone(), tls_config(production_roots())))
     }

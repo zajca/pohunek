@@ -20,16 +20,15 @@ use protocol::Request;
 use protocol::{
     method, AgentActivity, CwdSource, OutputOffset, RuntimeGeneration, SessionAdoptParams,
     SessionDiffParams, SessionId, SessionInfo, SessionInputParams, SessionInputResult,
-    SessionInputWait, SessionListFilter, SessionListParams, SessionNewParams, SessionOutputParams,
-    SessionReadFormat, SessionReadParams, SessionReadResult, SessionReadSource,
-    SessionRemoveResult, SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams,
-    SessionResizeParams, SessionResumeParams, SessionRetentionParams, SessionRetentionResult,
-    SessionRuntimeIdentity, SessionScreenParams, SessionSetMetadataParams, SessionState,
-    SessionStopResult, SessionTreeOutcome, SessionTurnCursor, SessionTurnEventKind,
-    SessionTurnProgress, SessionWaitParams, SessionWaitTurnParams, SessionWaitTurnReason,
-    SessionWaitTurnResult, SessionWarningKind, StateSource, SubagentLifecycle, TerminalWatermark,
-    MAX_SESSION_INPUT_BYTES, MAX_SESSION_OUTPUT_BYTES, MAX_SESSION_READ_LINES,
-    MAX_SESSION_WAIT_TURN_MS,
+    SessionInputWait, SessionListFilter, SessionListParams, SessionOutputParams, SessionReadFormat,
+    SessionReadParams, SessionReadResult, SessionReadSource, SessionRemoveResult,
+    SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionResizeParams,
+    SessionResumeParams, SessionRetentionParams, SessionRetentionResult, SessionRuntimeIdentity,
+    SessionScreenParams, SessionSetMetadataParams, SessionState, SessionStopResult,
+    SessionTreeOutcome, SessionTurnCursor, SessionTurnEventKind, SessionTurnProgress,
+    SessionWaitParams, SessionWaitTurnParams, SessionWaitTurnReason, SessionWaitTurnResult,
+    SessionWarningKind, StateSource, SubagentLifecycle, TerminalWatermark, MAX_SESSION_INPUT_BYTES,
+    MAX_SESSION_OUTPUT_BYTES, MAX_SESSION_READ_LINES, MAX_SESSION_WAIT_TURN_MS,
 };
 
 use serde::Serialize;
@@ -47,6 +46,7 @@ use super::session_labels::{
     attach_ownership_label, preparation_label, prepared_credentials_label, print_inspect_note,
     print_list_notes, removal_elsewhere, render_remove_tree_human, runs_here,
 };
+use super::session_new::new_params;
 use super::{host_fanout, sandbox};
 use crate::client::{Client, PinnedHost};
 #[cfg(test)]
@@ -2385,35 +2385,6 @@ fn render_sweep_human(host: &str, result: &SessionRetentionResult) -> String {
         );
     }
     output
-}
-
-fn new_params(args: &NewArgs) -> Result<SessionNewParams, CliError> {
-    Ok(SessionNewParams {
-        client_request_id: args.request_id.clone(),
-        agent: args.agent.clone(),
-        name: args.name.clone(),
-        cwd: args.cwd.clone(),
-        cols: args.cols,
-        rows: args.rows,
-        project: args.project.clone(),
-        repo: args.repo.clone(),
-        branch: args.branch.clone(),
-        base_branch: args.base_branch.clone(),
-        input: args.input.clone(),
-        extended_input_ready_wait: None,
-        branch_source: args.from_remote.then_some(protocol::BranchSource::Remote),
-        on_diverged: args
-            .reset_diverged
-            .then_some(protocol::OnDiverged::BackupReset),
-        input_ack_timeout_ms: args.input_ack_timeout_ms,
-        metadata: parse_meta_pairs(&args.meta)?,
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: args.fetch_ref.clone(),
-        agent_options: args.agent_options.clone(),
-        skip_repo_hooks: args.skip_repo_hooks,
-        sandbox: args.sandbox,
-    })
 }
 
 #[cfg(test)]

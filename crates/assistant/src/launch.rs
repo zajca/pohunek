@@ -296,6 +296,7 @@ pub async fn prepare_with_options(
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
         sandbox: false,
+        sandbox_login: None,
     };
 
     Ok(PreparedLaunch {

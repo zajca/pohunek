@@ -37,8 +37,8 @@ use crate::jail::{Access, Bubblewrap, Jail, JailError, JailKeeper};
 use crate::probe::ToolProbeFailure;
 use crate::tools::ToolDisk;
 use crate::{
-    Artifact, InstanceId, LaunchCommand, Plan, Provider, Readiness, ReapOutcome, SandboxError,
-    StopOutcome, VmLimits, MAX_CPUS, MAX_MEMORY_MIB,
+    Artifact, InstanceId, LaunchCommand, LoginUse, Plan, Provider, Readiness, ReapOutcome,
+    SandboxError, StopOutcome, VmLimits, MAX_CPUS, MAX_MEMORY_MIB,
 };
 
 /// Owner-only mode of the provider's directories.
@@ -461,7 +461,9 @@ impl Firecracker {
                 initrd: plan.initrd.clone(),
                 ..existing.plan.clone()
             };
-            if with_new_programs != instance.plan {
+            // The login is not part of the identity of an instance: a resume
+            // may run it with the login the store holds now.
+            if without_login(&with_new_programs) != without_login(&instance.plan) {
                 return Err(io_error(
                     &record,
                     io::Error::new(
@@ -486,13 +488,21 @@ impl Firecracker {
     /// monitor, kernel and guest helper of this core.
     ///
     /// Nothing is created: a session disk or a disk of the plan that is gone
-    /// refuses.
+    /// refuses. The login the instance runs with is the one of `login`, which
+    /// the daemon resolved from the login store; an instance that runs with
+    /// another login than its plan names is refused, so that a session never
+    /// reaches an upstream its owner did not allow.
     ///
     /// # Errors
     ///
-    /// Returns [`SandboxError::Unavailable`] for what is gone, and the errors
-    /// of [`Self::prepare`].
-    pub fn resume(&self, instance: &InstanceId) -> Result<(), SandboxError> {
+    /// Returns [`SandboxError::Unavailable`] for what is gone,
+    /// [`SandboxError::LoginRefused`] for a login the instance may not run
+    /// with, and the errors of [`Self::prepare`].
+    pub fn resume(
+        &self,
+        instance: &InstanceId,
+        login: Option<LoginUse>,
+    ) -> Result<(), SandboxError> {
         let record = self.instance_directory(instance).join(INSTANCE_RECORD);
         let gone = |what: &str, remedy: &str| SandboxError::Unavailable {
             what: what.to_owned(),
@@ -527,11 +537,23 @@ impl Firecracker {
                 "start a new session",
             ));
         }
-        self.prepare(&Plan {
+        let mut plan = Plan {
             kernel: self.images.kernel.clone(),
             initrd: self.images.initrd.clone(),
             ..existing.plan
-        })
+        };
+        if let Some(login) = login {
+            let stored = plan
+                .login
+                .as_ref()
+                .ok_or_else(|| SandboxError::LoginRefused {
+                    message: "the session was created without a login and may not run with one"
+                        .to_owned(),
+                })?;
+            // The login of the store now: the session runs with its id.
+            plan.login = Some(LoginUse::resumed(stored, &login)?);
+        }
+        self.prepare(&plan)
     }
 
     /// Asks which programs of the tool disks do not start.
@@ -1012,6 +1034,14 @@ fn create_private_directory(path: &Path) -> Result<(), SandboxError> {
     match DirBuilder::new().mode(DIRECTORY_MODE).create(path) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(io_error(path, error)),
         _ => Ok(()),
+    }
+}
+
+/// The plan without its login, which a resume may replace.
+fn without_login(plan: &Plan) -> Plan {
+    Plan {
+        login: None,
+        ..plan.clone()
     }
 }
 

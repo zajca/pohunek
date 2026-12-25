@@ -562,7 +562,7 @@ async fn t2_a_create_waiting_for_a_build_gives_up_within_its_budget() {
     let work = work_of(&git, &repository);
     let error = fixture
         .host
-        .prepare("s-01WAITING", &work)
+        .prepare("s-01WAITING", &work, None)
         .await
         .expect_err("a create waits for the build in progress");
     assert_eq!(error.code, "sandbox_unavailable", "{error:?}");
@@ -694,7 +694,7 @@ async fn a_tool_that_spends_the_share_leaves_the_reserve_for_the_instance() {
 
     let prepared = fixture
         .host
-        .prepare("s-01RESERVE", &work_of(&git, &repository))
+        .prepare("s-01RESERVE", &work_of(&git, &repository), None)
         .await
         .expect("the stage of the instance still runs on the reserve");
 

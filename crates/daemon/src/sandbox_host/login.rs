@@ -22,11 +22,13 @@ use pohunek_sandbox::login::{
     AuthHeader, LoginError, LoginFile, Protocol, RouteDecision, RouteMatcher,
     SandboxSecret as StoreSecret, Source,
 };
+use pohunek_sandbox::LoginUse;
 use protocol::{
     ErrorClass, ProtocolError, SandboxLoginAddParams, SandboxLoginAddResult, SandboxLoginAuth,
     SandboxLoginListResult, SandboxLoginProposal, SandboxLoginProtocol, SandboxLoginRemoveParams,
     SandboxLoginRemoveResult, SandboxLoginSource, SandboxLoginSummary, SANDBOX_LOGIN_EXISTS_CODE,
-    SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE, SANDBOX_LOGIN_REFUSED_CODE,
+    SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE, SANDBOX_LOGIN_NOT_ENABLED_CODE,
+    SANDBOX_LOGIN_REFUSED_CODE,
 };
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
@@ -192,6 +194,53 @@ pub(crate) fn remove(
 /// The file of one login inside `dir`.
 fn login_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.json"))
+}
+
+/// The login of `name`, as a sandbox uses it.
+///
+/// The file is read now, so a session that starts with it runs with the
+/// credential and the grant the owner confirmed.
+///
+/// # Errors
+///
+/// Returns `bad_request` for a name that is not a safe file stem and
+/// `sandbox_login_not_enabled` for a login that is not in the store.
+pub(crate) fn use_of(dir: &Path, name: &str) -> Result<LoginUse, ProtocolError> {
+    if !valid_name(name) {
+        return Err(ProtocolError::bad_request(
+            "a sandbox login name is 1 to 128 ASCII letters, digits, dots, underscores or dashes \
+             without a leading dot",
+        ));
+    }
+    let file = match store::read(dir, name) {
+        Ok(file) => file,
+        Err(LoginError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(not_enabled_error(name));
+        }
+        Err(error) => return Err(store_error(&error)),
+    };
+    Ok(LoginUse {
+        path: login_path(dir, name),
+        id: file.id,
+        source: file.source,
+        protocol: file.protocol,
+        origin: file.origin,
+        base_path: file.base_path,
+        addresses: file.addresses,
+    })
+}
+
+/// Whether the name is a safe file stem.
+///
+/// Mirrors the sandbox store's private `valid_login_name`: 1 to 128 bytes, no
+/// leading dot, only ASCII letters, digits, dots, underscores and dashes.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 /// Everything the owner confirms about one candidate login.
@@ -581,13 +630,7 @@ fn wire_source(source: Source) -> SandboxLoginSource {
 /// Mirrors the sandbox store's private `valid_login_name`: 1 to 128 bytes, no
 /// leading dot, only ASCII letters, digits, dots, underscores and dashes.
 fn validate_name(name: &str) -> Result<(), ProtocolError> {
-    let valid = !name.is_empty()
-        && name.len() <= MAX_NAME_BYTES
-        && !name.starts_with('.')
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
-    if valid {
+    if valid_name(name) {
         Ok(())
     } else {
         Err(refused_error(
@@ -831,6 +874,18 @@ fn refused_error(what: &str, remedy: &str) -> ProtocolError {
     )
 }
 
+/// A `sandbox_login_not_enabled` error naming the login that is missing.
+fn not_enabled_error(name: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorClass::Daemon,
+        SANDBOX_LOGIN_NOT_ENABLED_CODE,
+        format!("there is no sandbox login named `{name}`"),
+        Some(format!(
+            "store it again with `pohunek sandbox login add {name}`"
+        )),
+    )
+}
+
 /// The protocol error of a failed store operation.
 fn store_error(error: &LoginError) -> ProtocolError {
     refused_error(
@@ -997,8 +1052,20 @@ mod tests {
         assert_eq!(listed.logins.len(), 1);
         let json = serde_json::to_string(&listed).expect("json");
         assert!(!json.contains(SECRET));
-        assert!(!json.contains(&SECRET.len().to_string()));
         assert!(!format!("{listed:?}").contains(SECRET));
+        // A length of a credential would be a number of its own; the summary
+        // carries none. The text of the other fields is checked field by
+        // field: the id is random and says nothing about the credential.
+        let listed = serde_json::to_value(&listed).expect("json");
+        let login = listed["logins"][0].as_object().expect("a login");
+        for (field, value) in login {
+            if field == "id" {
+                continue;
+            }
+            assert!(!value.is_number(), "{field} carries a number");
+            let text = value.to_string();
+            assert!(!text.contains(SECRET), "{field} carries the secret");
+        }
     }
 
     #[test]
@@ -1150,5 +1217,54 @@ mod tests {
         let missing = remove(&dir, &params).expect("missing is not a store error");
         assert!(!missing.removed);
         assert!(list(&dir).expect("list").logins.is_empty());
+    }
+
+    #[test]
+    fn a_login_the_store_does_not_hold_is_not_enabled() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let error = use_of(&dir, "work").expect_err("there is no such login");
+        assert_eq!(error.code, SANDBOX_LOGIN_NOT_ENABLED_CODE);
+        save(&dir, api_key_params("work"));
+        remove(
+            &dir,
+            &SandboxLoginRemoveParams {
+                name: "work".to_owned(),
+            },
+        )
+        .expect("removed");
+        let error = use_of(&dir, "work").expect_err("the login is gone");
+        assert_eq!(error.code, SANDBOX_LOGIN_NOT_ENABLED_CODE);
+    }
+
+    #[test]
+    fn a_login_of_an_unsafe_name_is_refused() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        for name in ["", ".hidden", "spaces here", "slash/name"] {
+            let error = use_of(&dir, name).expect_err(name);
+            assert_eq!(error.code, "bad_request", "{name}");
+        }
+    }
+
+    #[test]
+    fn the_stored_login_is_the_one_the_store_holds_now() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let first = save(&dir, api_key_params("work"));
+        let used = use_of(&dir, "work").expect("the login of the store");
+        assert_eq!(used.id, first.id);
+        assert_eq!(used.origin, "https://api.example.com:443");
+        assert_eq!(used.addresses, vec![IpAddr::V4(PUBLIC_ADDRESS)]);
+
+        // The owner replaces the login: the same upstream, a new id.
+        let mut params = api_key_params("work");
+        params.replace = true;
+        let replaced = save(&dir, params);
+        assert_ne!(replaced.id, first.id);
+        let used = use_of(&dir, "work").expect("the login of the store");
+        assert_eq!(used.id, replaced.id);
+        assert_eq!(used.origin, "https://api.example.com:443");
+        assert_eq!(used.addresses, vec![IpAddr::V4(PUBLIC_ADDRESS)]);
     }
 }

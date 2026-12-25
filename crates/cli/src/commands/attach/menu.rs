@@ -223,6 +223,7 @@ pub(super) fn build_menu_new_session_params(
         agent_options: std::collections::BTreeMap::new(),
         skip_repo_hooks: false,
         sandbox: false,
+        sandbox_login: None,
     }
 }
 

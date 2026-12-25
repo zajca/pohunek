@@ -2,6 +2,7 @@
 
 import type { SandboxAttestation } from "./SandboxAttestation";
 import type { SandboxKind } from "./SandboxKind";
+import type { SandboxLoginUse } from "./SandboxLoginUse";
 import type { SandboxNetwork } from "./SandboxNetwork";
 import type { SandboxProvider } from "./SandboxProvider";
 import type { SandboxRefusedConnection } from "./SandboxRefusedConnection";
@@ -32,6 +33,10 @@ export type SessionSandbox = {
    * Name of the stored login the session uses, if any.
    */
   login?: string;
+  /**
+   * What the login of the session has served, if it has one.
+   */
+  login_use?: SandboxLoginUse;
   /**
    * SHA-256 of the root image the session was created with.
    */

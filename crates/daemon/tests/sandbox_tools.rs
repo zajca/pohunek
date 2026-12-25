@@ -511,7 +511,7 @@ async fn a_folder_that_does_not_answer_costs_no_other() {
     // The disks are built here, with the ordinary deadline.
     let whole = SandboxHost::new(config(directory.path(), supervisor.clone(), guest.clone()));
     let prepared = whole
-        .prepare("s-01WHOLE", &work)
+        .prepare("s-01WHOLE", &work, None)
         .await
         .expect("an instance without the mount");
     assert!(prepared.notes.is_empty(), "{:?}", prepared.notes);
@@ -536,7 +536,7 @@ async fn a_folder_that_does_not_answer_costs_no_other() {
     settings.create_budget = Duration::from_secs(60);
     settings.part_deadline = Duration::from_secs(10);
     let prepared = SandboxHost::new(settings)
-        .prepare("s-01UNANSWERED", &work)
+        .prepare("s-01UNANSWERED", &work, None)
         .await;
     // Ahead of the runtime, which waits for the threads held in the mount.
     drop(mount);

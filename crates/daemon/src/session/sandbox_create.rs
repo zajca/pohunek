@@ -69,6 +69,7 @@ pub(super) fn pending(network: SandboxNetwork) -> SessionSandbox {
         network,
         attestation: SandboxAttestation::Channel,
         login: None,
+        login_use: None,
         image: String::new(),
         base_commit: String::new(),
         branch: String::new(),
@@ -173,6 +174,21 @@ pub(super) fn check_agent_of(
         }
     });
     check_agent(resolved.base.as_str() == SHELL_RUNTIME, secret_env, key)
+}
+
+/// Refuses a login for a session that does not run in a sandbox.
+///
+/// # Errors
+///
+/// Returns `bad_request` when a login is named for a session without a
+/// sandbox.
+pub(super) fn check_login(params: &SessionNewParams) -> Result<(), ProtocolError> {
+    if params.sandbox_login.is_some() && !params.sandbox {
+        return Err(ProtocolError::bad_request(
+            "a session with a sandbox login runs in a sandbox: ask for `sandbox` as well",
+        ));
+    }
+    Ok(())
 }
 
 impl SessionRegistry {
@@ -307,6 +323,7 @@ impl SessionRegistry {
         let path_of = self.worktree_manager()?;
         let path = path_of.worktree_path(&id.0, &repo, &branch)?;
         let checkout = guest_checkout(&git, &repo, &path, &branch, &start).await?;
+        let login = Self::sandbox_login_of(host.as_ref(), params.sandbox_login.as_deref())?;
         let prepared = host
             .prepare_with_budget(
                 &id.0,
@@ -315,6 +332,7 @@ impl SessionRegistry {
                     repository: repo.clone(),
                     checkout,
                 },
+                login.clone(),
                 budget.unwrap_or_else(|| host.start_budget()),
             )
             .await?;
@@ -355,6 +373,7 @@ impl SessionRegistry {
                     image: prepared.image,
                     base_commit: commit,
                     branch,
+                    login: params.sandbox_login.clone(),
                     // The record says what the machine the plan describes
                     // reaches, not what the host's default is.
                     ..pending(network_of(host.policy()))
@@ -362,6 +381,28 @@ impl SessionRegistry {
                 launch: prepared.launch,
             })),
         })
+    }
+
+    /// The login the session runs with, as the sandbox uses it.
+    ///
+    /// The file is read now, so the session runs with the credential the
+    /// owner stored and the grant the owner confirmed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `bad_request` for a name that is not a safe file stem and
+    /// `sandbox_login_not_enabled` for a login that is not in the store.
+    fn sandbox_login_of(
+        host: &crate::sandbox_host::SandboxHost,
+        name: Option<&str>,
+    ) -> Result<Option<pohunek_sandbox::LoginUse>, ProtocolError> {
+        let Some(name) = name else {
+            return Ok(None);
+        };
+        Ok(Some(crate::sandbox_host::login::use_of(
+            &host.logins_dir(),
+            name,
+        )?))
     }
 }
 

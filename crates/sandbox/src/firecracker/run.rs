@@ -460,6 +460,7 @@ fn login_of(
             login: login_use.clone(),
             init,
             secret,
+            usage: directory.join(super::login::USAGE_RECORD),
         }),
         Some(follower),
     ))

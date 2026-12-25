@@ -100,8 +100,9 @@ export type SessionNewParams = {
   /**
    * Acknowledge the initial `input` like a waited `session.input` with
    * `until: [working]`: the daemon waits up to this many milliseconds
-   * (`1..=MAX_SESSION_WAIT_MS`) for `working` activity after the submit and
-   * reports the outcome as [`SessionNewResult::prompt_delivered`]. Requires
+   * (`1..=crate::MAX_SESSION_WAIT_MS`) for `working` activity after the submit and
+   * reports the outcome as
+   * [`SessionNewResult::prompt_delivered`](crate::SessionNewResult::prompt_delivered). Requires
    * `input`. A daemon that does not advertise
    * `HostCapabilities::session_new_input_ack_supported` ignores the field.
    */
@@ -125,7 +126,8 @@ export type SessionNewParams = {
    *
    * The daemon persists the key with the session it creates. A later
    * `session.new` with the same key and the same parameters returns that
-   * session with [`SessionNewResult::replayed`] instead of creating another;
+   * session with [`SessionNewResult::replayed`](crate::SessionNewResult::replayed)
+   * instead of creating another;
    * the same key with other parameters fails with `session_request_conflict`,
    * and a key whose create has not settled fails with
    * `session_request_in_progress`. A removed session frees its key, and so
@@ -182,6 +184,19 @@ export type SessionNewParams = {
    */
   sandbox?: boolean;
   /**
+   * Name of the stored login the session runs with, if any.
+   *
+   * The name is one of the logins the owner stored with
+   * `sandbox.login.add`. The session runs in a sandbox, so `sandbox` must be
+   * asked for as well; a name without a sandbox fails with `bad_request`.
+   * The daemon reads the login when the session starts and reads it again
+   * when it resumes, so a login the owner replaced runs with its new
+   * credential, and a login the owner removed fails the resume with
+   * `sandbox_login_not_enabled`. A login whose grant changed refuses the
+   * resume with `sandbox_login_refused`.
+   */
+  sandbox_login?: string;
+  /**
    * Skip the in-repo hook layer (`.pohunek/hooks/<event>` and the legacy
    * `.pohunek/setup`) for every lifecycle hook of the session, for its
    * whole life: create, session, agent-state and remove events. The
@@ -199,7 +214,7 @@ export type SessionNewParams = {
    * `hooks.required` names an event the host-global layer has no script for,
    * the create fails with `hook_required_skipped` before anything runs. A
    * later session in the same checkout does not inherit the switch.
-   * Recorded as [`SessionInfo::skip_repo_hooks`]. A daemon that does not
+   * Recorded as [`SessionInfo::skip_repo_hooks`](crate::SessionInfo::skip_repo_hooks). A daemon that does not
    * advertise `HostCapabilities::session_new_skip_repo_hooks_supported`
    * would drop the field silently and run the repository's hooks, so a
    * client checks the flag before sending it.

@@ -11,9 +11,42 @@ use protocol::{ProtocolError, SessionId, SessionInfo, SessionNewParams, SessionS
 
 use super::super::sandbox_create::{self, SandboxStart};
 use super::super::target::TargetResolution;
+use super::super::ResumeBinding;
 use super::super::{session_not_found, SessionRegistry};
 use super::not_startable;
 use crate::agent::{host, LaunchEnv};
+
+/// The parameters of a session that starts again in its sandbox.
+///
+/// The login is carried over, so the session keeps the login it was created
+/// with, and the fingerprint of the request stays the one of that create.
+fn resume_params(binding: &ResumeBinding, sandbox: &SessionSandbox) -> SessionNewParams {
+    SessionNewParams {
+        client_request_id: None,
+        agent: binding.agent.clone(),
+        name: binding.name.clone(),
+        cwd: None,
+        cols: binding.cols,
+        rows: binding.rows,
+        project: None,
+        repo: None,
+        branch: None,
+        base_branch: None,
+        input: None,
+        extended_input_ready_wait: None,
+        branch_source: None,
+        on_diverged: None,
+        input_ack_timeout_ms: None,
+        metadata: binding.metadata.clone(),
+        secret_env: protocol::SessionSecretEnv::default(),
+        context_package_digest: None,
+        fetch_ref: None,
+        agent_options: binding.agent_options.clone(),
+        skip_repo_hooks: binding.skip_repo_hooks,
+        sandbox: true,
+        sandbox_login: sandbox.login.clone(),
+    }
+}
 
 impl SessionRegistry {
     /// Starts the program of the sandboxed session `id` again in its sandbox.
@@ -55,33 +88,19 @@ impl SessionRegistry {
         }
         .resolve(&self.inner.profiles)?;
         sandbox_create::check_agent_of(&resolved, false)?;
+        // The login is read again, so the session runs with the credential the
+        // owner stored now. A login the owner removed stops the session.
+        let login = match sandbox.login.as_deref() {
+            Some(name) => Some(crate::sandbox_host::login::use_of(
+                &sandbox_host.logins_dir(),
+                name,
+            )?),
+            None => None,
+        };
         // Whatever a lost worker left must be gone before the disk is used.
         sandbox_host.reap(&id.0).await?;
-        let launch = sandbox_host.resume(&id.0).await?;
-        let params = SessionNewParams {
-            client_request_id: None,
-            agent: binding.agent.clone(),
-            name: binding.name.clone(),
-            cwd: None,
-            cols: binding.cols,
-            rows: binding.rows,
-            project: None,
-            repo: None,
-            branch: None,
-            base_branch: None,
-            input: None,
-            extended_input_ready_wait: None,
-            branch_source: None,
-            on_diverged: None,
-            input_ack_timeout_ms: None,
-            metadata: binding.metadata.clone(),
-            secret_env: protocol::SessionSecretEnv::default(),
-            context_package_digest: None,
-            fetch_ref: None,
-            agent_options: binding.agent_options.clone(),
-            skip_repo_hooks: binding.skip_repo_hooks,
-            sandbox: true,
-        };
+        let launch = sandbox_host.resume(&id.0, login).await?;
+        let params = resume_params(&binding, &sandbox);
         let target = TargetResolution {
             launch_cwd: binding.cwd.clone(),
             repo: info.repo,

@@ -1459,6 +1459,7 @@ fn stopped_instance_runs_again_and_goes(ask: impl Fn(Action) -> Reply, plan: &Pl
     let resume = || {
         ask(Action::Resume {
             instance: instance(),
+            login: None,
         })
     };
     let missing = |reply: Reply, expected: &str| {

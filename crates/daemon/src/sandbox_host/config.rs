@@ -231,7 +231,7 @@ mod tests {
         assert!(what.contains("netwrok"), "{what}");
 
         let error = host
-            .prepare("session-1", &work())
+            .prepare("session-1", &work(), None)
             .await
             .expect_err("the host refuses to prepare");
         assert!(error.msg.contains("netwrok"), "{}", error.msg);

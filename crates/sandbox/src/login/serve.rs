@@ -42,6 +42,9 @@ const COPY_CHUNK: usize = 8 * 1024;
 /// Largest line of the supervisor control channel.
 const CONTROL_LINE_LIMIT: usize = 64 * 1024;
 
+/// How often the proxy reports its counters.
+const USAGE_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Proxy switches derived from the role arguments.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -308,6 +311,30 @@ pub enum RoleCommand {
     SetToken(SandboxSecret),
 }
 
+/// Reports the counters of `server` on the standard output, whenever they
+/// changed, so that the supervisor can keep them for `session inspect`.
+///
+/// A report is one line of two counters and never carries a credential.
+fn report_usage(server: &Server) {
+    let mut last: Option<Stats> = None;
+    let mut out = io::stdout().lock();
+    loop {
+        let stats = server.stats();
+        if last != Some(stats) {
+            last = Some(stats);
+            let line = format!("{} {}\n", stats.requests, stats.refused);
+            if out
+                .write_all(line.as_bytes())
+                .and_then(|()| out.flush())
+                .is_err()
+            {
+                return;
+            }
+        }
+        thread::sleep(USAGE_INTERVAL);
+    }
+}
+
 /// Takes the guest listener and the control socket from standard input,
 /// restricts the process and serves until the listener is ended.
 ///
@@ -343,6 +370,9 @@ pub fn serve_role() -> io::Result<()> {
     let server = Server::with_options(&init.config, init.options).map_err(io::Error::other)?;
     // Before the first thread, so every thread has the filter.
     super::jail::restrict()?;
+    // The counters of the proxy, for the answer of `session inspect`.
+    let reporter = server.clone();
+    thread::spawn(move || report_usage(&reporter));
     let control = server.control();
     thread::spawn(move || follow_control(&control, &mut reader));
     server.serve_listener(&listener)

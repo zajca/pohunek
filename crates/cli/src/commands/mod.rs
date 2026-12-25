@@ -39,6 +39,7 @@ pub(crate) mod session;
 pub(crate) mod session_detection;
 pub(crate) mod session_labels;
 pub(crate) mod session_move;
+pub(crate) mod session_new;
 pub(crate) mod session_recover;
 pub(crate) mod session_warning;
 pub(crate) mod setup;

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::SystemTime;
 
+use pohunek_sandbox::control::LoginUsage;
 use pohunek_sandbox::host_command::{Action, Reply};
 use pohunek_sandbox::import::{Answer, Verdict};
 use pohunek_sandbox::InstanceId;
@@ -371,6 +372,9 @@ async fn run(command: &mut tokio::process::Command) -> io::Result<()> {
 /// Largest list of refused connections that is read.
 const MAX_REFUSALS_BYTES: u64 = 64 * 1024;
 
+/// Largest usage record that is read.
+const MAX_LOGIN_USAGE_BYTES: u64 = 64 * 1024;
+
 impl SandboxHost {
     /// The connections the network of instance `id` refused, none when there
     /// is no list to read.
@@ -395,5 +399,30 @@ impl SandboxHost {
         })
         .await
         .unwrap_or_default()
+    }
+
+    /// What the login of instance `id` has served, none when there is no
+    /// record to read.
+    pub(crate) async fn login_usage(&self, id: &str) -> Option<LoginUsage> {
+        let record = self
+            .state_directory()
+            .join("instances")
+            .join(id)
+            .join("login.json");
+        tokio::task::spawn_blocking(move || {
+            let mut content = Vec::new();
+            std::fs::File::open(record)
+                .and_then(|file| {
+                    io::Read::read_to_end(
+                        &mut io::Read::take(file, MAX_LOGIN_USAGE_BYTES),
+                        &mut content,
+                    )
+                })
+                .ok()
+                .and_then(|_read| serde_json::from_slice(&content).ok())
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }

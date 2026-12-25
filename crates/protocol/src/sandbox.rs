@@ -6,6 +6,7 @@
 
 // Rust guideline compliant 2026-12-22
 
+use crate::sandbox_login::SandboxLoginUse;
 use crate::SessionId;
 use serde::{Deserialize, Serialize};
 
@@ -202,6 +203,10 @@ pub struct SessionSandbox {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub login: Option<String>,
+    /// What the login of the session has served, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub login_use: Option<SandboxLoginUse>,
     /// SHA-256 of the root image the session was created with.
     pub image: String,
     /// The commit the guest's clone started from.

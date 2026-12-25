@@ -133,6 +133,12 @@ pub enum SandboxError {
     /// The plan asks for something a sandbox never does.
     #[error(transparent)]
     Plan(#[from] PlanError),
+    /// The login of a session is not the one the session may run with.
+    #[error("sandbox login refused: {message}")]
+    LoginRefused {
+        /// What differs.
+        message: String,
+    },
     /// A host file of the instance could not be used.
     #[error("sandbox file {}: {source}", path.display())]
     Io {
