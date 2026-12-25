@@ -48,6 +48,7 @@ mod recovery_note;
 mod repository;
 mod runtime_id;
 mod sandbox;
+pub mod sandbox_login;
 mod sandbox_setup;
 mod sandbox_take;
 mod secret_env;
@@ -254,6 +255,15 @@ pub use sandbox::{
     SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider, SandboxRefusedConnection,
     SandboxResult, SandboxSnapshotState, SandboxTaken, SessionSandbox, MAX_SANDBOX_LEFT_OUT,
     MAX_SANDBOX_TEXT_BYTES,
+};
+#[doc(inline)]
+pub use sandbox_login::{
+    SandboxLoginAddParams, SandboxLoginAddResult, SandboxLoginAuth, SandboxLoginListResult,
+    SandboxLoginProposal, SandboxLoginProtocol, SandboxLoginRemoveParams, SandboxLoginRemoveResult,
+    SandboxLoginSource, SandboxLoginSummary, SandboxLoginUse, SandboxSecret,
+    MAX_SANDBOX_SECRET_BYTES, MIN_SANDBOX_SECRET_BYTES, SANDBOX_LOGIN_EXISTS_CODE,
+    SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE, SANDBOX_LOGIN_NOT_ENABLED_CODE,
+    SANDBOX_LOGIN_REFUSED_CODE,
 };
 #[doc(inline)]
 pub use sandbox_setup::{
