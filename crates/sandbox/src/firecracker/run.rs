@@ -196,18 +196,11 @@ fn run_session(
         }
     };
     // Files, jail and processor are confirmed: the session may count as started.
-    if let Some(socket) = confirm.take() {
-        if let Err(source) = tell(&socket, &SandboxConfirmation::Ready) {
-            let _ = machine.kill();
-            let _ = machine.wait();
-            return Err(io_error(&socket, source));
-        }
-    }
+    confirm_launch(confirm, &mut machine)?;
     // A report has a way to the host only when the plan has the port.
     let hook_socket = hook_socket.filter(|_| ports.hooks.is_some());
     let relay = relay_command(state, hook_socket.as_deref(), &bubblewrap, &claim)?;
-    // The follower of the resolver file lives as long as the session.
-    let (egress, _resolver) = egress_of(plan, &bubblewrap, &directory, &claim)?.unzip();
+    let session_jails = jails(plan, &bubblewrap, &directory, &claim)?;
     let export = ports
         .export
         .map(|port| export_of(port, &directory))
@@ -216,11 +209,15 @@ fn run_session(
     let guest = session::Guest {
         control: guest,
         export,
-        egress,
+        egress: session_jails.egress,
+        #[cfg(feature = "roles")]
+        login: session_jails.login,
         hooks: ports.hooks.filter(|_| hook_socket.is_some()),
         relay,
         keeper: &keeper,
     };
+    // Renews the resolver file of the session's jails for as long as it runs.
+    let _resolver = session_jails.resolver;
     let connect_terminal =
         |machine: &mut Child| accept(&ports.terminal, machine, Instant::now() + GATE_DEADLINE);
     session::serve(
@@ -232,6 +229,20 @@ fn run_session(
         stop_grace,
     )
     .map_err(|source| io_error(&directory, source))
+}
+
+/// Tells the worker that the launch holds, and ends the machine when the
+/// worker cannot be told.
+fn confirm_launch(confirm: &mut Option<PathBuf>, machine: &mut Child) -> Result<(), SandboxError> {
+    let Some(socket) = confirm.take() else {
+        return Ok(());
+    };
+    if let Err(source) = tell(&socket, &SandboxConfirmation::Ready) {
+        let _ = machine.kill();
+        let _ = machine.wait();
+        return Err(io_error(&socket, source));
+    }
+    Ok(())
 }
 
 /// What of `plan` the guest is told with its program.
@@ -347,6 +358,44 @@ fn checked_files(
 /// resolver file.
 type Egress = ((JailCommand, UnixListener, PathBuf), Follower);
 
+/// The jails the session starts beside its relay, ready to start, and what
+/// keeps the resolver file they read like the host's.
+struct Jails {
+    /// The jail, guest port and refusal record of the session's egress, when
+    /// it has a network.
+    egress: Option<(JailCommand, UnixListener, PathBuf)>,
+    /// The jailed login proxy, when the session has a login.
+    #[cfg(feature = "roles")]
+    login: Option<session::PreparedLogin>,
+    /// Renews the resolver file both jails read for as long as it runs.
+    resolver: Option<Follower>,
+}
+
+/// Builds the jails the session starts beside its relay.
+fn jails(
+    plan: &Plan,
+    bubblewrap: &Bubblewrap,
+    directory: &Path,
+    claim: &Arc<File>,
+) -> Result<Jails, SandboxError> {
+    let (egress, resolver) = egress_of(plan, bubblewrap, directory, claim)?.unzip();
+    #[cfg(feature = "roles")]
+    let (login, resolver) = login_of(plan, bubblewrap, directory, claim, resolver)?;
+    #[cfg(not(feature = "roles"))]
+    if plan.login.is_some() {
+        return Err(io_error(
+            directory,
+            io::Error::other("login role is not compiled in"),
+        ));
+    }
+    Ok(Jails {
+        egress,
+        #[cfg(feature = "roles")]
+        login,
+        resolver,
+    })
+}
+
 /// The jail and guest port of the session's egress, when it has a network.
 fn egress_of(
     plan: &Plan,
@@ -372,6 +421,48 @@ fn egress_of(
     let listener = listen_on(&directory.join(SOCKETS), VsockPort::Net)?;
     let refusals = directory.join(refusals::RECORD);
     Ok(Some(((command, listener, refusals), follower)))
+}
+
+/// The login proxy ready to start with its guest port, and what renews the
+/// resolver file it reads.
+#[cfg(feature = "roles")]
+fn login_of(
+    plan: &Plan,
+    bubblewrap: &Bubblewrap,
+    directory: &Path,
+    claim: &Arc<File>,
+    follower: Option<Follower>,
+) -> Result<(Option<session::PreparedLogin>, Option<Follower>), SandboxError> {
+    let Some(login_use) = &plan.login else {
+        return Ok((None, follower));
+    };
+    let program = std::env::current_exe().map_err(|source| io_error(directory, source))?;
+    let resolver = directory.join(RESOLVER_DIRECTORY);
+    create_private_directory(&resolver)?;
+    let follower = match follower {
+        Some(follower) => follower,
+        None => resolver::follow(resolver::RESOLVER_FILE.into(), resolver.clone())
+            .map_err(|source| io_error(&resolver, source))?,
+    };
+    let (init, secret) = super::login::init_from_file(login_use)?;
+    let jail = super::login::jail(&program, &resolver)?;
+    let command = Jail {
+        keep_open: Some(Arc::clone(claim)),
+        ..jail
+    }
+    .command(bubblewrap)
+    .map_err(|error| jail_error(&error))?;
+    let listener = listen_on(&directory.join(SOCKETS), VsockPort::Login)?;
+    Ok((
+        Some(session::PreparedLogin {
+            command,
+            listener,
+            login: login_use.clone(),
+            init,
+            secret,
+        }),
+        Some(follower),
+    ))
 }
 
 /// Replaces the socket directory and listens for the guest's `ports`.

@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "wired into the session paths by the follow-up commit"
-)]
-
 use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -40,7 +35,7 @@ pub(super) fn jail(supervisor: &Path, resolver: &Path) -> Result<Jail, SandboxEr
             },
             Mount {
                 source: Source::Path(resolver.to_path_buf()),
-                inside: resolver.to_path_buf(),
+                inside: "/etc".into(),
                 access: Access::ReadOnly,
             },
         ],
