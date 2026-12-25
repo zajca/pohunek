@@ -1412,7 +1412,7 @@ impl SandboxHost {
         notes: &mut Vec<String>,
     ) -> Result<Vec<ToolDisk>, ProtocolError> {
         let home = self.config.home.clone();
-        let allowed = self.config.build_deadline;
+        let allowed = self.config.part_deadline;
         let (folders, below) = self.added_folders(notes).await?;
         let directory = self.config.directory.join(TOOLS);
         let leftovers = directory.clone();
@@ -1470,7 +1470,7 @@ impl SandboxHost {
         &self,
         notes: &mut Vec<String>,
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ProtocolError> {
-        let allowed = self.config.build_deadline;
+        let allowed = self.config.part_deadline;
         let mut folders = Vec::new();
         let mut below = Vec::new();
         for (named, found) in self.look_at_read(allowed.saturating_mul(2)).await {
@@ -1499,7 +1499,7 @@ impl SandboxHost {
     /// may arrive from, and for each added folder why its links were not read,
     /// which leaves it out. Read before any folder is walked.
     async fn linked(&self, sources: &[Arc<Source>]) -> (Vec<PathBuf>, Vec<Vec<Option<String>>>) {
-        let allowed = self.config.build_deadline;
+        let allowed = self.config.part_deadline;
         let mut linked = Vec::new();
         let mut unread = Vec::new();
         for source in sources {
@@ -1540,7 +1540,7 @@ impl SandboxHost {
         unread: &[Option<String>],
         notes: &mut Vec<String>,
     ) -> Vec<Part> {
-        let allowed = self.config.build_deadline;
+        let allowed = self.config.part_deadline;
         let tool = source
             .folders
             .iter()
@@ -1696,7 +1696,7 @@ impl SandboxHost {
         let stem = format!("{}-{}", source.name, planned.digest);
         let mut staged =
             Staged(directory.join(format!("{stem}{TREE}{}-{number}", std::process::id())));
-        let allowed = self.config.build_deadline;
+        let allowed = self.config.part_deadline;
         let folders = Arc::new(planned.folders);
         for (at, entries) in planned.entries.into_iter().enumerate() {
             let folders = Arc::clone(&folders);
@@ -1744,7 +1744,7 @@ impl SandboxHost {
     pub(super) async fn pinned_toolchain(&self, work: &Work) -> Option<String> {
         for name in PIN_FILES {
             let file = format!("{}:{name}", work.checkout.commit);
-            let allowed = self.config.build_deadline;
+            let allowed = self.config.part_deadline;
             let size = git_blob(work, allowed, &["cat-file", "-s", &file]).await;
             let Some(size) = size.and_then(|size| size.trim().parse::<u64>().ok()) else {
                 continue;

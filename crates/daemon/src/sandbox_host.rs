@@ -6,12 +6,14 @@
 
 // Rust guideline compliant 2026-12-22
 
+pub(crate) mod budget;
 mod kernel;
 mod pins;
 mod results;
 mod seed;
 mod tools;
 
+pub use budget::{Budget, DEFAULT_CREATE_BUDGET, DEFAULT_PART_DEADLINE, INSTANCE_RESERVE};
 pub(crate) use results::{limit_result_git, ResultsHold};
 pub use results::{Imported, RESULT_REF, SNAPSHOT_REF};
 pub use tools::TOOL_SPARE_BYTES;
@@ -90,10 +92,12 @@ pub struct SandboxHostConfig {
     pub home: PathBuf,
     /// Folders the owner adds to what a session sees, read only.
     pub read: Vec<PathBuf>,
-    /// Longest each build of a create may take: the seed, reading the tool
-    /// folders, and copying one of them. A repository or folder on a mount that
-    /// does not answer would otherwise hold every later create.
-    pub build_deadline: Duration,
+    /// Longest a whole create may take: the seed, reading the tool folders,
+    /// copying one of them, and starting the instance. A repository or folder
+    /// on a mount that does not answer would otherwise hold every later create.
+    pub create_budget: Duration,
+    /// Longest each individual part of a create may take.
+    pub part_deadline: Duration,
     /// Room a file system keeps free beyond what a tool disk takes while it
     /// is built: [`TOOL_SPARE_BYTES`], unless a scenario sets the room a disk
     /// has.
@@ -196,6 +200,13 @@ impl SandboxHost {
             staged: AtomicU64::new(0),
             results: SessionLocks::default(),
         }
+    }
+
+    /// Starts the create budget this host was configured with.
+    #[expect(dead_code, reason = "create paths take the budget in the next commit")]
+    #[must_use]
+    pub(crate) fn start_budget(&self) -> Budget {
+        Budget::start(self.config.create_budget, self.config.part_deadline)
     }
 
     /// Where the host stands. Nothing is installed or recorded here: every
@@ -415,13 +426,13 @@ impl SandboxHost {
             .as_ref()
             .map(|extra| extra.commit.as_str());
         let built = seed::repository(&work.git, &seeds, &work.repository, commit, extra);
-        let repository = tokio::time::timeout(self.config.build_deadline, built)
+        let repository = tokio::time::timeout(self.config.part_deadline, built)
             .await
             .map_err(|_elapsed| {
                 unavailable(
                     &format!(
                         "the seed was not built within {} s",
-                        self.config.build_deadline.as_secs()
+                        self.config.part_deadline.as_secs()
                     ),
                     &format!(
                         "see that `git -C {} rev-list --objects {commit}` ends, then start the \
