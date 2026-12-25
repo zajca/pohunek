@@ -2,6 +2,23 @@
 
 User-facing changes of pohunek.
 
+## 0.50.0 - 2026-12-25
+
+### Added
+
+- Runtime packages can declare a `[transfer]` table (runtime feature `transfer-v1`) that says what of a conversation a session move carries; the Claude Code, Codex and Pi packages declare it. `service.toml` accepts an optional `[move]` table with the size, age and time limits of staged moves. ([#1563](https://github.com/zajca/pohunek/issues/1563))
+- A session moves to another of your hosts with its conversation, branch and uncommitted work: `pohunek session move <host>`, or `--all` for every running session. A host can be told to receive each session ahead, after every finished turn (`pohunek move allow-to <host> --prepare`), so that `pohunek session take-over` starts it there while the first host is off. `session rm` refuses to delete work that only a moved copy holds unless you agree. The SDKs give `session.take_over` the time of a session creation. ([#1563](https://github.com/zajca/pohunek/issues/1563))
+- x86_64 Linux daemon archives carry `pohunek-sandbox` and `pohunek-sandbox-guest`, the programs of sandboxed sessions, and `service install` and `service upgrade` copy them. No release starts a sandboxed session yet. ([#2933](https://github.com/zajca/pohunek/issues/2933))
+
+### Changed
+
+- The metadata store is schema 27: a session record can say which host owns the session, and the store keeps a record of each move. The daemon migrates an older store at start and keeps a copy of it; an older daemon refuses a store written by this one, so a downgrade is not supported. ([#1563](https://github.com/zajca/pohunek/issues/1563))
+- A repository that commits `.pohunek/sandbox.toml` with `required = true` now starts no session on the host: no release can run a sandbox yet, so the create or resume is refused with `sandbox_required`. The project's owner lifts the requirement with `pohunek project set <project> --sandbox off`. ([#2933](https://github.com/zajca/pohunek/issues/2933))
+
+### Fixed
+
+- A sandbox supervisor that reports why it failed and ends at once no longer loses the reason behind "ended without confirming". ([#2936](https://github.com/zajca/pohunek/issues/2936))
+
 ## 0.49.0 - 2026-12-23
 
 ### Changed

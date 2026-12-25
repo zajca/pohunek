@@ -5,6 +5,331 @@ Each change records its entry as its own fragment under `log.d/`, named
 `## Unreleased` sections, and `scripts/release` files them under the release
 heading. Entries are newest first.
 
+## 0.50.0
+
+### 2026-12-23, session move commands and waits, #1563
+
+Commands printed about a moved session name the host they belong to and quote
+their arguments. `take-back`, `take-over`, `move allow-to` and `move
+allow-from` run only on their own host, so for another host they are printed as
+`on <host>, run: <command>`, and `--json` carries that host in `host`. Every
+wait of `session move` and of an attached terminal ends when the move is over,
+a request that waits for the owner is its own situation (`awaiting_approval`),
+and pairing a host again replaces its earlier entry. See
+[Moving a session to another host](guides/remote-hosts.md#moving-a-session-to-another-host).
+
+### 2026-12-23, moving a session between hosts, #1563
+
+- New methods `session.prepared`, `session.take_over` and `session.keep`;
+  `session.remove` takes `lose_newer_work` for a moved copy that holds newer
+  work ([Sessions](concepts/sessions.md#custody)).
+- `move.allow_target` takes `prepare`: sessions of those repositories are sent
+  to the host after each finished turn.
+- `session.custody` carries `situation`, one value for each thing a person is
+  told about a moved session.
+
+### 2026-12-23, a repository git does not open, #2933
+
+`project add` and `session new --repo` of a repository git refuses to open, for
+example under `safe.bareRepository` or for another owner's directory, say git's
+own reason instead of only that the path is not a git repository.
+
+### 2026-12-23, `session new --sandbox`, #2933
+
+- `pohunek session new --sandbox` (hidden while no release runs sandboxed
+  sessions) checks the daemon first. A sandbox that only lacks its files is set
+  up on the spot: a download is offered as one question on a terminal and is
+  refused with `pohunek sandbox setup` in a script or inside a session.
+- A sandboxed session starts from the commit checked out in the directory the
+  command names, and refuses target options it cannot honour.
+
+### 2026-12-23, a sandboxed shell session can be created, #2933
+
+- On a daemon configured to run sandboxes, `session.new` with `sandbox` starts
+  `bash` in a guest, in a clone of the base commit at the usual worktree path.
+  Nothing of the daemon's environment except terminal and locale settings goes
+  in, and a session with an agent runtime, secrets or a profile environment is
+  refused with `sandbox_agent_unsupported`.
+- Released daemons do not run sandboxes. Stop, resume, removal and taking work
+  out are separate steps of the same issue.
+
+### 2026-12-23, what leaves a sandbox when its program ends, #2933
+
+- The guest sends the new commits, then a snapshot of the working tree without
+  ignored files, but for those git's index holds, and without folders that hold
+  their own repository. The
+  supervisor stores the bytes without reading them. A stop of a sandboxed
+  session leaves 20 s for this beside the program's grace.
+- What does not come out is named: a repository below the checkout with work of
+  its own, one under `.git/modules`, and a linked worktree, of the checkout or
+  of any of these, with changes or with such a repository; one that lay in the
+  guest's memory is named as gone where nothing staged of it lies on the disk,
+  and commits of its submodules are named on their own. A worktree whose folder
+  is gone and whose index holds staged files is named by its git directory. An
+  ignored submodule that is tracked keeps
+  its pointer in the snapshot. A commit counts as kept only when a remote on another
+  computer holds it or the export carries it, and a tag dated after the session's first start counts as
+  the session's own. Judging ends after half of those 20 s, fetches nothing,
+  and names what it did not reach.
+
+### 2026-12-23, what a sandboxed session starts from, #2933
+
+- The host fetches for a sandboxed session what it fetches for a worktree: the
+  base branch, `origin/<branch>` with `--from-remote`, and the ref of
+  `fetch_ref`. The seed holds both histories, and the guest gets the extra ref
+  under the reported name. No branch of the host is created or moved.
+
+### 2026-12-23, the owner inside a sandbox, #2933
+
+The program of a sandboxed session runs as the owner: their account name,
+numbers and home path, with `sudo` without a password. The launch plan carries
+the account; the guest writes it in place of any the image has with the same
+name or number. An export writes its objects apart from the repository.
+
+### 2026-12-23, seeds, builds and checks of a sandbox host, #2933
+
+- A shallow clone gives a sandbox the same shallow history. A repository of
+  either object format works whatever the owner's git settings say.
+- The builds of a create end by a deadline and hold up no other sandbox
+  operation. git fetches nothing for a seed: a partial clone that lacks objects
+  is refused with the command that completes it. A host without room is refused
+  before anything is built.
+- A host that was set up runs its checks again by itself when a session starts
+  or resumes after an update of its kernel or of Pohunek.
+- `sandbox.status` gives the limits of a new session, its root image and a
+  warning about a host kernel older than the fixes of known KVM escapes.
+- The session disk takes the guest's flushes to the host's disk.
+- A snapshot of an owner without a git name or address is committed as a fixed
+  identity.
+- `pohunek service install` takes the sandbox programs on Linux x86_64 only.
+
+### 2026-12-23, resume and removal in the provider, #2933
+
+- `pohunek-sandbox host` can ready a stopped instance again on its session disk,
+  with the monitor, kernel and guest helper of the running core. It creates no
+  disk: a missing disk or image refuses.
+- It can also remove an instance with its session disk, once every process of
+  it is gone. Reap keeps the instance record beside a kept session disk, so the
+  session can run again after a lost worker.
+
+### 2026-12-23, taking code out of a sandbox: the import jail, #2933
+
+- What a guest exports is read only in a jail without network or
+  configuration, which adds up every object before unpacking, checks the pack
+  and writes a new one. The host takes the bounded answer and the named packs.
+
+### 2026-12-23, a sandbox left without a worker, #2933
+
+- After reconciliation the daemon ends every sandbox machine that no worker
+  owns: its session is lost, ended or not registered. The session disk stays.
+  `doctor` names a machine that still runs that way. The host request that lists
+  running machines signals nothing and changes no file.
+
+### 2026-12-23, export of a running sandbox, #2933
+
+`session.diff` and a `sandbox.take` preview of a running sandboxed session ask
+its supervisor (`request.sock` in the instance directory) for an export first,
+and so does a session turning idle, at most once per interval. Only the export
+a guest makes once its program ended marks a session fully exported.
+
+### 2026-12-23, projects that require a sandbox, #2933
+
+A project requires a sandbox by the owner's `project set --sandbox required` or
+by `.pohunek/sandbox.toml` in a checkout or commit of its repository.
+`crates/daemon/src/sandbox_policy.rs` answers it when a create starts, on the
+commit about to be checked out, and before any program starts on the host. Only
+the owner's `--sandbox off` sets a requirement aside, and one that cannot be met
+refuses the start.
+
+The host rules of a sandboxed session are decided by its record: no directory of
+its guest is looked up on the host and none of its repository hooks runs.
+
+### 2026-12-23, refused connections of a sandbox, #2933
+
+`session inspect` lists what the network of a sandboxed session refused.
+`egress` reports each refusal on its standard output, the supervisor keeps the
+last 16 without repeats in `refusals.json` of the instance, and the daemon
+reads it for the answer. A guest has the host name `sandbox`.
+
+### 2026-12-23, removing a sandboxed session, #2933
+
+- Removing a sandboxed session ends its machine and deletes its disk, and
+  the seed no other session uses. A failed create leaves nothing behind.
+- A session whose sandbox holds work that was not taken out is kept:
+  `session rm` asks once at a terminal and otherwise refuses without
+  `--discard-work`, and a retention sweep holds it.
+
+### 2026-12-23, resuming a sandboxed session, #2933
+
+- `session resume` of a stopped or lost sandboxed session starts its program
+  again on the same session disk, with the files and commits of before. A
+  missing session disk refuses with `sandbox_unavailable`; no blank disk takes
+  its place.
+- Such a session reports that it can resume, although `shell` sessions on the
+  host cannot.
+
+### 2026-12-23, seed and instance on the daemon's side, #2933
+
+- The daemon can prepare an instance for a repository: a bare seed with the
+  history of the base commit and no other ref, configuration, hook or remote,
+  its disk image, the machine plan and the worker's launch.
+
+### 2026-12-23, logout and shutdown of a sandboxed session, #2933
+
+- A stop of a sandboxed worker's job (logout, shutdown) signals the worker
+  alone (`KillMode=mixed`). The worker ends the program, the supervisor stops
+  the machine with its disk synced, and only then does the job end. Its stop
+  timeout covers that. Unsandboxed workers keep `KillMode=control-group`.
+
+### 2026-12-23, stopping a sandboxed session, #2933
+
+- A sandboxed generation gets at least 30 seconds to stop, whatever the stop
+  grace of host sessions is. The program in the guest is terminated as fast as
+  one on the host; the rest of the time is the guest's to sync its disk and
+  power off, and the stop ends as soon as that is done.
+
+### 2026-12-23, reviewing and taking sandboxed work, #2933
+
+`session.diff` of a sandboxed session shows the commits and the uncommitted
+changes as two labelled parts and carries `sandbox`; a terminal is shown the
+guest's control characters written out. `sandbox.take` names exactly what it
+would write (a name too long for the answer is shown shortened, without its
+bytes), a link that leads out of the repository or into or through a submodule, or cannot
+be followed, and a submodule of a listed name, are asked about at every take and
+said not to be examined, a refusal prints a command that
+is held to the refused state (`--expect`), and `sandbox_import_refused` says that nothing came out.
+The import limits the paths a tree expands to and each session's result
+repository keeps only the last commits and snapshot
+(`crates/daemon/src/session/sandbox/repository.rs`).
+`sandbox.take` and the diff of a sandboxed session wait up to 15 minutes unless
+the caller chose a timeout; other diffs keep the ordinary one. Commands shown
+for a session of a remote host name the host (those of `plugin`, `service`,
+`setup`, `integration`, `daemon` and `doctor` are to be run on it), a take of a running session says
+that later work is not included, `HEAD` is refused as a branch, and both work on
+a bare project under `safe.bareRepository=explicit`.
+
+### 2026-12-23, tool folders of a sandbox, #2933
+
+A sandboxed session sees the known tool folders of the owner (Rust, Node,
+Bun, uv, mise) and those of `[sandbox] read` at their own paths, each as an
+overlay of a tool disk built on the host; what it writes stays on its session
+disk. `crates/daemon/src/sandbox_host/tools.rs` holds the include list. Of
+`~/.local/bin` it takes the links that lead into uv's folder, and `uv` and
+`uvx` where they are regular files of the owner.
+
+The places of the tool folders that can hold a credential never go in, also
+through `[sandbox] read`: Cargo's `credentials` and `config` files, npm's
+`etc/npmrc` and `.npmrc` of every Node version of nvm and mise, Bun's
+`.npmrc` and `bunfig.toml`, uv's credential store and tool receipts (also
+those below mise), pipx's metadata below mise, `pip.conf` in the prefix of
+every uv and mise interpreter and environment and in the home, git's
+`~/.config/git/credentials`, and `~/.config/mise`. The same places are left out
+where a variable such as `CARGO_HOME` moves their folder, where a link on the
+way to them leads, and below every folder of `[sandbox] read`, where a plain
+`config` or `config.toml` counts only in a Cargo home (one holding `registry` or
+`bin/cargo`). At any depth of such a folder the same places are recognised for
+a tool home that lies there, and a file an agent keeps its login in
+(`auth.json`, `.credentials.json`, `oauth_creds.json`, and every name that
+starts with `.claude.json`) is left out wherever it is. A place of more than
+one name shows its tool home also above the folder and behind a link to a
+folder. Cargo's own three count only as a file or a link. A folder of `read`
+named through links is recognised by each link on the way. Where the links of
+one added folder lead stays out of every other one, under whichever name a
+folder is reached. `doctor` looks at the folders under a bound and names one it
+cannot read. A folder of
+secrets below `.config`, `.local/share` or `.local/state` is refused where its
+XDG variable moves it too. Each folder of `[sandbox] read` is judged alone: one
+that does not answer, is too large or cannot be read or copied is left out and
+named, and one inside a tool's folder arrives with the tool or, without it, on
+its own. Where a disk has no room, added folders are dropped before the tool.
+The copy a disk is written from writes through no link; an entry that changed
+since it was read fails its folder only.
+
+### 2026-12-23, work out of a sandboxed session, #2933
+
+A sandboxed session has no working tree on the host. `session.diff` compares
+trees of its result repository, and `sandbox.take`
+(`crates/daemon/src/session/sandbox/take.rs`) is the only step that writes the
+work into the owner's repository.
+
+### 2026-12-22, session move content, #1563
+
+Runtime packages can declare what a session move carries in a `[transfer]`
+table (feature `transfer-v1`, see
+[runtime packages](guides/runtime-packages.md#session-transfer)); the Claude
+Code, Codex and Pi packages declare it. `service.toml` takes an optional
+`[move]` table with the size, age and time limits of a move (see
+[setup](guides/setup.md)).
+
+A move names each reason its content cannot travel, warns about what stays and
+about untracked files that look like credentials, keeps closed file permissions,
+refuses a target that lacks a git filter of the worktree, and checks the size
+before the agent stops ([sessions](concepts/sessions.md#custody)).
+
+### 2026-12-22, session custody, #1563
+
+- A session record can carry `custody`: the ownership epoch and whether this host
+  may start it or give it input. A session being moved, or owned by another host,
+  refuses resume, input, attach, `session adopt` and tree removal with
+  `session_moving` or `session_moved` ([Sessions](concepts/sessions.md#custody)).
+- New method `session.take_back` (local control socket, owner only) returns a
+  moved session to this host.
+- Store schema 27 adds `custody` and the `move` record kind.
+- `move.peers`, `move.allow_target`, `move.allow_source` manage the move
+  allow-list `move.toml`; `handover.resolve` and `handover.supersede` answer
+  admitted peer daemons.
+- `[transfer.trust]` says where an agent records a trusted folder; the move
+  preflight reads it and answers `folder_trust_missing` or `folder_trust_unknown`.
+- `handover.open` and a second connection carry a move's manifest and parts to the
+  target, resumable after a cut.
+- `handover.stage` imports a received move and `handover.commit` makes the
+  target own the session and start it. A revoked or abandoned import is
+  reverted, also after a restart.
+
+### 2026-12-22, checkout from a seed disk, #2933
+
+- A plan may name a checkout and a second read-only disk, the seed. The guest
+  clones it on its session disk once, with the seed as alternate, removes the
+  remote, and finds its work again on the next launch. `pohunek-sandbox host`
+  writes a seed image from a bare repository.
+
+### 2026-12-22, how long the daemon waits for a sandboxed launch, #2933
+
+- A sandboxed `initialize` is answered within the daemon's answer deadline plus
+  the worker's 90 s confirmation wait and its stop bounds, also when the caller
+  dropped the request, so the daemon never gives up before the worker does.
+
+### 2026-12-22, sandbox provider as a host command, #2933
+
+- `pohunek-sandbox host` answers one request: preflight, probe, setup, prepare
+  or reap. The setup record holds one stamp per checked digest, so changed
+  kernel, monitor or guest helper read as not set up, and a session disk made
+  earlier stays usable. `scripts/sandbox-vm.pin.toml` also pins the sizes and
+  the digests of the two Firecracker programs.
+
+### 2026-12-22, reaping a sandbox instance, #2933
+
+- `reap` answers `Gone` only when every recorded process is known to have ended:
+  a process status that cannot be read is an error, and a record without the
+  jail's own process is refused. A reaped instance keeps its session disk and
+  the record of its launch gate, and loses its run files.
+
+### 2026-12-22, sandbox setup, #2933
+
+- `sandbox.status` and `sandbox.setup`, and `pohunek sandbox status|setup`,
+  hidden from help. The CLI downloads and unpacks; the daemon installs only
+  files with its pinned digests and checks the host in `pohunek-sandbox host`.
+  Only a test build can turn sandboxed sessions on: a released daemon reports
+  `off` and refuses a setup.
+
+### 2026-12-22, sandboxed sessions: wire and store, #2933
+
+- `SessionNewParams.sandbox`, `SessionInfo.sandbox` and
+  `ProjectInfo.sandbox_required` are on the wire, and store schema 26 keeps
+  them. No daemon advertises `session_new_sandbox_supported`: a request for a
+  sandbox is refused with `session_new_sandbox_unsupported`, by both clients
+  before sending and by the daemon.
+
 ## 0.49.0
 
 ### 2026-12-23, repository scripts are asked about at the start, #2937
