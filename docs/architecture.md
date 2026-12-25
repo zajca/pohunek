@@ -2752,6 +2752,9 @@ Runtime state under the user data directory:
     format.json             # notification store format marker (0600)
   events/                  # local bounded event journal (audit/debug, not replicated)
   worktrees/               # managed git worktrees
+  sandbox/
+    logins/
+      <name>.json          # sandbox login credentials (0600, directory 0700)
 ```
 
 Ephemeral owner-private sockets live under one resolved application runtime
@@ -3122,6 +3125,61 @@ channels, what hostile code sends to the public internet (project content
 included), what it claims about itself (its activity or that it finished), and
 harmful code in the project that the owner later runs. Tool folders the sandbox
 is given are readable inside it.
+
+### Sandbox logins
+
+A sandboxed session can reach one model provider through a host-side login
+filter; the guest never holds an upstream credential. The host path is:
+
+```text
+daemon -> logins/<name>.json (0600) -> supervisor -> jailed login proxy -> vsock 1028 -> guest 127.0.0.1:15002
+```
+
+Pohunek stores sandbox login keys in the daemon's sandbox state directory under
+`<data-dir>/sandbox/logins/<name>.json` with mode `0600` (the directory is
+`0700`). **Any program running as the owner can read them**; the same-UID trust
+boundary is unchanged. The sandboxed guest never receives the key or reads the
+file. The file holds the confirmed origin and resolved addresses, the allowed
+routes, the protocol and the credential. The daemon writes it atomically
+through a private temporary file, `fsync` and rename, and reads it with
+`O_NOFOLLOW`, requiring a regular file owned by the owner, one link, mode
+`0600`, at most 64 KiB and an exact known format (unknown keys are refused).
+
+The supervisor reads the file into a jail that runs the login proxy, a
+host-network jail with no files other than a read-only copy of the program and
+the resolver. The proxy compares each request's method and raw target byte for
+byte against the login's routes, drops request headers that are not listed
+(always `authorization`, `x-api-key`, `x-goog-api-key`, `api-key`, `cookie`,
+proxy, forwarding and provider organization/project headers), injects the
+credential for the single confirmed origin, follows no redirect, refuses
+compressed answers, strips response headers that carry the token and cuts a
+response that contains the credential. A refused route answers 403 (Hermes
+probes answer 404 without reaching the upstream); any upstream or framing
+failure answers 502. API key and Claude subscription logins reach only public
+addresses; a gateway resolves its name at every connection and connects only
+to an address the owner confirmed. A gateway login stored without a key
+(`--no-key`) adds no credential header and turns off the answer scan, because
+an empty token would match everything.
+
+The `claude-subscription` source uses a host-side handover. Before the machine
+boots, the supervisor runs the owner's `claude` against a temporary loopback
+listener with a random path and takes the subscription bearer token from its
+first request. No token is persisted to disk: no file of the owner's Claude
+home is read, and the login file carries only the accepted terms
+acknowledgement. An exclusive lock at `logins/.<name>.lock` surrounds each
+handover, so two sessions never share a token through a file, and one 30 s
+deadline covers the lock wait and the handover. A provider 401 asks for at most
+one renewal per 30 s per session through the same handover and repeats the
+held request once.
+
+Signing out cuts running sessions. The supervisor follows the login file every
+100 ms: removing the file, or replacing it so its `id` changes, tells the
+jailed proxy to drop the token and close its connections, and later requests
+get 403. A resume looks the login up again by its name and refuses with
+`sandbox_login_refused` when its source, protocol, origin or base path differs
+from what the owner confirmed for the session. The credential is never written
+to the metadata stores, the event log, a log line, a command argument, an
+environment variable, a plan field or the guest.
 
 ### Accepted team-relay trust domain
 
