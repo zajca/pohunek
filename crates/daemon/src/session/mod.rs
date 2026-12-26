@@ -4985,22 +4985,15 @@ impl SessionRegistry {
             self.verify_context_pin(digest).await?;
         }
         let sandbox_budget = self.require_ready_sandbox(&params).await?;
-        // What the record says the machine reaches, before any plan exists:
-        // the policy of this host, or the network it allows without one.
-        let network = self
-            .sandbox_host()
-            .map_or(protocol::SandboxNetwork::Public, |host| {
-                sandbox_create::network_of(host.policy())
-            });
         let guard = self.lock_lifecycle(&id).await;
         let intent = create_intent_record(
+            self,
             &id,
             &params,
             &resolved,
             &fallback_cwd,
             spawned_by.as_ref(),
             create_request.as_deref(),
-            network,
         )?;
         self.write_session_record(intent).await?;
         let mut hook_stderr_tails = Vec::new();
@@ -9939,27 +9932,23 @@ fn validate_new_params(params: &SessionNewParams) -> Result<(), ProtocolError> {
 }
 
 /// The durable intent of a `session.new` (RFC section 14, phase 2): a
-/// `create/preparing` record with the create's structural metadata and no
-/// worker generation.
-///
-/// It is written before the target is bound, so a worktree the create binds
-/// is always reachable from a record: reconciliation of a create record that
-/// names no generation proves nothing was launched and compensates it. The
-/// launch directory is provisional until the preparing record of
-/// [`SessionRegistry::run_pty_registration`] replaces the intent.
+/// `create/preparing` record with no worker generation, written before the
+/// target is bound so that a worktree the create binds is reachable from a
+/// record; reconciliation of a record that names no generation proves
+/// nothing was launched and compensates it.
 ///
 /// # Errors
 ///
 /// Returns `bad_request` for an invalid session name.
 #[expect(clippy::too_many_lines, reason = "one literal initializes every field")]
 fn create_intent_record(
+    registry: &SessionRegistry,
     id: &SessionId,
     params: &SessionNewParams,
     resolved: &ResolvedAgent,
     cwd: &Path,
     spawned_by: Option<&protocol::SpawnedBy>,
     create_request: Option<&CreateRequest>,
-    network: protocol::SandboxNetwork,
 ) -> Result<SessionRecord, ProtocolError> {
     let native = resolved.native_launch();
     let created_at = timestamp_now();
@@ -10037,7 +10026,7 @@ fn create_intent_record(
         exit_code: None,
         sandbox: params
             .sandbox
-            .then(|| Box::new(sandbox_create::pending(network))),
+            .then(|| Box::new(sandbox_create::pending_for(registry))),
     };
     Ok(SessionRecord {
         schema_version: SESSION_RECORD_SCHEMA_VERSION,

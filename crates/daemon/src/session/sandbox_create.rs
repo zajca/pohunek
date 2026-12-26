@@ -80,6 +80,17 @@ pub(super) fn pending(network: SandboxNetwork) -> SessionSandbox {
     }
 }
 
+/// [`pending`] for a session of `registry`: the network is what the policy of
+/// its host allows, or `public` when no host is configured.
+pub(super) fn pending_for(registry: &SessionRegistry) -> SessionSandbox {
+    pending(
+        registry
+            .sandbox_host()
+            .as_deref()
+            .map_or(SandboxNetwork::Public, |host| network_of(host.policy())),
+    )
+}
+
 /// The variables of `entries` a guest gets.
 pub(super) fn guest_variables<'a>(
     entries: impl Iterator<Item = (&'a str, &'a str)>,

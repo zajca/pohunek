@@ -252,7 +252,8 @@ fn tools(root: &Path) -> PathBuf {
     root.join("sandbox/tools")
 }
 
-/// The disk of the tool `name`, if it is there.
+/// The disk of the tool `name`, if it is there. A tree of a copy that ended is
+/// no disk, so only a name ending in `.ext4` counts.
 fn disk(root: &Path, name: &str) -> Option<PathBuf> {
     let prefix = format!("{name}-");
     fs::read_dir(tools(root))
@@ -260,9 +261,14 @@ fn disk(root: &Path, name: &str) -> Option<PathBuf> {
         .flatten()
         .map(|entry| entry.path())
         .find(|path| {
-            path.file_name()
+            let named = path
+                .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&prefix))
+                .is_some_and(|name| name.starts_with(&prefix));
+            named
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("ext4"))
         })
 }
 
@@ -639,6 +645,11 @@ async fn t4_removing_an_instance_keeps_the_probe_cache() {
     let probe = tools(&fixture.root).join("probe.json");
     assert!(probe.is_file(), "the probe of the tools is cached");
 
+    // The disks are read before the tree is made, so that only a disk is named.
+    let named = |name: &str| disk(&fixture.root, name).map(|path| path.display().to_string());
+    let rust = named("rust");
+    let node = named("node");
+
     // A tree a build that ended left behind, which the removal takes with it.
     let stale = tools(&fixture.root).join("rust-0000.tree-9");
     write(&stale.join("0/bin/tool"), "a copy that ended");
@@ -647,12 +658,11 @@ async fn t4_removing_an_instance_keeps_the_probe_cache() {
     let instance = "s-01PRUNED";
     let folder = fixture.root.join("sandbox/state/instances").join(instance);
     fs::create_dir_all(&folder).expect("create the instance folder");
-    let named = |name: &str| disk(&fixture.root, name).map(|path| path.display().to_string());
     let record = serde_json::json!({
         "plan": {
             "tool_disks": [
-                {"path": named("rust"), "mounts": []},
-                {"path": named("node"), "mounts": []},
+                {"path": rust, "mounts": []},
+                {"path": node, "mounts": []},
             ],
             "read_only_disks": [
                 {"path": named("rootfs-x86_64"), "sha256": "0"},
