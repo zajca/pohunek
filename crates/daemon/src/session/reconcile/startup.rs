@@ -16,10 +16,10 @@ impl SessionRegistry {
     /// stale generations are retired, and sessions whose supervisor cannot be
     /// inspected are retried in the background.
     ///
-    /// The daemon reports readiness after this pass, so all its retirements
-    /// share one budget: a job that does not retire within it is held as a
-    /// failed retirement and the background retry finishes it, with the
-    /// supervisor's whole settle bound.
+    /// The daemon reports readiness after this pass, so all its process sweeps
+    /// and job retirements share one budget: a sweep or job that does not
+    /// finish within it is held pending without publishing the session as
+    /// ended, and the background retry finishes it with no budget.
     ///
     /// This never invokes provider-native resume. An absent, conflicting, or
     /// incompatible runtime remains visible with an explicit runtime state.

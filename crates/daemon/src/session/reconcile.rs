@@ -159,7 +159,10 @@ fn ended_loss(
         {
             (LossProof::Ended, RUNTIME_LOST)
         }
-        (true, Cleanup::Unconfirmed) => (LossProof::Unproven, RUNTIME_LOST_CLEANUP_UNCONFIRMED),
+        // Callers defer before reaching `ended_loss`; fail closed if one does not.
+        (true, Cleanup::Unconfirmed | Cleanup::Deferred) => {
+            (LossProof::Unproven, RUNTIME_LOST_CLEANUP_UNCONFIRMED)
+        }
     }
 }
 
@@ -1854,18 +1857,7 @@ impl SessionRegistry {
         ) {
             Unreachable::Unavailable(detail) => {
                 tracing::debug!(session_id = %id.0, detail, "worker supervisor is unavailable; nothing is touched");
-                if !retry || self.classification_unpersisted(&record.session_id) {
-                    // An uncommitted classification leaves the session pending
-                    // all the same.
-                    let _persisted = self
-                        .insert_unavailable_record(
-                            record,
-                            RuntimeState::Reconnecting,
-                            SUPERVISION_UNAVAILABLE,
-                        )
-                        .await;
-                }
-                true
+                return self.defer_unavailable(record, retry).await;
             }
             Unreachable::Ambiguous(detail) => {
                 tracing::debug!(session_id = %id.0, detail, "worker generation is ambiguous; nothing is touched");
@@ -1905,6 +1897,9 @@ impl SessionRegistry {
                     }
                     None => SweepOutcome::complete(),
                 };
+                if swept.cleanup == Cleanup::Deferred {
+                    return self.defer_unavailable(record, retry).await;
+                }
                 let exit = match lifecycle {
                     Some(lifecycle) => {
                         Box::pin(self.read_exit(&id.0, lifecycle, &generation)).await
@@ -1931,18 +1926,7 @@ impl SessionRegistry {
                         self.compensate_abandoned_create(&id).await;
                         return false;
                     }
-                    if !retry || self.classification_unpersisted(&record.session_id) {
-                        // An uncommitted classification leaves the session
-                        // pending all the same.
-                        let _persisted = self
-                            .insert_unavailable_record(
-                                record,
-                                RuntimeState::Reconnecting,
-                                SUPERVISION_UNAVAILABLE,
-                            )
-                            .await;
-                    }
-                    return true;
+                    return self.defer_unavailable(record, retry).await;
                 }
                 // `Lost` counts as ended, so a later removal skips retirement:
                 // it is published only once the job is gone, and a failed
@@ -1974,6 +1958,21 @@ impl SessionRegistry {
                 !committed
             }
         }
+    }
+
+    /// Holds `record` `reconnecting` with `runtime_supervision_unavailable`
+    /// and returns `true` so the background retry checks it again.
+    async fn defer_unavailable(&self, record: SessionRecord, retry: bool) -> bool {
+        if !retry || self.classification_unpersisted(&record.session_id) {
+            let _persisted = self
+                .insert_unavailable_record(
+                    record,
+                    RuntimeState::Reconnecting,
+                    SUPERVISION_UNAVAILABLE,
+                )
+                .await;
+        }
+        true
     }
 
     /// Whether the marked processes of every runtime of `generation` are

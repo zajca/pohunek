@@ -411,6 +411,11 @@ impl SessionRegistry {
         let outcome = self
             .sweep_lost_runtime_detailed(&id.0, worker_instance_id, worker.bounds())
             .await;
+        if outcome.cleanup == Cleanup::Deferred {
+            return Err(refusal(
+                "marked process sweep was deferred by the startup budget".to_owned(),
+            ));
+        }
         if outcome.cleanup == Cleanup::Unconfirmed {
             let mut detail = "marked process cleanup is still unconfirmed".to_owned();
             if outcome.only_unreadable_candidates_blocked() {
@@ -522,6 +527,13 @@ impl SessionRegistry {
                     self.sweep_lost_runtime_detailed(&id.0, &worker_instance_id, bounds)
                         .await
                 };
+                if outcome.cleanup == Cleanup::Deferred {
+                    let message = format!(
+                        "session {} runtime sweep of {worker_instance_id} was deferred by the startup budget",
+                        id.0
+                    );
+                    return Err(deferred_sweep_error(message));
+                }
                 if outcome.cleanup != Cleanup::Unconfirmed {
                     continue;
                 }
@@ -1050,4 +1062,14 @@ impl SessionRegistry {
         self.insert_unavailable_record(record, RuntimeState::Terminal, "worker_journal_terminal")
             .await
     }
+}
+
+/// Error returned when a removal sweep is deferred by the startup budget.
+fn deferred_sweep_error(message: String) -> ProtocolError {
+    ProtocolError::new(
+        protocol::ErrorClass::Runtime,
+        crate::runtime::lifecycle::SUPERVISION_UNAVAILABLE,
+        message,
+        None,
+    )
 }

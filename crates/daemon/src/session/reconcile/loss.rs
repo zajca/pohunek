@@ -86,20 +86,24 @@ impl SessionRegistry {
                 } else {
                     SweepOutcome::complete()
                 };
-                let (exit, retired) = self
-                    .read_exit_and_retire(&id.0, lifecycle.as_ref(), job.as_ref())
-                    .await;
-                // `Lost` counts as ended, so a later removal skips retirement:
-                // until the job is retired the session stays unavailable and
-                // the background re-check reaches this classification again.
-                if retired.is_err() {
+                if swept.cleanup == super::super::supervision::Cleanup::Deferred {
                     (RECONNECTING, SUPERVISION_UNAVAILABLE)
                 } else {
-                    let (proof, reason) = ended_loss(journaled, &swept, loss_cause);
-                    (
-                        Unavailability::lost(proof, exit).with_loss_cause(loss_cause),
-                        reason,
-                    )
+                    let (exit, retired) = self
+                        .read_exit_and_retire(&id.0, lifecycle.as_ref(), job.as_ref())
+                        .await;
+                    // `Lost` counts as ended, so a later removal skips retirement:
+                    // until the job is retired the session stays unavailable and
+                    // the background re-check reaches this classification again.
+                    if retired.is_err() {
+                        (RECONNECTING, SUPERVISION_UNAVAILABLE)
+                    } else {
+                        let (proof, reason) = ended_loss(journaled, &swept, loss_cause);
+                        (
+                            Unavailability::lost(proof, exit).with_loss_cause(loss_cause),
+                            reason,
+                        )
+                    }
                 }
             }
         };

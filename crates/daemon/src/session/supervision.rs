@@ -10,7 +10,7 @@
 //! Every classification fails closed: a job that may still own a live PTY is
 //! never retired or swept, and uncertain evidence is reported, not acted on.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -200,6 +200,13 @@ const ABANDONED_CREATE_POLL: Duration = Duration::from_millis(100);
 /// Retries double up to this bound so a long manager outage costs one
 /// inspection per session per minute, while recovery is still noticed soon.
 const SUPERVISION_RETRY_MAX: Duration = Duration::from_mins(1);
+
+/// Most sessions the background supervision retry serves at once.
+///
+/// A small bound lets healthy sessions retry past stuck worker jobs (each held
+/// for its supervisor settle bound, up to 65 s) without turning a large
+/// restart into a burst of concurrent process-table sweeps and socket probes.
+const SUPERVISION_RETRY_CONCURRENCY: usize = 8;
 
 /// What the native supervisor says about one generation's job.
 #[derive(Debug)]
@@ -594,6 +601,9 @@ pub(super) enum Cleanup {
     Complete,
     /// Some process may survive; the loss reason records it.
     Unconfirmed,
+    /// The startup budget ran out before the sweep finished; the job is left
+    /// unretired and the background retry sweeps it again.
+    Deferred,
 }
 
 /// A same-user process whose ownership markers could not be read, so the sweep
@@ -684,6 +694,14 @@ impl SweepOutcome {
     fn blocked_by_other() -> Self {
         Self {
             cleanup: Cleanup::Unconfirmed,
+            unreadable: Vec::new(),
+            other_blockers: true,
+        }
+    }
+
+    fn deferred() -> Self {
+        Self {
+            cleanup: Cleanup::Deferred,
             unreadable: Vec::new(),
             other_blockers: true,
         }
@@ -843,9 +861,9 @@ pub(super) struct RetryState {
     /// and the session still has the generation they blocked.
     blocked: std::collections::HashMap<String, Blocked>,
     pub(super) running: bool,
-    /// Session whose pass is running. A schedule for it comes from its own
-    /// pass and keeps the backoff.
-    serving: Option<String>,
+    /// Sessions whose passes are running. A schedule for one of them comes
+    /// from its own pass and keeps the backoff.
+    serving: BTreeSet<String>,
     /// Wakes the retry task when a session newly joins the pending set, so
     /// the backoff of the sessions already waiting never delays it.
     wake: Arc<tokio::sync::Notify>,
@@ -1015,7 +1033,8 @@ impl SessionRegistry {
             worker_instance_id,
             sweep.passes = tally.passes,
             sweep.settle_polls = tally.settle_polls,
-            sweep.settled = outcome.cleanup != Cleanup::Unconfirmed,
+            sweep.settled = outcome.cleanup == Cleanup::Complete,
+            sweep.deferred = outcome.cleanup == Cleanup::Deferred,
             sweep.unreadable = outcome.unreadable.len(),
             sweep.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "swept processes of a lost runtime"
@@ -1036,79 +1055,88 @@ impl SessionRegistry {
         // Sweep passes made, not counting the pauses of an unreadable-marker
         // wait; the pass in flight is `passes + 1`.
         let mut passes = 0;
-        let deciding_pass =
-            loop {
-                let pass = passes + 1;
-                tally.passes = pass;
-                let report =
-                    match sweep_runtime_shared(Arc::clone(&self.inner.inspector), request.clone())
-                        .await
-                    {
-                        Ok(report) => report,
-                        Err(error) => {
-                            tracing::warn!(
-                                session_id,
-                                worker_instance_id,
-                                sweep.pass = pass,
-                                error = %error,
-                                "lost runtime sweep aborted; remaining processes are left alone"
-                            );
-                            return SweepOutcome::blocked_by_other();
-                        }
-                    };
-                // An unreadable-marker process that could still belong to the
-                // runtime counts as selected; once nothing else remains, the sweep
-                // waits for it (see [`settle_unreadable`]).
-                let only_unreadable = leaves_only_unreadable(&report);
-                let settling = only_unreadable
-                    && self
-                        .candidates_may_still_settle(&report.skipped, grace)
-                        .await
-                    && settle_unreadable(grace).await;
-                tally.settle_polls += usize::from(settling);
-                let role = if settling {
-                    PassRole::Settling
-                } else if only_unreadable {
-                    PassRole::Deciding
-                } else {
-                    PassRole::Intermediate
-                };
-                log_sweep_pass(session_id, worker_instance_id, pass, role, &report);
-                if settling {
-                    continue;
-                }
-                if !report.is_complete()
-                    || report
-                        .skipped
-                        .iter()
-                        .any(|skipped| skipped.reason == SkipReason::CurrentProcess)
-                {
+        let deciding_pass = loop {
+            let pass = passes + 1;
+            tally.passes = pass;
+            let report = match Box::pin(crate::runtime::retirement::within_startup_retire_budget(
+                sweep_runtime_shared(Arc::clone(&self.inner.inspector), request.clone()),
+            ))
+            .await
+            {
+                Some(Ok(report)) => report,
+                Some(Err(error)) => {
                     tracing::warn!(
                         session_id,
                         worker_instance_id,
-                        "lost runtime sweep could not confirm every process exited"
+                        sweep.pass = pass,
+                        error = %error,
+                        "lost runtime sweep aborted; remaining processes are left alone"
                     );
                     return SweepOutcome::blocked_by_other();
                 }
-                // Selected counts every process this pass attributed to the
-                // runtime; the sweep repeats until a pass attributes none.
-                let selected = report.terminated.len()
-                    + report.killed.len()
-                    + report.unconfirmed.len()
-                    + report.skipped.len();
-                if selected == 0 {
-                    return SweepOutcome::complete();
-                }
-                passes += 1;
-                if only_unreadable {
-                    break report;
-                }
-                if passes >= MAX_SWEEP_PASSES {
-                    return self
-                        .verify_last_pass(session_id, worker_instance_id, grace, request, tally)
-                        .await;
+                None => {
+                    tracing::info!(
+                        session_id,
+                        worker_instance_id,
+                        sweep.pass = pass,
+                        "startup budget spent before the lost runtime sweep completed; deferring to retry"
+                    );
+                    return SweepOutcome::deferred();
                 }
             };
+            // An unreadable-marker process that could still belong to the
+            // runtime counts as selected; once nothing else remains, the sweep
+            // waits for it (see [`settle_unreadable`]).
+            let only_unreadable = leaves_only_unreadable(&report);
+            let settling = only_unreadable
+                && self
+                    .candidates_may_still_settle(&report.skipped, grace)
+                    .await
+                && settle_unreadable(grace).await;
+            tally.settle_polls += usize::from(settling);
+            let role = if settling {
+                PassRole::Settling
+            } else if only_unreadable {
+                PassRole::Deciding
+            } else {
+                PassRole::Intermediate
+            };
+            log_sweep_pass(session_id, worker_instance_id, pass, role, &report);
+            if settling {
+                continue;
+            }
+            if !report.is_complete()
+                || report
+                    .skipped
+                    .iter()
+                    .any(|skipped| skipped.reason == SkipReason::CurrentProcess)
+            {
+                tracing::warn!(
+                    session_id,
+                    worker_instance_id,
+                    "lost runtime sweep could not confirm every process exited"
+                );
+                return SweepOutcome::blocked_by_other();
+            }
+            // Selected counts every process this pass attributed to the
+            // runtime; the sweep repeats until a pass attributes none.
+            let selected = report.terminated.len()
+                + report.killed.len()
+                + report.unconfirmed.len()
+                + report.skipped.len();
+            if selected == 0 {
+                return SweepOutcome::complete();
+            }
+            passes += 1;
+            if only_unreadable {
+                break report;
+            }
+            if passes >= MAX_SWEEP_PASSES {
+                return self
+                    .verify_last_pass(session_id, worker_instance_id, grace, request, tally)
+                    .await;
+            }
+        };
         tracing::warn!(
             session_id,
             worker_instance_id,
@@ -1136,14 +1164,13 @@ impl SessionRegistry {
         tally: &mut SweepTally,
     ) -> SweepOutcome {
         loop {
-            let survey = match survey_runtime_shared(
-                Arc::clone(&self.inner.inspector),
-                request.clone(),
-            )
+            let survey = match Box::pin(crate::runtime::retirement::within_startup_retire_budget(
+                survey_runtime_shared(Arc::clone(&self.inner.inspector), request.clone()),
+            ))
             .await
             {
-                Ok(survey) => survey,
-                Err(error) => {
+                Some(Ok(survey)) => survey,
+                Some(Err(error)) => {
                     tracing::warn!(
                         session_id,
                         worker_instance_id,
@@ -1151,6 +1178,14 @@ impl SessionRegistry {
                         "lost runtime cleanup verification aborted; remaining processes are left alone"
                     );
                     return SweepOutcome::blocked_by_other();
+                }
+                None => {
+                    tracing::info!(
+                        session_id,
+                        worker_instance_id,
+                        "startup budget spent before the lost runtime survey completed; deferring to retry"
+                    );
+                    return SweepOutcome::deferred();
                 }
             };
             let only_unreadable = survey.attributed.is_empty()
@@ -1448,7 +1483,7 @@ impl SessionRegistry {
                 .lock()
                 .expect("supervision retry state is never poisoned");
             let joined = state.pending.insert(id.0.clone());
-            if joined && state.serving.as_deref() != Some(id.0.as_str()) {
+            if joined && !state.serving.contains(&id.0) {
                 state.wake.notify_one();
             }
             !std::mem::replace(&mut state.running, true)
@@ -1809,29 +1844,144 @@ impl SessionRegistry {
 }
 
 impl SessionRegistry {
-    /// The retries that are due, each counted as pending input of its session
-    /// from now until its guard drops, not only from its turn in the pass.
-    fn due_supervision_retries(&self) -> Vec<(String, super::settle::Applying)> {
-        self.inner
+    /// Queues every idle pending retry not already in `wave`, counting each as
+    /// pending input of its session from now until its guard drops.
+    fn queue_supervision_retry_wave(
+        &self,
+        wave: &mut VecDeque<(SessionId, super::settle::Applying)>,
+    ) {
+        let state = self
+            .inner
             .supervision_retries
             .state
             .lock()
-            .expect("supervision retry state is never poisoned")
-            .pending
-            .iter()
-            .map(|session_id| {
-                let applying = self
+            .expect("supervision retry state is never poisoned");
+        for session_id in &state.pending {
+            if state.serving.contains(session_id)
+                || wave.iter().any(|(queued, _)| queued.0 == *session_id)
+            {
+                continue;
+            }
+            let id = SessionId(session_id.clone());
+            let applying = self.inner.settle.gate(&id).begin();
+            wave.push_back((id, applying));
+        }
+    }
+
+    /// Starts queued retries up to [`SUPERVISION_RETRY_CONCURRENCY`], skipping
+    /// sessions already running or removed from the pending set.
+    fn fill_supervision_retry_slots(
+        &self,
+        wave: &mut VecDeque<(SessionId, super::settle::Applying)>,
+        in_flight: &mut tokio::task::JoinSet<(SessionId, bool, super::settle::Applying)>,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) {
+        while in_flight.len() < SUPERVISION_RETRY_CONCURRENCY {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            let Some((id, applying)) = wave.pop_front() else {
+                return;
+            };
+            // The session leaves the pending set before its pass, so a
+            // schedule that arrives during the pass re-inserts it and is
+            // served by a later pass instead of being cleared with this one.
+            let started = {
+                let mut state = self
                     .inner
-                    .settle
-                    .gate(&SessionId(session_id.clone()))
-                    .begin();
-                (session_id.clone(), applying)
-            })
-            .collect()
+                    .supervision_retries
+                    .state
+                    .lock()
+                    .expect("supervision retry state is never poisoned");
+                if state.serving.contains(&id.0) || !state.pending.remove(&id.0) {
+                    false
+                } else {
+                    state.serving.insert(id.0.clone());
+                    true
+                }
+            };
+            if !started {
+                continue;
+            }
+            let registry = self.clone();
+            in_flight.spawn(async move {
+                let settled = registry.retry_supervised_session_isolated(&id).await;
+                #[cfg(test)]
+                registry.supervision_pass_finished(&id).await;
+                (id, settled, applying)
+            });
+        }
+    }
+    /// Records one completed retry pass, refills open slots, and returns
+    /// whether idle sessions remain pending (or `None` when the retry task
+    /// should exit).
+    fn complete_supervision_retry(
+        &self,
+        id: SessionId,
+        settled: bool,
+        queued: &mut VecDeque<(SessionId, super::settle::Applying)>,
+        in_flight: &mut tokio::task::JoinSet<(SessionId, bool, super::settle::Applying)>,
+        shutdown: &tokio_util::sync::CancellationToken,
+        running: &mut RunningGuard,
+    ) -> Option<bool> {
+        let empty = {
+            let mut state = self
+                .inner
+                .supervision_retries
+                .state
+                .lock()
+                .expect("supervision retry state is never poisoned");
+            state.serving.remove(&id.0);
+            if !settled {
+                state.pending.insert(id.0);
+            }
+            let empty = state.pending.is_empty() && in_flight.is_empty();
+            if empty {
+                // Cleared under the same lock as the emptiness check, so a
+                // session scheduled right after it starts a new task.
+                state.running = false;
+                running.armed = false;
+            }
+            empty
+        };
+        if empty {
+            return None;
+        }
+        self.fill_supervision_retry_slots(queued, in_flight, shutdown);
+        let state = self
+            .inner
+            .supervision_retries
+            .state
+            .lock()
+            .expect("supervision retry state is never poisoned");
+        let has_idle = state.pending.iter().any(|s| !state.serving.contains(s));
+        Some(has_idle)
+    }
+
+    /// Marks the retry task stopped when no sessions are pending or in flight.
+    fn finish_if_retry_idle(&self, in_flight_empty: bool, running: &mut RunningGuard) -> bool {
+        let mut state = self
+            .inner
+            .supervision_retries
+            .state
+            .lock()
+            .expect("supervision retry state is never poisoned");
+        let empty = state.pending.is_empty() && in_flight_empty;
+        if empty {
+            // Cleared under the same lock as the emptiness check, so a
+            // session scheduled right after it starts a new task.
+            state.running = false;
+            running.armed = false;
+        }
+        empty
     }
 }
 
 /// Serves the pending supervision retries of one registry.
+///
+/// Up to [`SUPERVISION_RETRY_CONCURRENCY`] sessions run at once, at most one
+/// pass per session, so a stuck worker job cannot delay healthy sessions
+/// behind it.
 async fn run_supervision_retries(
     inner: Weak<SessionRegistryInner>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -1857,86 +2007,85 @@ async fn run_supervision_retries(
             .unwrap_or_default(),
     );
     let mut delay = initial;
+    let mut next_dispatch = Some(tokio::time::Instant::now() + delay);
+    let mut queued = VecDeque::new();
+    let mut in_flight: tokio::task::JoinSet<(SessionId, bool, super::settle::Applying)> =
+        tokio::task::JoinSet::new();
     loop {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let dispatch_at = next_dispatch.filter(|_| in_flight.len() < SUPERVISION_RETRY_CONCURRENCY);
         tokio::select! {
             () = shutdown.cancelled() => return,
-            () = tokio::time::sleep(delay) => {}
             () = wake.notified() => {
                 delay = initial;
-                continue;
+                next_dispatch = Some(tokio::time::Instant::now() + initial);
+            }
+            joined = in_flight.join_next(), if !in_flight.is_empty() => {
+                let (Some(inner), Some(result)) = (inner.upgrade(), joined) else {
+                    if inner.upgrade().is_none() {
+                        return;
+                    }
+                    continue;
+                };
+                let (id, settled, _applying) = match result {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        tracing::warn!(
+                            task.panicked = error.is_panic(),
+                            error = %error,
+                            "supervision retry task wrapper ended abnormally"
+                        );
+                        continue;
+                    }
+                };
+                let registry = SessionRegistry { inner };
+                let Some(has_idle) = registry.complete_supervision_retry(
+                    id,
+                    settled,
+                    &mut queued,
+                    &mut in_flight,
+                    &shutdown,
+                    &mut running,
+                ) else {
+                    return;
+                };
+                if queued.is_empty() && next_dispatch.is_none() && has_idle {
+                    delay = (delay * 2).min(SUPERVISION_RETRY_MAX);
+                    next_dispatch = Some(tokio::time::Instant::now() + delay);
+                }
+            }
+            () = async {
+                match dispatch_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            }, if dispatch_at.is_some() => {
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+                let registry = SessionRegistry { inner };
+                registry.queue_supervision_retry_wave(&mut queued);
+                registry.fill_supervision_retry_slots(&mut queued, &mut in_flight, &shutdown);
+                next_dispatch = None;
+                if registry.finish_if_retry_idle(in_flight.is_empty(), &mut running) {
+                    return;
+                }
             }
         }
-        let Some(inner) = inner.upgrade() else {
-            return;
-        };
-        let registry = SessionRegistry { inner };
-        let pending = registry.due_supervision_retries();
-        for (session_id, _applying) in pending {
-            if shutdown.is_cancelled() {
-                return;
-            }
-            // The session leaves the pending set before its pass, so a
-            // schedule that arrives during the pass re-inserts it and is
-            // served by a later pass instead of being cleared with this one.
-            let taken = registry
-                .inner
-                .supervision_retries
-                .state
-                .lock()
-                .expect("supervision retry state is never poisoned")
-                .pending
-                .remove(&session_id);
-            if !taken {
-                continue;
-            }
-            let id = SessionId(session_id);
-            registry
-                .inner
-                .supervision_retries
-                .state
-                .lock()
-                .expect("supervision retry state is never poisoned")
-                .serving = Some(id.0.clone());
-            let settled = registry.retry_supervised_session_isolated(&id).await;
-            #[cfg(test)]
-            registry.supervision_pass_finished(&id).await;
-            let mut state = registry
-                .inner
-                .supervision_retries
-                .state
-                .lock()
-                .expect("supervision retry state is never poisoned");
-            state.serving = None;
-            if !settled {
-                state.pending.insert(id.0);
-            }
-        }
-        {
-            let mut state = registry
-                .inner
-                .supervision_retries
-                .state
-                .lock()
-                .expect("supervision retry state is never poisoned");
-            if state.pending.is_empty() {
-                // Cleared under the same lock as the emptiness check, so a
-                // session scheduled right after it starts a new task.
-                state.running = false;
-                running.armed = false;
-                return;
-            }
-        }
-        delay = (delay * 2).min(SUPERVISION_RETRY_MAX);
     }
 }
 
-/// Clears the retry task's `running` flag when the task ends early.
+/// Clears the retry task's `running` flag and restores uncollected sessions
+/// when the task ends early.
 ///
 /// Shutdown, a dropped registry, or an unexpected unwind all end the task
 /// with sessions possibly pending; clearing the flag lets the next
 /// [`SessionRegistry::schedule_supervision_retry`] start a new task instead
-/// of assuming one still runs. A normal exit clears the flag itself and
-/// disarms the guard.
+/// of assuming one still runs, and restoring `serving` keeps uncollected
+/// sessions in `pending`. A normal exit clears the flag itself and disarms the
+/// guard.
 #[derive(Debug)]
 struct RunningGuard {
     inner: Weak<SessionRegistryInner>,
@@ -1951,12 +2100,14 @@ impl Drop for RunningGuard {
         if let Some(inner) = self.inner.upgrade() {
             // Recovering a poisoned state is required here: panicking inside
             // `drop` during an unwind aborts the daemon.
-            inner
+            let mut state = inner
                 .supervision_retries
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .running = false;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.running = false;
+            let serving = std::mem::take(&mut state.serving);
+            state.pending.extend(serving);
         }
     }
 }

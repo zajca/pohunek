@@ -2468,16 +2468,21 @@ Durability tiers (honest about limits):
 3. **Daemon restart or crash:** the same worker, PTY, process group, child PID,
    and runtime ID continue. Existing public sockets close; clients reconnect
    after the replacement daemon completes reconciliation. Reconciliation runs
-   before readiness, so all the job retirements it makes, for stored records
-   and stale generations alike, share one 15 s budget that only time waited on
-   a retirement spends. A job that does not retire within it (a process stuck
-   in uninterruptible sleep holds a systemd retirement for the whole settle
-   bound) is a failed retirement: its session is held `reconnecting` with
-   `runtime_supervision_unavailable` and the background retry, which has no
-   budget, finishes it. Once the budget is spent no further retirement is
+   before readiness, so all the lost-runtime process sweeps and job retirements
+   it makes, for stored records and stale generations alike, share one 15 s
+   budget that only time waited on a sweep or retirement spends. A sweep or job
+   that does not finish within it (a process stuck in uninterruptible sleep
+   holds a sweep for two graces and a systemd retirement for the whole settle
+   bound) is deferred: its session is held `reconnecting` with
+   `runtime_supervision_unavailable`, nothing is published as ended before its
+   processes are proven gone, and the background retry, which has no budget,
+   finishes it. Once the budget is spent no further sweep or retirement is
    started during startup, so ended generations reconciled after it wait for
-   the retry too. Spending the budget stops only the waiting: a started
-   retirement runs to its end, and the next one for the same job waits for it.
+   the retry too. Spending the budget stops only the waiting for a retirement:
+   a started retirement runs to its end, and the next one for the same job
+   waits for it. The background retry serves several pending sessions at once
+   (up to eight, one pass per session), so a stuck job does not delay healthy
+   sessions waiting behind it.
 4. **Worker loss or host restart:** the PTY generation is gone. The logical
    record remains visible as a `failed` session with `runtime.state=lost`
    and no activity; recovery is explicit and creates a new worker, runtime ID,

@@ -399,3 +399,312 @@ async fn removal_waiting_for_its_worker_to_exit_is_cut_by_the_budget() {
     host.exit();
     until("s-581 is removed", || async { stored(&fixture).is_empty() }).await;
 }
+
+/// Spawns a marked process inside `directory` that ignores `SIGTERM` so a
+/// sweep must fall back to `SIGKILL`.
+fn spawn_term_ignoring_marked(directory: &Path, worker_instance_id: &str) -> Marked {
+    let output = marker_command(
+        "/bin/sh",
+        &[("POHUNEK_WORKER_INSTANCE_ID", worker_instance_id)],
+    )
+    .args([
+        "-c",
+        &format!(
+            "trap '' HUP TERM; {} & echo $!",
+            pohunek_test_support::hold::shell_words()
+        ),
+    ])
+    .current_dir(directory)
+    .output()
+    .expect("spawn term-ignoring marked process");
+    let pid = String::from_utf8(output.stdout)
+        .expect("utf-8 pid")
+        .trim()
+        .parse()
+        .expect("numeric pid");
+    let identity = HostInspector::new()
+        .identity(pid)
+        .expect("inspect the marked process")
+        .expect("the marked process runs");
+    assert_in_fixture_view(pid, directory);
+    Marked(pid, identity)
+}
+
+/// A host on which armed processes appear running past `SIGKILL` (modeling
+/// uninterruptible sleep) until [`UnkillableInspector::release`].
+#[derive(Debug, Default)]
+struct UnkillableInspector {
+    inner: RetryInspector,
+    armed: std::sync::Mutex<Vec<OsIdentity>>,
+    released: AtomicBool,
+}
+
+impl UnkillableInspector {
+    fn arm(&self, identity: OsIdentity) {
+        self.armed
+            .lock()
+            .expect("armed processes are never poisoned")
+            .push(identity);
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+    }
+}
+
+impl ProcessInspector for UnkillableInspector {
+    fn is_running(&self, identity: OsIdentity) -> Result<bool, InspectorError> {
+        if !self.released.load(Ordering::Acquire)
+            && self
+                .armed
+                .lock()
+                .expect("armed processes are never poisoned")
+                .contains(&identity)
+        {
+            return Ok(true);
+        }
+        self.inner.is_running(identity)
+    }
+
+    fn identity(&self, pid: Pid) -> Result<Option<OsIdentity>, InspectorError> {
+        self.inner.identity(pid)
+    }
+
+    fn parent_pid(&self, pid: Pid) -> Result<Option<Pid>, InspectorError> {
+        self.inner.parent_pid(pid)
+    }
+
+    fn process(&self, pid: Pid) -> Result<Option<ProcessFact>, InspectorError> {
+        self.inner.process(pid)
+    }
+
+    fn descendants(&self, root: Pid) -> Result<Vec<ProcessFact>, InspectorError> {
+        self.inner.descendants(root)
+    }
+
+    fn same_user_processes(&self) -> Result<Vec<ProcessFact>, InspectorError> {
+        self.inner.same_user_processes()
+    }
+
+    fn cwd(&self, pid: Pid) -> Result<PathBuf, InspectorError> {
+        self.inner.cwd(pid)
+    }
+
+    fn executable(&self, pid: Pid) -> Result<Option<PathBuf>, InspectorError> {
+        self.inner.executable(pid)
+    }
+
+    fn exit_watch(&self, identity: OsIdentity) -> Result<ExitWatch, InspectorError> {
+        self.inner.exit_watch(identity)
+    }
+
+    fn ownership_markers(&self, pid: Pid) -> Result<OwnershipMarkers, InspectorError> {
+        self.inner.ownership_markers(pid)
+    }
+
+    fn foreground_process_group(&self, root_pid: Pid) -> Result<Option<Pid>, InspectorError> {
+        self.inner.foreground_process_group(root_pid)
+    }
+}
+
+/// Persists an ended generation record and returns it so a test can register
+/// it as `Reconnecting / SUPERVISION_UNAVAILABLE` after startup.
+fn ended_record_for_retry(fixture: &Fixture, session_id: &str) -> SessionRecord {
+    ended_generation(fixture, session_id);
+    stored(fixture)
+        .into_iter()
+        .find(|record| record.session_id == session_id)
+        .expect("persisted record")
+}
+
+/// Virtual-time bound on a healthy retry running beside a stuck job: two
+/// initial retry intervals, well below the 65 s settle bound.
+const HEALTHY_RETRY_BOUND: Duration = Duration::from_secs(2);
+
+#[tokio::test(start_paused = true)]
+async fn stuck_job_does_not_delay_healthy_retry_in_same_pass() {
+    let fixture = fixture(Arc::new(RetryInspector::default()));
+    // `s-601` sorts before `s-602` in the pending set, so the sequential loop
+    // held `s-602` for the whole 65 s settle bound before retrying it.
+    let stuck = stuck_generation(&fixture, "s-601");
+    ended_generation(&fixture, "s-602");
+
+    let waited = reconcile(&fixture).await;
+    assert!(waited <= READY_CEILING, "startup waited {waited:?}");
+    assert_held(&fixture, "s-601").await;
+    assert_held(&fixture, "s-602").await;
+
+    let retry_started = tokio::time::Instant::now();
+    until_state(&fixture, "s-602", RuntimeState::Lost).await;
+    let retry_waited = retry_started.elapsed();
+    assert!(
+        retry_waited <= HEALTHY_RETRY_BOUND,
+        "healthy session waited {retry_waited:?} behind the stuck job"
+    );
+    assert_held(&fixture, "s-601").await;
+
+    fixture.supervisor.release_stuck(&stuck);
+    until_state(&fixture, "s-601", RuntimeState::Lost).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stuck_job_in_flight_does_not_delay_newly_scheduled_healthy_retry() {
+    let fixture = fixture(Arc::new(RetryInspector::default()));
+    let stuck = stuck_generation(&fixture, "s-611");
+
+    reconcile(&fixture).await;
+    until("the retry attempt for s-611 starts", || async {
+        fixture.supervisor.retired().len() == 2
+    })
+    .await;
+
+    let record = ended_record_for_retry(&fixture, "s-612");
+    assert!(
+        fixture
+            .registry
+            .insert_unavailable_record(record, RuntimeState::Reconnecting, SUPERVISION_UNAVAILABLE)
+            .await
+    );
+    let scheduled = tokio::time::Instant::now();
+    fixture
+        .registry
+        .schedule_supervision_retry(&SessionId("s-612".to_owned()));
+    until_state(&fixture, "s-612", RuntimeState::Lost).await;
+    let retry_waited = scheduled.elapsed();
+    assert!(
+        retry_waited <= HEALTHY_RETRY_BOUND,
+        "newly scheduled healthy session waited {retry_waited:?} behind the in-flight stuck job"
+    );
+    assert_held(&fixture, "s-611").await;
+    assert_eq!(
+        fixture
+            .supervisor
+            .retired()
+            .iter()
+            .filter(|id| *id == &stuck)
+            .count(),
+        2,
+        "the in-flight stuck session must not start a duplicate retry"
+    );
+
+    fixture.supervisor.release_stuck(&stuck);
+    until_state(&fixture, "s-611", RuntimeState::Lost).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn many_unkillable_sweeps_share_the_startup_budget_and_defer_to_retry() {
+    const SESSIONS: [&str; 6] = ["s-621", "s-622", "s-623", "s-624", "s-625", "s-626"];
+    let host = Arc::new(UnkillableInspector::default());
+    let fixture = fixture_graced(
+        Arc::clone(&host) as Arc<dyn ProcessInspector>,
+        None,
+        ScriptedSupervisor::scripted(),
+        crate::session::supervision::SUPERVISION_RETRY_INITIAL,
+        crate::runtime::lifecycle::DEV_SWEEP_GRACE,
+        crate::agent::host::fixture::official_host_over(
+            &crate::agent::host::BuiltinSource::from_host_environment(),
+        ),
+    );
+    let mut marked = Vec::new();
+    let mut jobs = Vec::new();
+    for session_id in SESSIONS {
+        let runtime = format!("runtime-{session_id}");
+        let child = spawn_term_ignoring_marked(&fixture.root, &runtime);
+        host.arm(child.1);
+        marked.push(child);
+        persist_record(&fixture.root, session_id, Some(&runtime));
+        write_live_journal(&fixture.root, session_id, dead_worker(), Some(&runtime));
+        let id = service_id(session_id, TEST_GENERATION);
+        fixture
+            .supervisor
+            .script_job(id.clone(), present(ServiceState::Failed, None));
+        jobs.push(id);
+    }
+
+    let waited = reconcile(&fixture).await;
+
+    // Six 10 s sweeps would take 60 s without the shared budget.
+    assert!(
+        waited <= READY_CEILING,
+        "startup waited {waited:?} for unkillable sweeps"
+    );
+    // The first session finished its 10 s sweep; the second exhausted the
+    // remaining 5 s during SIGTERM wait; sessions 3..6 never started.
+    let retired = fixture.supervisor.retired();
+    assert_eq!(
+        retired,
+        vec![jobs[0].clone()],
+        "deferred sweeps must not retire their jobs before processes are proven gone"
+    );
+    for session_id in &SESSIONS[1..] {
+        assert_held(&fixture, session_id).await;
+    }
+    // Sessions 3..6 never started a sweep, so their marked processes were
+    // never signalled during startup. Session 2 ends right on the 15 s
+    // deadline, so on a paused clock its SIGTERM wait can tie with the outer
+    // timeout; either way it is deferred and its job stays unretired.
+    for (session_id, child) in SESSIONS[2..].iter().zip(&marked[2..]) {
+        assert!(
+            child.alive(),
+            "deferred session {session_id} kept its marked process alive during startup"
+        );
+    }
+
+    host.release();
+    for session_id in SESSIONS {
+        until_state(&fixture, session_id, RuntimeState::Lost).await;
+    }
+    for child in &marked {
+        assert!(
+            !child.alive(),
+            "the background retry reaped every marked process"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn removal_with_deferred_sweep_stays_pending_until_retry() {
+    let host = Arc::new(UnkillableInspector::default());
+    let fixture = fixture_graced(
+        Arc::clone(&host) as Arc<dyn ProcessInspector>,
+        None,
+        ScriptedSupervisor::scripted(),
+        crate::session::supervision::SUPERVISION_RETRY_INITIAL,
+        crate::runtime::lifecycle::DEV_SWEEP_GRACE,
+        crate::agent::host::fixture::official_host_over(
+            &crate::agent::host::BuiltinSource::from_host_environment(),
+        ),
+    );
+    let stuck = stuck_generation(&fixture, "s-631");
+    let runtime = "runtime-s-632";
+    let child = spawn_term_ignoring_marked(&fixture.root, runtime);
+    host.arm(child.1);
+    persist_removal_intent(&fixture.root, "s-632", Some(runtime));
+    write_live_journal(&fixture.root, "s-632", dead_worker(), Some(runtime));
+    let removed_job = service_id("s-632", TEST_GENERATION);
+    fixture
+        .supervisor
+        .script_job(removed_job.clone(), present(ServiceState::Failed, None));
+
+    let waited = reconcile(&fixture).await;
+
+    assert!(waited <= READY_CEILING, "startup waited {waited:?}");
+    assert_held(&fixture, "s-632").await;
+    assert_eq!(fixture.supervisor.retired(), vec![stuck.clone()]);
+    assert!(
+        child.alive(),
+        "the deferred removal kept its marked process"
+    );
+    assert_eq!(stored(&fixture).len(), 2, "both records remain guarded");
+
+    fixture.supervisor.release_stuck(&stuck);
+    host.release();
+    until("s-632 is removed by retry", || async {
+        stored(&fixture)
+            .iter()
+            .all(|record| record.session_id != "s-632")
+    })
+    .await;
+    assert!(!child.alive());
+    until_state(&fixture, "s-631", RuntimeState::Lost).await;
+}
