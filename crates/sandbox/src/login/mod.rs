@@ -245,10 +245,14 @@ impl LoginFile {
     ///
     /// # Errors
     ///
-    /// Returns an error when the entry is invalid or has no secret.
+    /// Returns an error when the entry is invalid or a non-gateway entry has
+    /// no secret.
     pub fn grant(&self) -> Result<Grant, LoginError> {
         self.validate()?;
-        let credential = self.secret.clone().ok_or(LoginError::MissingSecret)?;
+        if self.secret.is_none() && self.source != Source::Gateway {
+            return Err(LoginError::MissingSecret);
+        }
+        let credential = self.secret.clone();
         Ok(Grant {
             origin: self.origin.clone(),
             base_path: self.base_path.clone(),
@@ -268,8 +272,8 @@ pub struct Grant {
     pub base_path: String,
     /// Exact guest route matcher.
     pub routes: RouteMatcher,
-    /// Resolved upstream credential.
-    pub credential: SandboxSecret,
+    /// Resolved upstream credential, absent for a gateway login without a key.
+    pub credential: Option<SandboxSecret>,
     /// Addresses the sandbox may reach.
     pub addresses: Vec<IpAddr>,
 }
@@ -488,7 +492,7 @@ pub enum LoginError {
     /// A required field is empty or malformed.
     #[error("invalid login field: {0}")]
     InvalidField(&'static str),
-    /// A grant was requested for a login without a secret.
+    /// A grant was requested for a non-gateway login without a secret.
     #[error("login has no secret")]
     MissingSecret,
     /// The store directory is not a directory.

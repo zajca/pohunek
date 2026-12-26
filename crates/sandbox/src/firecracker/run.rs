@@ -27,6 +27,10 @@ use crate::egress;
 use crate::egress::resolver::{self, Follower};
 use crate::gate::{judge, CpuReport};
 use crate::jail::{Access, Bubblewrap, Jail, JailCommand, JailKeeper, OpenedFile};
+#[cfg(feature = "roles")]
+use crate::login::serve::RoleInit;
+#[cfg(feature = "roles")]
+use crate::login::SandboxSecret;
 use crate::relay;
 use crate::tools::ToolFolders;
 use crate::Checkout;
@@ -141,9 +145,7 @@ fn run_session(
         super::instance::claim(&directory).map_err(|source| io_error(&directory, source))?;
 
     forget_reports(&directory)?;
-
     let (monitor, files) = checked_files(&prepared, &record)?;
-
     let sockets = directory.join(SOCKETS);
     let ports = Ports::listen(&sockets, plan)?;
     let config = directory.join("config.json");
@@ -151,10 +153,6 @@ fn run_session(
     write_json(&config, &vmm::configuration(plan))?;
     write_file(&template, record.vendor.template().as_bytes())?;
 
-    let unavailable = |what: String| SandboxError::Unavailable {
-        what,
-        remedy: "Run the sandbox setup".to_owned(),
-    };
     let bubblewrap = Bubblewrap::discover().map_err(|error| unavailable(error.to_string()))?;
     let jail = vmm::jail(
         &monitor,
@@ -173,14 +171,21 @@ fn run_session(
     let command = jail
         .command(&bubblewrap)
         .map_err(|error| jail_error(&error))?;
-    // Prepared before the machine boots, so a Claude subscription handover
-    // runs first and a refused launch leaves no machine behind.
-    let session_jails = jails(plan, &bubblewrap, &directory, &claim)?;
+    // Prepared before the machine boots and before `confirm_launch`, so a
+    // refused login leaves no machine behind; the login watcher reports an
+    // unexpected proxy exit.
+    let session_jails = jails(
+        plan,
+        &bubblewrap,
+        &directory,
+        &claim,
+        #[cfg(feature = "roles")]
+        prepare_login(plan)?,
+    )?;
     let keeper = JailKeeper::new().map_err(|source| io_error(&directory, source))?;
     let mut machine = keeper
         .spawn(command)
         .map_err(|source| io_error(bubblewrap.path(), source))?;
-
     let mut report = None;
     let passed = pass_gate(&directory, &ports.control, &mut machine, &mut report);
     if let Err(error) = record_report(&directory, report) {
@@ -231,6 +236,14 @@ fn run_session(
         stop_grace,
     )
     .map_err(|source| io_error(&directory, source))
+}
+
+/// The error of a host that cannot run the sandbox until setup runs.
+fn unavailable(what: String) -> SandboxError {
+    SandboxError::Unavailable {
+        what,
+        remedy: "Run the sandbox setup".to_owned(),
+    }
 }
 
 /// Tells the worker that the launch holds, and ends the machine when the
@@ -373,16 +386,32 @@ struct Jails {
     resolver: Option<Follower>,
 }
 
+/// The validated login configuration and initial credential of a session.
+#[cfg(feature = "roles")]
+type PreparedLoginData = (crate::plan::LoginUse, RoleInit, Option<SandboxSecret>);
+
+/// Validates the login origin and configuration before the machine boots and
+/// before the launch is confirmed.
+#[cfg(feature = "roles")]
+fn prepare_login(plan: &Plan) -> Result<Option<PreparedLoginData>, SandboxError> {
+    let Some(login_use) = &plan.login else {
+        return Ok(None);
+    };
+    let (init, secret) = super::login::init_from_file(login_use)?;
+    Ok(Some((login_use.clone(), init, secret)))
+}
+
 /// Builds the jails the session starts beside its relay.
 fn jails(
     plan: &Plan,
     bubblewrap: &Bubblewrap,
     directory: &Path,
     claim: &Arc<File>,
+    #[cfg(feature = "roles")] prepared_login: Option<PreparedLoginData>,
 ) -> Result<Jails, SandboxError> {
     let (egress, resolver) = egress_of(plan, bubblewrap, directory, claim)?.unzip();
     #[cfg(feature = "roles")]
-    let (login, resolver) = login_of(plan, bubblewrap, directory, claim, resolver)?;
+    let (login, resolver) = login_of(bubblewrap, directory, claim, resolver, prepared_login)?;
     #[cfg(not(feature = "roles"))]
     if plan.login.is_some() {
         return Err(io_error(
@@ -429,13 +458,13 @@ fn egress_of(
 /// resolver file it reads.
 #[cfg(feature = "roles")]
 fn login_of(
-    plan: &Plan,
     bubblewrap: &Bubblewrap,
     directory: &Path,
     claim: &Arc<File>,
     follower: Option<Follower>,
+    prepared_login: Option<PreparedLoginData>,
 ) -> Result<(Option<session::PreparedLogin>, Option<Follower>), SandboxError> {
-    let Some(login_use) = &plan.login else {
+    let Some((login_use, init, secret)) = prepared_login else {
         return Ok((None, follower));
     };
     let program = std::env::current_exe().map_err(|source| io_error(directory, source))?;
@@ -446,7 +475,6 @@ fn login_of(
         None => resolver::follow(resolver::RESOLVER_FILE.into(), resolver.clone())
             .map_err(|source| io_error(&resolver, source))?,
     };
-    let (init, secret) = super::login::init_from_file(login_use)?;
     let jail = super::login::jail(&program, &resolver)?;
     let command = Jail {
         keep_open: Some(Arc::clone(claim)),
@@ -459,7 +487,7 @@ fn login_of(
         Some(session::PreparedLogin {
             command,
             listener,
-            login: login_use.clone(),
+            login: login_use,
             init,
             secret,
             usage: directory.join(super::login::USAGE_RECORD),

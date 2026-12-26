@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use pohunek_sandbox::login::http::read_request;
-use pohunek_sandbox::login::serve::{Options, Renewal, Server, Stats};
+use pohunek_sandbox::login::serve::{Control, Options, Renewal, Server, Stats};
 use pohunek_sandbox::login::upstream::{Config as UpstreamConfigMarker, Upstream};
 use pohunek_sandbox::login::{
     filter_request_headers, request_header_allowed, AuthHeader, LoginError, LoginFile, Protocol,
@@ -263,12 +263,15 @@ fn gateway_server(server: &MockServer) -> Server {
 }
 
 fn gateway_server_with_options(server: &MockServer, options: Options) -> Server {
-    let file = login_file(
+    let mut file = login_file(
         Source::Gateway,
         Protocol::Responses,
         &server.origin(),
         REAL_SECRET,
     );
+    if options.no_key {
+        file.secret = None;
+    }
     let config = UpstreamConfigMarker::from_login(&file).expect("upstream config");
     Server::with_options(&config, options).expect("proxy server")
 }
@@ -377,11 +380,13 @@ fn simple_request(method: &str, target: &str, extra_headers: &str, body: &str) -
 struct RenewalCounter {
     calls: AtomicUsize,
     next: SandboxSecret,
+    control: Control,
 }
 
 impl Renewal for RenewalCounter {
     fn renew(&self) -> Option<SandboxSecret> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.control.set_token(self.next.clone());
         Some(self.next.clone())
     }
 }
@@ -391,6 +396,7 @@ struct GatedRenewal {
     started: Arc<Gate>,
     release: Arc<Gate>,
     next: SandboxSecret,
+    control: Control,
 }
 
 impl Renewal for GatedRenewal {
@@ -398,11 +404,12 @@ impl Renewal for GatedRenewal {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.started.release();
         self.release.wait();
+        self.control.set_token(self.next.clone());
         Some(self.next.clone())
     }
 }
 
-fn subscription_server(server: &MockServer, renewal: Arc<RenewalCounter>) -> Server {
+fn subscription_server(server: &MockServer) -> Server {
     let file = login_file(
         Source::ClaudeSubscription,
         Protocol::Anthropic,
@@ -410,9 +417,7 @@ fn subscription_server(server: &MockServer, renewal: Arc<RenewalCounter>) -> Ser
         REAL_SECRET,
     );
     let config = UpstreamConfigMarker::from_login(&file).expect("upstream config");
-    Server::new(&config)
-        .expect("proxy server")
-        .with_renewal(renewal)
+    Server::new(&config).expect("proxy server")
 }
 
 #[test]
@@ -798,11 +803,13 @@ fn claude_subscription_renews_once_on_401_and_retries_held_request() {
         );
         ok_response("{\"ok\":true}")
     }));
+    let proxy = subscription_server(&server);
     let renewal = Arc::new(RenewalCounter {
         calls: AtomicUsize::new(0),
         next: secret(NEW_SECRET),
+        control: proxy.control(),
     });
-    let proxy = subscription_server(&server, Arc::clone(&renewal));
+    let proxy = proxy.with_renewal(Arc::clone(&renewal) as Arc<dyn Renewal>);
     let request = simple_request(
         "POST",
         "/v1/messages?beta=true",
@@ -829,11 +836,13 @@ fn renewal_is_coalesced_for_30s_and_not_used_for_api_keys() {
     let server = MockServer::start(Box::new(|_, _| {
         Reply::Bytes(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec())
     }));
+    let proxy = subscription_server(&server);
     let renewal = Arc::new(RenewalCounter {
         calls: AtomicUsize::new(0),
         next: secret(NEW_SECRET),
+        control: proxy.control(),
     });
-    let proxy = subscription_server(&server, Arc::clone(&renewal));
+    let proxy = proxy.with_renewal(Arc::clone(&renewal) as Arc<dyn Renewal>);
     let request = simple_request(
         "POST",
         "/v1/messages?beta=true",
@@ -852,10 +861,6 @@ fn renewal_is_coalesced_for_30s_and_not_used_for_api_keys() {
     let key_server = MockServer::start(Box::new(|_, _| {
         Reply::Bytes(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec())
     }));
-    let key_renewal = Arc::new(RenewalCounter {
-        calls: AtomicUsize::new(0),
-        next: secret(NEW_SECRET),
-    });
     let file = login_file(
         Source::ApiKey,
         Protocol::Responses,
@@ -863,9 +868,13 @@ fn renewal_is_coalesced_for_30s_and_not_used_for_api_keys() {
         REAL_SECRET,
     );
     let config = UpstreamConfigMarker::from_login(&file).expect("upstream config");
-    let key_proxy = Server::new(&config)
-        .expect("proxy server")
-        .with_renewal(Arc::<RenewalCounter>::clone(&key_renewal));
+    let key_proxy = Server::new(&config).expect("proxy server");
+    let key_renewal = Arc::new(RenewalCounter {
+        calls: AtomicUsize::new(0),
+        next: secret(NEW_SECRET),
+        control: key_proxy.control(),
+    });
+    let key_proxy = key_proxy.with_renewal(Arc::clone(&key_renewal) as Arc<dyn Renewal>);
     let key_answer = send(&key_proxy, &simple_request("GET", "/v1/models", "", ""));
     assert_eq!(status_of(&key_answer), 401, "{key_answer:?}");
     assert_eq!(key_renewal.calls.load(Ordering::SeqCst), 0);
@@ -877,11 +886,13 @@ fn renewed_token_identical_to_current_is_not_retried() {
     let server = MockServer::start(Box::new(|_, _| {
         Reply::Bytes(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec())
     }));
+    let proxy = subscription_server(&server);
     let renewal = Arc::new(RenewalCounter {
         calls: AtomicUsize::new(0),
         next: secret(REAL_SECRET),
+        control: proxy.control(),
     });
-    let proxy = subscription_server(&server, Arc::clone(&renewal));
+    let proxy = proxy.with_renewal(Arc::clone(&renewal) as Arc<dyn Renewal>);
     let request = simple_request(
         "POST",
         "/v1/messages?beta=true",
@@ -899,11 +910,13 @@ fn malformed_and_refused_requests_never_ask_for_renewal() {
     let server = MockServer::start(Box::new(|_, _| {
         Reply::Bytes(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec())
     }));
+    let proxy = subscription_server(&server);
     let renewal = Arc::new(RenewalCounter {
         calls: AtomicUsize::new(0),
         next: secret(NEW_SECRET),
+        control: proxy.control(),
     });
-    let proxy = subscription_server(&server, Arc::clone(&renewal));
+    let proxy = proxy.with_renewal(Arc::clone(&renewal) as Arc<dyn Renewal>);
     let malformed = send(&proxy, b"not http at all\r\n\r\n");
     assert_eq!(status_of(&malformed), 400, "{malformed:?}");
     let refused = send(&proxy, &simple_request("GET", "/v1/models", "", ""));
@@ -931,6 +944,39 @@ fn gateway_without_key_sends_no_credential_and_skips_scan() {
     assert!(recorded[0].header("authorization").is_none());
     assert!(recorded[0].header("x-api-key").is_none());
     assert!(String::from_utf8_lossy(&answer).contains(REAL_SECRET));
+}
+
+#[test]
+fn no_key_gateway_serves_and_drop_token_revokes_it() {
+    let server = MockServer::start(Box::new(|_, _| ok_response("{\"ok\":true}")));
+    let mut file = login_file(
+        Source::Gateway,
+        Protocol::Responses,
+        &server.origin(),
+        REAL_SECRET,
+    );
+    file.secret = None;
+    let config = UpstreamConfigMarker::from_login(&file).expect("no-key gateway config");
+    assert!(config.grant.credential.is_none());
+    let proxy = Server::with_options(
+        &config,
+        Options {
+            leak_check: false,
+            no_key: true,
+        },
+    )
+    .expect("proxy server");
+    let allowed = send(&proxy, &simple_request("GET", "/v1/models", "", ""));
+    assert_eq!(status_of(&allowed), 200, "{allowed:?}");
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].header("authorization").is_none());
+    assert!(recorded[0].header("x-api-key").is_none());
+
+    proxy.control().drop_token();
+    let denied = send(&proxy, &simple_request("GET", "/v1/models", "", ""));
+    assert_eq!(status_of(&denied), 403, "{denied:?}");
+    assert_eq!(server.request_count(), 1);
 }
 
 #[test]
@@ -1072,15 +1118,15 @@ fn parallel_401_renewals_are_coalesced() {
     let config = UpstreamConfigMarker::from_login(&file).expect("upstream config");
     let started = Gate::new();
     let release = Gate::new();
+    let proxy = Server::new(&config).expect("proxy server");
     let renewal = Arc::new(GatedRenewal {
         calls: AtomicUsize::new(0),
         started: Arc::clone(&started),
         release: Arc::clone(&release),
         next: secret(NEW_SECRET),
+        control: proxy.control(),
     });
-    let proxy = Server::new(&config)
-        .expect("proxy server")
-        .with_renewal(Arc::clone(&renewal) as Arc<dyn Renewal>);
+    let proxy = proxy.with_renewal(Arc::clone(&renewal) as Arc<dyn Renewal>);
     let request = simple_request(
         "POST",
         "/v1/messages?beta=true",

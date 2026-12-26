@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread;
@@ -103,6 +103,7 @@ struct Shared {
     open: AtomicUsize,
     requests: AtomicU64,
     refused: AtomicU64,
+    revoked: AtomicBool,
     leak_check: bool,
     no_key: bool,
 }
@@ -145,15 +146,20 @@ impl std::fmt::Debug for Control {
 }
 
 impl Control {
-    /// Drops the credential and cuts every active guest connection.
+    /// Drops the credential, revokes the login and cuts every active guest
+    /// connection.
     ///
-    /// Subsequent requests are refused with 403 until a new token is set.
+    /// Subsequent requests are refused with 403, including for a gateway
+    /// login without a key, until a new token is set.
     pub fn drop_token(&self) {
-        self.shared
+        let mut upstream = self
+            .shared
             .upstream
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_credential(None);
+            .unwrap_or_else(PoisonError::into_inner);
+        self.shared.revoked.store(true, Ordering::Release);
+        upstream.set_credential(None);
+        drop(upstream);
         let active = self
             .shared
             .active
@@ -164,13 +170,15 @@ impl Control {
         }
     }
 
-    /// Replaces the credential of a live session.
+    /// Replaces the credential of a live session and clears a revocation.
     pub fn set_token(&self, secret: SandboxSecret) {
-        self.shared
+        let mut upstream = self
+            .shared
             .upstream
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_credential(Some(secret));
+            .unwrap_or_else(PoisonError::into_inner);
+        self.shared.revoked.store(false, Ordering::Release);
+        upstream.set_credential(Some(secret));
     }
 }
 
@@ -217,6 +225,7 @@ impl Server {
                 open: AtomicUsize::new(0),
                 requests: AtomicU64::new(0),
                 refused: AtomicU64::new(0),
+                revoked: AtomicBool::new(false),
                 leak_check: options.leak_check && !options.no_key,
                 no_key: options.no_key,
             }),
@@ -549,7 +558,8 @@ fn exchange(shared: &Arc<Shared>, mut guest: UnixStream) -> io::Result<()> {
         }
         RouteDecision::Allowed(_) => {}
     }
-    if !shared.no_key && upstream.credential().is_none() {
+    if shared.revoked.load(Ordering::Acquire) || (!shared.no_key && upstream.credential().is_none())
+    {
         shared.count_refusal();
         return respond_text(&mut guest, 403, "Forbidden", b"forbidden\n");
     }
@@ -569,16 +579,12 @@ fn exchange(shared: &Arc<Shared>, mut guest: UnixStream) -> io::Result<()> {
     let mut retried = false;
     let mut upstream = upstream;
     let (connection, response, leftover) = loop {
-        let head = if shared.no_key {
-            upstream.request_head_without_credential(
-                &request.method,
-                &request.target,
-                &headers,
-                content_length,
-            )
-        } else {
-            upstream.request_head(&request.method, &request.target, &headers, content_length)
-        };
+        if shared.revoked.load(Ordering::Acquire) {
+            shared.count_refusal();
+            return respond_text(&mut guest, 403, "Forbidden", b"forbidden\n");
+        }
+        let head =
+            upstream.request_head(&request.method, &request.target, &headers, content_length);
         let outcome = send_and_read(&upstream, &head, &request.body);
         let (connection, response, leftover) = match outcome {
             Ok(parts) => parts,
@@ -602,6 +608,10 @@ fn exchange(shared: &Arc<Shared>, mut guest: UnixStream) -> io::Result<()> {
                 upstream = shared.upstream();
                 drop(connection);
                 continue;
+            }
+            if shared.revoked.load(Ordering::Acquire) {
+                shared.count_refusal();
+                return respond_text(&mut guest, 403, "Forbidden", b"forbidden\n");
             }
         }
         break (connection, response, leftover);
@@ -661,16 +671,7 @@ fn renew(shared: &Arc<Shared>, used: Option<&SandboxSecret>) -> Option<SandboxSe
         drop(gate);
         let result = {
             let _leader = RenewalLeader { shared };
-            renewal.renew().inspect(|secret| {
-                let current = shared.credential();
-                if current.as_ref() != Some(secret) {
-                    shared
-                        .upstream
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .set_credential(Some(secret.clone()));
-                }
-            })
+            renewal.renew()
         };
         return result;
     }
@@ -1172,7 +1173,7 @@ mod tests {
                     AuthHeader::Default,
                 )
                 .expect("route matcher"),
-                credential: SandboxSecret::new(SECRET).expect("test secret"),
+                credential: Some(SandboxSecret::new(SECRET).expect("test secret")),
                 addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
             },
             #[cfg(feature = "stand-in-origins")]

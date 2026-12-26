@@ -14,7 +14,7 @@ use crate::handoff;
 use crate::jail::{Access, Jail, Mount, Network, Source};
 use crate::login::serve::{Options, RoleCommand, RoleInit, RoleRequest};
 use crate::login::store;
-use crate::login::upstream::Config;
+use crate::login::upstream::{Config, Upstream};
 use crate::login::{LoginFile, SandboxSecret, Source as LoginSource};
 use crate::plan::LoginUse;
 use crate::SandboxError;
@@ -77,6 +77,7 @@ pub(super) fn init_from_file(
             })?;
         let config = Config::from_login_with_credential(&file, secret.clone())
             .map_err(|error| io_error(&login.path, io::Error::other(error.to_string())))?;
+        validate_config(login, &config)?;
         let options = Options {
             leak_check: true,
             no_key: false,
@@ -85,12 +86,24 @@ pub(super) fn init_from_file(
     }
     let config = Config::from_login(&file)
         .map_err(|error| io_error(&login.path, io::Error::other(error.to_string())))?;
+    validate_config(login, &config)?;
     let options = Options {
         leak_check: file.secret.is_some(),
         no_key: file.secret.is_none(),
     };
     let secret = file.secret;
     Ok((RoleInit { config, options }, secret))
+}
+
+/// Refuses a login configuration the proxy role could not serve, before the
+/// machine is booted or the launch is confirmed.
+fn validate_config(login: &LoginUse, config: &Config) -> Result<(), SandboxError> {
+    Upstream::new(config).map(|_upstream| ()).map_err(|error| {
+        io_error(
+            &login.path,
+            io::Error::new(io::ErrorKind::InvalidData, error),
+        )
+    })
 }
 
 pub(super) fn hand_over(
@@ -111,13 +124,15 @@ pub(super) fn write_init(control: &mut UnixStream, init: &RoleInit) -> io::Resul
 pub(super) struct LoginWatcher {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
-    renew: Option<JoinHandle<()>>,
+    control: Option<JoinHandle<()>>,
     state: Arc<Mutex<ControlState>>,
 }
 
-/// The control writer and the credential last sent over it.
+/// The control writer, whether the followed login is still present in its
+/// file's current id, and the credential last sent over it.
 struct ControlState {
     writer: UnixStream,
+    present: bool,
     last_secret: Option<SandboxSecret>,
 }
 
@@ -181,7 +196,7 @@ fn parse_usage(line: &[u8]) -> Option<LoginUsage> {
 
 impl LoginWatcher {
     pub(super) fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = state.writer.shutdown(std::net::Shutdown::Both);
@@ -189,7 +204,7 @@ impl LoginWatcher {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-        if let Some(handle) = self.renew.take() {
+        if let Some(handle) = self.control.take() {
             let _ = handle.join();
         }
     }
@@ -204,15 +219,16 @@ pub(super) fn spawn_watcher(
     let stop = Arc::new(AtomicBool::new(false));
     let state = Arc::new(Mutex::new(ControlState {
         writer: control,
+        present: true,
         last_secret: initial_secret,
     }));
     let watcher_state = Arc::clone(&state);
     let watcher_login = login.clone();
     let stop_flag = Arc::clone(&stop);
     let handle = thread::spawn(move || {
-        while !stop_flag.load(Ordering::Relaxed) {
+        while !stop_flag.load(Ordering::Acquire) {
             thread::sleep(POLL_INTERVAL);
-            if stop_flag.load(Ordering::Relaxed) {
+            if stop_flag.load(Ordering::Acquire) {
                 break;
             }
             let mut state = watcher_state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -221,68 +237,116 @@ pub(super) fn spawn_watcher(
             }
         }
     });
-    let renew = (login.source == LoginSource::ClaudeSubscription).then(|| {
-        let renew_state = Arc::clone(&state);
-        thread::spawn(move || watch_renewals(&login, &renew_state, reader))
+    let control_state = Arc::clone(&state);
+    let control_stop = Arc::clone(&stop);
+    let control = thread::spawn(move || {
+        watch_control(&login, &control_state, reader, &control_stop);
     });
     Ok(LoginWatcher {
         stop,
         handle: Some(handle),
-        renew,
+        control: Some(control),
         state,
     })
 }
 
-/// Sends what the login file changed to the proxy.
+/// Sends what the login file changed to the proxy, following the file by the
+/// id the session was started with and revoking it once it disappears.
 fn watch_login_file(login: &LoginUse, state: &mut ControlState) -> io::Result<()> {
-    if login.source == LoginSource::ClaudeSubscription {
-        let fresh = read_login(login).is_ok_and(|file| file.id == login.id);
-        if !fresh && state.last_secret.is_some() {
+    let Some(file) = current_login(login) else {
+        if state.present || state.last_secret.is_some() {
             send_command(&state.writer, &RoleCommand::DropToken)?;
-            state.last_secret = None;
         }
+        state.present = false;
+        state.last_secret = None;
+        return Ok(());
+    };
+    // A revocation is final for this session's login id; only a new login
+    // file id, and therefore a new session, starts it again.
+    if !state.present || login.source == LoginSource::ClaudeSubscription {
         return Ok(());
     }
-    let current = read_current_secret(login);
-    if current == state.last_secret {
+    if file.secret == state.last_secret {
         return Ok(());
     }
-    if let Some(secret) = current {
+    if let Some(secret) = file.secret {
         send_command(&state.writer, &RoleCommand::SetToken(secret.clone()))?;
         state.last_secret = Some(secret);
     } else {
-        if state.last_secret.is_some() {
-            send_command(&state.writer, &RoleCommand::DropToken)?;
-        }
+        send_command(&state.writer, &RoleCommand::DropToken)?;
+        state.present = false;
         state.last_secret = None;
     }
     Ok(())
 }
 
-/// Runs each renewal the proxy asks for and answers on the same control
-/// stream.
-fn watch_renewals(login: &LoginUse, state: &Arc<Mutex<ControlState>>, reader: UnixStream) {
+/// Reads the proxy's control stream, answers subscription renewals and reports
+/// an unexpected proxy exit.
+fn watch_control(
+    login: &LoginUse,
+    state: &Arc<Mutex<ControlState>>,
+    reader: UnixStream,
+    stop: &Arc<AtomicBool>,
+) {
     let mut reader = BufReader::new(reader);
-    while let Ok(Some(line)) = read_request_line(&mut reader) {
+    loop {
+        let Ok(Some(line)) = read_request_line(&mut reader) else {
+            if !stop.load(Ordering::Acquire) {
+                report_proxy_exit();
+            }
+            return;
+        };
+        if login.source != LoginSource::ClaudeSubscription {
+            continue;
+        }
         let Ok(RoleRequest::Renew) = serde_json::from_str::<RoleRequest>(&line) else {
-            break;
+            if !stop.load(Ordering::Acquire) {
+                report_proxy_exit();
+            }
+            return;
         };
         let outcome = super::handover::acquire(login);
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-        match outcome {
-            Ok(secret) => {
-                let command = RoleCommand::SetToken(secret.clone());
-                if send_command(&state.writer, &command).is_err() {
-                    break;
-                }
-                state.last_secret = Some(secret);
+        if apply_renewal(login, &mut state, outcome).is_err() {
+            if !stop.load(Ordering::Acquire) {
+                report_proxy_exit();
             }
-            Err(_error) => {
-                if send_command(&state.writer, &RoleCommand::RenewalFailed).is_err() {
-                    break;
-                }
-            }
+            return;
         }
+    }
+}
+
+/// Reports a login proxy that ended while the session still runs.
+fn report_proxy_exit() {
+    let _ = io::stderr().write_fmt(format_args!(
+        "the sandbox's login proxy ended unexpectedly\r\n"
+    ));
+}
+
+/// Answers one subscription renewal, refusing to restore a login that was
+/// already revoked or whose file no longer carries the followed id.
+fn apply_renewal(
+    login: &LoginUse,
+    state: &mut ControlState,
+    outcome: Result<SandboxSecret, super::handover::HandoverError>,
+) -> io::Result<()> {
+    match outcome {
+        Ok(secret) => {
+            if !state.present {
+                state.last_secret = None;
+                return Ok(());
+            }
+            if current_login(login).is_none() {
+                send_command(&state.writer, &RoleCommand::DropToken)?;
+                state.present = false;
+                state.last_secret = None;
+                return Ok(());
+            }
+            send_command(&state.writer, &RoleCommand::SetToken(secret.clone()))?;
+            state.last_secret = Some(secret);
+            Ok(())
+        }
+        Err(_error) => send_command(&state.writer, &RoleCommand::RenewalFailed),
     }
 }
 
@@ -349,13 +413,8 @@ fn login_parts(login: &LoginUse) -> Result<(&Path, &str), SandboxError> {
     Ok((dir, name))
 }
 
-fn read_current_secret(login: &LoginUse) -> Option<SandboxSecret> {
-    let (dir, name) = login_parts(login).ok()?;
-    let file = store::read(dir, name).ok()?;
-    if file.id != login.id {
-        return None;
-    }
-    file.secret
+fn current_login(login: &LoginUse) -> Option<LoginFile> {
+    read_login(login).ok().filter(|file| file.id == login.id)
 }
 
 fn send_command(control: &UnixStream, command: &RoleCommand) -> io::Result<()> {
@@ -390,6 +449,42 @@ mod tests {
             test_origin: None,
             #[cfg(feature = "stand-in-origins")]
             test_ca: None,
+        }
+    }
+
+    fn gateway_login_without_key(id: &str) -> LoginFile {
+        let mut file = api_key_login(id, "placeholder");
+        file.source = crate::login::Source::Gateway;
+        file.origin = "http://10.20.0.5:4000".to_string();
+        file.secret = None;
+        file
+    }
+
+    fn subscription_login(id: &str) -> LoginFile {
+        let mut file = api_key_login(id, "placeholder");
+        file.source = crate::login::Source::ClaudeSubscription;
+        file.protocol = crate::login::Protocol::Anthropic;
+        file.origin = "https://api.anthropic.com".to_string();
+        file.secret = None;
+        file
+    }
+
+    fn login_use(
+        path: PathBuf,
+        id: &str,
+        source: LoginSource,
+        protocol: crate::login::Protocol,
+        origin: &str,
+    ) -> LoginUse {
+        LoginUse {
+            path,
+            id: id.to_string(),
+            source,
+            protocol,
+            origin: origin.to_string(),
+            base_path: String::new(),
+            addresses: Vec::new(),
+            handover: None,
         }
     }
 
@@ -468,6 +563,145 @@ mod tests {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         serde_json::from_str(line.trim()).unwrap()
+    }
+
+    #[test]
+    fn init_from_file_accepts_gateway_login_without_key() {
+        let dir = pohunek_test_support::tempdir().unwrap();
+        let path = dir.path().join("login.json");
+        let file = gateway_login_without_key("login-1");
+        store::write(dir.path(), &file).unwrap();
+        let login = login_use(
+            path,
+            "login-1",
+            LoginSource::Gateway,
+            crate::login::Protocol::Responses,
+            "http://10.20.0.5:4000",
+        );
+        let (init, secret) = init_from_file(&login).unwrap();
+        assert!(secret.is_none());
+        assert!(init.options.no_key);
+        assert!(!init.options.leak_check);
+        assert!(init.config.grant.credential.is_none());
+    }
+
+    #[test]
+    fn bad_login_config_fails_before_confirm_launch() {
+        let dir = pohunek_test_support::tempdir().unwrap();
+        let path = dir.path().join("login.json");
+        let mut file = api_key_login("login-1", "secret-1");
+        file.origin = "http://api.openai.com".to_string();
+        store::write(dir.path(), &file).unwrap();
+        let login = login_use(
+            path,
+            "login-1",
+            LoginSource::ApiKey,
+            crate::login::Protocol::Responses,
+            "http://api.openai.com",
+        );
+        init_from_file(&login).unwrap_err();
+    }
+
+    #[test]
+    fn watcher_follows_login_file_by_id_not_secret() {
+        let dir = pohunek_test_support::tempdir().unwrap();
+        let path = dir.path().join("login.json");
+        let file = api_key_login("login-1", "secret-1");
+        store::write(dir.path(), &file).unwrap();
+        let login = login_use(
+            path,
+            "login-1",
+            LoginSource::ApiKey,
+            crate::login::Protocol::Responses,
+            "https://api.openai.com",
+        );
+        let (observer, control) = UnixStream::pair().unwrap();
+        observer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(observer);
+        let watcher = spawn_watcher(login, file.secret, control).expect("watcher");
+
+        let replaced = api_key_login("login-2", "secret-1");
+        store::write(dir.path(), &replaced).unwrap();
+        let command = read_command(&mut reader);
+        assert!(matches!(command, RoleCommand::DropToken));
+        watcher.stop();
+    }
+
+    #[test]
+    fn watcher_drops_no_key_gateway_when_login_file_is_removed() {
+        let dir = pohunek_test_support::tempdir().unwrap();
+        let path = dir.path().join("login.json");
+        let file = gateway_login_without_key("login-1");
+        store::write(dir.path(), &file).unwrap();
+        let login = login_use(
+            path.clone(),
+            "login-1",
+            LoginSource::Gateway,
+            crate::login::Protocol::Responses,
+            "http://10.20.0.5:4000",
+        );
+        let (observer, control) = UnixStream::pair().unwrap();
+        observer
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(observer);
+        let watcher = spawn_watcher(login, None, control).expect("watcher");
+
+        std::fs::remove_file(&path).unwrap();
+        let command = read_command(&mut reader);
+        assert!(matches!(command, RoleCommand::DropToken));
+        watcher.stop();
+    }
+
+    #[test]
+    fn stale_renewal_after_rm_does_not_restore_a_revoked_login() {
+        let dir = pohunek_test_support::tempdir().unwrap();
+        let path = dir.path().join("login.json");
+        let file = subscription_login("login-1");
+        store::write(dir.path(), &file).unwrap();
+        let login = login_use(
+            path.clone(),
+            "login-1",
+            LoginSource::ClaudeSubscription,
+            crate::login::Protocol::Anthropic,
+            "https://api.anthropic.com",
+        );
+        let (observer, writer) = UnixStream::pair().unwrap();
+        observer
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut reader = std::io::BufReader::new(observer);
+        let mut state = ControlState {
+            writer,
+            present: true,
+            last_secret: Some(SandboxSecret::new("secret-1").unwrap()),
+        };
+
+        std::fs::remove_file(&path).unwrap();
+        apply_renewal(
+            &login,
+            &mut state,
+            Ok(SandboxSecret::new("secret-2").unwrap()),
+        )
+        .unwrap();
+        let command = read_command(&mut reader);
+        assert!(matches!(command, RoleCommand::DropToken));
+        assert!(!state.present);
+
+        apply_renewal(
+            &login,
+            &mut state,
+            Ok(SandboxSecret::new("secret-3").unwrap()),
+        )
+        .unwrap();
+        let mut line = String::new();
+        let result = reader.read_line(&mut line);
+        assert!(
+            result.is_err() || line.is_empty(),
+            "unexpected command: {line}"
+        );
     }
 
     /// The reports of the proxy are kept in the record, and a report that is

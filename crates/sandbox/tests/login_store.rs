@@ -337,7 +337,7 @@ fn login_file_requires_secret_and_valid_combination_for_grant() {
     assert_eq!(grant.origin, entry.origin);
     assert_eq!(grant.base_path, entry.base_path);
     assert_eq!(grant.addresses, entry.addresses);
-    assert_eq!(grant.credential, secret());
+    assert_eq!(grant.credential, Some(secret()));
     assert_allowed(&grant.routes, "POST", "/v1/responses", "/v1/responses");
 
     let mut without_secret = entry.clone();
@@ -346,6 +346,12 @@ fn login_file_requires_secret_and_valid_combination_for_grant() {
         without_secret.grant(),
         Err(LoginError::MissingSecret)
     ));
+
+    let mut gateway_without_key = entry.clone();
+    gateway_without_key.source = Source::Gateway;
+    gateway_without_key.secret = None;
+    let grant = gateway_without_key.grant().expect("gateway grant");
+    assert_eq!(grant.credential, None);
 
     let mut wrong_combination = entry;
     wrong_combination.source = Source::ClaudeSubscription;

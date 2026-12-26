@@ -56,7 +56,8 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns the login error when the file is invalid or has no secret.
+    /// Returns the login error when the file is invalid or a non-gateway
+    /// login has no secret.
     pub fn from_login(file: &LoginFile) -> Result<Self, LoginError> {
         Ok(Self {
             source: file.source,
@@ -87,7 +88,7 @@ impl Config {
                 origin: file.origin.clone(),
                 base_path: file.base_path.clone(),
                 routes: file.route_matcher()?,
-                credential,
+                credential: Some(credential),
                 addresses: file.addresses.clone(),
             },
             #[cfg(feature = "stand-in-origins")]
@@ -111,7 +112,7 @@ struct ConfigWire {
     origin: String,
     base_path: String,
     addresses: Vec<IpAddr>,
-    credential: SandboxSecret,
+    credential: Option<SandboxSecret>,
     bearer: bool,
     #[cfg(feature = "stand-in-origins")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,7 +333,7 @@ impl Upstream {
             base_path,
             routes: config.grant.routes.clone(),
             addresses: config.grant.addresses.clone(),
-            credential: Some(config.grant.credential.clone()),
+            credential: config.grant.credential.clone(),
             tls: Arc::new(tls),
             #[cfg(feature = "stand-in-origins")]
             stand_in: config.test_origin.is_some() && config.test_ca.is_some(),
@@ -573,22 +574,7 @@ impl Upstream {
         forwarded_headers: &[(String, String)],
         content_length: Option<u64>,
     ) -> Vec<u8> {
-        self.request_head_inner(method, target, forwarded_headers, content_length, true)
-    }
-
-    /// Builds the request head without any credential header.
-    ///
-    /// Used by the `--no-key` gateway mode, where the role adds no credential
-    /// and the answer scan stays off.
-    #[must_use]
-    pub fn request_head_without_credential(
-        &self,
-        method: &str,
-        target: &str,
-        forwarded_headers: &[(String, String)],
-        content_length: Option<u64>,
-    ) -> Vec<u8> {
-        self.request_head_inner(method, target, forwarded_headers, content_length, false)
+        self.request_head_inner(method, target, forwarded_headers, content_length)
     }
 
     fn request_head_inner(
@@ -597,7 +583,6 @@ impl Upstream {
         target: &str,
         forwarded_headers: &[(String, String)],
         content_length: Option<u64>,
-        inject_credential: bool,
     ) -> Vec<u8> {
         let mut head = Vec::new();
         head.extend_from_slice(method.as_bytes());
@@ -610,7 +595,7 @@ impl Upstream {
             head.extend_from_slice(self.port.to_string().as_bytes());
         }
         head.extend_from_slice(b"\r\n");
-        if let Some(credential) = self.credential.as_ref().filter(|_| inject_credential) {
+        if let Some(credential) = self.credential.as_ref() {
             head.extend_from_slice(self.credential_header.as_bytes());
             head.extend_from_slice(b": ");
             if self.credential_header == "authorization" {
@@ -825,7 +810,7 @@ mod tests {
                 base_path: base_path.to_owned(),
                 routes: RouteMatcher::compile(source, protocol, AuthHeader::Default)
                     .expect("route matcher"),
-                credential: SandboxSecret::new(SECRET).expect("secret"),
+                credential: Some(SandboxSecret::new(SECRET).expect("secret")),
                 addresses,
             },
             #[cfg(feature = "stand-in-origins")]
@@ -850,7 +835,7 @@ mod tests {
             upstream.upstream_target("/v1/responses"),
             "/api/v1/responses"
         );
-        let head = upstream.request_head_without_credential("GET", "/v1/responses", &[], None);
+        let head = upstream.request_head("GET", "/v1/responses", &[], None);
         let head = String::from_utf8(head).expect("utf-8 head");
         assert!(
             head.starts_with("GET /api/v1/responses HTTP/1.1\r\n"),
@@ -873,7 +858,7 @@ mod tests {
             upstream.upstream_target("/v1/responses"),
             "/api/v1/responses"
         );
-        let head = upstream.request_head_without_credential("GET", "/v1/responses", &[], None);
+        let head = upstream.request_head("GET", "/v1/responses", &[], None);
         let head = String::from_utf8(head).expect("utf-8 head");
         assert!(head.contains("Host: gateway.example\r\n"), "{head}");
     }
@@ -917,7 +902,7 @@ mod tests {
         .expect("ipv6 gateway origin");
         assert_eq!(upstream.host(), "2001:db8::5");
         assert_eq!(upstream.port(), 8080);
-        let head = upstream.request_head_without_credential("GET", "/v1/responses", &[], None);
+        let head = upstream.request_head("GET", "/v1/responses", &[], None);
         let head = String::from_utf8(head).expect("utf-8 head");
         assert!(head.contains("Host: [2001:db8::5]:8080\r\n"), "{head}");
 
@@ -929,7 +914,7 @@ mod tests {
         ))
         .expect("default port");
         assert_eq!(default_port.port(), HTTPS_PORT);
-        let head = default_port.request_head_without_credential("GET", "/v1/responses", &[], None);
+        let head = default_port.request_head("GET", "/v1/responses", &[], None);
         let head = String::from_utf8(head).expect("utf-8 head");
         assert!(head.contains("Host: [2001:db8::5]\r\n"), "{head}");
 
