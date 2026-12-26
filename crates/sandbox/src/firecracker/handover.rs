@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn handover_captures_the_bearer_token_and_answers_canned() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let body = format!(
             "import os, urllib.request\n\
              base = os.environ['ANTHROPIC_BASE_URL']\n\
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn handover_refuses_an_api_key_as_not_signed_in() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let body = "import os, urllib.request\n\
             base = os.environ['ANTHROPIC_BASE_URL']\n\
             request = urllib.request.Request(base + '/v1/messages?beta=true', data=b'{}', headers={'x-api-key': 'sk-ant-api03-0123456789'}, method='POST')\n\
@@ -439,18 +439,19 @@ mod tests {
 
     #[test]
     fn handover_kills_a_hanging_child_at_the_deadline() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let handover = fake_claude(temp.path(), "claude", "import time\ntime.sleep(60)");
         let started = Instant::now();
         let error = acquire_within(&login(temp.path(), handover), Duration::from_millis(250))
             .expect_err("hanging handover");
         assert!(matches!(error, HandoverError::Timeout), "{error:?}");
+        // timing-allowed: #2949 the handover child sleeps for 60 s; the deadline has to return long before it
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
     fn concurrent_handovers_serialize_on_the_lock_file() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let marker = temp.path().join("first-started");
         let body = waiting_body(
             &marker,
@@ -461,11 +462,9 @@ mod tests {
         let login = login(temp.path(), handover);
         let first_login = login.clone();
         let first = thread::spawn(move || acquire(&first_login));
-        let wait_until = Instant::now() + Duration::from_secs(5);
-        while !marker.exists() {
-            assert!(Instant::now() < wait_until, "first handover never started");
-            thread::sleep(Duration::from_millis(5));
-        }
+        pohunek_test_support::wait::poll_until("the first handover to start", || {
+            marker.exists().then_some(())
+        });
         let blocked = acquire_within(&login, Duration::from_millis(100)).expect_err("lock is held");
         assert!(matches!(blocked, HandoverError::LockTimeout), "{blocked:?}");
         assert!(

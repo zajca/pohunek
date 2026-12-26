@@ -102,9 +102,6 @@ struct MockServer {
 impl MockServer {
     fn start(reply: ReplyFn) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock server");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking listener");
         let addr = listener.local_addr().expect("mock server address");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -116,8 +113,9 @@ impl MockServer {
         let reply = Arc::new(reply);
         let thread = thread::spawn(move || {
             let config = Arc::new(server_tls_config());
-            while !thread_stop.load(Ordering::Relaxed) {
+            loop {
                 match thread_listener.accept() {
+                    Ok(_) if thread_stop.load(Ordering::Relaxed) => break,
                     Ok((stream, _)) => {
                         serve_mock_connection(
                             stream,
@@ -126,9 +124,6 @@ impl MockServer {
                             &reply,
                             &thread_reply_index,
                         );
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(2));
                     }
                     Err(_) => break,
                 }
@@ -160,6 +155,9 @@ impl MockServer {
 impl Drop for MockServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // The listener is blocking; one connection to it wakes the accept loop
+        // so it observes the stop flag and leaves.
+        let _ = TcpStream::connect(self.addr);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

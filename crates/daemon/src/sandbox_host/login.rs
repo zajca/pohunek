@@ -1052,7 +1052,7 @@ mod tests {
 
     #[test]
     fn add_with_matching_digest_writes_private_file() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let error = add_with_resolver(&dir, api_key_params("work"), offline)
             .expect_err("missing expect asks for confirmation");
@@ -1086,7 +1086,7 @@ mod tests {
 
     #[test]
     fn add_without_secret_or_expect_proposes_the_login() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let mut request = api_key_params("work");
         request.secret = None;
@@ -1103,7 +1103,7 @@ mod tests {
 
     #[test]
     fn list_never_carries_the_secret_or_its_length() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let saved = save(&dir, api_key_params("work"));
         assert_eq!(saved.name, "work");
@@ -1130,7 +1130,7 @@ mod tests {
 
     #[test]
     fn add_with_stale_expect_refuses_and_writes_nothing() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let mut params = api_key_params("work");
         params.expect = Some("stale".to_owned());
@@ -1141,7 +1141,7 @@ mod tests {
 
     #[test]
     fn add_confirming_a_different_resolved_address_refuses_and_writes_nothing() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let error = add_with_resolver(&dir, api_key_params("work"), offline)
             .expect_err("missing expect asks for confirmation");
@@ -1156,7 +1156,7 @@ mod tests {
 
     #[test]
     fn add_existing_name_refuses_without_replace_and_replaces_with_new_id() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let first = save(&dir, api_key_params("work"));
         let error = add_with_resolver(&dir, api_key_params("work"), offline)
@@ -1171,7 +1171,7 @@ mod tests {
 
     #[test]
     fn api_key_refuses_non_public_and_malformed_origins() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         for origin in [
             "http://api.example.com",
@@ -1196,7 +1196,7 @@ mod tests {
 
     #[test]
     fn openai_plan_is_refused_naming_the_alternatives() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let error = add_with_resolver(
             &dir,
@@ -1211,7 +1211,7 @@ mod tests {
 
     #[test]
     fn gateway_without_key_saves_a_login_without_a_secret() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let mut request = params("gateway", SandboxLoginSource::Gateway);
         request.origin = Some("https://gateway.internal:8443".to_owned());
@@ -1230,7 +1230,7 @@ mod tests {
 
     #[test]
     fn gateway_without_key_is_refused_for_an_api_key() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let mut request = api_key_params("work");
         request.secret = None;
@@ -1241,7 +1241,7 @@ mod tests {
 
     #[test]
     fn claude_subscription_proposes_terms_until_risk_is_accepted() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let mut request = params("claude", SandboxLoginSource::ClaudeSubscription);
         request.secret = None;
@@ -1266,7 +1266,7 @@ mod tests {
 
     #[test]
     fn remove_reports_whether_a_login_was_removed() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         save(&dir, api_key_params("work"));
         let params = SandboxLoginRemoveParams {
@@ -1282,7 +1282,7 @@ mod tests {
 
     #[test]
     fn a_login_the_store_does_not_hold_is_not_enabled() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let error = use_of(&dir, "work").expect_err("there is no such login");
         assert_eq!(error.code, SANDBOX_LOGIN_NOT_ENABLED_CODE);
@@ -1300,7 +1300,7 @@ mod tests {
 
     #[test]
     fn a_login_of_an_unsafe_name_is_refused() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         for name in ["", ".hidden", "spaces here", "slash/name"] {
             let error = use_of(&dir, name).expect_err(name);
@@ -1310,7 +1310,7 @@ mod tests {
 
     #[test]
     fn the_stored_login_is_the_one_the_store_holds_now() {
-        let temp = tempfile::tempdir().expect("temp dir");
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
         let first = save(&dir, api_key_params("work"));
         let used = use_of(&dir, "work").expect("the login of the store");

@@ -1128,18 +1128,10 @@ mod tests {
     }
 
     fn wait_for(server: &Server, expected: Option<&str>) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
+        pohunek_test_support::wait::poll_until("the credential to update", || {
             let current = credential_of(server);
-            if current.as_deref() == expected {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "credential stayed {current:?}, expected {expected:?}"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
+            (current.as_deref() == expected).then_some(current)
+        });
     }
 
     #[test]

@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn init_from_file_reads_matching_login_and_rejects_mismatch() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = pohunek_test_support::tempdir().unwrap();
         let path = dir.path().join("login.json");
         let file = api_key_login("login-1", "secret-1");
         store::write(dir.path(), &file).unwrap();
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn watcher_sends_set_token_then_drop_token() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = pohunek_test_support::tempdir().unwrap();
         let path = dir.path().join("login.json");
         let file = api_key_login("login-1", "secret-1");
         store::write(dir.path(), &file).unwrap();
@@ -474,7 +474,7 @@ mod tests {
     /// not a pair of counters is ignored.
     #[test]
     fn the_reports_of_the_proxy_are_kept_in_the_record() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = pohunek_test_support::tempdir().unwrap();
         let record = dir.path().join("login.json");
         let reports: &[u8] = b"3 1\nnot a report\n7 2\n";
 
