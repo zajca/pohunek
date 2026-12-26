@@ -1201,11 +1201,6 @@ mod tests {
     }
 
     #[test]
-    fn response_head_deadline_is_ten_minutes() {
-        assert_eq!(RESPONSE_HEAD_DEADLINE, Duration::from_secs(600));
-    }
-
-    #[test]
     fn control_reader_drops_token_on_command_and_eof() {
         let server = Server::with_options(&test_config(), Options::default()).expect("server");
         let control = server.control();

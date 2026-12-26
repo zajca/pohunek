@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::artifact::io_error;
 use crate::control::LoginUsage;
 use crate::handoff;
-use crate::jail::{Access, Jail, Mount, Network, Source};
+use crate::jail::{Access, Jail, Mount, Network, OpenedFile, Source};
 use crate::login::serve::{Options, RoleCommand, RoleInit, RoleRequest};
 use crate::login::store;
 use crate::login::upstream::{Config, Upstream};
@@ -30,17 +30,15 @@ const MAX_USAGE_LINE_BYTES: u64 = 64;
 /// Largest line of the proxy control requests.
 const CONTROL_LINE_LIMIT: usize = 64 * 1024;
 
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "the follow-up commit validates the jail paths before returning"
-)]
 pub(super) fn jail(supervisor: &Path, resolver: &Path) -> Result<Jail, SandboxError> {
+    let failed = |source| io_error(supervisor, source);
+    let program = OpenedFile::open(supervisor).map_err(failed)?;
     Ok(Jail {
         network: Network::Host,
         mounts: vec![
             Mount {
-                source: Source::Path(supervisor.to_path_buf()),
-                inside: supervisor.to_path_buf(),
+                source: Source::Opened(Arc::new(program)),
+                inside: PROGRAM.into(),
                 access: Access::ReadOnly,
             },
             Mount {

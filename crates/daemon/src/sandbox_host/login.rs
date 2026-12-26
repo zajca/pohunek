@@ -1387,7 +1387,16 @@ mod tests {
             proposal.terms_version.as_deref(),
             Some(CLAUDE_TERMS_VERSION)
         );
-        assert_eq!(proposal.terms_text.as_deref(), Some(CLAUDE_TERMS_TEXT));
+        let terms_text = proposal.terms_text.as_deref().expect("terms text");
+        assert_eq!(terms_text, CLAUDE_TERMS_TEXT);
+        for needle in [
+            "may not collect, store, or intermediate Claude.ai credentials or session tokens",
+            "without notice",
+            "https://www.anthropic.com/legal/consumer-terms",
+            "--api-key",
+        ] {
+            assert!(terms_text.contains(needle), "{needle}");
+        }
         assert_eq!(proposal.origin, "https://api.anthropic.com:443");
         request.accept_claude_terms_risk = true;
         request.expect = Some(proposal.digest);
@@ -1600,18 +1609,6 @@ mod tests {
             use_of(&dir, "claude").expect("current terms").origin,
             CLAUDE_ORIGIN
         );
-    }
-
-    #[test]
-    fn claude_terms_text_names_required_items() {
-        for needle in [
-            "may not collect, store, or intermediate Claude.ai credentials or session tokens",
-            "without notice",
-            "https://www.anthropic.com/legal/consumer-terms",
-            "--api-key",
-        ] {
-            assert!(CLAUDE_TERMS_TEXT.contains(needle), "{needle}");
-        }
     }
 
     #[test]
