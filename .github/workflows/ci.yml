@@ -3078,7 +3078,8 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
           echo "XTASK=$RUNNER_TEMP/xtask-bin/xtask" >> "$GITHUB_ENV"
           bins="$RUNNER_TEMP/pohunek-bins"
-          chmod 0755 "$bins/pohunek" "$bins/pohunekd" "$bins/pohunek-sessiond"
+          chmod 0755 "$bins/pohunek" "$bins/pohunekd" "$bins/pohunek-sessiond" \
+            "$bins/pohunek-sandbox" "$bins/pohunek-sandbox-guest"
 
       # The session worker, the daemon and the integration tests compile here, so the
       # toolchain and the compile cache stay.
@@ -3244,7 +3245,9 @@ jobs:
           trap 'rm -rf -- "$work"' EXIT
           mkdir -p "$work/bin" "$work/cwd" "$work/home" "$work/t"
           cp "$RUNNER_TEMP/pohunek-bins/pohunek" "$RUNNER_TEMP/pohunek-bins/pohunekd" \
-            "$RUNNER_TEMP/pohunek-bins/pohunek-sessiond" "$work/bin/"
+            "$RUNNER_TEMP/pohunek-bins/pohunek-sessiond" \
+            "$RUNNER_TEMP/pohunek-bins/pohunek-sandbox" \
+            "$RUNNER_TEMP/pohunek-bins/pohunek-sandbox-guest" "$work/bin/"
           (
             cd "$work/cwd"
             exec env -i \
@@ -4496,10 +4499,12 @@ jobs:
           shared-key: linux-bins
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # The real daemon spawns `pohunek-sessiond` by path, and the Hermes plugin
-      # e2e drives the real `pohunek` CLI, so all three binaries are needed.
-      - name: Build daemon, session worker, and CLI
-        run: cargo build --locked -p pohunek-daemon -p pohunek-session-worker -p pohunek-cli
+      # The real daemon spawns `pohunek-sessiond` by path, the Hermes plugin e2e
+      # drives the real `pohunek` CLI, and `pinned Hermes compatibility` runs the
+      # release consumer, whose `x86_64` Linux bin dir also holds the two sandbox
+      # helpers, so every one of them is needed.
+      - name: Build daemon, session worker, CLI, and sandbox helpers
+        run: cargo build --locked -p pohunek-daemon -p pohunek-session-worker -p pohunek-cli -p pohunek-sandbox --bins
 
       # `ts-drift` runs `cargo xtask ts check`, whose export step is `cargo test
       # -p pohunek-protocol --features ts`: building those units here fills that
@@ -4516,6 +4521,8 @@ jobs:
             target/debug/pohunekd
             target/debug/pohunek-sessiond
             target/debug/pohunek
+            target/debug/pohunek-sandbox
+            target/debug/pohunek-sandbox-guest
           if-no-files-found: error
 
       # The daemon serves `hermes` only from the official Hermes package, so the Hermes

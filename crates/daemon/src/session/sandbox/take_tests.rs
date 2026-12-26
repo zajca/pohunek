@@ -760,6 +760,149 @@ fn k10_never_runs_owner_hooks_including_reference_transaction() {
     assert!(!mark.exists(), "a hook of the owner ran");
 }
 
+/// A `git` that runs every command under `safe.bareRepository=explicit`, which
+/// opens a bare repository only where it is named as one.
+fn git_that_names_bare_repositories(directory: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let git = crate::agent::trusted_program("git", &crate::runtime::SearchPath::process())
+        .expect("git resolves");
+    std::fs::create_dir_all(directory).expect("the wrapper directory");
+    let wrapper = directory.join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec {} -c safe.bareRepository=explicit \"$@\"\n",
+            git.display()
+        ),
+    )
+    .expect("the wrapper is written");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("the wrapper is executable");
+    wrapper
+}
+
+/// An owner repository that is bare, and a clone of it to write the guest's
+/// commits in.
+fn bare_repo_pair(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf, String) {
+    let source = tmp.join("source");
+    let owner = tmp.join("owner.git");
+    let results = tmp.join("results");
+    std::fs::create_dir_all(&source).expect("source dir");
+    git(&source, &["init", "-q", "-b", "main"]);
+    let base = commit(&source, "base.txt", "base\n", "base");
+    git(
+        tmp,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            source.to_str().expect("utf-8 path"),
+            owner.to_str().expect("utf-8 path"),
+        ],
+    );
+    git(
+        tmp,
+        &[
+            "clone",
+            "-q",
+            owner.to_str().expect("utf-8 path"),
+            results.to_str().expect("utf-8 path"),
+        ],
+    );
+    (owner, results, base)
+}
+
+/// A take of a bare owner repository succeeds where git opens a bare repository
+/// only when it is named as one, so `branch_holder` runs under the same rule.
+#[test]
+fn k12_takes_into_a_bare_owner_that_git_opens_only_when_named() {
+    let tmp = pohunek_test_support::tempdir().expect("temp dir");
+    let (owner, results, base) = bare_repo_pair(tmp.path());
+
+    let c = commit(&results, "a.txt", "a\n", "C");
+    let s = commit(&results, "loose.txt", "loose\n", "S");
+    git(&results, &["update-ref", SNAPSHOT_REF, &s]);
+    git(
+        &owner,
+        &[
+            "fetch",
+            "-q",
+            results.to_str().expect("utf-8 path"),
+            &format!("{s}:refs/heads/sandbox/test"),
+        ],
+    );
+    git(&results, &["reset", "--hard", "-q", &c]);
+    let t = commit(&results, "b.txt", "b\n", "T");
+    assert!(
+        !is_ancestor(&results, &s, &t),
+        "T diverges from the snapshot S"
+    );
+    git(&results, &["update-ref", RESULT_REF, &t]);
+    git(&results, &["update-ref", "-d", SNAPSHOT_REF]);
+
+    let wrapper = git_that_names_bare_repositories(&tmp.path().join("bin"));
+    // The control: the setting is effective, so a bare repository that is not
+    // named as one is not opened.
+    let unnamed = std::process::Command::new(&wrapper)
+        .arg("-C")
+        .arg(&owner)
+        .args(["worktree", "list"])
+        .output()
+        .expect("run the wrapper git");
+    assert!(
+        !unnamed.status.success(),
+        "the setting is not in effect: {}",
+        String::from_utf8_lossy(&unnamed.stderr)
+    );
+
+    let directory = wrapper.parent().expect("the wrapper directory");
+    let search = crate::runtime::SearchPath::new(
+        Some(std::env::join_paths([directory]).expect("the search path joins")),
+        None,
+    );
+    let take = Take {
+        scope: GitScope::new(RepoHookLayer::Skip, &search),
+        repository: owner.clone(),
+        results: ResultRepository {
+            git: crate::agent::trusted_program("git", &crate::runtime::SearchPath::process())
+                .expect("git resolves"),
+            directory: results.join(".git"),
+        },
+        session: SessionId("s-test".into()),
+        branch: "sandbox/test".to_owned(),
+        sandbox: SessionSandbox {
+            provider: SandboxProvider::Firecracker,
+            kind: SandboxKind::Vm,
+            network: SandboxNetwork::Public,
+            attestation: SandboxAttestation::Channel,
+            login: None,
+            image: "0".repeat(64),
+            base_commit: base,
+            branch: "sandbox/test".to_owned(),
+            result: Some(result(&t, None, SandboxSnapshotState::Clean)),
+            fully_exported: true,
+            only_memory_left: false,
+            taken: Some(SandboxTaken {
+                commit: c,
+                snapshot: Some(s),
+            }),
+            refused: Vec::new(),
+        },
+        live: false,
+    };
+
+    let (answer, taken) = take.run(&params(false)).expect("the bare take runs");
+
+    assert_eq!(answer.outcome, SandboxTakeOutcome::Replaced);
+    assert_eq!(git(&owner, &["rev-parse", "refs/heads/sandbox/test"]), t);
+    assert_eq!(
+        taken.expect("the take is recorded").commit,
+        t,
+        "the take records the commit it wrote"
+    );
+}
+
 #[test]
 fn k11_replaces_hand_made_branch_pointing_at_snapshot() {
     let tmp = pohunek_test_support::tempdir().expect("temp dir");

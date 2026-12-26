@@ -534,7 +534,7 @@ async fn a_folder_that_does_not_answer_costs_no_other() {
     // Ends the wait for the folder that never answers. What else this host
     // does is to look at a few small files and at disks that are there.
     settings.create_budget = Duration::from_secs(60);
-    settings.part_deadline = Duration::from_secs(30);
+    settings.part_deadline = Duration::from_secs(10);
     let prepared = SandboxHost::new(settings)
         .prepare("s-01UNANSWERED", &work)
         .await;

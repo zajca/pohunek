@@ -51,8 +51,8 @@ fn folders(root: &Path) -> ToolProbeDisk {
     // A program built against another C library.
     program(
         &bins.join("wrong-c-library"),
-        "#!/bin/sh\necho 'tool: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not \
-         found (required by ./tool)' >&2\nexit 1\n",
+        "#!/bin/sh\ncat <<'EOF' >&2\ntool: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not \
+         found (required by ./tool)\nEOF\nexit 1\n",
         0o755,
     );
     ToolProbeDisk {

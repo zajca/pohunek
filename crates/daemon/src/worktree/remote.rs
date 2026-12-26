@@ -21,8 +21,8 @@ use protocol::{
 use super::fetch::{fetch_into_ref, fetch_ref_name, FetchedBase};
 use super::{
     admin_lock, branch_exists, branch_in_use_error, error, git_capture, git_command, git_output,
-    has_origin, lock_within, output_failure_message, run_output_bounded, worktree_add_error,
-    worktree_add_existing, worktree_add_new, GitScope, GIT_COMMAND_TIMEOUT,
+    has_origin, lock_within, output_failure_message, run_output_bounded, scoped_git_command,
+    worktree_add_error, worktree_add_existing, worktree_add_new, GitScope, GIT_COMMAND_TIMEOUT,
 };
 
 /// Name of the only remote a remote-mode branch is taken from.
@@ -616,10 +616,10 @@ pub(super) fn unless_held(
 /// git adds a branch that a rebase only lists to update, and one named by the
 /// state a worktree kept after it switched to another branch.
 fn add_refuses(repository: &Path, git: &GitScope, branch: &str) -> Result<Option<Holder>, String> {
-    if checked_out(repository, git, branch)? {
+    if checked_out(repository, git, None, branch)? {
         return Ok(Some(Holder::CheckedOut));
     }
-    for git_dir in git_dirs(repository, git)? {
+    for git_dir in git_dirs(repository, git, None)? {
         let Some(operation) = operation_started_on(&git_dir, branch)? else {
             continue;
         };
@@ -640,9 +640,45 @@ fn add_refuses(repository: &Path, git: &GitScope, branch: &str) -> Result<Option
     Ok(None)
 }
 
+/// The `--git-dir` value that opens `repository`.
+///
+/// A directory with no `.git` entry but a `HEAD` file is a bare repository, and
+/// `safe.bareRepository=explicit` opens one only where it is named as one: the
+/// same rule [`crate::session::sandbox::repository::owner_command`] follows.
+fn bare_git_dir(repository: &Path) -> Option<&'static str> {
+    (!repository.join(".git").exists() && repository.join("HEAD").is_file()).then_some(".")
+}
+
+/// [`git_capture`] of a repository named by `git_dir`, which a bare one needs to
+/// be under `safe.bareRepository=explicit`.
+fn named_capture(
+    repository: &Path,
+    git: &GitScope,
+    git_dir: Option<&str>,
+    args: &[&str],
+) -> Result<String, String> {
+    let mut cmd = scoped_git_command(repository, git, git_dir)?;
+    cmd.args(args);
+    let output = run_output_bounded(cmd, GIT_COMMAND_TIMEOUT)?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
+    }
+    Err(output_failure_message(&output))
+}
+
 /// Whether a worktree, the main checkout included, has `branch` checked out.
-fn checked_out(repository: &Path, git: &GitScope, branch: &str) -> Result<bool, String> {
-    let listing = git_capture(repository, git, &["worktree", "list", "--porcelain"])?;
+fn checked_out(
+    repository: &Path,
+    git: &GitScope,
+    git_dir: Option<&str>,
+    branch: &str,
+) -> Result<bool, String> {
+    let listing = named_capture(
+        repository,
+        git,
+        git_dir,
+        &["worktree", "list", "--porcelain"],
+    )?;
     let wanted = format!("refs/heads/{branch}");
     Ok(listing.lines().any(|line| {
         line.strip_prefix("branch ")
@@ -651,10 +687,15 @@ fn checked_out(repository: &Path, git: &GitScope, branch: &str) -> Result<bool, 
 }
 
 /// The git directory of every worktree, the main checkout's first.
-fn git_dirs(repository: &Path, git: &GitScope) -> Result<Vec<PathBuf>, String> {
-    let common = PathBuf::from(git_capture(
+fn git_dirs(
+    repository: &Path,
+    git: &GitScope,
+    git_dir: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
+    let common = PathBuf::from(named_capture(
         repository,
         git,
+        git_dir,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )?);
     let mut git_dirs = vec![common.clone()];
@@ -746,16 +787,18 @@ impl Operation {
 ///
 /// `git worktree list` reports a worktree in the middle of a rebase or bisect
 /// as detached, so the per-worktree state files are read as well, the way git's
-/// own branch-in-use check does. `git update-ref` has no such check.
+/// own branch-in-use check does. `git update-ref` has no such check. The
+/// repository may be bare, and is then named as one.
 pub(crate) fn branch_holder(
     repository: &Path,
     git: &GitScope,
     branch: &str,
 ) -> Result<Option<Holder>, String> {
-    if checked_out(repository, git, branch)? {
+    let git_dir = bare_git_dir(repository);
+    if checked_out(repository, git, git_dir, branch)? {
         return Ok(Some(Holder::CheckedOut));
     }
-    for git_dir in git_dirs(repository, git)? {
+    for git_dir in git_dirs(repository, git, git_dir)? {
         if let Some(operation) = operation_on_branch(&git_dir, branch)? {
             return Ok(Some(Holder::Operation(operation)));
         }
