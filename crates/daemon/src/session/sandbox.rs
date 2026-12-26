@@ -256,14 +256,20 @@ impl SessionRegistry {
             params.branch.is_none() && (params.project.is_some() || params.repo.is_some())
         });
         let requiring = self
-            .policy_requires(directory, project.clone(), revisions, true, search_path)
+            .policy_requires(
+                directory.clone(),
+                project.clone(),
+                revisions,
+                true,
+                search_path,
+            )
             .await?;
         if let Some(requirer) = requiring {
             self.refuse_unmeetable(&requirer).await?;
             params.sandbox = true;
             return self.start_at_the_root(params, search_path).await;
         }
-        let Some(cwd) = beside else {
+        let Some(cwd) = beside.filter(|cwd| !same_directory(cwd, &directory)) else {
             return Ok(None);
         };
         let Some(requirer) = self
@@ -430,6 +436,18 @@ impl SessionRegistry {
             .map_err(|_join_error| {
                 super::runtime_error("sandbox_policy_failed", "reading the policy panicked")
             })?
+    }
+}
+
+/// Whether `a` and `b` name the same directory, avoiding a second policy check
+/// when `--repo` or `--project` already resolved to `cwd`.
+fn same_directory(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 

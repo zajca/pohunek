@@ -488,7 +488,7 @@ async fn a_required_sandbox_keeps_the_repositorys_hooks_off_the_host() {
     std::fs::create_dir_all(&hooks).expect("create the hook directory");
     let script = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
     std::fs::write(hooks.join("pre-remove"), script).expect("write the hook");
-    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    let executable: std::fs::Permissions = std::os::unix::fs::PermissionsExt::from_mode(0o755);
     std::fs::set_permissions(hooks.join("pre-remove"), executable).expect("make it run");
     git(&checkout, &["add", "--all"]);
     git(&checkout, &["commit", "-q", "-m", "hook"]);
@@ -851,6 +851,151 @@ async fn a_policy_file_outside_any_repository_is_refused_with_its_removal() {
 
     run_named(&remedy);
     starts(&mut local, json!({"cwd": unpacked})).await;
+
+    drop(local);
+    servers.stop().await;
+}
+
+/// Finds the real `git` executable on `PATH`.
+fn find_git() -> PathBuf {
+    let path = std::env::var_os("PATH").expect("PATH is set");
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|candidate| candidate.is_file())
+        .expect("git exists on PATH")
+}
+
+/// Writes a `git` wrapper script that logs every invocation's arguments to
+/// `log` before execing `real_git`, and returns its bin directory.
+fn install_git_logger(root: &Path, real_git: &Path, log: &Path) -> PathBuf {
+    let bin = root.join("git-shim");
+    std::fs::create_dir(&bin).expect("create shim dir");
+    let shim = bin.join("git");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+        log.display(),
+        real_git.display()
+    );
+    std::fs::write(&shim, script).expect("write git shim");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&shim, mode).expect("chmod git shim");
+    bin
+}
+
+fn count_git(log: &Path, needle: &str) -> (usize, String) {
+    let calls = std::fs::read_to_string(log).expect("read git log");
+    let count = calls.lines().filter(|line| line.contains(needle)).count();
+    (count, calls)
+}
+
+async fn setup_hooked_repo(local: &mut Client, root: &Path) -> PathBuf {
+    let checkout = repository(root, "batched");
+    let hooks = checkout.join(".pohunek/hooks");
+    std::fs::create_dir_all(&hooks).expect("create hooks dir");
+    let executable: std::fs::Permissions = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    for event in ["pre-create", "post-create"] {
+        let script = hooks.join(event);
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write hook");
+        std::fs::set_permissions(&script, executable.clone()).expect("chmod hook");
+    }
+    git(&checkout, &["add", "--all"]);
+    git(&checkout, &["commit", "-q", "-m", "hooks"]);
+    let project: ProjectInfo = call(
+        local,
+        method::PROJECT_ADD,
+        json!({"path": checkout, "base_branch": "main"}),
+    )
+    .await;
+    let allowed: Vec<RepoHookScript> =
+        pohunek_service_config::repo_hooks::scripts(&checkout, &checkout)
+            .into_iter()
+            .filter_map(|(event, script)| match script {
+                pohunek_service_config::repo_hooks::Script::Ready { sha256, .. } => {
+                    Some(RepoHookScript { event, sha256 })
+                }
+                _ => None,
+            })
+            .collect();
+    let answer = json!({"reference": project.id, "hooks": allowed, "allow": true});
+    let _: Value = call(local, method::PROJECT_ANSWER_HOOKS, answer).await;
+    checkout
+}
+
+/// Verifies that `session.new` batches `sandbox_policy` git reads: commits
+/// sharing one OID are checked once, detection uses combined `rev-parse`, and
+/// a `cwd` matching `--repo` is not checked twice.
+#[tokio::test]
+async fn session_new_batches_sandbox_policy_git_reads() {
+    if !in_own_process() {
+        return;
+    }
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let real_git = find_git();
+    let log = directory.path().join("git.log");
+    let shim_dir = install_git_logger(directory.path(), &real_git, &log);
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut new_path = std::ffi::OsString::from(&shim_dir);
+    new_path.push(":");
+    new_path.push(&old_path);
+    let mut environment = ProcessEnv::lock();
+    environment.set("PATH", &new_path);
+
+    let worktrees = directory.path().join("worktrees");
+    let servers = spawn_servers_configured("policy-batch", Some(""), |config| {
+        config.worktree_root = Some(worktrees);
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    let checkout = setup_hooked_repo(&mut local, directory.path()).await;
+
+    // Scenario 1: worktree create with repo hooks and matching base/default branch.
+    std::fs::write(&log, "").expect("reset git log");
+    let started: Value = call(
+        &mut local,
+        method::SESSION_NEW,
+        plain(&json!({"repo": checkout, "branch": "feature", "base_branch": "main"})),
+    )
+    .await;
+    let (ls_tree, calls) = count_git(&log, "--no-replace-objects ls-tree");
+    let (cat_file, _) = count_git(&log, "--no-replace-objects cat-file");
+    let (rev_parse, _) = count_git(&log, "rev-parse");
+    assert!(
+        ls_tree <= 5,
+        "expected batched policy ls-tree calls (<= 5), got {ls_tree}:\n{calls}"
+    );
+    assert!(
+        cat_file <= 5,
+        "expected batched policy cat-file calls (<= 5), got {cat_file}:\n{calls}"
+    );
+    assert!(
+        rev_parse <= 10,
+        "expected combined rev-parse calls (<= 10), got {rev_parse}:\n{calls}"
+    );
+    let id = started["id"].clone();
+    let _: Value = call(&mut local, method::SESSION_STOP, id.clone()).await;
+    let _: Value = call(&mut local, method::SESSION_REMOVE, id).await;
+
+    // Scenario 2: no branch, cwd == repo (must not run a duplicate `beside` check).
+    std::fs::write(&log, "").expect("reset git log");
+    let started: Value = call(
+        &mut local,
+        method::SESSION_NEW,
+        plain(&json!({"repo": checkout, "cwd": checkout})),
+    )
+    .await;
+    let (ls_tree, calls) = count_git(&log, "--no-replace-objects ls-tree");
+    let (cat_file, _) = count_git(&log, "--no-replace-objects cat-file");
+    assert!(
+        ls_tree <= 2,
+        "expected no duplicate beside ls-tree (<= 2), got {ls_tree}:\n{calls}"
+    );
+    assert!(
+        cat_file <= 2,
+        "expected no duplicate beside cat-file (<= 2), got {cat_file}:\n{calls}"
+    );
+    let id = started["id"].clone();
+    let _: Value = call(&mut local, method::SESSION_STOP, id.clone()).await;
+    let _: Value = call(&mut local, method::SESSION_REMOVE, id).await;
 
     drop(local);
     servers.stop().await;

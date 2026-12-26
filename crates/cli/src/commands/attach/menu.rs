@@ -195,6 +195,38 @@ pub(super) struct MenuEffectContext<'a> {
     pub(super) stream_id: &'a str,
 }
 
+pub(super) fn build_menu_new_session_params(
+    source: &SessionInfo,
+    cols: u16,
+    rows: u16,
+) -> SessionNewParams {
+    SessionNewParams {
+        client_request_id: None,
+        agent: source.agent.clone(),
+        name: None,
+        cwd: Some(source.cwd.clone()),
+        cols,
+        rows,
+        project: None,
+        repo: None,
+        branch: None,
+        base_branch: None,
+        input: None,
+        extended_input_ready_wait: None,
+        branch_source: None,
+        on_diverged: None,
+        input_ack_timeout_ms: None,
+        metadata: std::collections::BTreeMap::new(),
+        secret_env: protocol::SessionSecretEnv::default(),
+        context_package_digest: None,
+        fetch_ref: None,
+        agent_options: std::collections::BTreeMap::new(),
+        skip_repo_hooks: false,
+        sandbox: false,
+    }
+}
+
+#[cfg(test)]
 pub(super) fn build_menu_new_session_request(
     _target: &Target,
     source: &SessionInfo,
@@ -203,30 +235,7 @@ pub(super) fn build_menu_new_session_request(
 ) -> Result<Request, CliError> {
     request_with_params(
         method::SESSION_NEW,
-        &SessionNewParams {
-            client_request_id: None,
-            agent: source.agent.clone(),
-            name: None,
-            cwd: Some(source.cwd.clone()),
-            cols,
-            rows,
-            project: None,
-            repo: None,
-            branch: None,
-            base_branch: None,
-            input: None,
-            extended_input_ready_wait: None,
-            branch_source: None,
-            on_diverged: None,
-            input_ack_timeout_ms: None,
-            metadata: std::collections::BTreeMap::new(),
-            secret_env: protocol::SessionSecretEnv::default(),
-            context_package_digest: None,
-            fetch_ref: None,
-            agent_options: std::collections::BTreeMap::new(),
-            skip_repo_hooks: false,
-            sandbox: false,
-        },
+        &build_menu_new_session_params(source, cols, rows),
     )
 }
 
@@ -920,9 +929,8 @@ async fn send_menu_new_session(
     let inspect = build_inspect_request(target)?;
     let value = client.request(&inspect).await?;
     let source: SessionInfo = protocol::tolerant::from_value(value)?;
-    let request = build_menu_new_session_request(target, &source, cols, rows)?;
-    let value = client.request(&request).await?;
-    Ok(protocol::tolerant::from_value(value)?)
+    let params = build_menu_new_session_params(&source, cols, rows);
+    client.session_new(params).await
 }
 
 /// Whether the daemon behind `client` offers `session.claim_ownership`.

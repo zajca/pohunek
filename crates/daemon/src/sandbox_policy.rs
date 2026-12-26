@@ -21,7 +21,7 @@ use protocol::{ErrorClass, ProtocolError, SANDBOX_REQUIRED_CODE};
 use rustix::fs::{Mode, OFlags};
 use serde::Deserialize;
 
-use crate::project::detect::{project_id, DetectedProject};
+use crate::project::detect::{detect_policy, project_id, DetectedProject};
 use crate::project::{detect_at, ProjectManager};
 use crate::runtime::SearchPath;
 use crate::store::{ProjectSandbox, Store};
@@ -107,7 +107,7 @@ pub(crate) fn requires(
             return Ok(Some(Requirer::Project(record.id())));
         }
     }
-    let Some(detected) = detect_at(subject.directory, search_path)? else {
+    let Some((detected, main_is_bare)) = detect_policy(subject.directory, search_path) else {
         return requires_without_git(projects, subject.directory);
     };
     let id = project_id(&detected.git_common_dir);
@@ -123,13 +123,16 @@ pub(crate) fn requires(
         .as_ref()
         .and_then(|record| record.default_base_branch.as_ref());
     let revisions: Vec<&String> = subject.revisions.iter().chain(default).collect();
-    let found = files_require(&detected, &revisions, search_path);
+    let found = files_require(&detected, main_is_bare, &revisions, search_path);
     if matches!(found, Ok(false)) {
         return Ok(None);
     }
     let recorded = match (projects, record) {
         (Some(projects), None) if subject.record => {
-            projects.register(&detected, false)?;
+            // Only the refusal path records the project, so only here do we
+            // pay for branch and origin URL detection.
+            let full = detect_at(subject.directory, search_path)?.unwrap_or(detected.clone());
+            projects.register(&full, false)?;
             true
         }
         (_, record) => record.is_some(),
@@ -180,6 +183,7 @@ fn or_way_out(mut error: ProtocolError, requirer: &Requirer) -> ProtocolError {
 /// sandbox.
 fn files_require(
     detected: &DetectedProject,
+    main_is_bare: Option<bool>,
     revisions: &[&String],
     search_path: &SearchPath,
 ) -> Result<bool, ProtocolError> {
@@ -195,43 +199,53 @@ fn files_require(
     } else {
         Missing::Refused
     };
-    if commits.require("HEAD", head)? {
+    let mut targets: Vec<(String, Missing)> = Vec::with_capacity(2 + revisions.len() * 2);
+    targets.push(("HEAD".to_owned(), head));
+    if main_checkout_requires(detected, main_is_bare, &commits)? {
         return Ok(true);
     }
-    if main_requires(detected, &commits)? {
-        return Ok(true);
+    if should_check_main_head(detected, main_is_bare, &commits) {
+        targets.push(("main-worktree/HEAD".to_owned(), Missing::RefusedWhereListed));
     }
     for revision in revisions {
         // A branch may be known only as the one `origin` has.
-        for name in [
-            (*revision).clone(),
-            format!("refs/remotes/origin/{revision}"),
-        ] {
-            if commits.require(&name, Missing::Passed)? {
-                return Ok(true);
-            }
-        }
+        targets.push(((*revision).clone(), Missing::Passed));
+        targets.push((format!("refs/remotes/origin/{revision}"), Missing::Passed));
+    }
+    commits.require_any(&targets)
+}
+
+/// Whether the uncommitted policy file in the main worktree of a linked
+/// worktree requires a sandbox. A bare repository has none.
+fn main_checkout_requires(
+    detected: &DetectedProject,
+    main_is_bare: Option<bool>,
+    commits: &Commits,
+) -> Result<bool, ProtocolError> {
+    if !should_check_main_head(detected, main_is_bare, commits) {
+        return Ok(false);
+    }
+    let main = &detected.repo_root;
+    if let Ok(Some(content)) = read_in_checkout(main) {
+        let path = main.join(DIRECTORY).join(FILE);
+        return parse(&content, &path.display().to_string());
     }
     Ok(false)
 }
 
-/// Whether the main worktree of a linked worktree requires a sandbox. A bare
-/// repository has none. What cannot be read there refuses nothing, but for a
-/// policy file that the main `HEAD` is known to hold: `commits` reads that
-/// `HEAD` through the worktree, also where git names no folder of the main
-/// worktree, as for a separate git directory or a submodule.
-fn main_requires(detected: &DetectedProject, commits: &Commits) -> Result<bool, ProtocolError> {
-    let main = &detected.repo_root;
-    if *main == detected.checkout_path || commits.of_a_bare_repository(&detected.git_common_dir) {
-        return Ok(false);
+/// Whether `main-worktree/HEAD` must be inspected for `detected`.
+///
+/// Uses `main_is_bare` when `git worktree list --porcelain -z` already answered
+/// whether the main repository is bare; otherwise asks `git --git-dir=<common>`.
+fn should_check_main_head(
+    detected: &DetectedProject,
+    main_is_bare: Option<bool>,
+    commits: &Commits,
+) -> bool {
+    if detected.repo_root == detected.checkout_path {
+        return false;
     }
-    if let Ok(Some(content)) = read_in_checkout(main) {
-        let path = main.join(DIRECTORY).join(FILE);
-        if parse(&content, &path.display().to_string())? {
-            return Ok(true);
-        }
-    }
-    commits.require("main-worktree/HEAD", Missing::RefusedWhereListed)
+    !main_is_bare.unwrap_or_else(|| commits.of_a_bare_repository(&detected.git_common_dir))
 }
 
 /// [`requires`] where git names no repository, which it also does when it
@@ -433,7 +447,7 @@ pub(crate) fn refuse_required_commit(
     let deadline = Instant::now() + READ_TIMEOUT;
     let commits = Commits::new(repository, search_path, deadline, LazyFetch::Allow);
     let found = commits
-        .require(revision, Missing::Refused)
+        .require_any(&[(revision.to_owned(), Missing::Refused)])
         .map_err(|error| or_way_out(error, &requirer))?;
     if found {
         return Err(required(
@@ -477,16 +491,18 @@ pub(crate) fn required(message: &str, remedy: &str) -> ProtocolError {
 }
 
 /// What an object that is not in the repository means for the revision read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Ordered from least strict to most strict so merging duplicate revisions or
+/// commits keeps the stricter rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Missing {
-    /// The revision is being checked out, so whatever cannot be read of it
-    /// refuses.
-    Refused,
+    /// The revision has no policy known.
+    Passed,
     /// A policy file that the revision's tree lists is refused when its
     /// content is not here; anything else that is missing requires nothing.
     RefusedWhereListed,
-    /// The revision has no policy known.
-    Passed,
+    /// The revision is being checked out, so whatever cannot be read of it
+    /// refuses.
+    Refused,
 }
 
 /// The committed policy files of one repository.
@@ -528,68 +544,167 @@ impl Commits {
         answer.is_ok_and(|answer| answer.trim_ascii() == b"true")
     }
 
-    /// Whether the policy file of the commit `revision` names requires a
-    /// sandbox. A revision that names no commit requires nothing; `missing`
-    /// says what one that lacks an object requires.
+    /// Whether the policy file of any commit in `targets` requires a sandbox.
+    ///
+    /// Deduplicates revision names and resolved commit OIDs (keeping the
+    /// strictest [`Missing`] rule for each) and batches the `cat-file` queries
+    /// so checking multiple revisions takes a small, bounded number of `git`
+    /// spawns.
     ///
     /// # Errors
     ///
     /// Returns `sandbox_required` for a file that cannot be read as a policy,
     /// and `git_failed` when git cannot run or read a checked out commit, or
     /// the deadline passed.
-    fn require(&self, revision: &str, missing: Missing) -> Result<bool, ProtocolError> {
-        let checked_out = missing == Missing::Refused;
-        let named = [format!("{revision}^{{commit}}")];
-        let found = self.reader.objects(&named).map_err(git_failed)?;
-        let Some(RepositoryObject::Found { id: commit, .. }) = found.into_iter().next() else {
+    fn require_any(&self, targets: &[(String, Missing)]) -> Result<bool, ProtocolError> {
+        let commits = self.resolve_commits(targets)?;
+        if commits.is_empty() {
             return Ok(false);
-        };
+        }
         let path = format!("{DIRECTORY}/{FILE}");
-        let place = format!("{path} of {revision}");
-        let Some(Some((mode, _))) = self.read(self.entry(&commit, DIRECTORY), checked_out)? else {
-            return Ok(false);
-        };
-        // A link, a file or a submodule there holds no policy of this commit.
-        if mode != "040000" {
+        let mut blobs: Vec<(String, String, &str, Missing)> = Vec::new();
+        for (commit, revision, missing) in commits {
+            let checked_out = missing == Missing::Refused;
+            let place = format!("{path} of {revision}");
+            let Some(Some((mode, object))) = self.read(self.entry(&commit, &path), checked_out)?
+            else {
+                continue;
+            };
+            if mode != "100644" && mode != "100755" {
+                return Err(unreadable(&place, "it is not a regular file"));
+            }
+            blobs.push((object, place, revision, missing));
+        }
+        self.read_policy_blobs(&path, &blobs)
+    }
+
+    /// Deduplicates `targets` by revision name and resolves them to unique
+    /// commit OIDs in one batched `cat-file --batch-check` call, keeping the
+    /// strictest [`Missing`] rule (and its revision name) for each OID.
+    fn resolve_commits<'a>(
+        &self,
+        targets: &'a [(String, Missing)],
+    ) -> Result<Vec<(String, &'a str, Missing)>, ProtocolError> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique_targets: Vec<(&'a str, Missing)> = Vec::with_capacity(targets.len());
+        let mut target_index: std::collections::HashMap<&'a str, usize> =
+            std::collections::HashMap::with_capacity(targets.len());
+        for (revision, missing) in targets {
+            if let Some(&idx) = target_index.get(revision.as_str()) {
+                if *missing > unique_targets[idx].1 {
+                    unique_targets[idx].1 = *missing;
+                }
+            } else {
+                target_index.insert(revision.as_str(), unique_targets.len());
+                unique_targets.push((revision.as_str(), *missing));
+            }
+        }
+        let named: Vec<String> = unique_targets
+            .iter()
+            .map(|(revision, _)| format!("{revision}^{{commit}}"))
+            .collect();
+        let resolved = self.reader.objects_no_replace(&named).map_err(git_failed)?;
+        let mut commits: Vec<(String, &'a str, Missing)> = Vec::new();
+        let mut commit_index: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for ((revision, missing), object) in unique_targets.into_iter().zip(resolved) {
+            let RepositoryObject::Found { id: commit, .. } = object else {
+                continue;
+            };
+            if let Some(&idx) = commit_index.get(&commit) {
+                if missing > commits[idx].2 {
+                    commits[idx].1 = revision;
+                    commits[idx].2 = missing;
+                }
+            } else {
+                commit_index.insert(commit.clone(), commits.len());
+                commits.push((commit, revision, missing));
+            }
+        }
+        Ok(commits)
+    }
+
+    /// Checks presence/size and reads contents of unique policy blobs in two
+    /// batched `cat-file` calls, then parses them in original order.
+    fn read_policy_blobs(
+        &self,
+        path: &str,
+        blobs: &[(String, String, &str, Missing)],
+    ) -> Result<bool, ProtocolError> {
+        if blobs.is_empty() {
             return Ok(false);
         }
-        let Some(Some((mode, object))) = self.read(self.entry(&commit, &path), checked_out)? else {
-            return Ok(false);
-        };
-        if mode != "100644" && mode != "100755" {
-            return Err(unreadable(&place, "it is not a regular file"));
+        let mut unique_ids: Vec<String> = Vec::with_capacity(blobs.len());
+        let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (object, _, _, _) in blobs {
+            if seen_ids.insert(object.as_str()) {
+                unique_ids.push(object.clone());
+            }
         }
-        let size = self
+        let checks = self
             .reader
-            .run(&["--no-replace-objects", "cat-file", "-s", &object], None);
-        // The entry is there and its content is not, as in a partial clone.
-        if size.is_err() && missing != Missing::Passed && Instant::now() < self.deadline {
-            let fetch = format!(
-                "run `git -C {} show {}` to fetch it",
-                shell_word(&self.repository.to_string_lossy()),
-                shell_word(&format!("{revision}:{path}"))
-            );
-            let mut error = unreadable(&place, "git has no copy of it here");
-            error.recover = Some(fetch);
-            return Err(error);
+            .objects_no_replace(&unique_ids)
+            .map_err(git_failed)?;
+        let info_by_id: std::collections::HashMap<&str, &RepositoryObject> = unique_ids
+            .iter()
+            .map(String::as_str)
+            .zip(checks.iter())
+            .collect();
+
+        let mut to_read: Vec<(&str, &str)> = Vec::new();
+        let mut read_ids: Vec<String> = Vec::new();
+        let mut read_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (object, place, revision, missing) in blobs {
+            let checked_out = *missing == Missing::Refused;
+            let Some(info) = info_by_id.get(object.as_str()).copied() else {
+                return Err(git_failed("git did not answer for the policy object"));
+            };
+            match info {
+                RepositoryObject::Found { size, .. } => {
+                    if u64::try_from(*size).unwrap_or(u64::MAX) > MAX_BYTES {
+                        return Err(unreadable(place, "it is too large"));
+                    }
+                    to_read.push((object.as_str(), place.as_str()));
+                    if read_seen.insert(object.as_str()) {
+                        read_ids.push(object.clone());
+                    }
+                }
+                RepositoryObject::Missing | RepositoryObject::BrokenLink => {
+                    // The entry is there and its content is not, as in a partial clone.
+                    if *missing != Missing::Passed && Instant::now() < self.deadline {
+                        let fetch = format!(
+                            "run `git -C {} show {}` to fetch it",
+                            shell_word(&self.repository.to_string_lossy()),
+                            shell_word(&format!("{revision}:{path}"))
+                        );
+                        let mut error = unreadable(place, "git has no copy of it here");
+                        error.recover = Some(fetch);
+                        return Err(error);
+                    }
+                    if checked_out {
+                        return Err(git_failed("git has no copy of the policy object"));
+                    }
+                }
+            }
         }
-        let Some(size) = self.read(size, checked_out)? else {
+        if to_read.is_empty() {
             return Ok(false);
-        };
-        let size = String::from_utf8_lossy(&size)
-            .trim()
-            .parse::<u64>()
-            .map_err(|_unparsed| unreadable(&place, "git cannot tell its size"))?;
-        if size > MAX_BYTES {
-            return Err(unreadable(&place, "it is too large"));
         }
-        let content = self
+        let contents = self
             .reader
-            .run(&["--no-replace-objects", "cat-file", "blob", &object], None);
-        let Some(content) = self.read(content, checked_out)? else {
-            return Ok(false);
-        };
-        parse(&content, &place)
+            .contents_no_replace(&read_ids)
+            .map_err(git_failed)?;
+        for (object, place) in to_read {
+            let Some(content) = contents.get(object) else {
+                return Err(git_failed(format!("git did not print the object {object}")));
+            };
+            if parse(content, place)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The mode and object of `path` in the tree of `commit`.
@@ -600,14 +715,27 @@ impl Commits {
                 "--no-replace-objects",
                 "ls-tree",
                 "--full-tree",
+                "-z",
                 commit,
                 "--",
                 path,
             ],
             None,
         )?;
-        let listed = String::from_utf8_lossy(&listed);
-        let mut fields = listed.split_whitespace();
+        let Some(first) = listed
+            .split(|byte| *byte == 0)
+            .find(|entry| !entry.is_empty())
+        else {
+            return Ok(None);
+        };
+        let first = String::from_utf8_lossy(first);
+        let Some((meta, entry_path)) = first.split_once('\t') else {
+            return Ok(None);
+        };
+        if entry_path != path {
+            return Ok(None);
+        }
+        let mut fields = meta.split(' ');
         let entry = fields.next().zip(fields.nth(1));
         Ok(entry.map(|(mode, object)| (mode.to_owned(), object.to_owned())))
     }

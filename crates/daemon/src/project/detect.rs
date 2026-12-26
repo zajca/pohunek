@@ -191,13 +191,8 @@ fn git_complaint(cwd: &Path, search_path: &SearchPath) -> Option<String> {
     (!status.success()).then_some(message)
 }
 
-/// Detect the project (if any) rooted at `cwd`.
-///
-/// Returns `Ok(Some(project))` for a git work tree (or a bare repo), `Ok(None)`
-/// for a non-git directory **or any non-fatal detection failure** (git missing,
-/// a call timing out, a malformed response). The `io::Result` leaves room for a
-/// genuine I/O fault to surface loudly, but the design mandates that detection
-/// never aborts a session, so today every failure path returns `Ok(None)`.
+/// Detect the project (if any) rooted at `cwd`, returning `Ok(None)` for a
+/// non-git directory or any non-fatal detection failure.
 ///
 /// Runs blocking `git` subprocesses; call it from `spawn_blocking`.
 #[expect(
@@ -205,83 +200,170 @@ fn git_complaint(cwd: &Path, search_path: &SearchPath) -> Option<String> {
     reason = "every failure path returns Ok(None) today; the io::Result is the signature `detect_at` maps to the documented `project_detect_failed` error"
 )]
 pub(crate) fn detect(cwd: &Path, search_path: &SearchPath) -> io::Result<Option<DetectedProject>> {
-    // Step 1: is this a work tree? A bare repo answers "false" here but "true"
-    // to `--is-bare-repository`; anything else (a non-git dir, git absent) is
-    // simply "no project".
-    let inside_work_tree = git(cwd, &["rev-parse", "--is-inside-work-tree"], search_path);
-    if inside_work_tree.as_deref() != Some("true") {
-        if git(cwd, &["rev-parse", "--is-bare-repository"], search_path).as_deref() == Some("true")
-        {
-            return Ok(detect_bare(cwd, search_path));
-        }
-        return Ok(None);
+    Ok(detect_inner(cwd, search_path, true))
+}
+
+/// Detect the repository paths and worktree state of `cwd` without spawning
+/// extra `git` processes for branch or `origin` URL metadata.
+///
+/// Returns `(project, main_is_bare)` where `main_is_bare` is `Some(true)` when
+/// `git worktree list --porcelain -z` proved the repository is bare, avoiding
+/// a separate `rev-parse --is-bare-repository` spawn.
+pub(crate) fn detect_policy(
+    cwd: &Path,
+    search_path: &SearchPath,
+) -> Option<(DetectedProject, Option<bool>)> {
+    detect_with_layout(cwd, search_path, false)
+}
+
+fn detect_inner(
+    cwd: &Path,
+    search_path: &SearchPath,
+    include_metadata: bool,
+) -> Option<DetectedProject> {
+    detect_with_layout(cwd, search_path, include_metadata).map(|(project, _)| project)
+}
+
+/// What the single batched `rev-parse` reports for a work tree.
+struct RevParsePaths {
+    git_common_dir: PathBuf,
+    is_linked_worktree: bool,
+    checkout_path: PathBuf,
+}
+
+/// Query work-tree membership, common dir, git dir and toplevel in one `git`
+/// subprocess. Returns `None` when the output does not have the exact four
+/// lines (non-git dir, bare repo, git < 2.31, or a path containing a newline),
+/// so the caller falls back to the separate probes.
+fn rev_parse_paths(cwd: &Path, search_path: &SearchPath) -> Option<RevParsePaths> {
+    let raw = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--git-dir",
+            "--show-toplevel",
+        ],
+        search_path,
+    )?;
+    let mut lines = raw.lines();
+    let inside = lines.next()?;
+    let common_dir = lines.next()?;
+    let git_dir = lines.next()?;
+    let toplevel = lines.next()?;
+    if lines.next().is_some() || inside != "true" {
+        return None;
     }
+    let git_common_dir = canonical_or_original(Path::new(common_dir));
+    let is_linked_worktree = canonical_or_original(Path::new(git_dir)) != git_common_dir;
+    let checkout_path = canonical_or_original(Path::new(toplevel));
+    Some(RevParsePaths {
+        git_common_dir,
+        is_linked_worktree,
+        checkout_path,
+    })
+}
 
-    // Step 2: the project key — the (absolute) git common dir, canonicalized so
-    // symlinked checkouts converge to one project.
-    let Some(common_dir) = git(
-        cwd,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        search_path,
-    ) else {
-        // Step 1 already confirmed a work tree (git is present and this is a repo),
-        // yet `--path-format=absolute` failed: almost certainly git < 2.31, on which
-        // no project ever auto-registers. Warn once so it is diagnosable; stay
-        // non-fatal (return `Ok(None)`, the session still starts).
-        warn_git_too_old();
-        return Ok(None);
+fn detect_with_layout(
+    cwd: &Path,
+    search_path: &SearchPath,
+    include_metadata: bool,
+) -> Option<(DetectedProject, Option<bool>)> {
+    let paths = if let Some(paths) = rev_parse_paths(cwd, search_path) {
+        paths
+    } else {
+        // Fallback for bare repos, non-git dirs, git < 2.31, or paths with
+        // literal newlines: run the individual probes with the original order.
+        let inside_work_tree = git(cwd, &["rev-parse", "--is-inside-work-tree"], search_path);
+        if inside_work_tree.as_deref() != Some("true") {
+            if git(cwd, &["rev-parse", "--is-bare-repository"], search_path).as_deref()
+                == Some("true")
+            {
+                return detect_bare(cwd, search_path, include_metadata)
+                    .map(|project| (project, Some(true)));
+            }
+            return None;
+        }
+        let Some(common_dir) = git(
+            cwd,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            search_path,
+        ) else {
+            // Step 1 already confirmed a work tree (git is present and this is a repo),
+            // yet `--path-format=absolute` failed: almost certainly git < 2.31, on which
+            // no project ever auto-registers. Warn once so it is diagnosable; stay
+            // non-fatal (return `None`, the session still starts).
+            warn_git_too_old();
+            return None;
+        };
+        let git_common_dir = canonical_or_original(Path::new(&common_dir));
+        let git_dir = git(
+            cwd,
+            &["rev-parse", "--path-format=absolute", "--git-dir"],
+            search_path,
+        )?;
+        let is_linked_worktree = canonical_or_original(Path::new(&git_dir)) != git_common_dir;
+        let toplevel = git(cwd, &["rev-parse", "--show-toplevel"], search_path)?;
+        let checkout_path = canonical_or_original(Path::new(&toplevel));
+        RevParsePaths {
+            git_common_dir,
+            is_linked_worktree,
+            checkout_path,
+        }
     };
-    let git_common_dir = canonical_or_original(Path::new(&common_dir));
 
-    // Step 3: a linked worktree's git dir differs from the common dir.
-    let Some(git_dir) = git(
-        cwd,
-        &["rev-parse", "--path-format=absolute", "--git-dir"],
-        search_path,
-    ) else {
-        return Ok(None);
-    };
-    let is_linked_worktree = canonical_or_original(Path::new(&git_dir)) != git_common_dir;
-
-    // Step 4: this work tree's root.
-    let Some(toplevel) = git(cwd, &["rev-parse", "--show-toplevel"], search_path) else {
-        return Ok(None);
-    };
-    let checkout_path = canonical_or_original(Path::new(&toplevel));
-
-    // Step 5: the main checkout. For a linked worktree the authoritative source
-    // is the first `git worktree list --porcelain` entry (it always names the
-    // main worktree, even for relocated/separate-git-dir layouts); fall back to
-    // the common dir's parent (`.../repo/.git` → `.../repo`).
-    let repo_root = if is_linked_worktree {
-        main_worktree(cwd, search_path)
-            .or_else(|| git_common_dir.parent().map(Path::to_path_buf))
+    // For a linked worktree the authoritative main checkout is the first
+    // `git worktree list --porcelain -z` entry (it always names the main
+    // worktree, even for relocated/separate-git-dir layouts); fall back to the
+    // common dir's parent (`.../repo/.git` → `.../repo`).
+    let mut main_is_bare = None;
+    let repo_root = if paths.is_linked_worktree {
+        let listed = main_worktree(cwd, search_path);
+        main_is_bare = listed.as_ref().map(|entry| entry.is_bare);
+        listed
+            .map(|entry| entry.path)
+            .or_else(|| paths.git_common_dir.parent().map(Path::to_path_buf))
             .map_or_else(
-                || checkout_path.clone(),
+                || paths.checkout_path.clone(),
                 |root| canonical_or_original(&root),
             )
     } else {
-        checkout_path.clone()
+        paths.checkout_path.clone()
     };
 
-    Ok(Some(DetectedProject {
-        git_common_dir,
-        repo_root,
-        checkout_path,
-        is_linked_worktree,
-        is_bare: false,
-        // Step 6: current branch; a detached HEAD / mid-rebase has none.
-        branch: git(cwd, &["symbolic-ref", "--short", "HEAD"], search_path),
-        // Step 7: origin URL, credentials redacted before it can be stored,
-        // sent on the wire, or surfaced to an agent.
-        origin_url: origin_url(cwd, search_path),
-    }))
+    let (branch, origin_url) = if include_metadata {
+        (
+            git(cwd, &["symbolic-ref", "--short", "HEAD"], search_path),
+            origin_url(cwd, search_path),
+        )
+    } else {
+        (None, None)
+    };
+
+    Some((
+        DetectedProject {
+            git_common_dir: paths.git_common_dir,
+            repo_root,
+            checkout_path: paths.checkout_path,
+            is_linked_worktree: paths.is_linked_worktree,
+            is_bare: false,
+            branch,
+            origin_url,
+        },
+        main_is_bare,
+    ))
 }
 
 /// Detection for a bare repository (no working tree). The common dir is the
 /// repository itself, so `repo_root` and `checkout_path` both point at it; the
 /// `is_bare` flag tells the UI not to promise an in-place checkout.
-fn detect_bare(cwd: &Path, search_path: &SearchPath) -> Option<DetectedProject> {
+fn detect_bare(
+    cwd: &Path,
+    search_path: &SearchPath,
+    include_metadata: bool,
+) -> Option<DetectedProject> {
     let Some(common_dir) = git(
         cwd,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -293,13 +375,21 @@ fn detect_bare(cwd: &Path, search_path: &SearchPath) -> Option<DetectedProject> 
         return None;
     };
     let git_common_dir = canonical_or_original(Path::new(&common_dir));
+    let (branch, origin_url) = if include_metadata {
+        (
+            git(cwd, &["symbolic-ref", "--short", "HEAD"], search_path),
+            origin_url(cwd, search_path),
+        )
+    } else {
+        (None, None)
+    };
     Some(DetectedProject {
         repo_root: git_common_dir.clone(),
         checkout_path: git_common_dir.clone(),
         is_linked_worktree: false,
         is_bare: true,
-        branch: git(cwd, &["symbolic-ref", "--short", "HEAD"], search_path),
-        origin_url: origin_url(cwd, search_path),
+        branch,
+        origin_url,
         git_common_dir,
     })
 }
@@ -309,9 +399,14 @@ fn origin_url(cwd: &Path, search_path: &SearchPath) -> Option<String> {
     git(cwd, &["remote", "get-url", "origin"], search_path).map(|url| redact_url_credentials(&url))
 }
 
-/// The main worktree's path from `git worktree list --porcelain` (its first
-/// `worktree <path>` line), or `None` if the command fails or is empty.
-fn main_worktree(cwd: &Path, search_path: &SearchPath) -> Option<PathBuf> {
+struct MainWorktree {
+    path: PathBuf,
+    is_bare: bool,
+}
+
+/// The main worktree's path and bareness from `git worktree list --porcelain -z`
+/// (its first entry), or `None` if the command fails or is empty.
+fn main_worktree(cwd: &Path, search_path: &SearchPath) -> Option<MainWorktree> {
     // `-z` makes the output NUL-delimited and, crucially, emits paths VERBATIM:
     // non-`-z` porcelain C-quotes any path containing a newline/tab/quote (wraps
     // it in `"…"` with backslash escapes), which would corrupt repo_root for an
@@ -320,10 +415,22 @@ fn main_worktree(cwd: &Path, search_path: &SearchPath) -> Option<PathBuf> {
     // worktree. (The project *key* comes from rev-parse, not this listing, so
     // this only ever affects the derived repo_root/label, never the identity.)
     let listing = git(cwd, &["worktree", "list", "--porcelain", "-z"], search_path)?;
-    listing
-        .split('\0')
-        .find_map(|field| field.strip_prefix("worktree "))
-        .map(PathBuf::from)
+    let mut fields = listing.split('\0');
+    let path = fields.find_map(|field| field.strip_prefix("worktree "))?;
+    let mut is_bare = false;
+    for field in fields {
+        if field.is_empty() {
+            break;
+        }
+        if field == "bare" {
+            is_bare = true;
+            break;
+        }
+    }
+    Some(MainWorktree {
+        path: PathBuf::from(path),
+        is_bare,
+    })
 }
 
 /// Warn — at most once per process — that git's `--path-format=absolute` query

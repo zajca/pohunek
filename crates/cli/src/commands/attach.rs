@@ -3672,6 +3672,66 @@ mod tests {
         inhibitor.release().await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn menu_new_session_waits_on_a_dedicated_budget() {
+        use pohunek_test_support::time::AutoAdvanceInhibitor;
+
+        let source = json!({
+            "id": "s-42",
+            "external": false,
+            "agent": "claude",
+            "agent_base": "claude",
+            "cwd": "/work/tree",
+            "pid": 4242,
+            "cols": 120,
+            "rows": 39,
+            "state": "running",
+            "state_source": "process",
+            "created_at": "2026-07-07T00:00:00Z",
+            "updated_at": "2026-07-07T00:00:00Z"
+        });
+        let created = source.clone();
+        let inhibitor = AutoAdvanceInhibitor::new();
+        let mut daemon = crate::test_daemon::HeldDaemon::start_answering(
+            created,
+            method::SESSION_INSPECT,
+            source,
+        );
+        let control = AttachControlContext {
+            host: PinnedHost::local(),
+            paths: daemon.paths.clone(),
+            target: "local/s-42".parse().expect("target"),
+        };
+        let task = spawn_menu_task(
+            FIRST_MENU_GENERATION,
+            MenuTaskAction::NewSession,
+            &control,
+            MenuTaskArgs::NewSession {
+                cols: 100,
+                rows: 30,
+            },
+        );
+
+        let received = daemon.request().await;
+        assert_eq!(received.request.method(), method::SESSION_NEW);
+        assert!(
+            !received.on_shared_connection,
+            "session.new must not use the shared 5 s connection"
+        );
+        tokio::time::advance(SLOW_MENU_ACTION).await;
+        daemon.release();
+
+        let outcome = task.handle.await.expect("menu task");
+        assert_eq!(
+            outcome,
+            Ok(MenuOutcome::NewSession {
+                id: "s-42".to_owned(),
+                notice: None,
+            })
+        );
+        inhibitor.release().await;
+    }
+
     #[tokio::test]
     async fn attach_modal_buffers_and_replays_agent_output() {
         let mut modal = Some(ModalState {

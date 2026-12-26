@@ -307,6 +307,17 @@ impl Client {
         self.inner.call::<M>(params).await.map_err(map_client_error)
     }
 
+    /// `session.new` on a dedicated connection with the creation budget.
+    pub(crate) async fn session_new(
+        &mut self,
+        params: protocol::SessionNewParams,
+    ) -> Result<protocol::SessionNewResult, CliError> {
+        self.inner
+            .session_new(params)
+            .await
+            .map_err(map_client_error)
+    }
+
     /// `session.new`, asking about unanswered repository scripts when
     /// `ask_repo_hooks` is set.
     pub(crate) async fn session_new_asking(

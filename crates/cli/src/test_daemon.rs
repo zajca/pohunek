@@ -37,16 +37,22 @@ impl HeldDaemon {
     /// Binds the fixture on a private socket; `result` answers the lifecycle
     /// request once released.
     pub(crate) fn start(result: Value) -> Self {
-        Self::bind(result, None)
+        Self::bind(result, None, None)
     }
 
     /// Like [`Self::start`], and `host.inspect` is answered with `inspect`
     /// instead of being held.
     pub(crate) fn start_answering_inspect(result: Value, inspect: Value) -> Self {
-        Self::bind(result, Some(inspect))
+        Self::bind(result, Some(inspect), None)
     }
 
-    fn bind(result: Value, inspect: Option<Value>) -> Self {
+    /// Like [`Self::start`], and `method` is answered immediately with `answer`
+    /// instead of being held.
+    pub(crate) fn start_answering(result: Value, method: &'static str, answer: Value) -> Self {
+        Self::bind(result, None, Some((method, answer)))
+    }
+
+    fn bind(result: Value, inspect: Option<Value>, canned: Option<(&'static str, Value)>) -> Self {
         let (env, paths, socket) = private_paths();
         // Binding before the command runs is the readiness signal.
         let listener = UnixListener::bind(&socket).expect("bind fixture daemon");
@@ -62,6 +68,7 @@ impl HeldDaemon {
                     connection == 0,
                     result.clone(),
                     inspect.clone(),
+                    canned.clone(),
                     received_tx.clone(),
                     std::sync::Arc::clone(&release_rx),
                 ));
@@ -208,6 +215,7 @@ async fn serve_connection(
     shared: bool,
     result: Value,
     inspect: Option<Value>,
+    canned: Option<(&'static str, Value)>,
     received: mpsc::UnboundedSender<Received>,
     release: std::sync::Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>,
 ) {
@@ -224,6 +232,11 @@ async fn serve_connection(
         } else if let (protocol::method::HOST_INSPECT, Some(inspect)) = (request.method(), &inspect)
         {
             inspect.clone()
+        } else if let Some((_, answer)) = canned
+            .as_ref()
+            .filter(|(method, _)| *method == request.method())
+        {
+            answer.clone()
         } else {
             let held = release.lock().await.take();
             let id = request.id().to_owned();
