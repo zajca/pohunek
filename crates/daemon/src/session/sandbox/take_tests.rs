@@ -1,23 +1,15 @@
 use std::path::Path;
-use std::process::Command;
 
 use super::*;
 
 use protocol::{SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider};
-use tempfile::tempdir;
 
-/// Runs git in `dir` with a fixed identity, so no host configuration leaks in.
+/// Runs git in `dir` with a fixed identity and without the host's global or
+/// system configuration, so no host configuration leaks in.
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = pohunek_test_support::git::command()
         .current_dir(dir)
-        .args([
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-        ])
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
         .expect("git spawns");
@@ -29,6 +21,23 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
+/// Whether `ancestor` is an ancestor of `tip` in `dir`.
+fn is_ancestor(dir: &Path, ancestor: &str, tip: &str) -> bool {
+    let out = pohunek_test_support::git::command()
+        .current_dir(dir)
+        .args(["merge-base", "--is-ancestor", ancestor, tip])
+        .output()
+        .expect("git spawns");
+    match out.status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        _ => panic!(
+            "git merge-base failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    }
+}
+
 fn commit(dir: &Path, file: &str, body: &str, message: &str) -> String {
     std::fs::write(dir.join(file), body).expect("fixture file is written");
     git(dir, &["add", "."]);
@@ -38,7 +47,7 @@ fn commit(dir: &Path, file: &str, body: &str, message: &str) -> String {
 
 #[test]
 fn k1_replaces_the_snapshot_branch_with_the_commit() {
-    let tmp = tempdir().expect("temp dir");
+    let tmp = pohunek_test_support::tempdir().expect("temp dir");
     let owner = tmp.path().join("owner");
     let results = tmp.path().join("results");
     std::fs::create_dir_all(&owner).expect("owner dir");
@@ -72,8 +81,14 @@ fn k1_replaces_the_snapshot_branch_with_the_commit() {
         ],
     );
 
-    // results advances from C to T; the last export has no uncommitted files.
+    // results moves off the snapshot to T; the last export has no uncommitted
+    // files.
+    git(&results, &["reset", "--hard", "-q", &c]);
     let t = commit(&results, "b.txt", "b\n", "T");
+    assert!(
+        !is_ancestor(&results, &s, &t),
+        "T diverges from the snapshot S"
+    );
     let git_dir = results.join(".git");
     git(&results, &["update-ref", RESULT_REF, &t]);
     git(&results, &["update-ref", "-d", SNAPSHOT_REF]);
@@ -140,6 +155,7 @@ fn k1_replaces_the_snapshot_branch_with_the_commit() {
     );
     assert!(result.notes.iter().any(|note| note.contains(&s)));
     assert_eq!(taken.expect("take records").snapshot, None);
+    assert!(!is_ancestor(&owner, &s, &t), "the branch holds T, not S");
 }
 
 /// An owner repository with one `base` commit and a clone of it to write the
@@ -229,7 +245,7 @@ fn take_of(
 
 #[test]
 fn k2_replaces_the_snapshot_branch_with_a_new_snapshot() {
-    let tmp = tempdir().expect("temp dir");
+    let tmp = pohunek_test_support::tempdir().expect("temp dir");
     let (owner, results, base) = repo_pair(tmp.path());
 
     let c = commit(&results, "a.txt", "a\n", "C");
@@ -249,6 +265,10 @@ fn k2_replaces_the_snapshot_branch_with_a_new_snapshot() {
     git(&results, &["reset", "--hard", "-q", &c]);
     let t = commit(&results, "b.txt", "b\n", "T");
     let s2 = commit(&results, "loose2.txt", "loose2\n", "S2");
+    assert!(
+        !is_ancestor(&results, &s, &t),
+        "T diverges from the snapshot S"
+    );
     git(&results, &["update-ref", RESULT_REF, &t]);
     git(&results, &["update-ref", SNAPSHOT_REF, &s2]);
 
@@ -288,7 +308,7 @@ fn k2_replaces_the_snapshot_branch_with_a_new_snapshot() {
 
 #[test]
 fn k3_refuses_when_owner_committed_on_top_of_snapshot() {
-    let tmp = tempdir().expect("temp dir");
+    let tmp = pohunek_test_support::tempdir().expect("temp dir");
     let (owner, results, base) = repo_pair(tmp.path());
 
     let c = commit(&results, "a.txt", "a\n", "C");
@@ -333,7 +353,7 @@ fn k3_refuses_when_owner_committed_on_top_of_snapshot() {
 
 #[test]
 fn k4_refuses_when_guest_rewrote_earlier_taken_commit() {
-    let tmp = tempdir().expect("temp dir");
+    let tmp = pohunek_test_support::tempdir().expect("temp dir");
     let (owner, results, base) = repo_pair(tmp.path());
 
     let c = commit(&results, "a.txt", "a\n", "C");
@@ -374,7 +394,7 @@ fn k4_refuses_when_guest_rewrote_earlier_taken_commit() {
 
 #[test]
 fn k5_refuses_when_branch_is_held_by_worktree_bisect_or_update_refs() {
-    let tmp = tempdir().expect("temp dir");
+    let tmp = pohunek_test_support::tempdir().expect("temp dir");
     let (owner, results, base) = repo_pair(tmp.path());
 
     let c = commit(&results, "a.txt", "a\n", "C");
@@ -451,7 +471,8 @@ fn k5_refuses_when_branch_is_held_by_worktree_bisect_or_update_refs() {
 
 /// The repository pair of K1: a `base` commit on `main`, a commit `C` and a
 /// snapshot `S` on top of it in the result repository, `S` fetched to
-/// `refs/heads/sandbox/test`, and the result repository advanced to `T`.
+/// `refs/heads/sandbox/test`, and the result repository back at `C` so that a
+/// later commit `T` diverges from `S`.
 fn taken_pair(
     tmp: &Path,
 ) -> (
@@ -474,16 +495,29 @@ fn taken_pair(
             &format!("{s}:refs/heads/sandbox/test"),
         ],
     );
+    git(&results, &["reset", "--hard", "-q", &c]);
     (owner, results, base, c, s)
+}
+
+/// Commits `T` in `results`, off the snapshot `S`, and asserts that `T`
+/// diverges from `S` rather than fast-forwarding on top of it.
+fn commit_diverging(results: &Path, s: &str) -> String {
+    let t = commit(results, "b.txt", "b\n", "T");
+    assert!(
+        !is_ancestor(results, s, &t),
+        "T diverges from the snapshot S"
+    );
+    t
 }
 
 #[test]
 fn k6_refuses_when_branch_moves_between_check_and_write() {
-    let tmp = tempdir().expect("temp dir");
+    let tmp = pohunek_test_support::tempdir().expect("temp dir");
     let (owner, results, base, c, s) = taken_pair(tmp.path());
 
-    // results advances from C to T; the last export has no uncommitted files.
-    let t = commit(&results, "b.txt", "b\n", "T");
+    // results moves off the snapshot to T; the last export has no uncommitted
+    // files.
+    let t = commit_diverging(&results, &s);
     git(&results, &["update-ref", RESULT_REF, &t]);
     git(&results, &["update-ref", "-d", SNAPSHOT_REF]);
 
@@ -514,7 +548,7 @@ fn k6_refuses_when_branch_moves_between_check_and_write() {
 
 #[test]
 fn k7_replaces_without_uncommitted_when_loose_files_remain_and_notes_flag() {
-    let tmp = tempdir().expect("temp dir");
+    let tmp = pohunek_test_support::tempdir().expect("temp dir");
     let (owner, results, base) = repo_pair(tmp.path());
 
     let c = commit(&results, "a.txt", "a\n", "C");
@@ -530,8 +564,14 @@ fn k7_replaces_without_uncommitted_when_loose_files_remain_and_notes_flag() {
         ],
     );
 
-    // The guest commits T on top of C and still has loose files, snapshot S2.
+    // The guest moves off C, commits T there, and still has loose files,
+    // snapshot S2.
+    git(&results, &["reset", "--hard", "-q", &c]);
     let t = commit(&results, "b.txt", "b\n", "T");
+    assert!(
+        !is_ancestor(&results, &s, &t),
+        "T diverges from the snapshot S"
+    );
     let s2 = commit(&results, "loose2.txt", "loose2\n", "S2");
     git(&results, &["update-ref", RESULT_REF, &t]);
     git(&results, &["update-ref", SNAPSHOT_REF, &s2]);
@@ -553,6 +593,18 @@ fn k7_replaces_without_uncommitted_when_loose_files_remain_and_notes_flag() {
 
     assert_eq!(result.outcome, SandboxTakeOutcome::Replaced);
     assert_eq!(git(&owner, &["rev-parse", "refs/heads/sandbox/test"]), t);
+    let files = git(
+        &owner,
+        &["ls-tree", "--name-only", "refs/heads/sandbox/test"],
+    );
+    assert!(
+        !files.lines().any(|name| name == "loose.txt"),
+        "the loose file of the snapshot is not in the branch: {files:?}"
+    );
+    assert!(
+        files.lines().any(|name| name == "b.txt"),
+        "the commit T is in the branch: {files:?}"
+    );
     assert!(
         result
             .notes
@@ -572,7 +624,7 @@ fn k7_replaces_without_uncommitted_when_loose_files_remain_and_notes_flag() {
 
 #[test]
 fn k8_refuses_first_branch_after_later_take_to_second_branch() {
-    let tmp = tempdir().expect("temp dir");
+    let tmp = pohunek_test_support::tempdir().expect("temp dir");
     let (owner, results, base) = repo_pair(tmp.path());
 
     // First take --uncommitted writes snapshot S1 to sandbox/first.
@@ -628,10 +680,10 @@ fn k8_refuses_first_branch_after_later_take_to_second_branch() {
 
 #[test]
 fn k9_succeeds_with_note_when_recording_taken_fails() {
-    let tmp = tempdir().expect("temp dir");
+    let tmp = pohunek_test_support::tempdir().expect("temp dir");
     let (owner, results, base, c, s) = taken_pair(tmp.path());
 
-    let t = commit(&results, "b.txt", "b\n", "T");
+    let t = commit_diverging(&results, &s);
     git(&results, &["update-ref", RESULT_REF, &t]);
     git(&results, &["update-ref", "-d", SNAPSHOT_REF]);
 
@@ -669,10 +721,10 @@ fn k9_succeeds_with_note_when_recording_taken_fails() {
 fn k10_never_runs_owner_hooks_including_reference_transaction() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let tmp = tempdir().expect("temp dir");
+    let tmp = pohunek_test_support::tempdir().expect("temp dir");
     let (owner, results, base, c, s) = taken_pair(tmp.path());
 
-    let t = commit(&results, "b.txt", "b\n", "T");
+    let t = commit_diverging(&results, &s);
     git(&results, &["update-ref", RESULT_REF, &t]);
     git(&results, &["update-ref", "-d", SNAPSHOT_REF]);
 
@@ -710,10 +762,10 @@ fn k10_never_runs_owner_hooks_including_reference_transaction() {
 
 #[test]
 fn k11_replaces_hand_made_branch_pointing_at_snapshot() {
-    let tmp = tempdir().expect("temp dir");
+    let tmp = pohunek_test_support::tempdir().expect("temp dir");
     let (owner, results, base, c, s) = taken_pair(tmp.path());
 
-    let t = commit(&results, "b.txt", "b\n", "T");
+    let t = commit_diverging(&results, &s);
     git(&results, &["update-ref", RESULT_REF, &t]);
     git(&results, &["update-ref", "-d", SNAPSHOT_REF]);
 
