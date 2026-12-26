@@ -13,8 +13,14 @@ use clap::error::{ContextKind, ContextValue};
 
 use crate::Cli;
 
-/// The arguments that would carry a credential.
-const SECRET_FLAGS: [&str; 2] = ["--key", "--secret"];
+/// The arguments that would carry a credential as a following value.
+const SECRET_FLAGS: [&str; 4] = ["--key", "--secret", "--token", "--password"];
+
+/// The arguments that would carry a credential inline with `=`.
+///
+/// Bare `--api-key` and `--key-stdin` are valid boolean flags, so only the
+/// `=`-attached spellings are refused.
+const SECRET_INLINE_FLAGS: [&str; 2] = ["--api-key", "--key-stdin"];
 
 impl Cli {
     /// Parses the command line, refusing a key passed as an argument without
@@ -41,8 +47,9 @@ where
     if login_add && carries_a_secret(&args) {
         return Err(secret_usage_error());
     }
+    let has_inline = args.iter().any(|arg| arg.to_string_lossy().contains('='));
     match parse(args) {
-        Err(error) if login_add && names_a_value(&error) => Err(secret_usage_error()),
+        Err(error) if login_add && names_a_value(&error, has_inline) => Err(secret_usage_error()),
         other => other,
     }
 }
@@ -61,6 +68,9 @@ fn carries_a_secret(args: &[OsString]) -> bool {
         SECRET_FLAGS
             .iter()
             .any(|flag| text == *flag || text.starts_with(&format!("{flag}=")))
+            || SECRET_INLINE_FLAGS
+                .iter()
+                .any(|flag| text.starts_with(&format!("{flag}=")))
     })
 }
 
@@ -68,15 +78,23 @@ fn carries_a_secret(args: &[OsString]) -> bool {
 /// not allow.
 ///
 /// A flag names itself, so the user sees the typo. A value is a credential
-/// the command line refused, so the error must not repeat it.
-fn names_a_value(error: &clap::Error) -> bool {
-    if error.kind() != clap::error::ErrorKind::UnknownArgument {
-        return false;
+/// the command line refused, so the error must not repeat it. An inline
+/// `--flag=value` is a value too, and `TooManyValues` / `ValueValidation` on a
+/// login whose command line holds an `=` would repeat it, so those errors are
+/// replaced as well.
+fn names_a_value(error: &clap::Error, has_inline: bool) -> bool {
+    match error.kind() {
+        clap::error::ErrorKind::UnknownArgument => {
+            let Some(ContextValue::String(argument)) = error.get(ContextKind::InvalidArg) else {
+                return false;
+            };
+            !argument.starts_with("--") || argument.contains('=')
+        }
+        clap::error::ErrorKind::TooManyValues | clap::error::ErrorKind::ValueValidation => {
+            has_inline
+        }
+        _ => false,
     }
-    let Some(ContextValue::String(argument)) = error.get(ContextKind::InvalidArg) else {
-        return false;
-    };
-    !argument.starts_with("--")
 }
 
 /// The usage error a credential on the command line earns.
@@ -156,5 +174,44 @@ mod tests {
             .collect();
         let error = parse(args, refusing_parser(SECRET)).expect_err("the parser decides");
         assert!(error.to_string().contains(SECRET), "{error}");
+    }
+
+    /// Parses a command line through the real parser of this crate.
+    fn real(extra: &[String]) -> Result<crate::Cli, clap::Error> {
+        let argv: Vec<String> = ["pohunek", "sandbox", "login", "add", "work"]
+            .iter()
+            .map(|value| (*value).to_owned())
+            .chain(extra.iter().cloned())
+            .collect();
+        crate::Cli::try_parse_from(argv)
+    }
+
+    #[test]
+    fn inline_secret_arguments_are_refused_without_their_value() {
+        for extra in [
+            vec![format!("--api-key={SECRET}")],
+            vec![format!("--key-stdin={SECRET}")],
+            vec!["--api-key".to_owned(), format!("--token={SECRET}")],
+        ] {
+            let error = real(&extra).expect_err("an inline secret is refused");
+            let text = error.to_string();
+            assert!(!text.contains(SECRET), "the secret was echoed: {text}");
+            assert!(text.contains("--key-stdin"), "usage text: {text}");
+        }
+    }
+
+    #[test]
+    fn bare_api_key_and_key_stdin_flags_still_parse() {
+        real(&[
+            "--api-key".to_owned(),
+            "--key-stdin".to_owned(),
+            "--origin".to_owned(),
+            "https://api.example.com".to_owned(),
+            "--protocol".to_owned(),
+            "openai-responses".to_owned(),
+            "--model".to_owned(),
+            "gpt-5".to_owned(),
+        ])
+        .expect("bare boolean flags are allowed");
     }
 }

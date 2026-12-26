@@ -3,4 +3,4 @@
 /**
  * The wire protocol a sandbox login speaks.
  */
-export type SandboxLoginProtocol = "anthropic" | "openai_responses" | "openai_chat";
+export type SandboxLoginProtocol = "anthropic" | "openai_responses" | "openai_chat" | "gemini";

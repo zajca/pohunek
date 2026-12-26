@@ -141,6 +141,9 @@ enum CliProtocol {
     OpenaiChat,
     /// The Anthropic messages API.
     Anthropic,
+    /// The Google Gemini `generateContent` API.
+    #[value(name = "gemini")]
+    Gemini,
 }
 
 impl From<CliProtocol> for SandboxLoginProtocol {
@@ -149,6 +152,7 @@ impl From<CliProtocol> for SandboxLoginProtocol {
             CliProtocol::OpenaiResponses => Self::OpenaiResponses,
             CliProtocol::OpenaiChat => Self::OpenaiChat,
             CliProtocol::Anthropic => Self::Anthropic,
+            CliProtocol::Gemini => SandboxLoginProtocol::Gemini,
         }
     }
 }
@@ -213,6 +217,12 @@ pub(crate) async fn run(host: &str, paths: &Paths, action: Action) -> Result<Exi
     reason = "one add flow: proposal, confirmation, secret, save"
 )]
 async fn run_add(host: &str, paths: &Paths, args: AddArgs) -> Result<ExitCode, CliError> {
+    if !crate::target::is_local_host(host) {
+        return Err(CliError::LocalOnlyCommand {
+            command: "sandbox login add",
+            host: host.to_owned(),
+        });
+    }
     let source = source_of(&args)?;
     let mut params = SandboxLoginAddParams {
         name: args.name.clone(),
@@ -689,6 +699,10 @@ mod tests {
             SandboxLoginProtocol::Anthropic
         );
         assert_eq!(
+            SandboxLoginProtocol::from(CliProtocol::Gemini),
+            SandboxLoginProtocol::Gemini
+        );
+        assert_eq!(
             SandboxLoginAuth::from(CliAuth::XApiKey),
             SandboxLoginAuth::XApiKey
         );
@@ -785,6 +799,69 @@ mod tests {
             "none",
         ]);
         let _ = parsed.expect_err("the `none` auth mode sends no credential");
+    }
+
+    #[test]
+    fn gemini_protocol_parses_for_api_key_and_gateway() {
+        for command_line in [
+            vec![
+                "pohunek",
+                "sandbox",
+                "login",
+                "add",
+                "work",
+                "--api-key",
+                "--origin",
+                "https://generativelanguage.googleapis.com",
+                "--protocol",
+                "gemini",
+                "--model",
+                "gemini-2.5-pro",
+            ],
+            vec![
+                "pohunek",
+                "sandbox",
+                "login",
+                "add",
+                "work",
+                "--gateway",
+                "https://gw.example.com",
+                "--protocol",
+                "gemini",
+                "--model",
+                "gemini-2.5-pro",
+            ],
+        ] {
+            let parsed = crate::Cli::try_parse_from(command_line).expect("gemini parses");
+            let args = match parsed.command {
+                crate::Commands::Sandbox {
+                    action:
+                        crate::commands::sandbox::Action::Login {
+                            action: super::Action::Add(args),
+                        },
+                } => *args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert!(
+                matches!(args.protocol, Some(CliProtocol::Gemini)),
+                "the gemini protocol was parsed"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_protocol_is_refused_for_the_claude_subscription() {
+        let argv = [
+            "pohunek",
+            "sandbox",
+            "login",
+            "add",
+            "work",
+            "--claude-subscription",
+            "--protocol",
+            "gemini",
+        ];
+        let _ = crate::Cli::try_parse_from(argv).expect_err("the Claude source takes no protocol");
     }
 
     #[test]
@@ -1149,5 +1226,34 @@ paid plan. Use --api-key or --gateway",
             Some("pass the secret or use --no-key for a gateway login".to_owned()),
         ));
         assert_eq!(digest_from_confirmation(&error), None);
+    }
+
+    #[tokio::test]
+    async fn a_remote_host_is_refused_before_anything_is_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let paths = Paths {
+            runtime_dir: root.to_path_buf(),
+            socket: root.join("daemon.sock"),
+            data_dir: root.join("data"),
+            log_dir: root.join("logs"),
+            cache_dir: root.join("cache"),
+            config_home: root.join("config-home"),
+            config_dir: root.join("config"),
+            origin_source: pohunek_client::OriginSource::Omitted,
+        };
+        let mut args = add_args();
+        args.key_stdin = true;
+        args.expect = Some("digest-1".to_owned());
+        let error = run("remote-box", &paths, Action::Add(Box::new(args)))
+            .await
+            .expect_err("a remote host is refused");
+        match error {
+            CliError::LocalOnlyCommand { command, host } => {
+                assert_eq!(command, "sandbox login add");
+                assert_eq!(host, "remote-box");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }
