@@ -161,7 +161,7 @@ impl std::error::Error for SandboxConfigError {}
 /// written back unchanged, and text compares and clones without reading the
 /// values again.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SandboxSection {
+pub(crate) struct SandboxSection {
     settings: Result<SandboxSettings, SandboxConfigError>,
     raw: String,
 }
@@ -187,7 +187,7 @@ impl SandboxSection {
     /// # Errors
     ///
     /// Returns the [`SandboxConfigError`] naming the rejected key.
-    pub fn settings(&self) -> Result<&SandboxSettings, &SandboxConfigError> {
+    pub(crate) fn settings(&self) -> Result<&SandboxSettings, &SandboxConfigError> {
         self.settings.as_ref()
     }
 

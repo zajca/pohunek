@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
+use pohunek_sandbox::egress::Policy;
 use pohunek_sandbox::{Checkout, ExtraRef};
 use pohunek_worker_protocol::{BaseEnv, SandboxLaunch};
 use protocol::{
@@ -47,13 +48,25 @@ pub(super) struct SandboxStart {
     pub(super) launch: SandboxLaunch,
 }
 
+/// What a session's machine reaches, as `policy` allows it.
+///
+/// A policy that names what may be reached is a list; a policy without names
+/// lets the machine reach the network, which the record says as `public`.
+pub(super) fn network_of(policy: &Policy) -> SandboxNetwork {
+    if policy.names.is_some() {
+        SandboxNetwork::List
+    } else {
+        SandboxNetwork::Public
+    }
+}
+
 /// The record of a sandboxed session before its instance is prepared, so that
 /// no record of it ever reads as a host session.
-pub(super) fn pending() -> SessionSandbox {
+pub(super) fn pending(network: SandboxNetwork) -> SessionSandbox {
     SessionSandbox {
         provider: SandboxProvider::Firecracker,
         kind: SandboxKind::Vm,
-        network: SandboxNetwork::Public,
+        network,
         attestation: SandboxAttestation::Channel,
         login: None,
         image: String::new(),
@@ -331,7 +344,9 @@ impl SessionRegistry {
                     image: prepared.image,
                     base_commit: commit,
                     branch,
-                    ..pending()
+                    // The record says what the machine the plan describes
+                    // reaches, not what the host's default is.
+                    ..pending(network_of(host.policy()))
                 },
                 launch: prepared.launch,
             })),

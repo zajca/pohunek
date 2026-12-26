@@ -259,6 +259,12 @@ impl SandboxHost {
         Budget::start(self.config.create_budget, self.config.part_deadline)
     }
 
+    /// What a session of this host may reach, as the `[sandbox]` section says.
+    #[must_use]
+    pub(crate) fn policy(&self) -> &Policy {
+        &self.config.network
+    }
+
     /// Where the host stands. Nothing is installed or recorded here: every
     /// caller may ask.
     ///
@@ -954,7 +960,7 @@ impl SandboxHost {
         self.config.directory.join(STATE)
     }
 
-    /// Runs one request in `pohunek-sandbox host`.
+    /// Runs one request in `pohunek-sandbox host`, within what `budget` leaves.
     async fn ask(
         &self,
         images: &Images,
@@ -962,6 +968,19 @@ impl SandboxHost {
         budget: Option<Budget>,
     ) -> Result<Reply, ProtocolError> {
         let deadline = budget.map_or(REQUEST_DEADLINE, |b| b.cap(REQUEST_DEADLINE));
+        self.ask_within(images, action, deadline).await
+    }
+
+    /// Runs one request in `pohunek-sandbox host` within `deadline`.
+    ///
+    /// A caller that spends the create's tool share passes that share, so that
+    /// a stalled request cannot eat the room the instance is kept.
+    async fn ask_within(
+        &self,
+        images: &Images,
+        action: Action,
+        deadline: Duration,
+    ) -> Result<Reply, ProtocolError> {
         if deadline.is_zero() {
             return Err(unavailable(
                 "sandbox create ran out of budget before calling the provider",

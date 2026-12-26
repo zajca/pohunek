@@ -4985,6 +4985,13 @@ impl SessionRegistry {
             self.verify_context_pin(digest).await?;
         }
         let sandbox_budget = self.require_ready_sandbox(&params).await?;
+        // What the record says the machine reaches, before any plan exists:
+        // the policy of this host, or the network it allows without one.
+        let network = self
+            .sandbox_host()
+            .map_or(protocol::SandboxNetwork::Public, |host| {
+                sandbox_create::network_of(host.policy())
+            });
         let guard = self.lock_lifecycle(&id).await;
         let intent = create_intent_record(
             &id,
@@ -4993,6 +5000,7 @@ impl SessionRegistry {
             &fallback_cwd,
             spawned_by.as_ref(),
             create_request.as_deref(),
+            network,
         )?;
         self.write_session_record(intent).await?;
         let mut hook_stderr_tails = Vec::new();
@@ -9951,6 +9959,7 @@ fn create_intent_record(
     cwd: &Path,
     spawned_by: Option<&protocol::SpawnedBy>,
     create_request: Option<&CreateRequest>,
+    network: protocol::SandboxNetwork,
 ) -> Result<SessionRecord, ProtocolError> {
     let native = resolved.native_launch();
     let created_at = timestamp_now();
@@ -10026,7 +10035,9 @@ fn create_intent_record(
         updated_at: created_at,
         ended_at: None,
         exit_code: None,
-        sandbox: params.sandbox.then(|| Box::new(sandbox_create::pending())),
+        sandbox: params
+            .sandbox
+            .then(|| Box::new(sandbox_create::pending(network))),
     };
     Ok(SessionRecord {
         schema_version: SESSION_RECORD_SCHEMA_VERSION,

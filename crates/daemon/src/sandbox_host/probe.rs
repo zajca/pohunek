@@ -24,7 +24,7 @@ use super::tools::{NOTES, TOOLS};
 use super::{write_checked, SandboxHost, DATA_MODE};
 
 /// The cache file, in the tool directory.
-const PROBE: &str = "probe.json";
+pub(super) const PROBE: &str = "probe.json";
 /// The shape of the cache this daemon reads and writes.
 const FORMAT: u32 = 1;
 

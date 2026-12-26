@@ -23,6 +23,7 @@ use pohunek_sandbox::tools::{ToolDisk, ToolFolders, MAX_TOOL_FOLDERS};
 use protocol::ProtocolError;
 use sha2::{Digest as _, Sha256};
 
+use super::probe::PROBE;
 use super::{create_private_directory, unavailable, Budget, SandboxHost, Work};
 
 /// What the last build of tool disks left out, in their directory.
@@ -1793,7 +1794,11 @@ impl SandboxHost {
             repository: staged.0.clone(),
             disk: disk.to_path_buf(),
         };
-        let built = self.ask(images, request, budget).await;
+        // The tool share, not the whole budget: a stalled write may not eat the
+        // room the instance is kept.
+        let built = self
+            .ask_within(images, request, self.part_limit(budget))
+            .await;
         // The copy is of no use once the disk is written, or could not be.
         remove_staged(staged).await;
         match built {
@@ -2016,7 +2021,9 @@ fn prune(directory: &Path, instances: &Path) -> io::Result<()> {
     }
     named.extend(newest.into_values().map(|(_, path)| path));
     for path in entries(directory)? {
-        if named.contains(&path) || path.ends_with(NOTES) {
+        // What a create and a status read say of the tools stays: the notes of
+        // what is left out, and the cached probe of what does not start.
+        if named.contains(&path) || path.ends_with(NOTES) || path.ends_with(PROBE) {
             continue;
         }
         if path.is_dir() {
