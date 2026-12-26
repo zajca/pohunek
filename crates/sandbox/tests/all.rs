@@ -12,6 +12,7 @@ mod jail;
 #[cfg(target_os = "linux")]
 mod netns;
 mod plan;
+mod probe;
 #[cfg(target_os = "linux")]
 mod relay;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

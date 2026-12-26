@@ -23,12 +23,13 @@ use pohunek_sandbox::tools::{ToolDisk, ToolFolders, MAX_TOOL_FOLDERS};
 use protocol::ProtocolError;
 use sha2::{Digest as _, Sha256};
 
-use super::{create_private_directory, unavailable, SandboxHost, Work};
+use super::probe::PROBE;
+use super::{create_private_directory, unavailable, Budget, SandboxHost, Work};
 
 /// What the last build of tool disks left out, in their directory.
-const NOTES: &str = "left-out.json";
+pub(super) const NOTES: &str = "left-out.json";
 /// Directory of the tool disks, under the sandbox directory.
-const TOOLS: &str = "tools";
+pub(super) const TOOLS: &str = "tools";
 /// Marks the tree a tool disk is written from, ahead of the process and the
 /// number of its build.
 const TREE: &str = ".tree-";
@@ -36,7 +37,7 @@ const TREE: &str = ".tree-";
 const PIN_FILES: [&str; 2] = ["rust-toolchain", "rust-toolchain.toml"];
 
 /// Largest one disk's files may be; a larger tool is left out and named.
-const MAX_TOOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const MAX_TOOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// How much of a file is copied between two looks at the deadline.
 const COPY_CHUNK_BYTES: u64 = 8 * MIB;
 /// Room left free beyond what a tool disk takes.
@@ -1281,6 +1282,10 @@ fn copy(from: &Path, to: &Path, metadata: &Metadata, deadline: Deadline) -> io::
     let mut output = fs::File::options().write(true).create_new(true).open(to)?;
     loop {
         deadline.check()?;
+        // A test holds the copy of one file, so that a stalled copy can be
+        // seen. A release build has no hold and copies without one.
+        #[cfg(feature = "test-util")]
+        super::hold::wait(from);
         let copied = io::copy(
             &mut io::Read::take(&mut input, COPY_CHUNK_BYTES),
             &mut output,
@@ -1319,16 +1324,26 @@ pub(super) fn pinned_channel(content: &str) -> Option<String> {
 }
 
 impl SandboxHost {
+    /// The longest one part of the tool work may take under `budget`.
+    fn part_limit(&self, budget: Option<Budget>) -> Duration {
+        budget.map_or(self.config.part_deadline, |budget| budget.tools_part())
+    }
+
     /// Builds the disks of the known tools ahead of the first session, which
     /// then waits only for what changed. What is left out is said at a create.
-    pub(super) async fn build_known_tools(&self, images: &Images) {
+    pub(super) async fn build_known_tools(&self, images: &Images) -> Vec<ToolDisk> {
         let mut notes = Vec::new();
-        if let Err(error) = self.tool_disks(images, None, &mut notes).await {
-            tracing::warn!(error = %error.msg, "the tool disks are not built");
+        let mut disks = Vec::new();
+        match self.tool_disks(images, None, &mut notes, None).await {
+            Ok(built) => disks = built,
+            Err(error) => {
+                tracing::warn!(error = %error.msg, "the tool disks are not built");
+            }
         }
         for note in notes {
             tracing::info!(note = %note.escape_debug(), "a tool folder is not in the sandbox");
         }
+        disks
     }
 
     /// What `doctor` says about the folders of `[sandbox] read`: the refusal
@@ -1410,10 +1425,17 @@ impl SandboxHost {
         images: &Images,
         pinned: Option<String>,
         notes: &mut Vec<String>,
+        budget: Option<Budget>,
     ) -> Result<Vec<ToolDisk>, ProtocolError> {
         let home = self.config.home.clone();
-        let allowed = self.config.build_deadline;
-        let (folders, below) = self.added_folders(notes).await?;
+        if out_of_tools(budget) {
+            notes.push(
+                "no tool is inside: the create budget ran out before the tool folders were read"
+                    .to_owned(),
+            );
+            return Ok(Vec::new());
+        }
+        let (folders, below) = self.added_folders(notes, budget).await?;
         let directory = self.config.directory.join(TOOLS);
         let leftovers = directory.clone();
         let found = tokio::task::spawn_blocking(move || {
@@ -1425,7 +1447,9 @@ impl SandboxHost {
         });
         // This bounds a call into a mount that does not answer, whose thread is
         // left behind.
-        let Ok(found) = tokio::time::timeout(allowed.saturating_mul(2), found).await else {
+        let allowed = self.part_limit(budget);
+        let backstop = backstop_limit(budget, allowed);
+        let Ok(found) = tokio::time::timeout(backstop, found).await else {
             notes.push(format!(
                 "no tool is inside: the folders were not read within {} s",
                 allowed.as_secs()
@@ -1445,16 +1469,23 @@ impl SandboxHost {
         }
         let sources: Vec<Arc<Source>> = sources.into_iter().map(Arc::new).collect();
         // What a link of one folder keeps out, no other folder brings in.
-        let (linked, unread) = self.linked(&sources).await;
+        let (linked, unread) = self.linked(&sources, budget).await;
         let excluded = Excluded {
             all: excluded.into_iter().chain(linked.clone()).collect(),
             below: below.into_iter().chain(linked).collect(),
         };
         let mut disks = Vec::new();
         for (source, unread) in sources.into_iter().zip(unread) {
-            let parts = self.parts(&source, &excluded, &unread, notes).await;
+            if out_of_tools(budget) {
+                notes.push(format!(
+                    "{} is left out: the create budget ran out before it was read",
+                    source.name
+                ));
+                continue;
+            }
+            let parts = self.parts(&source, &excluded, &unread, notes, budget).await;
             if let Some(disk) = self
-                .tool_disk(images, &directory, &source, parts, notes)
+                .tool_disk(images, &directory, &source, parts, notes, budget)
                 .await
             {
                 disks.push(disk);
@@ -1469,11 +1500,22 @@ impl SandboxHost {
     async fn added_folders(
         &self,
         notes: &mut Vec<String>,
+        budget: Option<Budget>,
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ProtocolError> {
-        let allowed = self.config.build_deadline;
+        let allowed = self.part_limit(budget);
         let mut folders = Vec::new();
         let mut below = Vec::new();
-        for (named, found) in self.look_at_read(allowed.saturating_mul(2)).await {
+        if out_of_tools(budget) {
+            for named in &self.config.read {
+                notes.push(left_out(
+                    named,
+                    "the create budget ran out before it was read",
+                ));
+            }
+            return Ok((folders, below));
+        }
+        let wait = backstop_limit(budget, allowed);
+        for (named, found) in self.look_at_read(wait).await {
             match found {
                 Found::Folder(folder, places) => {
                     folders.push(folder);
@@ -1498,18 +1540,29 @@ impl SandboxHost {
     /// Where the links of the added folders of all `sources` lead that nothing
     /// may arrive from, and for each added folder why its links were not read,
     /// which leaves it out. Read before any folder is walked.
-    async fn linked(&self, sources: &[Arc<Source>]) -> (Vec<PathBuf>, Vec<Vec<Option<String>>>) {
-        let allowed = self.config.build_deadline;
+    async fn linked(
+        &self,
+        sources: &[Arc<Source>],
+        budget: Option<Budget>,
+    ) -> (Vec<PathBuf>, Vec<Vec<Option<String>>>) {
         let mut linked = Vec::new();
         let mut unread = Vec::new();
         for source in sources {
             let mut reasons = Vec::new();
             for added in &source.added {
+                if out_of_tools(budget) {
+                    reasons.push(Some(
+                        "the create budget ran out before its links were read".to_owned(),
+                    ));
+                    continue;
+                }
+                let allowed = self.part_limit(budget);
                 let root = source.folders[added.folder].0.join(&added.entry);
                 let read = tokio::task::spawn_blocking(move || {
                     linked_places(&root, Deadline::after(allowed))
                 });
-                let read = match tokio::time::timeout(allowed.saturating_mul(2), read).await {
+                let backstop = backstop_limit(budget, allowed);
+                let read = match tokio::time::timeout(backstop, read).await {
                     Ok(Ok(read)) => read,
                     Ok(Err(error)) => Err(io::Error::other(error)),
                     Err(_elapsed) => Err(io::Error::other(format!(
@@ -1539,8 +1592,8 @@ impl SandboxHost {
         excluded: &Excluded,
         unread: &[Option<String>],
         notes: &mut Vec<String>,
+        budget: Option<Budget>,
     ) -> Vec<Part> {
-        let allowed = self.config.build_deadline;
         let tool = source
             .folders
             .iter()
@@ -1555,8 +1608,13 @@ impl SandboxHost {
                 Arc::clone(source),
                 excluded.clone(),
             );
+            let allowed = self.part_limit(budget);
             let walked = if let Some(reason) = refused {
                 Err(io::Error::other(reason))
+            } else if out_of_tools(budget) {
+                Err(io::Error::other(
+                    "the create budget ran out before it was read",
+                ))
             } else {
                 let walk = tokio::task::spawn_blocking(move || {
                     let added = added.map(|at| &source_of.added[at]);
@@ -1568,7 +1626,8 @@ impl SandboxHost {
                         Deadline::after(allowed),
                     )
                 });
-                match tokio::time::timeout(allowed.saturating_mul(2), walk).await {
+                let backstop = backstop_limit(budget, allowed);
+                match tokio::time::timeout(backstop, walk).await {
                     Ok(Ok(walked)) => walked,
                     Ok(Err(error)) => Err(io::Error::other(error)),
                     Err(_elapsed) => Err(io::Error::other(format!(
@@ -1614,6 +1673,7 @@ impl SandboxHost {
         source: &Source,
         mut parts: Vec<Part>,
         notes: &mut Vec<String>,
+        budget: Option<Budget>,
     ) -> Option<ToolDisk> {
         loop {
             let tool = parts.iter().any(|part| part.added.is_none());
@@ -1635,7 +1695,7 @@ impl SandboxHost {
             let failure = if disk.is_file() {
                 None
             } else {
-                self.build_disk(images, directory, source, &parts, planned, &disk)
+                self.build_disk(images, directory, source, &parts, planned, &disk, budget)
                     .await
                     .err()
             };
@@ -1669,6 +1729,10 @@ impl SandboxHost {
 
     /// Writes the disk of `planned`. An error names the part that caused it,
     /// when one did.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the disk takes its host inputs plus the create budget"
+    )]
     async fn build_disk(
         &self,
         images: &Images,
@@ -1677,6 +1741,7 @@ impl SandboxHost {
         parts: &[Part],
         planned: Planned,
         disk: &Path,
+        budget: Option<Budget>,
     ) -> Result<(), (Option<usize>, String)> {
         let free = free_bytes(directory).map_err(|error| (None, error.to_string()))?;
         let spare = self.config.tool_spare_bytes;
@@ -1696,15 +1761,22 @@ impl SandboxHost {
         let stem = format!("{}-{}", source.name, planned.digest);
         let mut staged =
             Staged(directory.join(format!("{stem}{TREE}{}-{number}", std::process::id())));
-        let allowed = self.config.build_deadline;
         let folders = Arc::new(planned.folders);
         for (at, entries) in planned.entries.into_iter().enumerate() {
+            if out_of_tools(budget) {
+                return Err((
+                    None,
+                    "the create budget ran out before it was copied".to_owned(),
+                ));
+            }
+            let allowed = self.part_limit(budget);
             let folders = Arc::clone(&folders);
             let copy = tokio::task::spawn_blocking(move || {
                 let copied = stage(&folders, &entries, &staged.0, Deadline::after(allowed));
                 (staged, copied)
             });
-            let copied = match tokio::time::timeout(allowed.saturating_mul(2), copy).await {
+            let backstop = backstop_limit(budget, allowed);
+            let copied = match tokio::time::timeout(backstop, copy).await {
                 Ok(Ok(copied)) => copied,
                 Ok(Err(error)) => return Err((Some(at), error.to_string())),
                 Err(_elapsed) => {
@@ -1722,29 +1794,38 @@ impl SandboxHost {
             repository: staged.0.clone(),
             disk: disk.to_path_buf(),
         };
-        let built = self.ask(images, request).await;
+        // The tool share, not the whole budget: a stalled write may not eat the
+        // room the instance is kept.
+        let built = self
+            .ask_within(images, request, self.part_limit(budget))
+            .await;
         // The copy is of no use once the disk is written, or could not be.
         remove_staged(staged).await;
         match built {
             Ok(Reply::Done) => Ok(()),
-            Ok(reply) => Err((None, format!("its disk cannot be written: {reply:?}"))),
-            Err(error) => Err((None, error.msg)),
+            Ok(reply) => {
+                remove_disk(directory, disk);
+                Err((None, format!("its disk cannot be written: {reply:?}")))
+            }
+            Err(error) => {
+                remove_disk(directory, disk);
+                Err((None, error.msg))
+            }
         }
     }
 
-    /// What of the owner's tools the last build left out.
-    pub(super) fn left_out_tools(&self) -> Vec<String> {
-        fs::read(self.config.directory.join(TOOLS).join(NOTES))
-            .ok()
-            .and_then(|notes| serde_json::from_slice(&notes).ok())
-            .unwrap_or_default()
-    }
-
     /// The toolchain the project pins at the commit `work` starts from.
-    pub(super) async fn pinned_toolchain(&self, work: &Work) -> Option<String> {
+    pub(super) async fn pinned_toolchain(
+        &self,
+        work: &Work,
+        budget: Option<Budget>,
+    ) -> Option<String> {
         for name in PIN_FILES {
+            if out_of_tools(budget) {
+                return None;
+            }
             let file = format!("{}:{name}", work.checkout.commit);
-            let allowed = self.config.build_deadline;
+            let allowed = self.part_limit(budget);
             let size = git_blob(work, allowed, &["cat-file", "-s", &file]).await;
             let Some(size) = size.and_then(|size| size.trim().parse::<u64>().ok()) else {
                 continue;
@@ -1821,6 +1902,17 @@ fn say_left_out(name: &str, parts: &[Part], notes: &mut Vec<String>) {
     notes.push(format!("not in the sandbox, of {name}: {said}"));
 }
 
+/// The doubled backstop of a part of `allowed`, capped by `budget`.
+fn backstop_limit(budget: Option<Budget>, allowed: Duration) -> Duration {
+    let doubled = allowed.saturating_mul(2);
+    budget.map_or(doubled, |budget| budget.tools_cap(doubled))
+}
+
+/// Whether `budget` leaves no time for more tool work.
+fn out_of_tools(budget: Option<Budget>) -> bool {
+    budget.is_some_and(|budget| budget.tools_remaining().is_zero())
+}
+
 /// What `git` prints of the repository of `work`, or nothing when it has none
 /// to print.
 async fn git_blob(work: &Work, allowed: Duration, arguments: &[&str]) -> Option<String> {
@@ -1864,6 +1956,35 @@ fn remove_tree(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Removes what a failed write of the disk left, so that no half-written disk
+/// is taken for a built one.
+///
+/// The disk itself and the file the provider wrote it under are removed: the
+/// provider names the second one after the first, and the daemon owns the
+/// directory both lie in.
+fn remove_disk(directory: &Path, disk: &Path) {
+    let Some(stem) = disk
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+    else {
+        return;
+    };
+    for path in entries(directory).unwrap_or_default() {
+        let Some(name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        if !name.starts_with(stem.as_str()) {
+            continue;
+        }
+        if let Err(error) = fs::remove_file(&path) {
+            tracing::warn!(disk = %path.display(), %error, "the disk of a tool that failed is kept");
+        }
+    }
+}
+
 /// Nothing goes while a record cannot be read.
 fn prune(directory: &Path, instances: &Path) -> io::Result<()> {
     let mut named = HashSet::new();
@@ -1900,7 +2021,9 @@ fn prune(directory: &Path, instances: &Path) -> io::Result<()> {
     }
     named.extend(newest.into_values().map(|(_, path)| path));
     for path in entries(directory)? {
-        if named.contains(&path) || path.ends_with(NOTES) {
+        // What a create and a status read say of the tools stays: the notes of
+        // what is left out, and the cached probe of what does not start.
+        if named.contains(&path) || path.ends_with(NOTES) || path.ends_with(PROBE) {
             continue;
         }
         if path.is_dir() {

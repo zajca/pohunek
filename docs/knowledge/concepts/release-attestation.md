@@ -23,7 +23,7 @@ Implemented in `crates/xtask/src/attestation.rs`.
 | `runtime`, `package_id` | Runtime id and package id of the package descriptor. |
 | `commit` | The full 40-character lowercase hex commit the artifacts were built from. |
 | `target`, `platform` | The core target triple. `platform` is the string the daemon reports as its host platform; the two are equal today. |
-| `binary_set_digest` | Digest of the three core executables (see below). |
+| `binary_set_digest` | Digest of the target's executable set (three core executables, or five on x86_64 Linux; see below). |
 | `package_digest` | `sha256:` plus the SHA-256 of the package archive bytes (the [package digest](runtime-package-archive.md)). |
 | `upstream_lock_digest` | `sha256:` plus the SHA-256 of `compat/<runtime>/compatibility-lock.json`. |
 | `suite_version` | The `suite_version` of `compat/matrix.json`. |
@@ -34,12 +34,26 @@ mode 0644, byte-identical on rerun.
 
 ## Binary-set digest
 
-`sha256:<hex>` of the SHA-256 over `pohunek-binary-set-v1\n` followed, for
-`pohunek`, `pohunek-sessiond` and `pohunekd` in ascending byte order, by
-`<name>\0<64 lowercase hex SHA-256 of the file bytes>\n`. The file set is the
-installer's `BINARIES` list. A directory missing one of them, or holding a
-symbolic link or non-regular file in its place, is refused. The catalog's
-`release.binary_sets` carries the same digest per target.
+`sha256:<hex>` of the SHA-256 over a domain separator followed, for each
+executable of the target's set in ascending byte order, by
+`<name>\0<64 lowercase hex SHA-256 of the file bytes>\n`.
+
+The set and domain are target-aware:
+
+- Every target except `x86_64-*-linux-*` uses the three-executable v1 set
+  `pohunek`, `pohunek-sessiond`, `pohunekd` (the installer's `BINARIES` list)
+  under the domain `pohunek-binary-set-v1\n`. That digest is unchanged byte
+  for byte.
+- `x86_64-*-linux-*` targets (GNU and MUSL) use the five-executable v2 set:
+  the same three programs plus the sandbox helpers `pohunek-sandbox` and
+  `pohunek-sandbox-guest`, under the domain `pohunek-binary-set-v2\n`. The
+  sorted names are `pohunek`, `pohunek-sandbox`, `pohunek-sandbox-guest`,
+  `pohunek-sessiond`, `pohunekd`.
+
+A directory missing one of the target's executables (including a sandbox
+helper on x86_64 Linux), or holding a symbolic link or non-regular file in its
+place, is refused. The catalog's `release.binary_sets` carries the same digest
+per target.
 
 ## Matrix file
 

@@ -18,7 +18,10 @@ use protocol::ProtocolError;
 
 use super::super::diff::session_diff_failed;
 use crate::sandbox_host::limit_result_git;
-use crate::worktree::{run_output_bounded, scoped_git_command, GitScope, GIT_COMMAND_TIMEOUT};
+use crate::worktree::{
+    run_output_bounded, run_output_bounded_with_input, scoped_git_command, GitScope,
+    GIT_COMMAND_TIMEOUT,
+};
 
 /// Longest a git that lists or compares whole trees may take.
 const LIST_TIMEOUT: Duration = Duration::from_mins(2);
@@ -128,6 +131,20 @@ pub(super) fn owner_output(
     let mut command = owner_command(repository, scope).map_err(failed)?;
     command.args(args);
     run_output_bounded(command, GIT_COMMAND_TIMEOUT).map_err(failed)
+}
+
+/// Runs [`owner_command`] with `args`, feeding `input` to its stdin.
+pub(super) fn owner_input(
+    repository: &Path,
+    scope: &GitScope,
+    args: &[&str],
+    input: &[u8],
+) -> Result<Output, ProtocolError> {
+    let failed =
+        |message: String| session_diff_failed(&format!("git {}: {message}", args.join(" ")));
+    let mut command = owner_command(repository, scope).map_err(failed)?;
+    command.args(args);
+    run_output_bounded_with_input(command, GIT_COMMAND_TIMEOUT, input).map_err(failed)
 }
 
 /// Said where [`AutoRun::incomplete`] is.

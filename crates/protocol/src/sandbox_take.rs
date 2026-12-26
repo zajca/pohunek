@@ -83,6 +83,9 @@ pub enum SandboxTakeOutcome {
     Created,
     /// The branch was fast-forwarded.
     FastForwarded,
+    /// The branch held the uncommitted files of an earlier take; those were
+    /// replaced by the commit now taken.
+    Replaced,
     /// The branch already holds the work.
     AlreadyTaken,
     /// There is nothing to take with these parameters.

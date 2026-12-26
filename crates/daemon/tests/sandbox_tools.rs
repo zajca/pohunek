@@ -17,9 +17,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use pohunek_daemon::sandbox_host::{SandboxHost, Work, TOOL_SPARE_BYTES};
+use pohunek_sandbox::egress::{Policy, WEB_PORTS};
 use pohunek_sandbox::Checkout;
 use pohunek_test_support::process_env::{in_own_process, ProcessEnv};
-use protocol::{method, SessionNewResult, SessionWarningKind};
+use protocol::{method, SandboxNetwork, SessionInfo, SessionNewResult, SessionWarningKind};
 use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
 use serde_json::json;
 
@@ -89,6 +90,64 @@ const TOOL_FILES: &[&str] = &[
 fn write(path: &Path, content: &str) {
     std::fs::create_dir_all(path.parent().expect("a file has a folder")).expect("create a folder");
     std::fs::write(path, content).expect("write a file");
+}
+
+/// Writes `content` to `path` as a program that may be run.
+fn executable(path: &Path, content: &[u8]) {
+    write(path, "");
+    std::fs::write(path, content).expect("write a program");
+    std::fs::set_permissions(
+        path,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .expect("make the program run");
+}
+
+/// A little-endian 64-bit `ELF` whose `PT_INTERP` names an interpreter that is
+/// not on the machine: the kernel refuses it, as it refuses a program built
+/// against a loader the image does not hold.
+fn elf_with_a_missing_interpreter(interpreter: &str) -> Vec<u8> {
+    // The file header, then one program header for the interpreter and one
+    // that maps the whole file; the interpreter comes after both.
+    const HEADER: u64 = 64;
+    const ENTRY: u64 = 56;
+    const INTERPRETER_AT: u64 = HEADER + 2 * ENTRY;
+    let interpreter = interpreter.as_bytes();
+    let interpreter_size = u64::try_from(interpreter.len()).expect("a short name") + 1;
+    let whole = INTERPRETER_AT + interpreter_size;
+    let mut image = Vec::new();
+    image.extend_from_slice(b"\x7fELF");
+    image.extend_from_slice(&[2, 1, 1, 0]);
+    image.extend_from_slice(&[0; 8]);
+    // The identity of the file: a program for x86_64 without a section table.
+    image.extend_from_slice(&2_u16.to_le_bytes());
+    image.extend_from_slice(&62_u16.to_le_bytes());
+    image.extend_from_slice(&1_u32.to_le_bytes());
+    image.extend_from_slice(&0_u64.to_le_bytes());
+    image.extend_from_slice(&HEADER.to_le_bytes());
+    image.extend_from_slice(&0_u64.to_le_bytes());
+    image.extend_from_slice(&0_u32.to_le_bytes());
+    image.extend_from_slice(&64_u16.to_le_bytes());
+    image.extend_from_slice(&56_u16.to_le_bytes());
+    image.extend_from_slice(&2_u16.to_le_bytes());
+    for field in [0_u16, 0, 0] {
+        image.extend_from_slice(&field.to_le_bytes());
+    }
+    // `PT_INTERP`: the loader the kernel has to start first.
+    image.extend_from_slice(&3_u32.to_le_bytes());
+    image.extend_from_slice(&0_u32.to_le_bytes());
+    for field in [INTERPRETER_AT, 0, 0, interpreter_size, interpreter_size, 1] {
+        image.extend_from_slice(&field.to_le_bytes());
+    }
+    // `PT_LOAD`: the file itself, readable and runnable.
+    image.extend_from_slice(&1_u32.to_le_bytes());
+    image.extend_from_slice(&5_u32.to_le_bytes());
+    for field in [0_u64, 0x40_0000, 0x40_0000, whole, whole, 0x1000] {
+        image.extend_from_slice(&field.to_le_bytes());
+    }
+    image.extend_from_slice(interpreter);
+    image.push(0);
+    image
 }
 
 /// A session on a daemon whose `[sandbox] read` is `read`, which ran `script`
@@ -474,7 +533,8 @@ async fn a_folder_that_does_not_answer_costs_no_other() {
     settings.read = vec![stalled.clone(), good];
     // Ends the wait for the folder that never answers. What else this host
     // does is to look at a few small files and at disks that are there.
-    settings.build_deadline = Duration::from_secs(30);
+    settings.create_budget = Duration::from_secs(60);
+    settings.part_deadline = Duration::from_secs(10);
     let prepared = SandboxHost::new(settings)
         .prepare("s-01UNANSWERED", &work)
         .await;
@@ -928,4 +988,174 @@ async fn a_folder_inside_a_tool_that_does_not_fit_arrives() {
         !notes.iter().any(|note| note.contains("covers already")),
         "{notes:?}"
     );
+}
+
+/// The failures the probe kept for the Rust tool disk, as the file holds them.
+fn probed_failures(cache: &serde_json::Value) -> Vec<serde_json::Value> {
+    assert_eq!(cache["format"], 1, "{cache}");
+    let disk = &cache["disks"][0];
+    assert_eq!(disk["tool"], "rust", "{cache}");
+    disk["failed"]
+        .as_array()
+        .expect("the failures of the disk")
+        .clone()
+}
+
+/// Whether the failures name `program`, and not one of `starts`.
+fn names_only(failed: &[serde_json::Value], program: &str) {
+    let named: Vec<&str> = failed
+        .iter()
+        .filter_map(|failure| failure["program"].as_str())
+        .collect();
+    assert!(
+        named.iter().any(|named| named.ends_with(program)),
+        "{program} is named: {named:?}"
+    );
+    for starts in ["/works", "/linked"] {
+        assert!(
+            !named.iter().any(|named| named.ends_with(starts)),
+            "a program that starts is no failure: {named:?}"
+        );
+    }
+}
+
+/// How many notes of `left_out` name `needle` as a program that did not start.
+fn notes_of(left_out: &[String], needle: &str) -> usize {
+    left_out
+        .iter()
+        .filter(|note| note.contains("did not start") && note.contains(needle))
+        .count()
+}
+
+/// A program that does not start in the machine is named by the file the probe
+/// keeps and by `sandbox.status`; a program that starts, and one the probe
+/// reaches through a link, are named by neither.
+#[tokio::test]
+async fn the_tool_probe_names_the_programs_that_do_not_start_in_the_machine() {
+    let Some(files) = machine_files() else {
+        return;
+    };
+    let [kernel, rootfs, monitor, helper, guest, supervisor] = files;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let bins = directory.path().join("home/.cargo/bin");
+    std::fs::create_dir_all(&bins).expect("create the folder of programs");
+    // A program that starts and answers.
+    executable(&bins.join("works"), b"#!/bin/sh\nexit 0\n");
+    // The same program behind a link, which the probe follows.
+    std::os::unix::fs::symlink(bins.join("works"), bins.join("linked")).expect("link a program");
+    // A program the kernel refuses for the loader it names.
+    let elf = elf_with_a_missing_interpreter("/nonexistent/ld-pohunek-scenario.so.1");
+    executable(&bins.join("no-interpreter"), &elf);
+    // A program whose shared library is not beside it.
+    executable(
+        &bins.join("missing-library"),
+        b"#!/bin/sh\necho 'tool: error while loading shared libraries: libmissing.so.1: \
+          cannot open shared object file: No such file or directory' >&2\nexit 1\n",
+    );
+
+    let servers = spawn_servers_configured("probe", Some(""), |_config| {}).await;
+    let mut local = connect_unix(&servers.socket).await;
+    servers
+        .registry
+        .enable_sandbox(config(directory.path(), supervisor, guest));
+    set_up(
+        &mut local,
+        directory.path(),
+        [&monitor, &helper, &rootfs, &kernel],
+    )
+    .await;
+
+    let cache: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(directory.path().join("sandbox/tools/probe.json"))
+            .expect("the probe keeps what it found"),
+    )
+    .expect("the file of the probe is JSON");
+    let failed = probed_failures(&cache);
+    names_only(&failed, "/home/.cargo/bin/no-interpreter");
+    names_only(&failed, "/home/.cargo/bin/missing-library");
+    assert!(
+        failed
+            .iter()
+            .any(|failure| failure["library"] == "libmissing.so.1"),
+        "the library the loader could not open is named: {failed:?}"
+    );
+
+    let status: protocol::SandboxStatus =
+        call(&mut local, method::SANDBOX_STATUS, json!(null)).await;
+    let left_out = &status.tools_left_out;
+    assert_eq!(notes_of(left_out, "bin/no-interpreter"), 1, "{left_out:?}");
+    assert_eq!(notes_of(left_out, "bin/missing-library"), 1, "{left_out:?}");
+    assert!(
+        left_out.iter().any(|note| note.contains("libmissing.so.1")),
+        "{left_out:?}"
+    );
+    for starts in ["bin/works", "bin/linked"] {
+        assert_eq!(notes_of(left_out, starts), 0, "{left_out:?}");
+    }
+}
+
+/// A host that names what a machine may reach records the session as one that
+/// reaches only those names, in the answer that starts it and in the list.
+#[tokio::test]
+async fn a_session_of_a_listed_network_is_recorded_as_one() {
+    let Some(files) = machine_files() else {
+        return;
+    };
+    let [kernel, rootfs, monitor, helper, guest, supervisor] = files;
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let worktrees = directory.path().join("worktrees");
+    let servers = spawn_servers_configured("listed", Some(""), |config| {
+        config.worktree_root = Some(worktrees);
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    let mut host = config(directory.path(), supervisor, guest);
+    host.network = Policy {
+        ports: WEB_PORTS.to_vec(),
+        names: Some(vec!["example.com".to_owned()]),
+    };
+    servers.registry.enable_sandbox(host);
+    set_up(
+        &mut local,
+        directory.path(),
+        [&monitor, &helper, &rootfs, &kernel],
+    )
+    .await;
+    let repository = host_repository(directory.path());
+    let created: SessionNewResult = call(
+        &mut local,
+        method::SESSION_NEW,
+        json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true,
+               "repo": repository, "name": "listed"}),
+    )
+    .await;
+    let session = created.session;
+    assert_eq!(
+        session
+            .sandbox
+            .as_ref()
+            .expect("a sandboxed session")
+            .network,
+        SandboxNetwork::List
+    );
+
+    let listed: Vec<SessionInfo> = call(&mut local, method::SESSION_LIST, json!({})).await;
+    let listed = listed
+        .iter()
+        .find(|listed| listed.id == session.id)
+        .expect("the session is listed");
+    assert_eq!(
+        listed
+            .sandbox
+            .as_ref()
+            .expect("a sandboxed session")
+            .network,
+        SandboxNetwork::List
+    );
+    let _: serde_json::Value = call(
+        &mut local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session.id}),
+    )
+    .await;
 }

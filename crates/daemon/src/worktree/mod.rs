@@ -85,7 +85,7 @@ pub(crate) use hook_gate::{
 pub(crate) use hook_review::{
     hook_places, LazyFetch, Object as RepositoryObject, RepositoryReader,
 };
-pub(crate) use remote::note_backup;
+pub(crate) use remote::{branch_holder, note_backup, Holder};
 use remote::{create_remote_worktree, plan_remote_branch, verify_start, RemotePlan};
 pub(crate) use removal::{PruneRequest, RemovalLimit, RemoveOne};
 pub(crate) use repo_hook_permission::shell_word;
@@ -2683,6 +2683,10 @@ fn run_command(cmd: Command) -> Result<String, String> {
 pub(crate) fn run_output_bounded(cmd: Command, timeout: Duration) -> Result<Output, String> {
     run_output_bounded_then(cmd, timeout, OutputPolicy::Complete, || {})
 }
+
+/// [`run_output_bounded`] with `input` fed to the command's stdin before it is
+/// closed. `input` must fit the pipe buffer it is written to (a few lines).
+pub(crate) use git_output::run_output_bounded_with_input;
 
 /// Whether a caller can act on the exit status without complete output.
 #[derive(Clone, Copy)]

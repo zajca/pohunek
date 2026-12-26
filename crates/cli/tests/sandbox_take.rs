@@ -62,7 +62,24 @@ fn answered(outcome: &str, uncommitted: bool) -> Value {
     })
 }
 
-fn reply(request: &Request, takes: &Takes) -> Option<Value> {
+/// A `sandbox.take` answer that replaced the snapshot of an earlier take.
+fn replaced() -> Value {
+    let old = "d".repeat(40);
+    let empty = json!({"names": [], "omitted": 0});
+    json!({
+        "outcome": "replaced",
+        "branch": "sandbox/taker",
+        "state": {"commit": "a".repeat(40), "branch_at": old},
+        "tip": "e".repeat(40),
+        "commits": 1,
+        "uncommitted": empty,
+        "auto_run": empty,
+        "auto_run_uncommitted": empty,
+        "notes": [format!("Previous snapshot {old} was replaced.")]
+    })
+}
+
+fn reply(request: &Request, takes: &Takes, replace: bool) -> Option<Value> {
     let session = json!({
         "id": SESSION,
         "agent": "shell",
@@ -97,13 +114,17 @@ fn reply(request: &Request, takes: &Takes) -> Option<Value> {
             let preview = params["preview"] == json!(true);
             let uncommitted = params["uncommitted"] == json!(true);
             takes.lock().expect("the takes").push(params);
-            answered(if preview { "preview" } else { "created" }, uncommitted)
+            if replace {
+                replaced()
+            } else {
+                answered(if preview { "preview" } else { "created" }, uncommitted)
+            }
         }
         _ => return None,
     })
 }
 
-fn serve_connection(stream: UnixStream, takes: &Takes) {
+fn serve_connection(stream: UnixStream, takes: &Takes, replace: bool) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     loop {
@@ -112,7 +133,7 @@ fn serve_connection(stream: UnixStream, takes: &Takes) {
             return;
         }
         let request: Request = serde_json::from_str(line.trim_end()).expect("parse a request");
-        let value = reply(&request, takes)
+        let value = reply(&request, takes, replace)
             .unwrap_or_else(|| panic!("unexpected request {}", request.method()));
         let response =
             Response::ok(PROTOCOL_VERSION, request.id(), value).expect("a valid response");
@@ -126,6 +147,15 @@ fn serve_connection(stream: UnixStream, takes: &Takes) {
 }
 
 fn serve(env: &TestEnv) -> Takes {
+    serve_with(env, false)
+}
+
+/// A daemon whose takes answer that they replaced an earlier snapshot.
+fn serve_replaced(env: &TestEnv) -> Takes {
+    serve_with(env, true)
+}
+
+fn serve_with(env: &TestEnv, replace: bool) -> Takes {
     let root = env.root().to_path_buf();
     for directory in ["run/pohunek", "state/pohunek", "config", "home"] {
         fs::create_dir_all(root.join(directory)).expect("create the test directory");
@@ -145,7 +175,7 @@ fn serve(env: &TestEnv) -> Takes {
         for stream in listener.incoming() {
             let stream = stream.expect("accept a fixture connection");
             let takes = Arc::clone(&recorded);
-            thread::spawn(move || serve_connection(stream, &takes));
+            thread::spawn(move || serve_connection(stream, &takes, replace));
         }
     });
     takes
@@ -334,4 +364,27 @@ fn a_take_is_held_to_the_state_the_owner_names() {
     let (shown, takes) = on_a_terminal(&["sandbox", "take", SESSION, "--expect", "nothing"], &[]);
     assert!(shown.contains("as a refusal prints it"), "{shown}");
     assert_eq!(takes, Vec::<Value>::new());
+}
+
+#[test]
+fn replaced_outcome_prints_the_old_snapshot_id() {
+    let env = TestEnv::new().expect("create the hermetic test environment");
+    serve_replaced(&env);
+    let output = env
+        .command(pohunek_test_support::bin_exe("pohunek"))
+        .args(["sandbox", "take", SESSION, "--accept-auto-run-files"])
+        .output()
+        .expect("run pohunek");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("Replaced branch sandbox/taker (1 commits)."),
+        "{stdout:?}"
+    );
+    let old = "d".repeat(40);
+    assert!(
+        stderr.contains(&format!("Previous snapshot {old} was replaced.")),
+        "{stderr:?}"
+    );
 }

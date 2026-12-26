@@ -8,7 +8,6 @@
 # raised: crates/cli-daemon-tests/tests/codex_package.rs 5540 #2762 moved unchanged from crates/cli/tests/codex_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 1.x and 2.x as different majors than min and refuses them; #1563 the parity check sets the package-only [transfer] table aside
 # raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
 # raised: crates/cli/src/service/engine_tests.rs 13442 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439; #1563 a session literal of a fixture carries custody; #1563 the session view fixture names the preparation
-# raised: crates/daemon/src/session/mod.rs 11556 #1563 the registry holds the custody of each session, the limits of a move, the streams of incoming parts and the directory of the move data; #1563 the registry signals each written move record to the settlement; #1563 wires the source of a move and its switch; #1563 the registry holds where the notices of requested moves go; #1563 declares the module of the note a move leaves the agent; #1563 declares the first-screen watch module; #1563 declares the preparation modules; #1563 the persisted record drops the preparation view and a rebuilt entry carries it; #1563 a test hold parks the start of a moved session; #1563 a removal notes that newer work of another host is gone; #1563 counts the written move steps a driver is judged by
 # raised: crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252 #424 the scenario drives a note for a packaged agent
 # raised: crates/daemon/src/session/reconcile.rs 3477 #2929 the connect error classification covers the refused sandbox launch; #1563 the startup pass settles moves, stops the runtime of a copy that keeps no agent and keeps a moved session terminal
 # raised: crates/daemon/src/session/reconcile/tests.rs 19258 #424 the prepared-recovery literal carries the lost snapshot; #2929 three worker launch literals name the sandbox launch; #1563 the session literals of the fixtures carry custody; #1563 the session view fixtures name the preparation
@@ -17,7 +16,6 @@
 # raised: crates/daemon/tests/package_methods.rs 7089 #2917 the forward-compatible and deny-listed scenarios drive the probe end to end; #2937 the resume helpers serve a hook scenario too
 # raised: crates/protocol/src/session.rs 5318 #1563 the session view shows what was sent ahead of a move
 # raised: crates/protocol/tests/roundtrip.rs 6911 #1563 the roundtrip fixture names the preparation
-# raised: crates/service-config/src/lib.rs 4358 #1563 the [move] table lives in move_limits.rs; these lines wire its field
 # raised: crates/service-config/tests/service_config.rs 3539 #1563 one required ConfigSpec field
 crates/cli-daemon-tests/tests/claude_package.rs 6311
 crates/cli-daemon-tests/tests/codex_package.rs 5540
@@ -35,7 +33,7 @@ crates/daemon/src/integration/removal_tests.rs 3471
 crates/daemon/src/integration/worker_hook_tests.rs 8571
 crates/daemon/src/packages/ensure.rs 3466
 crates/daemon/src/runtime/client.rs 4165
-crates/daemon/src/session/mod.rs 11556
+crates/daemon/src/session/mod.rs 11484
 crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252
 crates/daemon/src/session/reconcile.rs 3477
 crates/daemon/src/session/reconcile/tests.rs 19258
@@ -50,7 +48,7 @@ crates/daemon/tests/upgrade_preflight.rs 3999
 crates/platform/src/filesystem.rs 5810
 crates/protocol/src/session.rs 5318
 crates/protocol/tests/roundtrip.rs 6911
-crates/service-config/src/lib.rs 4358
+crates/service-config/src/lib.rs 4307
 crates/service-config/tests/service_config.rs 3539
 crates/session-worker/src/pty.rs 5341
 crates/session-worker/src/server.rs 11209

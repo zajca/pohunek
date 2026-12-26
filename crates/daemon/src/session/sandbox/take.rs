@@ -25,7 +25,7 @@ use protocol::{
 use super::super::{runtime_error, session_not_found, SessionRegistry};
 use super::not_startable;
 use super::refuse_head_as_branch;
-use super::repository::{owner_command, owner_output};
+use super::repository::{owner_command, owner_input, owner_output};
 use super::repository::{shell_word, AutoRun, ResultRepository, OUTSIDE_NOTE, UNFOLLOWED_NOTE};
 use super::results::missing;
 use crate::sandbox_host::{limit_result_git, RESULT_REF, SNAPSHOT_REF};
@@ -142,13 +142,7 @@ impl SessionRegistry {
             .await
             .map_err(|error| failed(format!("the task panicked: {error}")))??;
         if let Some(taken) = taken {
-            // The branch is written already: an error would deny that.
-            if let Err(error) = self.record_taken(&id, taken).await {
-                result.notes.push(format!(
-                    "that this was taken is not recorded: {}",
-                    error.msg.escape_debug()
-                ));
-            }
+            apply_record_taken(&mut result, self.record_taken(&id, taken).await);
         }
         result.notes.extend(stale);
         Ok(result)
@@ -224,6 +218,7 @@ impl Take {
                 && taken.snapshot.is_some()
                 && taken.snapshot == branch_at
         });
+        let replaces_at = self.replaceable(branch_at.as_deref(), &tip)?;
         let offers_more = params.preview && earlier.is_none() && self.untaken(result);
         if (branch_at.as_deref() == Some(tip.as_str()) && !offers_more) || earlier.is_some() {
             answer.outcome = SandboxTakeOutcome::AlreadyTaken;
@@ -231,7 +226,7 @@ impl Take {
             let record = (!params.preview && earlier.is_none()).then_some(take_record);
             return Ok((answer, record));
         }
-        self.require_writable(branch_at.as_deref(), &tip)?;
+        self.require_writable(branch_at.as_deref(), &tip, replaces_at.is_some())?;
         if params.preview {
             answer.outcome = SandboxTakeOutcome::Preview;
             return Ok((answer, None));
@@ -252,13 +247,50 @@ impl Take {
             let behind = behind[usize::from(included.is_some())];
             return Err(self.needs_confirmation(flagged, &state, included.is_some(), behind));
         }
-        self.write(included.is_some(), &tip)?;
-        answer.outcome = if branch_at.is_some() {
-            SandboxTakeOutcome::FastForwarded
-        } else {
-            SandboxTakeOutcome::Created
-        };
+        self.write_answer(
+            &mut answer,
+            &tip,
+            included.is_some(),
+            replaces_at,
+            branch_at.is_some(),
+            result,
+        )?;
         Ok((answer, Some(take_record)))
+    }
+
+    /// Writes `tip` to the branch: replaces the snapshot `replaces_at` names,
+    /// or creates or fast-forwards the branch, and fills in the outcome and
+    /// what a replacement says.
+    fn write_answer(
+        &self,
+        answer: &mut SandboxTakeResult,
+        tip: &str,
+        uncommitted: bool,
+        replaces_at: Option<String>,
+        existed: bool,
+        result: &SandboxResult,
+    ) -> Result<(), ProtocolError> {
+        if let Some(old) = replaces_at {
+            self.replace_tip(&old, tip, uncommitted)?;
+            answer.outcome = SandboxTakeOutcome::Replaced;
+            let mut note =
+                format!("the branch held the uncommitted files of an earlier take as `{old}`");
+            if result.snapshot.is_some() && !uncommitted {
+                note.push_str(
+                    "; those uncommitted files are no longer in the branch and `--uncommitted` \
+                     brings them",
+                );
+            }
+            answer.notes.push(note);
+        } else {
+            self.write(uncommitted, tip)?;
+            answer.outcome = if existed {
+                SandboxTakeOutcome::FastForwarded
+            } else {
+                SandboxTakeOutcome::Created
+            };
+        }
+        Ok(())
     }
 
     /// Refuses when the last export brought nothing and no earlier one holds
@@ -420,20 +452,134 @@ impl Take {
     }
 
     /// Refuses a branch that is in use, or holds what `tip` does not build on.
-    fn require_writable(&self, branch_at: Option<&str>, tip: &str) -> Result<(), ProtocolError> {
-        if self.checked_out()? {
-            return Err(ProtocolError::new(
+    fn require_writable(
+        &self,
+        branch_at: Option<&str>,
+        tip: &str,
+        replaces: bool,
+    ) -> Result<(), ProtocolError> {
+        self.require_unheld()?;
+        match branch_at {
+            Some(at) if !self.is_ancestor(at, tip)? && !replaces => Err(self.diverged(at)),
+            Some(_) => Ok(()),
+            None => self.require_free_name(),
+        }
+    }
+
+    /// Refuses a branch that `branch_holder` says a worktree holds: checked
+    /// out, or a rebase, a bisect or a `--update-refs` on it.
+    fn require_unheld(&self) -> Result<(), ProtocolError> {
+        let held = crate::worktree::branch_holder(&self.repository, &self.scope, &self.branch)
+            .map_err(failed)?;
+        match held {
+            None => Ok(()),
+            Some(crate::worktree::Holder::CheckedOut) => Err(ProtocolError::new(
                 ErrorClass::Runtime,
                 SANDBOX_BRANCH_CHECKED_OUT_CODE,
                 format!("branch {:?} is checked out in a worktree", self.branch),
                 Some("give another branch with `--branch`".to_owned()),
-            ));
+            )),
+            Some(crate::worktree::Holder::Operation(operation)) => Err(ProtocolError::new(
+                ErrorClass::Runtime,
+                SANDBOX_BRANCH_CHECKED_OUT_CODE,
+                format!(
+                    "branch {:?} is being {} in a worktree",
+                    self.branch,
+                    operation.participle()
+                ),
+                Some("give another branch with `--branch`".to_owned()),
+            )),
         }
-        match branch_at {
-            Some(at) if !self.is_ancestor(at, tip)? => Err(self.diverged(at)),
-            Some(_) => Ok(()),
-            None => self.require_free_name(),
+    }
+
+    /// The snapshot id `branch_at` names when the branch may be replaced by a
+    /// later take: it names exactly the snapshot an earlier take wrote, and
+    /// the commit taken then is an ancestor of `tip`, so nothing taken before
+    /// is lost.
+    fn replaceable(
+        &self,
+        branch_at: Option<&str>,
+        tip: &str,
+    ) -> Result<Option<String>, ProtocolError> {
+        let Some(taken) = &self.sandbox.taken else {
+            return Ok(None);
+        };
+        let Some(snapshot) = taken.snapshot.clone() else {
+            return Ok(None);
+        };
+        if branch_at != Some(snapshot.as_str()) {
+            return Ok(None);
         }
+        if !self.is_ancestor(&taken.commit, tip)? {
+            return Ok(None);
+        }
+        Ok(Some(snapshot))
+    }
+
+    /// Replaces the branch at `old` with `tip` from the result repository:
+    /// fetches the source commit without a destination ref, re-checks that
+    /// nothing holds the branch, then compare-and-swaps the branch in one
+    /// `update-ref --stdin` transaction. A lost race is
+    /// `sandbox_result_changed`, leaving the owner's branch untouched.
+    fn replace_tip(&self, old: &str, tip: &str, snapshot: bool) -> Result<(), ProtocolError> {
+        let source = if snapshot { SNAPSHOT_REF } else { RESULT_REF };
+        // git fetches the name, and the checks above were about the id.
+        let named = self.read_result(&["rev-parse", "--verify", "--quiet", source])?;
+        if String::from_utf8_lossy(&named).trim() != tip {
+            return Err(changed());
+        }
+        let results = self
+            .results
+            .directory
+            .to_str()
+            .ok_or_else(|| failed("the result repository's path is not UTF-8".to_owned()))?;
+        let mut command = owner_command(&self.repository, &self.scope).map_err(failed)?;
+        limit_result_git(&mut command);
+        command.args([
+            "-c",
+            "protocol.file.allow=always",
+            "-c",
+            "transfer.fsckObjects=true",
+            "-c",
+            "fetch.fsckObjects=true",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "fetch.writeCommitGraph=false",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--end-of-options",
+            results,
+            source,
+        ]);
+        let output = run_output_bounded(command, FETCH_TIMEOUT).map_err(failed)?;
+        if !output.status.success() {
+            return Err(git_failure(&output));
+        }
+        self.require_unheld()?;
+        let refname = self.full_branch();
+        let script = format!("start\nupdate {refname} {tip} {old}\nprepare\ncommit\n");
+        let output = owner_input(
+            &self.repository,
+            &self.scope,
+            &["update-ref", "--stdin"],
+            script.as_bytes(),
+        )?;
+        if output.status.success() {
+            return Ok(());
+        }
+        // A compare-and-swap that no longer matches means the branch moved
+        // after it was checked; the owner's branch is left as it was.
+        if self.branch_at()?.as_deref() == Some(old) {
+            return Err(git_failure(&output));
+        }
+        Err(changed())
     }
 
     /// Refuses a name that git cannot create beside the branches there are:
@@ -532,50 +678,6 @@ impl Take {
 
     fn branch_at(&self) -> Result<Option<String>, ProtocolError> {
         self.ref_at(&self.full_branch())
-    }
-
-    fn checked_out(&self) -> Result<bool, ProtocolError> {
-        let output = self.owner(&["worktree", "list", "--porcelain", "-z"])?;
-        if !output.status.success() {
-            return Err(git_failure(&output));
-        }
-        let line = format!("branch {}", self.full_branch());
-        let listed = output
-            .stdout
-            .split(|byte| *byte == 0)
-            .any(|field| field == line.as_bytes());
-        Ok(listed || self.rebasing()?)
-    }
-
-    /// Whether a worktree is rebasing the branch. It is listed as detached
-    /// then, and git refuses to move the branch all the same.
-    fn rebasing(&self) -> Result<bool, ProtocolError> {
-        let output = self.owner(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
-        if !output.status.success() {
-            return Err(git_failure(&output));
-        }
-        let common = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n'));
-        let mut directories = vec![common.clone()];
-        match std::fs::read_dir(common.join("worktrees")) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry.map_err(|error| failed(error.to_string()))?;
-                    directories.push(entry.path());
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(failed(error.to_string())),
-        }
-        let full = self.full_branch();
-        Ok(directories
-            .iter()
-            .flat_map(|directory| {
-                ["rebase-merge", "rebase-apply"]
-                    .map(|state| directory.join(state).join("head-name"))
-            })
-            .any(|path: PathBuf| {
-                std::fs::read_to_string(path).is_ok_and(|name| name.trim_end() == full)
-            }))
     }
 
     /// Whether the result repository holds `commit`.
@@ -769,6 +871,17 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
+/// Notes in `result` that recording a take failed: the branch is written
+/// already, so an error would deny that.
+fn apply_record_taken(result: &mut SandboxTakeResult, recorded: Result<(), ProtocolError>) {
+    if let Err(error) = recorded {
+        result.notes.push(format!(
+            "that this was taken is not recorded: {}",
+            error.msg.escape_debug()
+        ));
+    }
+}
+
 fn changed() -> ProtocolError {
     ProtocolError::new(
         ErrorClass::Runtime,
@@ -790,3 +903,7 @@ fn git_failure(output: &Output) -> ProtocolError {
             .to_string(),
     )
 }
+
+#[cfg(test)]
+#[path = "take_tests.rs"]
+mod tests;

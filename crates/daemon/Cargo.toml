@@ -97,6 +97,9 @@ pohunek-daemon = { path = ".", default-features = false, features = ["test-util"
 # debounce coordinator tests advance time deterministically instead of sleeping.
 tokio = { workspace = true, features = ["test-util"] }
 pohunek-test-support = { workspace = true, features = ["catalog"] }
+# The temporary directory of a scenario, which the scenario removes when it
+# ends.
+tempfile = { workspace = true }
 # The in-process worker's terminal-commit hold (`InProcessWorkerLauncher`).
 pohunek-session-worker = { workspace = true, features = ["test-util"] }
 # The machine scenario of a mount that does not answer takes its device from

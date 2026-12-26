@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 use ed25519_dalek::SigningKey;
 use package::KeyId;
 
-use crate::attestation::Fault as AttestationFault;
+use crate::attestation::{binary_set, Fault as AttestationFault};
 use crate::catalog::{anchor_to, hex, RootSpec};
 use crate::release::{Fault, InputClass, ReleaseError};
 use crate::release_tree::{extract_archive, sha256_bytes};
@@ -35,7 +35,6 @@ const MAC: &str = "aarch64-apple-darwin";
 const SIGNER_SEED: u8 = 21;
 const STRANGER_SEED: u8 = 22;
 const ROOT_WINDOW: (u64, u64) = (1_700_000_000, 2_000_000_000);
-const BINARIES: [&str; 3] = ["pohunekd", "pohunek", "pohunek-sessiond"];
 const MINIMUM_MACOS: &str = "14.0";
 
 /// `sequence` of version 1.2.3: `1 << 40 | 2 << 20 | 3`, computed by hand.
@@ -231,7 +230,7 @@ impl Fixture {
     }
 
     fn write_bins(&self, target: &str, tag: &str) {
-        for name in BINARIES {
+        for name in binary_set(target) {
             write_file(
                 &self.path("bins").join(target).join(name),
                 &binary_bytes(target, name, tag),
@@ -260,7 +259,7 @@ impl Fixture {
         let parent = self.path("trees").join(format!("daemon-{}", daemon.target));
         let _ = fs::remove_dir_all(&parent);
         let top = parent.join(&name);
-        for binary in BINARIES {
+        for binary in binary_set(daemon.target) {
             write_file(
                 &top.join(binary),
                 &binary_bytes(daemon.target, binary, daemon.tag),
@@ -302,7 +301,7 @@ impl Fixture {
         let lock: serde_json::Value =
             serde_json::from_slice(&fs::read(&lock_path).expect("lock")).expect("lock json");
         let package = self.input(&format!("pohunek-runtime-{runtime}-{VERSION}.tar.zst"));
-        let executables: serde_json::Map<String, serde_json::Value> = BINARIES
+        let executables: serde_json::Map<String, serde_json::Value> = binary_set(target)
             .iter()
             .map(|name| {
                 (

@@ -328,6 +328,15 @@ pub mod preflight;
 mod recovery_note;
 pub mod repo_hooks;
 pub mod runtimes;
+mod sandbox;
+
+use repo_hooks::{parse_required_hooks, parse_trusted_repositories, validate_required_hooks};
+use sandbox::SandboxSection;
+#[doc(inline)]
+pub use sandbox::{
+    SandboxConfigError, SandboxNetwork, SandboxSettings, DEFAULT_SANDBOX_CPUS,
+    DEFAULT_SANDBOX_DISK_MIB, DEFAULT_SANDBOX_MEMORY_MIB, DEFAULT_SANDBOX_PORTS,
+};
 
 use attach::RawAttach;
 #[doc(inline)]
@@ -1323,17 +1332,6 @@ impl RequiredHook {
     }
 }
 
-/// Every lifecycle hook event name, whether or not it can be required.
-const HOOK_EVENT_NAMES: [&str; 7] = [
-    "pre-create",
-    "post-create",
-    "pre-remove",
-    "post-remove",
-    "session-start",
-    "session-stop",
-    "agent-state",
-];
-
 /// Unvalidated values for [`ServiceConfig::new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigSpec {
@@ -1437,6 +1435,7 @@ pub struct ServiceConfig {
     attach_ownership: AttachOwnershipPolicy,
     recovery_note: RecoveryNoteSettings,
     move_limits: MoveLimits,
+    sandbox: SandboxSection,
     open_files: u64,
     unknown: UnknownKeys,
 }
@@ -1563,6 +1562,7 @@ impl ServiceConfig {
             attach_ownership: spec.attach_ownership,
             recovery_note: spec.recovery_note,
             move_limits: spec.move_limits,
+            sandbox: SandboxSection::defaults(),
             open_files: spec.open_files,
             unknown: UnknownKeys::default(),
         })
@@ -1697,6 +1697,7 @@ impl ServiceConfig {
         version.clone_into(&mut spec.active_version);
         let mut config = Self::new(spec)?;
         config.unknown = self.unknown.clone();
+        config.sandbox.clone_from(&self.sandbox);
         Ok(config)
     }
 
@@ -1713,6 +1714,7 @@ impl ServiceConfig {
         spec.search_path = search_path;
         let mut config = Self::new(spec)?;
         config.unknown = self.unknown.clone();
+        config.sandbox.clone_from(&self.sandbox);
         Ok(config)
     }
 
@@ -1729,6 +1731,7 @@ impl ServiceConfig {
         spec.session_tmp_root = session_tmp_root;
         let mut config = Self::new(spec)?;
         config.unknown = self.unknown.clone();
+        config.sandbox.clone_from(&self.sandbox);
         Ok(config)
     }
 
@@ -1823,6 +1826,7 @@ impl ServiceConfig {
             attach: RawAttach::from(self.attach_ownership),
             recovery_note: RawRecoveryNote::from(&self.recovery_note),
             move_limits: RawMoveLimits::from(self.move_limits),
+            sandbox: self.sandbox.to_raw_table(),
             limits: RawLimits {
                 open_files: self.open_files,
             },
@@ -2107,6 +2111,11 @@ impl ServiceConfig {
         self.move_limits
     }
 
+    /// Returns the validated `[sandbox]` settings, or the failing key.
+    pub fn sandbox(&self) -> Result<&SandboxSettings, &SandboxConfigError> {
+        self.sandbox.settings()
+    }
+
     /// Returns the open-file limit for supervised jobs.
     #[must_use]
     pub fn open_files(&self) -> u64 {
@@ -2200,6 +2209,8 @@ struct RawConfig {
         skip_serializing_if = "RawMoveLimits::is_default"
     )]
     move_limits: RawMoveLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sandbox: Option<toml::Table>,
     limits: RawLimits,
 }
 
@@ -3106,6 +3117,7 @@ fn parse_upgrade_source_with(
                 attach: RawAttach::default(),
                 recovery_note: RawRecoveryNote::default(),
                 move_limits: RawMoveLimits::default(),
+                sandbox: None,
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 7);
@@ -3141,6 +3153,7 @@ fn parse_upgrade_source_with(
                 attach: RawAttach::default(),
                 recovery_note: RawRecoveryNote::default(),
                 move_limits: RawMoveLimits::default(),
+                sandbox: None,
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 2);
@@ -3176,6 +3189,7 @@ fn parse_upgrade_source_with(
                 attach: RawAttach::default(),
                 recovery_note: RawRecoveryNote::default(),
                 move_limits: RawMoveLimits::default(),
+                sandbox: None,
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 4);
@@ -3207,6 +3221,7 @@ fn parse_upgrade_source_with(
                 attach: RawAttach::default(),
                 recovery_note: RawRecoveryNote::default(),
                 move_limits: RawMoveLimits::default(),
+                sandbox: None,
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 5);
@@ -3238,6 +3253,7 @@ fn parse_upgrade_source_with(
                 attach: RawAttach::default(),
                 recovery_note: RawRecoveryNote::default(),
                 move_limits: RawMoveLimits::default(),
+                sandbox: None,
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 6);
@@ -3273,6 +3289,7 @@ fn parse_upgrade_source_with(
                 attach: RawAttach::default(),
                 recovery_note: RawRecoveryNote::default(),
                 move_limits: RawMoveLimits::default(),
+                sandbox: None,
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 3);
@@ -3365,6 +3382,7 @@ impl RawConfig {
             attach: RawAttach::known_keys_sample(),
             recovery_note: RawRecoveryNote::known_keys_sample(),
             move_limits: RawMoveLimits::known_keys_sample(),
+            sandbox: Some(sandbox::known_keys_sample()),
             limits: RawLimits { open_files: 0 },
         }
     }
@@ -3420,6 +3438,7 @@ impl UnknownScan<'_> {
             let known = shape.and_then(|shape| shape.get(name));
             let reported = display_key(name);
             match known {
+                Some(_) if parents.is_empty() && name == "sandbox" => {}
                 Some(toml::Value::Table(known_table)) => {
                     if let Some(child) = item.as_table_like() {
                         parents.push(name.to_owned());
@@ -3680,7 +3699,7 @@ fn config_from_raw(raw: RawConfig) -> Result<ServiceConfig, ConfigError> {
             });
         }
     }
-    ServiceConfig::new(ConfigSpec {
+    let mut config = ServiceConfig::new(ConfigSpec {
         prefix: PathBuf::from(raw.prefix),
         active_version: raw.active_version,
         uid: raw.namespace.uid,
@@ -3758,7 +3777,9 @@ fn config_from_raw(raw: RawConfig) -> Result<ServiceConfig, ConfigError> {
         },
         move_limits: raw.move_limits.typed()?,
         open_files: raw.limits.open_files,
-    })
+    })?;
+    config.sandbox = SandboxSection::parse(raw.sandbox.as_ref());
+    Ok(config)
 }
 
 /// Sanitized diagnostic for one TOML parse failure over `text`.
@@ -4203,78 +4224,6 @@ fn validate_keepalive_timing(keepalive: KeepaliveTiming) -> Result<(), ConfigErr
             min: u64::from(MIN_KEEPALIVE_COUNT),
             max: u64::from(MAX_KEEPALIVE_COUNT),
         });
-    }
-    Ok(())
-}
-
-/// Resolves the `hooks.required` entries to the events a release can require.
-///
-/// An entry that is no hook event fails without being echoed. A known event
-/// this release cannot require names itself in the error.
-fn parse_required_hooks(entries: &[String]) -> Result<Vec<RequiredHook>, ConfigError> {
-    entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| match entry.as_str() {
-            "post-create" => Ok(RequiredHook::PostCreate),
-            other => match HOOK_EVENT_NAMES.iter().find(|name| **name == other) {
-                Some(event) => Err(ConfigError::UnsupportedRequiredHook { index, event }),
-                None => Err(ConfigError::InvalidHookEvent { index }),
-            },
-        })
-        .collect()
-}
-
-/// Normalizes the `checkout_trust.trusted_repositories` entries to lower-case
-/// `owner/repo`.
-///
-/// An entry is a GitHub `owner/repo`: the owner is 1..=[`MAX_REPOSITORY_OWNER_BYTES`]
-/// ASCII letters, digits or hyphens, the repo 1..=[`MAX_REPOSITORY_NAME_BYTES`]
-/// ASCII letters, digits, `.`, `_` or `-`, and the repo is neither `.` nor `..` and does not end in `.git`.
-/// A rejected entry is reported by position, never echoed.
-fn parse_trusted_repositories(entries: &[String]) -> Result<Vec<String>, ConfigError> {
-    if entries.len() > MAX_TRUSTED_REPOSITORIES {
-        return Err(ConfigError::TooManyTrustedRepositories {
-            max: MAX_TRUSTED_REPOSITORIES,
-        });
-    }
-    let mut normalized: Vec<String> = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.iter().enumerate() {
-        let lowered = entry.to_ascii_lowercase();
-        let valid = lowered.split_once('/').is_some_and(|(owner, repo)| {
-            (1..=MAX_REPOSITORY_OWNER_BYTES).contains(&owner.len())
-                && owner
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                && (1..=MAX_REPOSITORY_NAME_BYTES).contains(&repo.len())
-                && repo
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-                && repo != "."
-                && repo != ".."
-                && !std::path::Path::new(repo)
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("git"))
-        });
-        if !valid {
-            return Err(ConfigError::InvalidTrustedRepository { index });
-        }
-        if let Some(first) = normalized.iter().position(|earlier| *earlier == lowered) {
-            return Err(ConfigError::DuplicateTrustedRepository { index, first });
-        }
-        normalized.push(lowered);
-    }
-    Ok(normalized)
-}
-
-/// Rejects an event listed twice in `hooks.required`.
-fn validate_required_hooks(hooks: &[RequiredHook]) -> Result<(), ConfigError> {
-    for (index, hook) in hooks.iter().enumerate() {
-        if let Some(first) = hooks.iter().position(|earlier| earlier == hook) {
-            if first != index {
-                return Err(ConfigError::DuplicateRequiredHook { index, first });
-            }
-        }
     }
     Ok(())
 }

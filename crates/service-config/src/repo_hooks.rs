@@ -16,6 +16,11 @@ use std::path::{Path, PathBuf};
 use protocol::RepoHookKind;
 use sha2::{Digest as _, Sha256};
 
+use crate::{
+    ConfigError, RequiredHook, MAX_REPOSITORY_NAME_BYTES, MAX_REPOSITORY_OWNER_BYTES,
+    MAX_TRUSTED_REPOSITORIES,
+};
+
 /// Largest script that can run, in bytes.
 ///
 /// A script is passed to `sh -c` as one argument, and Linux bounds one
@@ -193,4 +198,87 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+/// Every lifecycle hook event name, whether or not it can be required.
+const HOOK_EVENT_NAMES: [&str; 7] = [
+    "pre-create",
+    "post-create",
+    "pre-remove",
+    "post-remove",
+    "session-start",
+    "session-stop",
+    "agent-state",
+];
+
+/// Resolves the `hooks.required` entries to the events a release can require.
+///
+/// An entry that is no hook event fails without being echoed. A known event
+/// this release cannot require names itself in the error.
+pub(crate) fn parse_required_hooks(entries: &[String]) -> Result<Vec<RequiredHook>, ConfigError> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| match entry.as_str() {
+            "post-create" => Ok(RequiredHook::PostCreate),
+            other => match HOOK_EVENT_NAMES.iter().find(|name| **name == other) {
+                Some(event) => Err(ConfigError::UnsupportedRequiredHook { index, event }),
+                None => Err(ConfigError::InvalidHookEvent { index }),
+            },
+        })
+        .collect()
+}
+
+/// Normalizes the `checkout_trust.trusted_repositories` entries to lower-case
+/// `owner/repo`.
+///
+/// An entry is a GitHub `owner/repo`: the owner is 1..=[`MAX_REPOSITORY_OWNER_BYTES`]
+/// ASCII letters, digits or hyphens, the repo 1..=[`MAX_REPOSITORY_NAME_BYTES`]
+/// ASCII letters, digits, `.`, `_` or `-`, and the repo is neither `.` nor `..` and does not end in `.git`.
+/// A rejected entry is reported by position, never echoed.
+pub(crate) fn parse_trusted_repositories(entries: &[String]) -> Result<Vec<String>, ConfigError> {
+    if entries.len() > MAX_TRUSTED_REPOSITORIES {
+        return Err(ConfigError::TooManyTrustedRepositories {
+            max: MAX_TRUSTED_REPOSITORIES,
+        });
+    }
+    let mut normalized: Vec<String> = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let lowered = entry.to_ascii_lowercase();
+        let valid = lowered.split_once('/').is_some_and(|(owner, repo)| {
+            (1..=MAX_REPOSITORY_OWNER_BYTES).contains(&owner.len())
+                && owner
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && (1..=MAX_REPOSITORY_NAME_BYTES).contains(&repo.len())
+                && repo
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+                && repo != "."
+                && repo != ".."
+                && !std::path::Path::new(repo)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("git"))
+        });
+        if !valid {
+            return Err(ConfigError::InvalidTrustedRepository { index });
+        }
+        if let Some(first) = normalized.iter().position(|earlier| *earlier == lowered) {
+            return Err(ConfigError::DuplicateTrustedRepository { index, first });
+        }
+        normalized.push(lowered);
+    }
+    Ok(normalized)
+}
+
+/// Rejects an event listed twice in `hooks.required`.
+pub(crate) fn validate_required_hooks(hooks: &[RequiredHook]) -> Result<(), ConfigError> {
+    for (index, hook) in hooks.iter().enumerate() {
+        if let Some(first) = hooks.iter().position(|earlier| earlier == hook) {
+            if first != index {
+                return Err(ConfigError::DuplicateRequiredHook { index, first });
+            }
+        }
+    }
+    Ok(())
 }

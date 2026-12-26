@@ -25,6 +25,7 @@ use pohunek_sandbox::control::{
 };
 use pohunek_sandbox::gate::{report, Answer, CpuReport};
 use pohunek_sandbox::import::EXPORT_DEADLINE;
+use pohunek_sandbox::probe::{ToolProbeDisk, MAX_PROBE_MESSAGE_BYTES};
 use pohunek_sandbox::relay::MAX_HOOK_BYTES;
 use pohunek_sandbox::tools::ToolFolders;
 use pohunek_sandbox::{Checkout, VsockPort};
@@ -126,47 +127,71 @@ fn run() -> io::Result<()> {
         return Ok(());
     }
     let started = receive(&mut control, MAX_HOST_MESSAGE_BYTES)?;
-    let HostMessage::Start {
-        program,
-        size,
-        network,
-        checkout,
-        user,
-        tools,
-    } = started
-    else {
-        return Err(io::Error::other("the host sent no program to run"));
-    };
-    let outcome = serve(
-        &mut control,
-        &program,
-        size,
-        network,
-        checkout.as_ref(),
-        user.as_ref(),
-        &tools,
-    );
-    if let (Ok(_), Some(checkout)) = (&outcome, &checkout) {
-        // What the program left running would write on past the export, and
-        // the host would take the export for all there is.
-        end_other_processes();
-        // On the disk first: an export that overruns loses no write.
-        nix::unistd::sync();
-        export(checkout);
+    match started {
+        HostMessage::ProbeTools { disks } => probe(&mut control, &disks),
+        HostMessage::Start {
+            program,
+            size,
+            network,
+            checkout,
+            user,
+            tools,
+        } => {
+            let outcome = serve(
+                &mut control,
+                &program,
+                size,
+                network,
+                checkout.as_ref(),
+                user.as_ref(),
+                &tools,
+            );
+            if let (Ok(_), Some(checkout)) = (&outcome, &checkout) {
+                // What the program left running would write on past the export, and
+                // the host would take the export for all there is.
+                end_other_processes();
+                // On the disk first: an export that overruns loses no write.
+                nix::unistd::sync();
+                export(checkout);
+            }
+            let message = match outcome {
+                Ok((status, output_bytes)) => GuestMessage::Exited {
+                    status,
+                    output_bytes,
+                },
+                Err(error) => GuestMessage::Failed {
+                    reason: error.to_string(),
+                },
+            };
+            // Synced before the host learns of the end, so it may stop the machine.
+            nix::unistd::sync();
+            seal_session_disk();
+            send(&mut control, &message, MAX_GUEST_MESSAGE_BYTES)?;
+            // The host closes once it has read the message.
+            let mut rest = [0];
+            let _ = control.read(&mut rest);
+            Ok(())
+        }
+        _ => Err(io::Error::other("the host sent no program to run")),
     }
-    let message = match outcome {
-        Ok((status, output_bytes)) => GuestMessage::Exited {
-            status,
-            output_bytes,
-        },
-        Err(error) => GuestMessage::Failed {
-            reason: error.to_string(),
-        },
-    };
-    // Synced before the host learns of the end, so it may stop the machine.
-    nix::unistd::sync();
-    seal_session_disk();
-    send(&mut control, &message, MAX_GUEST_MESSAGE_BYTES)?;
+}
+
+/// Mounts the tool disks and tells the host which programs of their folders do
+/// not start.
+///
+/// The machine has no seed and no login: it reads the disks and starts the
+/// programs of their folders with `--version`.
+fn probe(control: &mut File, disks: &[ToolProbeDisk]) -> io::Result<()> {
+    let folders: Vec<ToolFolders> = disks.iter().map(|disk| disk.folders.clone()).collect();
+    // The root image comes first, the tool disks follow it.
+    enter_root(false, !folders.is_empty())?;
+    crate::tools::mount_tools(&folders, 1, None)?;
+    let failed = pohunek_sandbox::probe::probe_folders(disks);
+    send(
+        control,
+        &GuestMessage::ToolsProbed { failed },
+        MAX_PROBE_MESSAGE_BYTES,
+    )?;
     // The host closes once it has read the message.
     let mut rest = [0];
     let _ = control.read(&mut rest);
@@ -706,8 +731,10 @@ fn supervise(
                     export = Running::start(checkout, asked);
                 }
             }
-            // Only the first message starts a program.
-            Ok(HostMessage::Start { .. }) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // Only the first message starts a program; a probe belongs to no
+            // session.
+            Ok(HostMessage::Start { .. } | HostMessage::ProbeTools { .. })
+            | Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }

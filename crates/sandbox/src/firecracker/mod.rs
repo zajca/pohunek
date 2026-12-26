@@ -6,6 +6,7 @@
 
 mod export;
 mod instance;
+mod probe;
 mod processes;
 mod refusals;
 mod run;
@@ -31,6 +32,8 @@ use crate::artifact::{io_error, verify, Stamp};
 use crate::host::{jail_refusal, kernel_release, Vendor};
 use crate::import::{self, Answer, GitProgram};
 use crate::jail::{Access, Bubblewrap, Jail, JailError, JailKeeper};
+use crate::probe::ToolProbeFailure;
+use crate::tools::ToolDisk;
 use crate::{
     Artifact, InstanceId, LaunchCommand, Plan, Provider, Readiness, ReapOutcome, SandboxError,
     StopOutcome, VmLimits, MAX_CPUS, MAX_MEMORY_MIB,
@@ -526,6 +529,21 @@ impl Firecracker {
             initrd: self.images.initrd.clone(),
             ..existing.plan
         })
+    }
+
+    /// Asks which programs of the tool disks do not start.
+    ///
+    /// The machine boots with the root image and the tool disks, with no
+    /// network, no seed and no login: it only reads the disks and starts the
+    /// programs of their folders with `--version`. Only a program the loader
+    /// refuses is a failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError`] for a host that cannot run a machine, and
+    /// [`SandboxError::NotApplied`] for a guest that reported nothing.
+    pub fn probe_tools(&self, disks: &[ToolDisk]) -> Result<Vec<ToolProbeFailure>, SandboxError> {
+        probe::probe_tools(self, disks)
     }
 
     /// Ends an instance and removes its directory with the session disk. Disks

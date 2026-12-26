@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::firecracker::{Firecracker, Images};
 use crate::import::Answer;
+use crate::probe::ToolProbeFailure;
+use crate::tools::ToolDisk;
 use crate::{InstanceId, Plan, Readiness, ReapOutcome, SandboxError};
 
 /// Longest request read; a plan is far smaller.
@@ -85,6 +87,16 @@ pub enum Action {
         /// The instance.
         instance: InstanceId,
     },
+    /// Asks which programs of the tool disks do not start.
+    ///
+    /// The machine boots with the root image of the request and the tool disks
+    /// of this action, with no network, no seed and no login. Each program of
+    /// the folders of a disk is started with `--version`; only a program the
+    /// loader refuses is a failure.
+    ProbeTools {
+        /// The tool disks to probe.
+        disks: Vec<ToolDisk>,
+    },
 }
 
 /// What the daemon is told.
@@ -145,6 +157,11 @@ pub enum Reply {
     Failed {
         /// What happened.
         message: String,
+    },
+    /// What the probe found.
+    ToolsProbed {
+        /// The programs that did not start.
+        failed: Vec<ToolProbeFailure>,
     },
 }
 
@@ -225,6 +242,9 @@ fn answer(provider: &Firecracker, action: Action) -> Result<Reply, SandboxError>
         },
         Action::Remove { instance } => ended(provider.remove(&instance)?),
         Action::Reap { instance } => ended(provider.reap(&instance)?),
+        Action::ProbeTools { disks } => Reply::ToolsProbed {
+            failed: provider.probe_tools(&disks)?,
+        },
     })
 }
 

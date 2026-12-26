@@ -201,6 +201,9 @@ fn report(result: &SandboxTakeResult) {
         SandboxTakeOutcome::FastForwarded => {
             println!("Fast-forwarded branch {branch} ({commits} commits).");
         }
+        SandboxTakeOutcome::Replaced => {
+            println!("Replaced branch {branch} ({commits} commits).");
+        }
         SandboxTakeOutcome::AlreadyTaken => println!("Branch {branch} already holds the work."),
         SandboxTakeOutcome::Nothing => println!("Nothing to take."),
         SandboxTakeOutcome::Preview | SandboxTakeOutcome::Unknown => {
@@ -219,7 +222,9 @@ fn report(result: &SandboxTakeResult) {
     };
     let written = matches!(
         result.outcome,
-        SandboxTakeOutcome::Created | SandboxTakeOutcome::FastForwarded
+        SandboxTakeOutcome::Created
+            | SandboxTakeOutcome::FastForwarded
+            | SandboxTakeOutcome::Replaced
     );
     if written && accepted.total() > 0 {
         list(

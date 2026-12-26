@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::checkout::{Checkout, MAX_CHECKOUT_MESSAGE_BYTES};
+use crate::probe::{ToolProbeDisk, ToolProbeFailure};
 use crate::tools::ToolFolders;
 use crate::PlanError;
 
@@ -201,6 +202,14 @@ pub enum HostMessage {
         /// Milliseconds it has to exit.
         grace_ms: u64,
     },
+    /// Ask the guest which programs of the tool disks do not start.
+    ///
+    /// The machine has no network, no seed and no login: it only reads the
+    /// disks and starts the programs of their folders.
+    ProbeTools {
+        /// The tool disks to probe, in the order the machine carries them.
+        disks: Vec<ToolProbeDisk>,
+    },
 }
 
 /// What the guest tells the host. The host treats it as a claim.
@@ -220,6 +229,12 @@ pub enum GuestMessage {
     Failed {
         /// Why.
         reason: String,
+    },
+    /// The guest probed the tool disks and found the programs that do not
+    /// start.
+    ToolsProbed {
+        /// The programs that did not start.
+        failed: Vec<ToolProbeFailure>,
     },
 }
 

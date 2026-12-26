@@ -263,8 +263,8 @@ fn check_daemon_archive(
             "release version",
         ));
     }
-    let executables = executable_hashes(&top)?;
-    let binary_set = binary_set_digest(&executables)?;
+    let executables = executable_hashes(&top, &manifest.target)?;
+    let binary_set = binary_set_digest(&manifest.target, &executables)?;
     if release
         .binary_set_digest(&manifest.target)
         .map(package::Sha256Digest::as_str)

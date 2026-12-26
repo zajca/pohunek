@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
+use pohunek_sandbox::egress::Policy;
 use pohunek_sandbox::{Checkout, ExtraRef};
 use pohunek_worker_protocol::{BaseEnv, SandboxLaunch};
 use protocol::{
@@ -20,7 +21,7 @@ use super::sandbox::refuse_head_as_branch;
 use super::target::TargetResolution;
 use super::{runtime_error, SessionRegistry};
 use crate::agent::ResolvedAgent;
-use crate::sandbox_host::Work;
+use crate::sandbox_host::{Budget, Work};
 use crate::store::ProjectRecord;
 use crate::worktree::{StartPoint, WorktreeRequest};
 
@@ -47,13 +48,25 @@ pub(super) struct SandboxStart {
     pub(super) launch: SandboxLaunch,
 }
 
+/// What a session's machine reaches, as `policy` allows it.
+///
+/// A policy that names what may be reached is a list; a policy without names
+/// lets the machine reach the network, which the record says as `public`.
+pub(super) fn network_of(policy: &Policy) -> SandboxNetwork {
+    if policy.names.is_some() {
+        SandboxNetwork::List
+    } else {
+        SandboxNetwork::Public
+    }
+}
+
 /// The record of a sandboxed session before its instance is prepared, so that
 /// no record of it ever reads as a host session.
-pub(super) fn pending() -> SessionSandbox {
+pub(super) fn pending(network: SandboxNetwork) -> SessionSandbox {
     SessionSandbox {
         provider: SandboxProvider::Firecracker,
         kind: SandboxKind::Vm,
-        network: SandboxNetwork::Public,
+        network,
         attestation: SandboxAttestation::Channel,
         login: None,
         image: String::new(),
@@ -65,6 +78,17 @@ pub(super) fn pending() -> SessionSandbox {
         taken: None,
         refused: Vec::new(),
     }
+}
+
+/// [`pending`] for a session of `registry`: the network is what the policy of
+/// its host allows, or `public` when no host is configured.
+pub(super) fn pending_for(registry: &SessionRegistry) -> SessionSandbox {
+    pending(
+        registry
+            .sandbox_host()
+            .as_deref()
+            .map_or(SandboxNetwork::Public, |host| network_of(host.policy())),
+    )
 }
 
 /// The variables of `entries` a guest gets.
@@ -161,9 +185,11 @@ impl SessionRegistry {
         fallback_cwd: PathBuf,
         search_path: &crate::runtime::SearchPath,
         ask_repo_hooks: bool,
+        sandbox_budget: Option<Budget>,
     ) -> Result<TargetResolution, ProtocolError> {
         if params.sandbox {
-            self.sandbox_target(id, params, search_path).await
+            self.sandbox_target(id, params, search_path, sandbox_budget)
+                .await
         } else {
             self.resolve_target(id, params, fallback_cwd, search_path, ask_repo_hooks)
                 .await
@@ -179,13 +205,14 @@ impl SessionRegistry {
     pub(super) async fn require_ready_sandbox(
         &self,
         params: &SessionNewParams,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<Option<Budget>, ProtocolError> {
         let Some(host) = self.sandbox_host().filter(|_| params.sandbox) else {
-            return Ok(());
+            return Ok(None);
         };
-        let status = host.status_for_launch().await?;
+        let budget = host.start_budget();
+        let status = host.status_for_launch(Some(budget)).await?;
         if status.state == protocol::SandboxSetupState::Ready {
-            return Ok(());
+            return Ok(Some(budget));
         }
         Err(unavailable(
             status.what.as_deref().unwrap_or("the sandbox is not ready"),
@@ -237,6 +264,7 @@ impl SessionRegistry {
         id: &SessionId,
         params: &SessionNewParams,
         search_path: &crate::runtime::SearchPath,
+        budget: Option<Budget>,
     ) -> Result<TargetResolution, ProtocolError> {
         let host = self.sandbox_host().ok_or_else(|| {
             unavailable(
@@ -280,13 +308,14 @@ impl SessionRegistry {
         let path = path_of.worktree_path(&id.0, &repo, &branch)?;
         let checkout = guest_checkout(&git, &repo, &path, &branch, &start).await?;
         let prepared = host
-            .prepare(
+            .prepare_with_budget(
                 &id.0,
                 &Work {
                     git: git.clone(),
                     repository: repo.clone(),
                     checkout,
                 },
+                budget.unwrap_or_else(|| host.start_budget()),
             )
             .await?;
         let mut warnings = start.warnings.clone();
@@ -326,7 +355,9 @@ impl SessionRegistry {
                     image: prepared.image,
                     base_commit: commit,
                     branch,
-                    ..pending()
+                    // The record says what the machine the plan describes
+                    // reaches, not what the host's default is.
+                    ..pending(network_of(host.policy()))
                 },
                 launch: prepared.launch,
             })),

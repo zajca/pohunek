@@ -715,7 +715,7 @@ fn unpack_daemon(
     if fs::symlink_metadata(top.join(BUNDLE_DIR)).is_ok() {
         return Err(refuse(InputClass::Archive, Fault::Unexpected, BUNDLE_DIR));
     }
-    let binary_set = binary_set_digest(&executable_hashes(&top)?)?;
+    let binary_set = binary_set_digest(&slot.target, &executable_hashes(&top, &slot.target)?)?;
     Ok(DaemonTree {
         target: slot.target.clone(),
         top,

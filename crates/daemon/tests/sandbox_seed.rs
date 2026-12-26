@@ -112,7 +112,8 @@ async fn a_seed_is_built_within_a_deadline_under_any_setting_of_the_owner() {
     // The short deadline is for the git that never ends alone: what must
     // succeed has the ordinary one.
     let mut settings = config(directory.path(), supervisor.clone(), guest.clone());
-    settings.build_deadline = SHORT_DEADLINE;
+    settings.create_budget = SHORT_DEADLINE;
+    settings.part_deadline = SHORT_DEADLINE;
     let hurried = SandboxHost::new(settings);
     let host = std::sync::Arc::new(SandboxHost::new(config(
         directory.path(),
