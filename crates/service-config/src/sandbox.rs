@@ -148,6 +148,59 @@ impl fmt::Display for SandboxConfigError {
 
 impl std::error::Error for SandboxConfigError {}
 
+/// The optional `[sandbox]` section of a service file, as it was read.
+///
+/// A section that names an invalid key, or a value outside what a sandbox may
+/// be given, is rejected as a whole: [`Self::settings`] then holds the reason
+/// and [`Self::raw`] keeps the table the file carried, so that writing the
+/// configuration back neither drops the section nor reopens the network the
+/// owner closed. The section is invalid until the owner fixes it, so the
+/// daemon runs without a sandbox rather than with a different one.
+///
+/// The rejected table is kept as the text it was read as: that is what is
+/// written back unchanged, and text compares and clones without reading the
+/// values again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxSection {
+    settings: Result<SandboxSettings, SandboxConfigError>,
+    raw: String,
+}
+
+impl SandboxSection {
+    /// The section of a file, from the table it carried.
+    pub(crate) fn parse(table: Option<&Table>) -> Self {
+        let raw = table.unwrap_or(&Table::new()).to_string();
+        let settings = parse_sandbox_table(table);
+        Self { settings, raw }
+    }
+
+    /// The defaults of a configuration built without a file.
+    pub(crate) fn defaults() -> Self {
+        Self {
+            settings: Ok(SandboxSettings::default()),
+            raw: String::new(),
+        }
+    }
+
+    /// The validated settings, or the key that was rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`SandboxConfigError`] naming the rejected key.
+    pub fn settings(&self) -> Result<&SandboxSettings, &SandboxConfigError> {
+        self.settings.as_ref()
+    }
+
+    /// The table the section is written back as: the one the file carried when
+    /// the section was rejected, and the settings alone otherwise.
+    pub(crate) fn to_raw_table(&self) -> Option<Table> {
+        match &self.settings {
+            Ok(settings) => to_raw_table(settings),
+            Err(_rejected) => toml::from_str(&self.raw).ok(),
+        }
+    }
+}
+
 /// Parses the optional `[sandbox]` table without failing the daemon start.
 ///
 /// Unknown keys and invalid values are reported as a [`SandboxConfigError`]
@@ -173,16 +226,28 @@ pub(crate) fn parse_sandbox_table(
             }
         }
     }
+    refuse_unlisted_names(&settings)?;
     Ok(settings)
+}
+
+/// Refuses names that a public network would ignore.
+///
+/// A list of names is a narrowing of the network: without `network = "list"`
+/// it would be read and dropped, leaving the whole internet reachable.
+fn refuse_unlisted_names(settings: &SandboxSettings) -> Result<(), SandboxConfigError> {
+    if settings.names.is_empty() || settings.network == SandboxNetwork::List {
+        return Ok(());
+    }
+    Err(SandboxConfigError::new(
+        "names",
+        "must be empty unless `network = \"list\"` names what may be reached",
+    ))
 }
 
 /// Serializes validated sandbox settings back to the raw table.
 ///
-/// Default settings are omitted, and a rejected section is not rewritten.
-pub(crate) fn to_raw_table(state: &Result<SandboxSettings, SandboxConfigError>) -> Option<Table> {
-    let Ok(settings) = state else {
-        return None;
-    };
+/// Default settings are omitted.
+pub(crate) fn to_raw_table(settings: &SandboxSettings) -> Option<Table> {
     if *settings == SandboxSettings::default() {
         return None;
     }
@@ -382,6 +447,12 @@ mod tests {
             ("cpus = 0", "cpus"),
             ("cpus = \"two\"", "cpus"),
             ("ports = [0]", "ports"),
+            // A list of names narrows the network, so it needs one to narrow.
+            ("names = [\"api.example.com\"]", "names"),
+            (
+                "network = \"public\"\nnames = [\"api.example.com\"]",
+                "names",
+            ),
         ] {
             let config = load(sandbox);
             let error = config
@@ -391,10 +462,55 @@ mod tests {
             assert!(config.unknown_keys().is_empty(), "{key}: no double report");
         }
 
+        // An empty list narrows nothing and is accepted either way.
+        let empty = load("names = []");
+        assert!(empty.sandbox().is_ok(), "an empty `names` is no list");
+
         // The table parser names the same key when it is called directly.
         let unknown = parse("netwrok = \"list\"").expect_err("unknown key rejected");
         assert_eq!(unknown.key, "netwrok");
         assert!(unknown.to_string().contains("netwrok"));
+    }
+
+    /// T15: a rejected `[sandbox]` section survives a rewrite, so that the
+    /// network the owner closed does not reopen on the next load.
+    #[test]
+    fn t15_a_rejected_sandbox_section_survives_a_rewrite() {
+        for (sandbox, key) in [
+            ("network = \"open\"", "network"),
+            ("netwrok = \"list\"", "netwrok"),
+            ("names = [\"api.example.com\"]", "names"),
+            ("read = [\"work/shared\"]", "read"),
+        ] {
+            let config = load(sandbox);
+            assert_eq!(
+                config.sandbox().expect_err("rejected").key,
+                key,
+                "{sandbox}"
+            );
+            let rendered = config.to_toml();
+            assert!(rendered.contains("[sandbox]"), "{key}: {rendered}");
+
+            let reloaded = crate::parse(Path::new("/home/u/.local/service.toml"), &rendered)
+                .expect("the rendering loads");
+            let error = reloaded
+                .sandbox()
+                .expect_err("the rejection is still there");
+            assert_eq!(error.key, key, "{sandbox}: {rendered}");
+
+            // The other rewrites of a live file keep it as well.
+            let moved = config
+                .with_active_version("0.31.7")
+                .expect("the version is valid");
+            let rendered = moved.to_toml();
+            let reloaded = crate::parse(Path::new("/home/u/.local/service.toml"), &rendered)
+                .expect("the rendering loads");
+            assert_eq!(
+                reloaded.sandbox().expect_err("rejected").key,
+                key,
+                "{sandbox}: {rendered}"
+            );
+        }
     }
 
     #[test]
@@ -407,7 +523,7 @@ mod tests {
         assert!(settings.read.is_empty());
         assert!(settings.names.is_empty());
         assert_eq!(settings.ports, DEFAULT_SANDBOX_PORTS.to_vec());
-        assert_eq!(to_raw_table(&Ok(settings)), None);
+        assert_eq!(to_raw_table(&settings), None);
 
         let config = load("");
         let loaded = config.sandbox().expect("the empty table gives defaults");

@@ -331,7 +331,7 @@ pub mod runtimes;
 mod sandbox;
 
 use repo_hooks::{parse_required_hooks, parse_trusted_repositories, validate_required_hooks};
-use sandbox::{parse_sandbox_table, to_raw_table};
+use sandbox::SandboxSection;
 #[doc(inline)]
 pub use sandbox::{
     SandboxConfigError, SandboxNetwork, SandboxSettings, DEFAULT_SANDBOX_CPUS,
@@ -1435,7 +1435,7 @@ pub struct ServiceConfig {
     attach_ownership: AttachOwnershipPolicy,
     recovery_note: RecoveryNoteSettings,
     move_limits: MoveLimits,
-    sandbox: Result<SandboxSettings, SandboxConfigError>,
+    sandbox: SandboxSection,
     open_files: u64,
     unknown: UnknownKeys,
 }
@@ -1562,7 +1562,7 @@ impl ServiceConfig {
             attach_ownership: spec.attach_ownership,
             recovery_note: spec.recovery_note,
             move_limits: spec.move_limits,
-            sandbox: Ok(SandboxSettings::default()),
+            sandbox: SandboxSection::defaults(),
             open_files: spec.open_files,
             unknown: UnknownKeys::default(),
         })
@@ -1826,7 +1826,7 @@ impl ServiceConfig {
             attach: RawAttach::from(self.attach_ownership),
             recovery_note: RawRecoveryNote::from(&self.recovery_note),
             move_limits: RawMoveLimits::from(self.move_limits),
-            sandbox: to_raw_table(&self.sandbox),
+            sandbox: self.sandbox.to_raw_table(),
             limits: RawLimits {
                 open_files: self.open_files,
             },
@@ -2113,7 +2113,7 @@ impl ServiceConfig {
 
     /// Returns the validated `[sandbox]` settings, or the failing key.
     pub fn sandbox(&self) -> Result<&SandboxSettings, &SandboxConfigError> {
-        self.sandbox.as_ref()
+        self.sandbox.settings()
     }
 
     /// Returns the open-file limit for supervised jobs.
@@ -3778,7 +3778,7 @@ fn config_from_raw(raw: RawConfig) -> Result<ServiceConfig, ConfigError> {
         move_limits: raw.move_limits.typed()?,
         open_files: raw.limits.open_files,
     })?;
-    config.sandbox = parse_sandbox_table(raw.sandbox.as_ref());
+    config.sandbox = SandboxSection::parse(raw.sandbox.as_ref());
     Ok(config)
 }
 
