@@ -338,22 +338,28 @@ fn with_host_variables(
     variables
 }
 
-/// A sandboxed `shell` session through the daemon: the program runs in the
-/// guest, in a clone of the repository, with nothing of the host's environment
-/// beyond the allowed names.
+/// Daemon, control connection, and fixture directories for a sandbox scenario.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[tokio::test]
-async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
-    let Some([kernel, rootfs, monitor, helper, guest, supervisor]) = machine_files() else {
-        return;
-    };
+struct SandboxRunFixture {
+    directory: tempfile::TempDir,
+    _host_environment: pohunek_test_support::env::TestEnv,
+    servers: crate::package_methods::Servers,
+    local: Framed<UnixStream, LinesCodec>,
+}
+
+/// Starts a daemon configured with an installed agent catalog, scrubbed host
+/// variables, and a ready sandbox, or returns `None` when the host lacks the
+/// machine files.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn start_sandbox_run(tag: &str) -> Option<SandboxRunFixture> {
+    let [kernel, rootfs, monitor, helper, guest, supervisor] = machine_files()?;
     let directory = pohunek_test_support::tempdir().expect("fixture directory");
     let worktrees = directory.path().join("worktrees");
     // With an agent runtime installed, a sandbox can be asked for one.
     let catalog = official_runtimes::OfficialCatalog::new();
     let host_environment = pohunek_test_support::env::TestEnv::new().expect("an environment");
     let variables = with_host_variables(&host_environment);
-    let servers = spawn_servers_configured("sandbox-run", Some(""), |config| {
+    let servers = spawn_servers_configured(tag, Some(""), |config| {
         config.catalog_trust = catalog.trust();
         config.worktree_root = Some(worktrees);
         config.supervision = config.supervision.take().map(|supervision| {
@@ -377,16 +383,34 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
         [&monitor, &helper, &rootfs, &kernel],
     )
     .await;
+    Some(SandboxRunFixture {
+        directory,
+        _host_environment: host_environment,
+        servers,
+        local,
+    })
+}
 
-    offers_sandboxes(&mut local).await;
+/// A sandboxed `shell` session through the daemon: the program runs in the
+/// guest, in a clone of the repository, with nothing of the host's environment
+/// beyond the allowed names.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
+    let Some(mut fixture) = start_sandbox_run("sandbox-run").await else {
+        return;
+    };
+    let directory = fixture.directory.path();
 
-    let repository = host_repository(directory.path());
-    tool_folders(directory.path());
+    offers_sandboxes(&mut fixture.local).await;
 
-    refuses_a_host_profile(&mut local, &servers.agents, &repository).await;
+    let repository = host_repository(directory);
+    tool_folders(directory);
+
+    refuses_a_host_profile(&mut fixture.local, &fixture.servers.agents, &repository).await;
 
     let created: protocol::SessionNewResult = call(
-        &mut local,
+        &mut fixture.local,
         method::SESSION_NEW,
         json!({"agent": "shell", "cols": 100, "rows": 30, "sandbox": true, "repo": repository,
                "name": "scenario"}),
@@ -397,10 +421,10 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     assert_eq!(sandbox.branch, "sandbox/scenario");
     assert!(session.worktree_path.is_none(), "{session:?}");
     assert!(!session.cwd.exists(), "the directory is in the guest");
-    let home = directory.path().join("home");
+    let home = directory.join("home");
     says_what_it_left_out(&session);
-    the_guest_answers(&mut local, &servers.socket, &home, &session).await;
-    the_refused_connections_are_listed(&mut local, &servers.socket, &session).await;
+    the_guest_answers(&mut fixture.local, &fixture.servers.socket, &home, &session).await;
+    the_refused_connections_are_listed(&mut fixture.local, &fixture.servers.socket, &session).await;
     // What the host has now is not what the session was created with.
     std::fs::write(
         home.join(".cargo/bin/hello-tool"),
@@ -408,30 +432,83 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     )
     .expect("change the tool");
 
-    stop_keeps_the_last_writes(&mut local, &servers.socket, directory.path(), &session).await;
-    resume_runs_on_the_same_disk(&mut local, &servers.socket, &session).await;
-    a_stop_of_the_job_ends_the_machine_first(
-        &mut local,
-        &servers.socket,
-        directory.path(),
+    stop_keeps_the_last_writes(
+        &mut fixture.local,
+        &fixture.servers.socket,
+        directory,
         &session,
     )
     .await;
-    removal_deletes_the_disk_on_request(&mut local, directory.path(), &session).await;
-    takes_work_of_the_sessions(&mut local, &servers.socket, directory.path(), &repository).await;
+    resume_runs_on_the_same_disk(&mut fixture.local, &fixture.servers.socket, &session).await;
+    a_stop_of_the_job_ends_the_machine_first(
+        &mut fixture.local,
+        &fixture.servers.socket,
+        directory,
+        &session,
+    )
+    .await;
+    removal_deletes_the_disk_on_request(&mut fixture.local, directory, &session).await;
+}
 
-    refuses_a_secret_folder(&mut local, directory.path(), &repository).await;
-    takes_the_pinned_toolchain(&mut local, &servers.socket, directory.path(), &repository).await;
-    starts_from_the_named_checkout(&mut local, directory.path(), &repository).await;
-    starts_from_what_origin_holds(&mut local, &servers.socket, directory.path(), &repository).await;
-    a_required_repository_is_sandboxed_unasked(&mut local, &repository).await;
-    a_submodule_with_its_own_work_is_kept(&mut local, &servers.socket, directory.path()).await;
+/// Work taken from sandboxed sessions is judged, secret folders are refused,
+/// pinned toolchains and named/origin checkouts are honored, and required
+/// repositories are sandboxed unasked.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn sandboxed_session_work_is_taken_and_judged() {
+    let Some(mut fixture) = start_sandbox_run("sandbox-work").await else {
+        return;
+    };
+    let directory = fixture.directory.path();
+    let repository = host_repository(directory);
+    tool_folders(directory);
+
+    takes_work_of_the_sessions(
+        &mut fixture.local,
+        &fixture.servers.socket,
+        directory,
+        &repository,
+    )
+    .await;
+    refuses_a_secret_folder(&mut fixture.local, directory, &repository).await;
+    takes_the_pinned_toolchain(
+        &mut fixture.local,
+        &fixture.servers.socket,
+        directory,
+        &repository,
+    )
+    .await;
+    starts_from_the_named_checkout(&mut fixture.local, directory, &repository).await;
+    starts_from_what_origin_holds(
+        &mut fixture.local,
+        &fixture.servers.socket,
+        directory,
+        &repository,
+    )
+    .await;
+    a_required_repository_is_sandboxed_unasked(&mut fixture.local, &repository).await;
 }
 
 /// A submodule whose folder holds work of its own, under a commit pointer the
 /// session never moved: nothing of it comes out, so the session is not removed.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-async fn a_submodule_with_its_own_work_is_kept(
+#[tokio::test]
+async fn a_submodule_with_its_own_work_is_kept() {
+    let Some(mut fixture) = start_sandbox_run("sandbox-submodule").await else {
+        return;
+    };
+    check_submodule_with_its_own_work_is_kept(
+        &mut fixture.local,
+        &fixture.servers.socket,
+        fixture.directory.path(),
+    )
+    .await;
+}
+
+/// Drives the submodule, linked-worktree, memory-worktree, and slow-repository
+/// retention scenarios against an already-ready sandbox daemon.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn check_submodule_with_its_own_work_is_kept(
     local: &mut Framed<UnixStream, LinesCodec>,
     socket: &Path,
     directory: &Path,

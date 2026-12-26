@@ -15,6 +15,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+use futures::stream::{self, StreamExt as _};
 use pohunek_client::Client;
 use pohunek_test_support::tempdir;
 use protocol::{
@@ -42,6 +43,10 @@ const SMALL_PROJECTS: usize = 25;
 /// Projects of one page in the paging scenario.
 const PAGE: usize = 10;
 
+/// Concurrent `project.add` calls during fixture setup; bounded to keep
+/// local daemon load modest on slower 3-vCPU macOS runners.
+const ADD_CONCURRENCY: usize = 8;
+
 /// Creates an empty git repository below `root`.
 fn init_repo(root: &Path, name: &str) -> std::path::PathBuf {
     let path = root.join(name);
@@ -55,40 +60,72 @@ fn init_repo(root: &Path, name: &str) -> std::path::PathBuf {
     path
 }
 
+/// Copies a directory tree from `source` to `destination` without invoking git.
+fn copy_dir(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).expect("create copied directory");
+    for entry in std::fs::read_dir(source).expect("read template directory") {
+        let entry = entry.expect("read template entry");
+        let file_type = entry.file_type().expect("read template entry type");
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).expect("copy template file");
+        }
+    }
+}
+
 /// Registers `count` projects whose origin URL has `origin_bytes` bytes and
 /// returns them ordered by label, then id (the order of an unpaged listing).
 async fn add_projects(harness: &Harness, count: usize, origin_bytes: usize) -> Vec<ProjectInfo> {
     let root = tempdir().expect("create the repository root");
-    let mut client = Client::connect_local(harness.socket())
-        .await
-        .expect("connect to the daemon");
-    let mut projects = Vec::new();
-    for index in 0..count {
-        let repo = init_repo(root.path(), &format!("repo-{index:04}"));
-        if origin_bytes > 0 {
-            const URL_PREFIX: &str = "https://example.invalid/";
-            let url = format!(
-                "{URL_PREFIX}{}",
-                "o".repeat(origin_bytes.saturating_sub(URL_PREFIX.len()))
-            );
-            let status = pohunek_test_support::git::command()
-                .args(["remote", "add", "origin"])
-                .arg(&url)
-                .current_dir(&repo)
-                .status()
-                .expect("run git remote add");
-            assert!(status.success(), "git remote add origin");
-        }
-        let added = client
-            .call::<method::ProjectAdd>(ProjectAddParams {
-                path: Some(repo),
-                name: Some(format!("{index:04}")),
-                base_branch: None,
-            })
-            .await
-            .expect("register a project");
-        projects.push(added);
+    let template_root = tempdir().expect("create the template repository root");
+    // Initialize one template repository (and its origin remote, if requested)
+    // and copy its `.git` skeleton instead of spawning `count` pairs of git
+    // subprocesses sequentially.
+    let template = init_repo(template_root.path(), "template");
+    if origin_bytes > 0 {
+        const URL_PREFIX: &str = "https://example.invalid/";
+        let url = format!(
+            "{URL_PREFIX}{}",
+            "o".repeat(origin_bytes.saturating_sub(URL_PREFIX.len()))
+        );
+        let status = pohunek_test_support::git::command()
+            .args(["remote", "add", "origin"])
+            .arg(&url)
+            .current_dir(&template)
+            .status()
+            .expect("run git remote add");
+        assert!(status.success(), "git remote add origin");
     }
+    let template_git = template.join(".git");
+    let repos: Vec<(usize, std::path::PathBuf)> = (0..count)
+        .map(|index| {
+            let repo = root.path().join(format!("repo-{index:04}"));
+            copy_dir(&template_git, &repo.join(".git"));
+            (index, repo)
+        })
+        .collect();
+    let socket = harness.socket();
+    let socket = socket.as_path();
+    let mut projects: Vec<ProjectInfo> = stream::iter(repos)
+        .map(|(index, repo)| async move {
+            let mut client = Client::connect_local(socket)
+                .await
+                .expect("connect to the daemon");
+            client
+                .call::<method::ProjectAdd>(ProjectAddParams {
+                    path: Some(repo),
+                    name: Some(format!("{index:04}")),
+                    base_branch: None,
+                })
+                .await
+                .expect("register a project")
+        })
+        .buffer_unordered(ADD_CONCURRENCY)
+        .collect()
+        .await;
     projects.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
     projects
 }
