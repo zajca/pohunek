@@ -41,89 +41,59 @@ impl Budget {
         }
     }
 
-    /// Deterministic constructor for unit tests.
-    #[must_use]
-    pub fn start_at(now: Instant, total: Duration, part: Duration, reserve: Duration) -> Self {
-        Self {
-            until: now + total,
-            part,
-            reserve: reserve.min(total),
-        }
-    }
-
+    /// When the whole create ends.
     #[must_use]
     pub fn until(&self) -> Instant {
         self.until
     }
 
-    #[must_use]
-    pub fn remaining_at(&self, now: Instant) -> Duration {
-        self.until.saturating_duration_since(now)
-    }
-
+    /// What is left of the whole create: nothing once it ran out.
     #[must_use]
     pub fn remaining(&self) -> Duration {
-        self.remaining_at(Instant::now())
+        self.until.saturating_duration_since(Instant::now())
     }
 
+    /// Whether the whole create ran out.
     #[must_use]
     pub fn expired(&self) -> bool {
         self.remaining().is_zero()
     }
 
-    #[must_use]
-    pub fn part_at(&self, now: Instant) -> Duration {
-        self.part.min(self.remaining_at(now))
-    }
-
+    /// Longest one part may take: its own deadline, within what is left.
     #[must_use]
     pub fn part(&self) -> Duration {
-        self.part_at(Instant::now())
+        self.part.min(self.remaining())
     }
 
+    /// When the tool work has to be done, so that the instance keeps its
+    /// reserve.
     #[must_use]
     pub fn tools_until(&self) -> Instant {
         self.until.checked_sub(self.reserve).unwrap_or(self.until)
     }
 
-    #[must_use]
-    pub fn tools_remaining_at(&self, now: Instant) -> Duration {
-        self.tools_until().saturating_duration_since(now)
-    }
-
+    /// What is left for the tool work.
     #[must_use]
     pub fn tools_remaining(&self) -> Duration {
-        self.tools_remaining_at(Instant::now())
+        self.tools_until().saturating_duration_since(Instant::now())
     }
 
-    #[must_use]
-    pub fn tools_part_at(&self, now: Instant) -> Duration {
-        self.part.min(self.tools_remaining_at(now))
-    }
-
+    /// Longest one part of the tool work may take.
     #[must_use]
     pub fn tools_part(&self) -> Duration {
-        self.tools_part_at(Instant::now())
+        self.part.min(self.tools_remaining())
     }
 
-    #[must_use]
-    pub fn cap_at(&self, now: Instant, limit: Duration) -> Duration {
-        limit.min(self.remaining_at(now))
-    }
-
+    /// `limit`, within what is left of the whole create.
     #[must_use]
     pub fn cap(&self, limit: Duration) -> Duration {
-        self.cap_at(Instant::now(), limit)
+        limit.min(self.remaining())
     }
 
-    #[must_use]
-    pub fn tools_cap_at(&self, now: Instant, limit: Duration) -> Duration {
-        limit.min(self.tools_remaining_at(now))
-    }
-
+    /// `limit`, within what is left for the tool work.
     #[must_use]
     pub fn tools_cap(&self, limit: Duration) -> Duration {
-        self.tools_cap_at(Instant::now(), limit)
+        limit.min(self.tools_remaining())
     }
 }
 
@@ -136,93 +106,5 @@ mod tests {
         let hook_share = u128::from(4 * pohunek_client::WORKTREE_HOOK_TIMEOUT_MS);
         assert!(DEFAULT_CREATE_BUDGET.as_millis() <= hook_share);
         assert_eq!(DEFAULT_CREATE_BUDGET.as_millis(), hook_share);
-    }
-
-    #[test]
-    fn t4_each_part_gets_its_own_share_until_overall_budget_caps_it() {
-        let now = Instant::now();
-        let budget = Budget::start_at(
-            now,
-            DEFAULT_CREATE_BUDGET,
-            DEFAULT_PART_DEADLINE,
-            INSTANCE_RESERVE,
-        );
-
-        let five = now + Duration::from_mins(5);
-        assert_eq!(budget.part_at(five), DEFAULT_PART_DEADLINE);
-        assert_eq!(budget.tools_part_at(five), DEFAULT_PART_DEADLINE);
-
-        let sixteen = now + Duration::from_mins(16);
-        assert_eq!(budget.tools_part_at(sixteen), Duration::from_mins(2));
-        assert_eq!(budget.part_at(sixteen), Duration::from_mins(4));
-
-        let eighteen = now + Duration::from_mins(18);
-        assert_eq!(budget.tools_remaining_at(eighteen), Duration::ZERO);
-        assert_eq!(budget.remaining_at(eighteen), Duration::from_mins(2));
-    }
-
-    #[test]
-    fn cap_at_bounds_doubled_backstops_to_remaining_budget() {
-        let now = Instant::now();
-        let budget = Budget::start_at(
-            now,
-            DEFAULT_CREATE_BUDGET,
-            DEFAULT_PART_DEADLINE,
-            INSTANCE_RESERVE,
-        );
-        let seventeen = now + Duration::from_mins(17);
-        let limit = Duration::from_mins(10);
-        assert_eq!(budget.cap_at(seventeen, limit), Duration::from_mins(3));
-        assert_eq!(
-            budget.tools_cap_at(seventeen, limit),
-            Duration::from_mins(1)
-        );
-    }
-
-    #[test]
-    fn short_budget_scales_reserve_so_tools_still_have_time() {
-        let budget = Budget::start(Duration::from_secs(4), Duration::from_secs(2));
-        assert!(budget.tools_remaining() > Duration::ZERO);
-    }
-
-    #[tokio::test]
-    async fn t2_build_lock_wait_times_out_within_budget() {
-        let held = tokio::sync::Mutex::new(());
-        let _guard = held.lock().await;
-        let budget = Budget::start(Duration::from_millis(50), Duration::from_millis(50));
-        let started = std::time::Instant::now();
-        let error =
-            super::super::lock_within(&held, Some(budget), "another sandbox build to finish")
-                .await
-                .expect_err("the held build lock times out");
-        assert_eq!(error.code, super::super::SANDBOX_UNAVAILABLE_CODE);
-        assert!(
-            error.msg.contains("another sandbox build to finish"),
-            "{}",
-            error.msg
-        );
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            started.elapsed()
-        );
-    }
-
-    #[tokio::test]
-    async fn t15_turn_lock_wait_times_out_within_budget() {
-        let held = tokio::sync::Mutex::new(());
-        let _guard = held.lock().await;
-        let budget = Budget::start(Duration::from_millis(50), Duration::from_millis(50));
-        let started = std::time::Instant::now();
-        let error = super::super::lock_within(&held, Some(budget), "the sandbox turn lock")
-            .await
-            .expect_err("the held turn lock times out");
-        assert_eq!(error.code, super::super::SANDBOX_UNAVAILABLE_CODE);
-        assert!(error.msg.contains("the sandbox turn lock"), "{}", error.msg);
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            started.elapsed()
-        );
     }
 }

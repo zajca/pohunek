@@ -255,7 +255,7 @@ impl SandboxHost {
 
     /// Starts the create budget this host was configured with.
     #[must_use]
-    pub(crate) fn start_budget(&self) -> Budget {
+    pub fn start_budget(&self) -> Budget {
         Budget::start(self.config.create_budget, self.config.part_deadline)
     }
 
@@ -280,17 +280,6 @@ impl SandboxHost {
         Ok(self.described_with(status, images.as_ref()))
     }
 
-    /// [`Self::status_for_launch_with_budget`] without a create budget.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `sandbox_unavailable` error when the host cannot be asked or
-    /// a check fails.
-    #[expect(dead_code, reason = "kept for callers without a create budget")]
-    pub(crate) async fn status_for_launch(&self) -> Result<SandboxStatus, ProtocolError> {
-        self.status_for_launch_with_budget(None).await
-    }
-
     /// [`Self::status`] of a host about to start a session: one that was set up
     /// has its checks run again first, where they no longer hold, with every
     /// wait bounded by `budget`.
@@ -299,7 +288,7 @@ impl SandboxHost {
     ///
     /// Returns a `sandbox_unavailable` error when the host cannot be asked, a
     /// check fails, or the budget runs out.
-    pub(crate) async fn status_for_launch_with_budget(
+    pub async fn status_for_launch(
         &self,
         budget: Option<Budget>,
     ) -> Result<SandboxStatus, ProtocolError> {
@@ -444,7 +433,7 @@ impl SandboxHost {
     ///
     /// Returns a `sandbox_unavailable` error for a host that is not ready, a
     /// file that cannot be written, or a budget that runs out.
-    pub(crate) async fn prepare_with_budget(
+    pub async fn prepare_with_budget(
         &self,
         id: &str,
         work: &Work,

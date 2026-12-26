@@ -199,7 +199,7 @@ impl SessionRegistry {
             return Ok(None);
         };
         let budget = host.start_budget();
-        let status = host.status_for_launch_with_budget(Some(budget)).await?;
+        let status = host.status_for_launch(Some(budget)).await?;
         if status.state == protocol::SandboxSetupState::Ready {
             return Ok(Some(budget));
         }

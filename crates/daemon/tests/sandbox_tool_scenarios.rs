@@ -1,11 +1,12 @@
 //! What a build of the tool disks does when a copy stalls, when a tool is too
 //! large for its disk, and when the file system fills while a disk is
-//! written.
+//! written; and what a create does with its budget when a build, a lock or the
+//! provider does not answer.
 //!
 //! Every scenario drives the setup of a host whose provider is a program of
 //! the scenario: it answers what the setup asks, and it may fail the write of
-//! a disk as a full file system does. None of them needs a machine: a tool
-//! disk is a file the provider writes.
+//! a disk as a full file system does, or not answer at all. None of them needs
+//! a machine: a tool disk is a file the provider writes.
 
 // Rust guideline compliant 2026-12-25
 
@@ -19,10 +20,12 @@ use std::time::Duration;
 
 use pohunek_daemon::sandbox_host::hold::Hold;
 use pohunek_daemon::sandbox_host::{
-    MachineSize, SandboxHost, SandboxHostConfig, DEFAULT_CREATE_BUDGET, MAX_TOOL_BYTES,
-    TOOL_SPARE_BYTES,
+    Budget, MachineSize, SandboxHost, SandboxHostConfig, Work, DEFAULT_CREATE_BUDGET,
+    MAX_TOOL_BYTES, TOOL_SPARE_BYTES,
 };
 use pohunek_sandbox::egress::Policy;
+use pohunek_sandbox::Checkout;
+use pohunek_test_support::wait::wait_until;
 use protocol::{SandboxDownload, SandboxFile, SandboxPacking, SandboxSetupState};
 use sha2::{Digest as _, Sha256};
 
@@ -41,11 +44,14 @@ request=$(cat)
 case "$request" in
   *'"action":{"name":"preflight"'*) action=preflight ;;
   *'"action":{"name":"setup"'*) action=setup ;;
+  *'"action":{"name":"probe_tools"'*) action=probe_tools ;;
   *'"action":{"name":"probe"'*) action=probe ;;
   *'"action":{"name":"seed"'*) action=seed ;;
-  *'"action":{"name":"probe_tools"'*) action=probe_tools ;;
+  *'"action":{"name":"prepare"'*) action=prepare ;;
+  *'"action":{"name":"remove"'*) action=remove ;;
   *) action=other ;;
 esac
+[ "$action" = "@SLOW@" ] && { : > "@MARK@"; exec sleep 600; }
 case "$action" in
   preflight|setup) printf '{"result":"done"}' ;;
   probe) printf '{"result":"ready","version":"1.2.3"}' ;;
@@ -57,11 +63,22 @@ case "$action" in
     esac
     ;;
   probe_tools) printf '{"result":"tools_probed","failed":[]}' ;;
+  prepare) printf '{"result":"prepared","arguments":["--instance","s-01"]}' ;;
+  remove) printf '{"result":"gone"}' ;;
   *) printf '{"result":"failed","message":"unexpected request"}' ;;
 esac
 "#;
+/// The answer of the provider to a disk it writes.
+const DISK_WRITTEN: &str = r#"printf 'a disk' > "$disk"; printf '{"result":"done"}'"#;
+/// Longest a create of a scenario may wait for the build it holds, the turn it
+/// waits for or the provider: far above what a prompt answer takes, and far
+/// below the deadline of a request the provider never answers.
+const SHORT_BUDGET: Duration = Duration::from_secs(2);
+/// The whole create of the scenario that spends its tool share on a request
+/// that never ends, and starts the instance from what the budget reserved.
+const RESERVE_BUDGET: Duration = Duration::from_secs(6);
 
-/// What the provider of a scenario answers.
+/// What the provider of a scenario answers, and what it does not answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Provider {
     /// Every request is answered as the setup expects it.
@@ -69,6 +86,15 @@ enum Provider {
     /// The write of the disk of the rust tool fails as a full file system
     /// does, after it wrote a part of the disk.
     Full,
+    /// The probe of the host is not answered, as a host that does not answer
+    /// keeps one.
+    SlowProbe,
+    /// The probe of the tool disks is not answered, so the build of the tools
+    /// is held by the setup.
+    SlowProbeTools,
+    /// The write of the disk of the rust tool is not answered, so it spends
+    /// the share of the tools.
+    SlowRustSeed,
 }
 
 /// The host of a scenario, with the files it works on.
@@ -76,7 +102,7 @@ struct Fixture {
     /// The directory of the fixture, removed when it ends.
     _directory: tempfile::TempDir,
     /// The host under test.
-    host: SandboxHost,
+    host: Arc<SandboxHost>,
     /// The root of the fixture.
     root: PathBuf,
     /// The home of the owner, whose tool folders are read.
@@ -85,8 +111,18 @@ struct Fixture {
 
 impl Fixture {
     /// A host with the tools of a home and the provider `provider`. Every
-    /// part of its build may take `part_deadline`.
+    /// part of its build may take `part_deadline`, and every create has
+    /// [`DEFAULT_CREATE_BUDGET`].
     fn new(provider: Provider, part_deadline: Duration) -> Self {
+        Self::new_with_budget(provider, part_deadline, DEFAULT_CREATE_BUDGET)
+    }
+
+    /// [`Self::new`] with a create that may take `create_budget`.
+    fn new_with_budget(
+        provider: Provider,
+        part_deadline: Duration,
+        create_budget: Duration,
+    ) -> Self {
         let directory = pohunek_test_support::tempdir().expect("a fixture directory");
         let root = directory.path().to_path_buf();
         let sandbox = root.join("sandbox");
@@ -131,7 +167,7 @@ impl Fixture {
             idle_export_interval: Duration::from_mins(10),
             home: home.clone(),
             read: Vec::new(),
-            create_budget: DEFAULT_CREATE_BUDGET,
+            create_budget,
             part_deadline,
             tool_spare_bytes: TOOL_SPARE_BYTES,
             host_root: root.clone(),
@@ -141,28 +177,44 @@ impl Fixture {
         host.set_downloads(downloads);
         Self {
             _directory: directory,
-            host,
+            host: Arc::new(host),
             root,
             home,
         }
     }
+
+    /// The marker the provider writes before it stops answering.
+    fn stopped_answering(&self) -> PathBuf {
+        self.root.join("stopped-answering")
+    }
 }
 
-/// The provider of the fixture: it answers every request of the setup, and it
-/// fails the write of the disk of the rust tool when it is `Provider::Full`.
+/// The provider of the fixture: it answers every request of the setup, leaves
+/// `@SLOW@` unanswered, and writes the disk of the rust tool as `provider`
+/// says.
 fn supervisor_script(root: &Path, provider: Provider) -> String {
     let failure = root.join("seed-failure.json");
     fs::write(&failure, FULL).expect("write the failure of the provider");
+    let mark = root.join("stopped-answering");
     let rust = match provider {
-        Provider::Answering => {
-            "printf 'a disk' > \"$disk\"; printf '{\"result\":\"done\"}'".to_owned()
-        }
         Provider::Full => format!(
             "printf 'half of a disk' > \"$disk.new\"; cat '{}'",
             failure.display()
         ),
+        Provider::SlowRustSeed => format!(": > '{}'; exec sleep 600", mark.display()),
+        Provider::Answering | Provider::SlowProbe | Provider::SlowProbeTools => {
+            DISK_WRITTEN.to_owned()
+        }
     };
-    PROVIDER.replace("@RUST@", &rust)
+    let slow = match provider {
+        Provider::SlowProbe => "probe",
+        Provider::SlowProbeTools => "probe_tools",
+        Provider::Answering | Provider::Full | Provider::SlowRustSeed => "",
+    };
+    PROVIDER
+        .replace("@RUST@", &rust)
+        .replace("@SLOW@", slow)
+        .replace("@MARK@", &mark.display().to_string())
 }
 
 /// A file of the installed images with its pinned digest, kept under the
@@ -227,6 +279,14 @@ fn staged(root: &Path) -> Option<PathBuf> {
         })
 }
 
+/// The tree a copy is written into, once the copy of the tool itself is
+/// there: a tree that is made but whose file is not written yet is no sign
+/// that the copy began.
+fn staged_tool(root: &Path) -> Option<PathBuf> {
+    let tree = staged(root)?;
+    tree.join("0/bin/tool").is_file().then_some(tree)
+}
+
 /// What the last build left out, as the notes of the tools keep it.
 fn notes(root: &Path) -> Vec<String> {
     fs::read(tools(root).join("left-out.json"))
@@ -235,16 +295,73 @@ fn notes(root: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Waits until `wanted` holds, and panics naming what was waited for when it
-/// does not hold after ten seconds.
-async fn wait_for(what: &str, mut wanted: impl FnMut() -> bool) {
-    let until = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !wanted() {
-        assert!(
-            tokio::time::Instant::now() < until,
-            "{what} is not there after ten seconds"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+/// A git of the host that reads no configuration of the owner, so that a
+/// repository of a scenario is built by the rules of the scenario alone.
+fn host_git(root: &Path) -> PathBuf {
+    let path = root.join("git");
+    write(
+        &path,
+        "#!/bin/sh\nexport GIT_CONFIG_GLOBAL=/dev/null\nexport GIT_CONFIG_NOSYSTEM=1\n\
+         exec /usr/bin/git \"$@\"\n",
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("make git run");
+    path
+}
+
+/// Runs the `git` of a scenario in `repository`.
+fn run_git(git: &Path, repository: &Path, arguments: &[&str]) -> String {
+    let output = std::process::Command::new(git)
+        .arg("-C")
+        .arg(repository)
+        .args(arguments)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {arguments:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A repository of one commit at `repository`, by the git of the host.
+fn repository_with_one_commit(git: &Path, repository: &Path) {
+    fs::create_dir_all(repository).expect("create the repository");
+    run_git(git, repository, &["init", "-q", "-b", "main"]);
+    fs::write(repository.join("one"), "one").expect("write a file");
+    run_git(git, repository, &["add", "one"]);
+    run_git(
+        git,
+        repository,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "one",
+        ],
+    );
+}
+
+/// The work of a session on `repository`, as the host's own git sees it.
+fn work_of(git: &Path, repository: &Path) -> Work {
+    Work {
+        git: git.to_path_buf(),
+        repository: repository.to_path_buf(),
+        checkout: Checkout {
+            path: "/home/owner/work".to_owned(),
+            commit: run_git(git, repository, &["rev-parse", "HEAD"]),
+            branch: "sandbox/scenario".to_owned(),
+            author_name: "Owner".to_owned(),
+            author_email: "owner@example.invalid".to_owned(),
+            started: 0,
+            extra_ref: None,
+        },
     }
 }
 
@@ -282,12 +399,16 @@ async fn t3_a_stalled_copy_leaves_the_tool_out_and_the_next_tool_arrives() {
     // backstop of the build: the part is given up on, and the copy goes on.
     let held = Held::of(&stalled, Duration::from_secs(3));
     let root = fixture.root.clone();
-    let setup = tokio::spawn(async move { fixture.host.setup(None).await });
+    let host = Arc::clone(&fixture.host);
+    let setup = tokio::spawn(async move { host.setup(None).await });
 
     // The copy waits: what it opened is in the tree of the copy, and it is
     // not the whole of the file.
-    wait_for("the tree of the copy", || staged(&root).is_some()).await;
-    let tree = staged(&root).expect("the tree of the copy");
+    let tree = wait_until("the copy of the tool in the tree", || {
+        let found = staged_tool(&root);
+        async move { found }
+    })
+    .await;
     let partial = tree.join("0/bin/tool");
     assert!(partial.is_file(), "the copy of the tool is in the tree");
     assert!(
@@ -300,7 +421,11 @@ async fn t3_a_stalled_copy_leaves_the_tool_out_and_the_next_tool_arrives() {
 
     // The copy is let go and the tree goes with it.
     held.release();
-    wait_for("the tree of the copy", || staged(&root).is_none()).await;
+    wait_until("the tree of the copy", || {
+        let gone = staged(&root).is_none();
+        async move { gone.then_some(()) }
+    })
+    .await;
 
     // The tool is left out and named.
     let notes = notes(&root);
@@ -406,5 +531,172 @@ async fn t8_a_full_file_system_leaves_the_tool_out_and_no_disk_behind() {
     assert!(
         disk(&fixture.root, "node").is_some(),
         "the node disk is there"
+    );
+}
+
+/// T2: a create that waits for a build in progress gives up within its budget
+/// instead of waiting for the build to end.
+#[tokio::test]
+async fn t2_a_create_waiting_for_a_build_gives_up_within_its_budget() {
+    let fixture = Fixture::new_with_budget(Provider::SlowProbeTools, SHORT_BUDGET, SHORT_BUDGET);
+    let git = host_git(&fixture.root);
+    let repository = fixture.root.join("repository");
+    repository_with_one_commit(&git, &repository);
+
+    let host = Arc::clone(&fixture.host);
+    let setup = tokio::spawn(async move { host.setup(None).await });
+    // The setup holds the build of the tools once its probe of them is asked.
+    let mark = fixture.stopped_answering();
+    wait_until("the build the setup holds", || {
+        let asked = mark.is_file();
+        async move { asked.then_some(()) }
+    })
+    .await;
+
+    let work = work_of(&git, &repository);
+    let error = fixture
+        .host
+        .prepare("s-01WAITING", &work)
+        .await
+        .expect_err("a create waits for the build in progress");
+    assert_eq!(error.code, "sandbox_unavailable", "{error:?}");
+    assert!(
+        error.msg.contains("another sandbox build to finish"),
+        "{}",
+        error.msg
+    );
+    // The refused create wrote nothing of the session.
+    assert!(
+        !fixture
+            .root
+            .join("sandbox/state/instances/s-01WAITING")
+            .exists(),
+        "no instance of the refused create is written"
+    );
+
+    setup.abort();
+    let _ = setup.await;
+}
+
+/// T15: the status of a host about to start a session waits for no other
+/// operation longer than its budget.
+#[tokio::test]
+async fn t15_a_status_for_a_launch_gives_up_within_its_budget() {
+    let fixture = Fixture::new(Provider::SlowProbe, SHORT_BUDGET);
+    let host = Arc::clone(&fixture.host);
+    let setup = tokio::spawn(async move { host.setup(None).await });
+    // The setup holds the turn of the host once its probe is asked.
+    let mark = fixture.stopped_answering();
+    wait_until("the turn the setup holds", || {
+        let asked = mark.is_file();
+        async move { asked.then_some(()) }
+    })
+    .await;
+
+    let budget = Budget::start(SHORT_BUDGET, SHORT_BUDGET);
+    let error = fixture
+        .host
+        .status_for_launch(Some(budget))
+        .await
+        .expect_err("a status waits for the operation in progress");
+    assert_eq!(error.code, "sandbox_unavailable", "{error:?}");
+    assert!(error.msg.contains("the sandbox turn lock"), "{}", error.msg);
+
+    setup.abort();
+    let _ = setup.await;
+}
+
+/// T5: a request the provider never answers is given up on once the budget of
+/// the create runs out, naming the provider.
+#[tokio::test]
+async fn t5_a_provider_that_does_not_answer_is_given_up_on_within_the_budget() {
+    let fixture = Fixture::new(Provider::SlowProbe, SHORT_BUDGET);
+
+    let budget = Budget::start(SHORT_BUDGET, SHORT_BUDGET);
+    let error = fixture
+        .host
+        .status_for_launch(Some(budget))
+        .await
+        .expect_err("the provider does not answer");
+    assert_eq!(error.code, "sandbox_unavailable", "{error:?}");
+    assert!(
+        error.msg.contains("did not answer in time"),
+        "{}",
+        error.msg
+    );
+    let remedy = error.recover.unwrap_or_default();
+    assert!(remedy.contains("sandbox setup"), "{remedy}");
+}
+
+/// T4: removing an instance prunes the tool disks no instance names, and the
+/// cached probe of the tools that are left stays.
+#[tokio::test]
+async fn t4_removing_an_instance_keeps_the_probe_cache() {
+    let fixture = Fixture::new(Provider::Answering, Duration::from_secs(10));
+    let ready = fixture.host.setup(None).await.expect("setup");
+    assert_eq!(ready.state, SandboxSetupState::Ready, "{ready:?}");
+    let before = fixture.host.status().await.expect("status");
+    let probe = tools(&fixture.root).join("probe.json");
+    assert!(probe.is_file(), "the probe of the tools is cached");
+
+    // A tree a build that ended left behind, which the removal takes with it.
+    let stale = tools(&fixture.root).join("rust-0000.tree-9");
+    write(&stale.join("0/bin/tool"), "a copy that ended");
+
+    // The record of an instance that names the disks of the tools.
+    let instance = "s-01PRUNED";
+    let folder = fixture.root.join("sandbox/state/instances").join(instance);
+    fs::create_dir_all(&folder).expect("create the instance folder");
+    let named = |name: &str| disk(&fixture.root, name).map(|path| path.display().to_string());
+    let record = serde_json::json!({
+        "plan": {
+            "tool_disks": [
+                {"path": named("rust"), "mounts": []},
+                {"path": named("node"), "mounts": []},
+            ],
+            "read_only_disks": [
+                {"path": named("rootfs-x86_64"), "sha256": "0"},
+                {"path": "/nonexistent/seed.ext4", "sha256": "0"},
+            ],
+        },
+    });
+    fs::write(folder.join("instance.json"), record.to_string()).expect("write the record");
+
+    fixture.host.remove(instance).await.expect("remove");
+
+    assert!(probe.is_file(), "the probe of the tools stays");
+    assert!(!stale.exists(), "the tree no record names is removed");
+    let after = fixture.host.status().await.expect("status");
+    assert_eq!(before.state, after.state, "{after:?}");
+    assert_eq!(before.tools_left_out, after.tools_left_out, "{after:?}");
+    assert_eq!(after.state, SandboxSetupState::Ready, "{after:?}");
+}
+
+/// The tool share of a create runs out while a tool is being written, and the
+/// reserve of the budget still starts the instance.
+#[tokio::test]
+async fn a_tool_that_spends_the_share_leaves_the_reserve_for_the_instance() {
+    let fixture = Fixture::new_with_budget(Provider::SlowRustSeed, RESERVE_BUDGET, RESERVE_BUDGET);
+    let git = host_git(&fixture.root);
+    let repository = fixture.root.join("repository");
+    repository_with_one_commit(&git, &repository);
+    let mark = fixture.stopped_answering();
+
+    let prepared = fixture
+        .host
+        .prepare("s-01RESERVE", &work_of(&git, &repository))
+        .await
+        .expect("the stage of the instance still runs on the reserve");
+
+    // The request the provider never answered is given up on, and the tool it
+    // belonged to is named.
+    assert!(mark.is_file(), "the provider was asked for the disk");
+    assert!(
+        prepared
+            .notes
+            .iter()
+            .any(|note| note.contains("rust") && note.contains("did not answer in time")),
+        "{:?}",
+        prepared.notes
     );
 }
