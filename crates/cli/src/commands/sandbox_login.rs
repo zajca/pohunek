@@ -571,6 +571,7 @@ fn protocol_label(protocol: SandboxLoginProtocol) -> &'static str {
         SandboxLoginProtocol::OpenaiResponses => "openai-responses",
         SandboxLoginProtocol::OpenaiChat => "openai-chat",
         SandboxLoginProtocol::Anthropic => "anthropic",
+        SandboxLoginProtocol::Gemini => "gemini",
         SandboxLoginProtocol::Unknown => "unknown",
     }
 }

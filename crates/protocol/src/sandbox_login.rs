@@ -140,6 +140,8 @@ pub enum SandboxLoginProtocol {
     OpenaiResponses,
     /// The `OpenAI` Chat Completions API.
     OpenaiChat,
+    /// The Google Gemini `generateContent` API.
+    Gemini,
     /// A value from a newer daemon.
     #[serde(rename = "unknown", skip_deserializing)]
     #[cfg_attr(feature = "ts", ts(skip))]
@@ -382,6 +384,14 @@ mod tests {
         let json = serde_json::to_string(&secret).expect("secret serializes");
         let back: SandboxSecret = serde_json::from_str(&json).expect("secret deserializes");
         assert_eq!(secret, back);
+    }
+
+    #[test]
+    fn gemini_protocol_uses_the_gemini_wire_value() {
+        let encoded = serde_json::to_string(&SandboxLoginProtocol::Gemini).expect("serialize");
+        assert_eq!(encoded, "\"gemini\"");
+        let decoded: SandboxLoginProtocol = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(decoded, SandboxLoginProtocol::Gemini);
     }
 
     #[test]

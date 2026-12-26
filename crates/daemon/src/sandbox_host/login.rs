@@ -41,9 +41,11 @@ pub(crate) const CLAUDE_TERMS_VERSION: &str = "1";
 /// Concise risk disclosure shown before a personal Claude subscription is
 /// stored for use inside an isolated sandbox.
 pub(crate) const CLAUDE_TERMS_TEXT: &str = "Using a personal Claude subscription inside an \
-isolated sandbox sends your session credential through a local login proxy. The provider \
-may treat this use as unusual and restrict or close the account. Only continue if you \
-accept that risk.";
+isolated sandbox sends your session credential through a local login proxy. Anthropic's \
+terms state that developers \"may not collect, store, or intermediate Claude.ai credentials \
+or session tokens\", and the provider may act without notice, including restricting or \
+closing the account. See https://www.anthropic.com/legal/consumer-terms. Only continue if \
+you accept that risk; to avoid it, use an API key with --api-key instead.";
 
 /// Default origin of the Claude subscription login.
 const CLAUDE_ORIGIN: &str = "https://api.anthropic.com";
@@ -221,17 +223,27 @@ pub(crate) fn use_of(dir: &Path, name: &str) -> Result<LoginUse, ProtocolError> 
         }
         Err(error) => return Err(store_error(&error)),
     };
+    let expected_acknowledgement = format!("{CLAUDE_ACKNOWLEDGEMENT_PREFIX}{CLAUDE_TERMS_VERSION}");
+    if file.source == Source::ClaudeSubscription
+        && file.acknowledgement.as_deref() != Some(expected_acknowledgement.as_str())
+    {
+        return Err(terms_not_enabled_error(name));
+    }
     let handover = match file.source {
         Source::ClaudeSubscription => Some(claude_handover()?),
         Source::ApiKey | Source::Gateway => None,
+    };
+    let (origin, base_path) = match file.source {
+        Source::ClaudeSubscription => (CLAUDE_ORIGIN.to_owned(), String::new()),
+        Source::ApiKey | Source::Gateway => (file.origin, file.base_path),
     };
     Ok(LoginUse {
         path: login_path(dir, name),
         id: file.id,
         source: file.source,
         protocol: file.protocol,
-        origin: file.origin,
-        base_path: file.base_path,
+        origin,
+        base_path,
         addresses: file.addresses,
         handover,
     })
@@ -368,6 +380,7 @@ fn prepare<F>(
 where
     F: Fn(&str, u16) -> Result<Vec<IpAddr>, String>,
 {
+    validate_claude_request(params, source)?;
     let protocol = store_protocol(params.protocol.unwrap_or_else(|| default_protocol(source)))?;
     let raw_origin = params.origin.as_deref().unwrap_or(match source {
         Source::ClaudeSubscription => CLAUDE_ORIGIN,
@@ -377,12 +390,13 @@ where
     let addresses = resolve_addresses(source, &origin, resolve)?;
     let auth = auth_header(source, protocol, params)?;
     let extra_paths = normalized_paths(params.extra_paths.clone())?;
-    let matcher = RouteMatcher::compile(source, protocol, auth).map_err(|error| {
-        refused_error(
-            &format!("the login is refused: {error}"),
-            "check the login source and protocol",
-        )
-    })?;
+    let matcher = RouteMatcher::compile_with_extra_paths(source, protocol, auth, &extra_paths)
+        .map_err(|error| {
+            refused_error(
+                &format!("the login is refused: {error}"),
+                "check the login source and protocol",
+            )
+        })?;
     let paths = proposal_paths(source, protocol, &matcher, &extra_paths);
     let digest = proposal_digest(&DigestInput {
         source,
@@ -529,7 +543,7 @@ fn parse_origin(source: Source, raw: &str) -> Result<Origin, ProtocolError> {
         format!("{authority}:{port}")
     };
     Ok(Origin {
-        canonical: format!("{scheme}://{with_port}{base_path}"),
+        canonical: format!("{scheme}://{with_port}"),
         host,
         port,
         base_path,
@@ -615,7 +629,16 @@ where
             "use an origin whose name resolves to an address",
         ));
     }
-    if source != Source::Gateway {
+    if source == Source::Gateway {
+        for address in &addresses {
+            if let Some(class) = gateway_address_refusal(*address) {
+                return Err(refused_error(
+                    &format!("the gateway origin address {address} is refused: {class}"),
+                    "use a gateway address that is not link-local, multicast or unspecified",
+                ));
+            }
+        }
+    } else {
         for address in &addresses {
             if let Err(refusal) = pohunek_sandbox::egress::check_class(*address) {
                 return Err(refused_error(
@@ -626,6 +649,71 @@ where
         }
     }
     Ok(addresses)
+}
+
+/// The refused class of a gateway address, when it is one the gateway may not reach.
+fn gateway_address_refusal(address: IpAddr) -> Option<&'static str> {
+    match address.to_canonical() {
+        IpAddr::V4(address) => {
+            if address.is_unspecified() {
+                Some("unspecified")
+            } else if address.is_link_local() {
+                Some("link-local")
+            } else if address.is_multicast() {
+                Some("multicast")
+            } else {
+                None
+            }
+        }
+        IpAddr::V6(address) => {
+            if address.is_unspecified() {
+                Some("unspecified")
+            } else if address.segments()[0] & 0xffc0 == 0xfe80 {
+                Some("link-local")
+            } else if address.is_multicast() {
+                Some("multicast")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Refuses caller overrides a Claude subscription login may not carry.
+fn validate_claude_request(
+    params: &SandboxLoginAddParams,
+    source: Source,
+) -> Result<(), ProtocolError> {
+    if source != Source::ClaudeSubscription {
+        return Ok(());
+    }
+    if params.origin.is_some() {
+        return Err(refused_error(
+            "a Claude subscription login always uses https://api.anthropic.com",
+            "remove --origin and use --claude-subscription",
+        ));
+    }
+    if !params.extra_paths.is_empty() {
+        return Err(refused_error(
+            "a Claude subscription login allows no extra paths",
+            "remove --path",
+        ));
+    }
+    if params.auth.is_some() {
+        return Err(refused_error(
+            "a Claude subscription login chooses no auth mode",
+            "remove --auth",
+        ));
+    }
+    if let Some(protocol) = params.protocol {
+        if protocol != SandboxLoginProtocol::Anthropic {
+            return Err(refused_error(
+                "a Claude subscription login only speaks the anthropic protocol",
+                "remove --protocol or use anthropic",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The protocol a login speaks when the request names none.
@@ -660,6 +748,7 @@ fn store_protocol(protocol: SandboxLoginProtocol) -> Result<Protocol, ProtocolEr
         SandboxLoginProtocol::Anthropic => Ok(Protocol::Anthropic),
         SandboxLoginProtocol::OpenaiResponses => Ok(Protocol::Responses),
         SandboxLoginProtocol::OpenaiChat => Ok(Protocol::Chat),
+        SandboxLoginProtocol::Gemini => Ok(Protocol::Gemini),
         SandboxLoginProtocol::Unknown => Err(refused_error(
             "the login protocol is not known to this daemon",
             "upgrade Pohunek or pass a supported protocol",
@@ -673,7 +762,7 @@ fn wire_protocol(protocol: Protocol) -> SandboxLoginProtocol {
         Protocol::Anthropic => SandboxLoginProtocol::Anthropic,
         Protocol::Responses => SandboxLoginProtocol::OpenaiResponses,
         Protocol::Chat => SandboxLoginProtocol::OpenaiChat,
-        Protocol::Gemini => SandboxLoginProtocol::Unknown,
+        Protocol::Gemini => SandboxLoginProtocol::Gemini,
     }
 }
 
@@ -735,7 +824,15 @@ fn auth_header(
         return Ok(AuthHeader::Default);
     }
     match params.auth {
-        Some(SandboxLoginAuth::XApiKey) => Ok(AuthHeader::Default),
+        Some(SandboxLoginAuth::XApiKey) => {
+            if matches!(protocol, Protocol::Responses | Protocol::Chat) {
+                return Err(refused_error(
+                    "the x-api-key auth mode is not supported by an OpenAI protocol",
+                    "use --auth bearer or omit --auth",
+                ));
+            }
+            Ok(AuthHeader::Default)
+        }
         Some(SandboxLoginAuth::Bearer) => Ok(AuthHeader::Bearer),
         Some(SandboxLoginAuth::None) => {
             if source != Source::Gateway {
@@ -770,17 +867,33 @@ fn default_auth(source: Source, protocol: Protocol) -> AuthHeader {
     }
 }
 
-/// Validates the extra allowed paths.
+/// Parses and canonicalizes the extra routes in `METHOD /path` form.
 fn normalized_paths(paths: Vec<String>) -> Result<Vec<String>, ProtocolError> {
-    for path in &paths {
-        if !path.starts_with('/') {
-            return Err(refused_error(
-                &format!("`{path}` is not an absolute path"),
-                "pass paths that start with /",
-            ));
-        }
+    paths
+        .into_iter()
+        .map(|route| normalized_route(&route))
+        .collect()
+}
+
+/// Validates one `METHOD /path` route and returns its canonical form.
+fn normalized_route(route: &str) -> Result<String, ProtocolError> {
+    let Some((method, target)) = route.split_once(' ') else {
+        return Err(refused_error(
+            &format!("`{route}` is not a `METHOD /path` route"),
+            "pass routes such as `GET /v1/models`",
+        ));
+    };
+    if method.is_empty()
+        || !method.bytes().all(|byte| byte.is_ascii_uppercase())
+        || !target.starts_with('/')
+        || !target.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return Err(refused_error(
+            &format!("`{route}` is not a valid `METHOD /path` route"),
+            "use an uppercase method and an absolute path of visible ASCII",
+        ));
     }
-    Ok(paths)
+    Ok(format!("{method} {target}"))
 }
 
 /// The paths a proposal names for one candidate login.
@@ -799,15 +912,21 @@ fn proposal_paths(
     };
     let mut paths = Vec::new();
     for (method, target) in templates {
-        if matches!(matcher.classify(method, target), RouteDecision::Allowed(_))
-            && !paths.iter().any(|path: &String| path == target)
-        {
-            paths.push((*target).to_owned());
+        if matches!(matcher.classify(method, target), RouteDecision::Allowed(_)) {
+            let route = format!("{method} {target}");
+            if !paths.contains(&route) {
+                paths.push(route);
+            }
         }
     }
-    for path in extra_paths {
-        if !paths.iter().any(|known| known == path) {
-            paths.push(path.clone());
+    for route in extra_paths {
+        let Some((method, target)) = route.split_once(' ') else {
+            continue;
+        };
+        if matches!(matcher.classify(method, target), RouteDecision::Allowed(_))
+            && !paths.contains(route)
+        {
+            paths.push(route.clone());
         }
     }
     paths
@@ -943,6 +1062,21 @@ fn not_enabled_error(name: &str) -> ProtocolError {
         format!("there is no sandbox login named `{name}`"),
         Some(format!(
             "store it again with `pohunek sandbox login add {name}`"
+        )),
+    )
+}
+
+/// A `sandbox_login_not_enabled` error for a Claude login without current terms.
+fn terms_not_enabled_error(name: &str) -> ProtocolError {
+    ProtocolError::new(
+        ErrorClass::Daemon,
+        SANDBOX_LOGIN_NOT_ENABLED_CODE,
+        format!(
+            "the Claude subscription login `{name}` has not accepted terms version \
+             {CLAUDE_TERMS_VERSION}"
+        ),
+        Some(format!(
+            "remove and re-add it with `pohunek sandbox login add {name} --claude-subscription`"
         )),
     )
 }
@@ -1096,7 +1230,7 @@ mod tests {
         };
         assert_eq!(proposal.origin, "https://api.example.com:443");
         assert_eq!(proposal.addresses, vec![PUBLIC_ADDRESS.to_string()]);
-        assert_eq!(proposal.paths, vec!["/v1/responses", "/v1/models"]);
+        assert_eq!(proposal.paths, vec!["POST /v1/responses", "GET /v1/models"]);
         assert!(proposal.terms_version.is_none());
         assert!(!dir.join("work.json").exists());
     }
@@ -1327,5 +1461,266 @@ mod tests {
         assert_eq!(used.id, replaced.id);
         assert_eq!(used.origin, "https://api.example.com:443");
         assert_eq!(used.addresses, vec![IpAddr::V4(PUBLIC_ADDRESS)]);
+    }
+
+    #[test]
+    fn origin_and_base_path_are_stored_separately() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut request = api_key_params("work");
+        request.origin = Some("https://api.example.com/api/v1".to_owned());
+        request.secret = None;
+        let result = add_with_resolver(&dir, request, offline).expect("proposal");
+        let SandboxLoginAddResult::Proposed(proposal) = result else {
+            panic!("expected a proposal, got {result:?}");
+        };
+        assert_eq!(proposal.origin, "https://api.example.com:443");
+
+        let mut request = api_key_params("work");
+        request.origin = Some("https://api.example.com/api/v1".to_owned());
+        save(&dir, request);
+        let file = store::read(&dir, "work").expect("read");
+        assert_eq!(file.origin, "https://api.example.com:443");
+        assert_eq!(file.base_path, "/api/v1");
+        let used = use_of(&dir, "work").expect("used");
+        assert_eq!(used.origin, "https://api.example.com:443");
+        assert_eq!(used.base_path, "/api/v1");
+    }
+
+    #[test]
+    fn gateway_refuses_link_local_multicast_and_unspecified_addresses() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut request = params("gateway", SandboxLoginSource::Gateway);
+        request.origin = Some("https://gateway.example:8443".to_owned());
+        request.no_key = true;
+        for (address, class) in [
+            ("169.254.169.254", "link-local"),
+            ("224.0.0.1", "multicast"),
+            ("0.0.0.0", "unspecified"),
+            ("fe80::1", "link-local"),
+            ("ff02::1", "multicast"),
+            ("::", "unspecified"),
+        ] {
+            let resolved: IpAddr = address.parse().expect("address");
+            let error = add_with_resolver(&dir, request.clone(), move |_, _| Ok(vec![resolved]))
+                .expect_err(address);
+            assert_eq!(error.code, SANDBOX_LOGIN_REFUSED_CODE, "{address}");
+            assert!(error.msg.contains(address), "{}", error.msg);
+            assert!(error.msg.contains(class), "{}", error.msg);
+        }
+        for address in ["10.0.0.1", "127.0.0.1", "fd00::1"] {
+            let resolved: IpAddr = address.parse().expect("address");
+            let error = add_with_resolver(&dir, request.clone(), move |_, _| Ok(vec![resolved]))
+                .expect_err("confirmation");
+            assert_eq!(
+                error.code, SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE,
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_subscription_refuses_overrides() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let base = params("claude", SandboxLoginSource::ClaudeSubscription);
+
+        let mut origin = base.clone();
+        origin.origin = Some("https://evil.example".to_owned());
+        let error = add_with_resolver(&dir, origin, offline).expect_err("origin override");
+        assert_eq!(error.code, SANDBOX_LOGIN_REFUSED_CODE);
+
+        let mut paths = base.clone();
+        paths.extra_paths = vec!["GET /v1/models".to_owned()];
+        let error = add_with_resolver(&dir, paths, offline).expect_err("extra paths");
+        assert_eq!(error.code, SANDBOX_LOGIN_REFUSED_CODE);
+
+        let mut auth = base.clone();
+        auth.auth = Some(SandboxLoginAuth::Bearer);
+        let error = add_with_resolver(&dir, auth, offline).expect_err("auth");
+        assert_eq!(error.code, SANDBOX_LOGIN_REFUSED_CODE);
+
+        for protocol in [
+            SandboxLoginProtocol::OpenaiResponses,
+            SandboxLoginProtocol::OpenaiChat,
+            SandboxLoginProtocol::Gemini,
+            SandboxLoginProtocol::Unknown,
+        ] {
+            let mut request = base.clone();
+            request.protocol = Some(protocol);
+            let error = add_with_resolver(&dir, request, offline).expect_err("protocol");
+            assert_eq!(error.code, SANDBOX_LOGIN_REFUSED_CODE, "{protocol:?}");
+        }
+
+        let mut allowed = base;
+        allowed.protocol = Some(SandboxLoginProtocol::Anthropic);
+        let result = add_with_resolver(&dir, allowed, offline).expect("proposal");
+        assert!(matches!(result, SandboxLoginAddResult::Proposed(_)));
+    }
+
+    #[test]
+    fn claude_subscription_terms_are_enforced_and_origin_is_fixed() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut request = params("claude", SandboxLoginSource::ClaudeSubscription);
+        let SandboxLoginAddResult::Proposed(proposal) =
+            add_with_resolver(&dir, request.clone(), offline).expect("proposal")
+        else {
+            panic!("expected a proposal");
+        };
+        request.accept_claude_terms_risk = true;
+        request.expect = Some(proposal.digest);
+        add_with_resolver(&dir, request, offline).expect("saved");
+        let file = store::read(&dir, "claude").expect("read");
+        assert_eq!(file.acknowledgement.as_deref(), Some("claude-terms-v1"));
+
+        let mut mutated = file.clone();
+        mutated.origin = "https://evil.example:443".to_owned();
+        mutated.base_path = "/evil".to_owned();
+        store::write(&dir, &mutated).expect("write mutated");
+        let used = use_of(&dir, "claude").expect("used");
+        assert_eq!(used.origin, CLAUDE_ORIGIN);
+        assert!(used.base_path.is_empty());
+
+        let mut missing = file.clone();
+        missing.acknowledgement = None;
+        store::write(&dir, &missing).expect("write missing");
+        let error = use_of(&dir, "claude").expect_err("missing terms");
+        assert_eq!(error.code, SANDBOX_LOGIN_NOT_ENABLED_CODE);
+
+        let mut older = file.clone();
+        older.acknowledgement = Some("claude-terms-v0".to_owned());
+        store::write(&dir, &older).expect("write older");
+        let error = use_of(&dir, "claude").expect_err("older terms");
+        assert_eq!(error.code, SANDBOX_LOGIN_NOT_ENABLED_CODE);
+
+        store::write(&dir, &file).expect("write current");
+        assert_eq!(
+            use_of(&dir, "claude").expect("current terms").origin,
+            CLAUDE_ORIGIN
+        );
+    }
+
+    #[test]
+    fn claude_terms_text_names_required_items() {
+        for needle in [
+            "may not collect, store, or intermediate Claude.ai credentials or session tokens",
+            "without notice",
+            "https://www.anthropic.com/legal/consumer-terms",
+            "--api-key",
+        ] {
+            assert!(CLAUDE_TERMS_TEXT.contains(needle), "{needle}");
+        }
+    }
+
+    #[test]
+    fn extra_paths_are_method_path_routes() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut request = api_key_params("work");
+        request.extra_paths = vec![
+            "GET /v1/models".to_owned(),
+            "POST /v1/extra?mode=1".to_owned(),
+        ];
+        request.secret = None;
+        let SandboxLoginAddResult::Proposed(proposal) =
+            add_with_resolver(&dir, request, offline).expect("proposal")
+        else {
+            panic!("expected a proposal");
+        };
+        assert_eq!(
+            proposal
+                .paths
+                .iter()
+                .filter(|path| path.as_str() == "GET /v1/models")
+                .count(),
+            1
+        );
+        assert!(proposal.paths.contains(&"POST /v1/responses".to_owned()));
+        assert!(proposal.paths.contains(&"POST /v1/extra?mode=1".to_owned()));
+
+        let mut request = api_key_params("work");
+        request.extra_paths = vec![
+            "GET /v1/models".to_owned(),
+            "POST /v1/extra?mode=1".to_owned(),
+        ];
+        save(&dir, request);
+        let file = store::read(&dir, "work").expect("read");
+        assert_eq!(
+            file.extra_paths,
+            vec!["GET /v1/models", "POST /v1/extra?mode=1"]
+        );
+        let matcher = file.route_matcher().expect("matcher");
+        assert!(matches!(
+            matcher.classify("POST", "/v1/extra?mode=1"),
+            RouteDecision::Allowed(_)
+        ));
+        assert_eq!(
+            matcher.classify("GET", "/v1/extra?mode=1"),
+            RouteDecision::Forbidden
+        );
+    }
+
+    #[test]
+    fn malformed_extra_paths_are_refused() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        for route in [
+            "/v1/extra",
+            "get /v1/extra",
+            "GET v1/extra",
+            "GET /bad path",
+            " /v1/extra",
+        ] {
+            let mut request = api_key_params("work");
+            request.extra_paths = vec![route.to_owned()];
+            let error = add_with_resolver(&dir, request, offline).expect_err(route);
+            assert_eq!(error.code, SANDBOX_LOGIN_REFUSED_CODE, "{route}");
+        }
+    }
+
+    #[test]
+    fn gemini_protocol_is_mapped_both_ways() {
+        assert_eq!(
+            store_protocol(SandboxLoginProtocol::Gemini).expect("gemini"),
+            Protocol::Gemini
+        );
+        assert_eq!(
+            wire_protocol(Protocol::Gemini),
+            SandboxLoginProtocol::Gemini
+        );
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut request = api_key_params("work");
+        request.protocol = Some(SandboxLoginProtocol::Gemini);
+        let saved = save(&dir, request);
+        assert_eq!(saved.protocol, SandboxLoginProtocol::Gemini);
+        assert_eq!(
+            store::read(&dir, "work").expect("read").protocol,
+            Protocol::Gemini
+        );
+    }
+
+    #[test]
+    fn x_api_key_auth_is_refused_for_an_openai_protocol() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        for protocol in [
+            SandboxLoginProtocol::OpenaiResponses,
+            SandboxLoginProtocol::OpenaiChat,
+        ] {
+            let mut request = api_key_params("work");
+            request.protocol = Some(protocol);
+            request.auth = Some(SandboxLoginAuth::XApiKey);
+            let error = add_with_resolver(&dir, request, offline).expect_err("x-api-key");
+            assert_eq!(error.code, SANDBOX_LOGIN_REFUSED_CODE, "{protocol:?}");
+            assert!(error.msg.contains("x-api-key"), "{}", error.msg);
+        }
+        let mut request = api_key_params("work");
+        request.protocol = Some(SandboxLoginProtocol::Anthropic);
+        request.auth = Some(SandboxLoginAuth::XApiKey);
+        let error = add_with_resolver(&dir, request, offline).expect_err("confirmation");
+        assert_eq!(error.code, SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE);
     }
 }
