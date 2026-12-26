@@ -4,13 +4,16 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{symlink, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use pohunek_sandbox::firecracker::Images;
 use pohunek_sandbox::host_command::{Action, Reply, Request};
-use pohunek_sandbox::probe::{probe_folders, ToolProbeDisk, ToolProbeFailure};
+use pohunek_sandbox::probe::{probe_folders, probe_program, ToolProbeDisk, ToolProbeFailure};
 use pohunek_sandbox::tools::{ToolDisk, ToolFolders};
 use pohunek_sandbox::{Artifact, Digest};
 
@@ -66,6 +69,17 @@ fn probe(disks: &[ToolProbeDisk]) -> Vec<ToolProbeFailure> {
     probe_folders(disks)
 }
 
+/// A tool disk whose one folder of programs is `bins`.
+fn disk_of(root: &Path, bins: &Path) -> ToolProbeDisk {
+    ToolProbeDisk {
+        tool: TOOL.to_owned(),
+        folders: ToolFolders {
+            folders: vec![root.display().to_string()],
+            bins: vec![bins.display().to_string()],
+        },
+    }
+}
+
 /// The failure the probe names for `name`.
 fn find<'a>(failed: &'a [ToolProbeFailure], name: &str) -> &'a ToolProbeFailure {
     failed
@@ -119,6 +133,76 @@ fn only_the_programs_the_loader_refuses_are_failures() {
 
     // Every program that did not start is named, and no other.
     assert_eq!(failed.len(), 4, "{failed:?}");
+}
+
+/// A link is what a tool folder holds as often as a file: the program behind
+/// it is the program.
+#[test]
+fn a_program_behind_a_link_is_probed() {
+    let directory = pohunek_test_support::tempdir().expect("a temporary directory");
+    let bins = directory.path().join("bin");
+    let real = directory.path().join("real");
+    fs::create_dir_all(&bins).expect("the folder of programs");
+    fs::create_dir_all(&real).expect("the folder the link leads to");
+    program(
+        &real.join("no-interpreter"),
+        "#!/nonexistent/interpreter\nexit 0\n",
+        0o755,
+    );
+    symlink(real.join("no-interpreter"), bins.join("linked")).expect("the link to the program");
+
+    let failed = probe(&[disk_of(directory.path(), &bins)]);
+    let linked = find(&failed, "linked");
+    assert!(
+        linked.reason.contains("interpreter"),
+        "the program behind the link did not start: {linked:?}"
+    );
+}
+
+/// A link that leads nowhere is a program the owner cannot run, so the probe
+/// names it instead of passing it over.
+#[test]
+fn a_link_that_leads_nowhere_is_named_missing() {
+    let directory = pohunek_test_support::tempdir().expect("a temporary directory");
+    let bins = directory.path().join("bin");
+    fs::create_dir_all(&bins).expect("the folder of programs");
+    symlink(directory.path().join("absent"), bins.join("dangling")).expect("the dangling link");
+
+    let failed = probe(&[disk_of(directory.path(), &bins)]);
+    let dangling = find(&failed, "dangling");
+    assert!(
+        dangling.reason.contains("missing"),
+        "a link that leads nowhere is missing: {dangling:?}"
+    );
+    assert_eq!(dangling.library, None);
+}
+
+/// A program may leave a child behind that holds its error output open. The
+/// probe kills what the program started, so the answer comes in time.
+#[test]
+fn a_program_that_leaves_a_child_holding_its_output_does_not_hold_the_probe() {
+    let directory = pohunek_test_support::tempdir().expect("a temporary directory");
+    let bins = directory.path().join("bin");
+    fs::create_dir_all(&bins).expect("the folder of programs");
+    // The child outlives the probe by far, so waiting for the output to end
+    // would wait for it.
+    program(
+        &bins.join("holds-output"),
+        "#!/bin/sh\nsleep 120 &\nexit 0\n",
+        0o755,
+    );
+    let path = bins.join("holds-output");
+
+    let (sender, receiver) = mpsc::channel();
+    let probing = thread::spawn(move || {
+        let _sent = sender.send(probe_program(TOOL, &path, Duration::from_secs(5)));
+    });
+    let outcome = receiver
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the probe ends while a child of the program still holds its output");
+    probing.join().expect("the probe thread ends");
+    // The program itself answered and ended, so it started.
+    assert_eq!(outcome, None);
 }
 
 /// An artifact that is named, without being there.

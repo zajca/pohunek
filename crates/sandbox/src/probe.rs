@@ -17,11 +17,15 @@
 
 use std::fs;
 use std::io::{self, Read as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::sys::signal::{killpg, Signal};
+use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 
 use crate::tools::ToolFolders;
@@ -45,6 +49,11 @@ const MAX_STDERR_BYTES: usize = 8 * 1024;
 
 /// Pause between two looks for a program's end.
 const POLL: Duration = Duration::from_millis(5);
+
+/// Longest the error output of a program that ended may still be waited for.
+/// A program that leaves a child behind holding the pipe open would otherwise
+/// hold the probe until that child ends, which may be never.
+const STDERR_GRACE: Duration = Duration::from_secs(1);
 
 /// The number of `ENOEXEC` on Linux and macOS: the file is not a program of
 /// this machine.
@@ -114,12 +123,17 @@ pub fn programs(directory: &Path) -> Vec<PathBuf> {
         return found;
     };
     for entry in entries.flatten() {
+        let path = entry.path();
         // A link is followed: what it leads to is the program.
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if metadata.is_file() {
-            found.push(entry.path());
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => found.push(path),
+            Ok(_not_a_file) => {}
+            // A link that leads nowhere is a program the owner cannot run, and
+            // is named as missing rather than passed over.
+            Err(_missing) if entry.file_type().is_ok_and(|kind| kind.is_symlink()) => {
+                found.push(path);
+            }
+            Err(_missing) => {}
         }
     }
     found.sort();
@@ -142,6 +156,9 @@ pub fn probe_program(tool: &str, program: &Path, timeout: Duration) -> Option<To
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    // A program of its own group, so that everything it starts is killed with
+    // it: a child of it may hold the error output open after it ended.
+    let _group = command.process_group(0);
     let mut child = match command.spawn() {
         Ok(child) => child,
         // A file that is being written is not a broken program.
@@ -149,7 +166,8 @@ pub fn probe_program(tool: &str, program: &Path, timeout: Duration) -> Option<To
         Err(error) => return Some(spawn_failure(tool, &name, &error)),
     };
     let said = child.stderr.take().map(|mut pipe| {
-        thread::spawn(move || {
+        let (sender, receiver) = mpsc::channel();
+        let _reader = thread::spawn(move || {
             let mut text = String::new();
             let mut buffer = [0; 1024];
             let mut taken = 0;
@@ -162,8 +180,9 @@ pub fn probe_program(tool: &str, program: &Path, timeout: Duration) -> Option<To
                     }
                 }
             }
-            text
-        })
+            let _sent = sender.send(text);
+        });
+        receiver
     });
     let deadline = Instant::now() + timeout;
     let ended = loop {
@@ -174,16 +193,32 @@ pub fn probe_program(tool: &str, program: &Path, timeout: Duration) -> Option<To
         }
         if Instant::now() >= deadline {
             // It started and took too long: it is not a failure of the loader.
-            let _kill = child.kill();
+            kill_group(&mut child);
             let _wait = child.wait();
             break None;
         }
         thread::sleep(POLL);
     };
-    let text = said
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
+    let text = match said.map(|receiver| receiver.recv_timeout(STDERR_GRACE)) {
+        Some(Ok(text)) => text,
+        // What a program said is not worth waiting for past its own end.
+        Some(Err(_stalled)) => {
+            kill_group(&mut child);
+            let _wait = child.wait();
+            String::new()
+        }
+        None => String::new(),
+    };
     ended.and_then(|_status| loader_failure(tool, &name, &text))
+}
+
+/// Kills a program and everything it started.
+fn kill_group(child: &mut Child) {
+    // The program started in a group of its own, which carries its number.
+    if let Ok(group) = i32::try_from(child.id()).map(Pid::from_raw) {
+        let _killed = killpg(group, Signal::SIGKILL);
+    }
+    let _kill = child.kill();
 }
 
 /// Why the program could not be started at all.

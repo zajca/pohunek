@@ -23,7 +23,7 @@ use crate::control::{receive, send, GuestMessage, HostMessage};
 use crate::deadline::Deadlined;
 use crate::gate::judge;
 use crate::jail::{Access, JailKeeper, OpenedFile};
-use crate::probe::{ToolProbeDisk, ToolProbeFailure, MAX_PROBE_MESSAGE_BYTES};
+use crate::probe::{ToolProbeDisk, ToolProbeFailure, MAX_PROBE_MESSAGE_BYTES, PROBE_DEADLINE};
 use crate::tools::ToolDisk;
 use crate::{SandboxError, VsockPort};
 
@@ -39,6 +39,9 @@ const PROBE_DISK_MIB: u32 = 64;
 const GATE_DEADLINE: Duration = Duration::from_secs(30);
 /// Pause between two looks for the guest's connection.
 const GATE_POLL: Duration = Duration::from_millis(2);
+/// How long past [`PROBE_DEADLINE`] the host waits for the guest's answer: the
+/// guest ends its probe at that bound, so the answer is written before it.
+const ANSWER_MARGIN: Duration = Duration::from_secs(10);
 /// Name of the probe's directory, in the state directory.
 const PROBE_DIRECTORY: &str = "probe";
 /// Name of the probe's socket directory, in the probe's directory.
@@ -138,10 +141,12 @@ fn ask(
     if let Err(reason) = verdict {
         return Err(SandboxError::NotApplied { reason });
     }
-    // The exchange of the gate is over; the probe has no deadline of its own,
-    // as the guest bounds every program it starts.
-    guest.set_read_timeout(None).map_err(failed)?;
-    guest.set_write_timeout(None).map_err(failed)?;
+    // The guest bounds every program it starts and the probe as a whole; the
+    // host waits a little past that bound, so a guest that stopped answering
+    // fails the probe instead of holding the host forever.
+    let waited = PROBE_DEADLINE.saturating_add(ANSWER_MARGIN);
+    guest.set_read_timeout(Some(waited)).map_err(failed)?;
+    guest.set_write_timeout(Some(waited)).map_err(failed)?;
     let asked = HostMessage::ProbeTools {
         disks: probe_disks(disks),
     };
