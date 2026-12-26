@@ -24,6 +24,17 @@
       ],
       "reason": "default-feature build of the shipped binaries; never reused because its downloaders sdk and hermes-package are excluded from the allowlist and download this run's archive (hermes-package also reads the release baseline digest from pull_request-only package-selection)"
     },
+    "build-macos-tests": {
+      "names": [
+        "build macOS tests (arm64)"
+      ],
+      "selection_dependent": true,
+      "consumers": [
+        "platform-contracts",
+        "macos-tier"
+      ],
+      "reason": "builds the macOS nextest archive and runs native lint, doctests, and root trust rejections; a narrowed PR builds only the 12 lane packages so a narrowed source never reuses it for main/nightly"
+    },
     "build-tests": {
       "names": [
         "build tests (nextest archive)"
@@ -114,11 +125,13 @@
     },
     "platform-contracts": {
       "names": [
-        "platform contracts (arm64)"
+        "platform contracts (1/3, arm64)",
+        "platform contracts (2/3, arm64)",
+        "platform contracts (3/3, arm64)"
       ],
       "selection_dependent": true,
       "consumers": [],
-      "reason": "macOS lane runs identically when the selection does not narrow the lane away; reused only with hermes-compatibility-macos, whose absence means the source lane ran the Hermes tests itself"
+      "reason": "macOS lane shards run identically when the selection does not narrow the lane away; reused only with hermes-compatibility-macos, whose absence means the source lane ran the Hermes tests itself"
     },
     "release-build": {
       "names": [
@@ -127,6 +140,14 @@
       "selection_dependent": false,
       "consumers": [],
       "reason": "release build of the same tree"
+    },
+    "sandbox-vm": {
+      "names": [
+        "sandbox VM scenarios"
+      ],
+      "selection_dependent": false,
+      "consumers": [],
+      "reason": "sandbox VM scenarios built from the lockfile; nothing reads the test selection"
     },
     "script-tests": {
       "names": [
@@ -159,6 +180,14 @@
       "selection_dependent": false,
       "consumers": [],
       "reason": "builds the daemon, worker and CLI from the lockfile; nothing reads the selection"
+    },
+    "terminal-vt100-fallback": {
+      "names": [
+        "terminal vt100 fallback (--no-default-features)"
+      ],
+      "selection_dependent": false,
+      "consumers": [],
+      "reason": "vt100 fallback build and checks of the same tree; nothing reads the test selection"
     },
     "test": {
       "names": [

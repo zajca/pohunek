@@ -121,7 +121,22 @@
       "conclusion": "success"
     },
     {
-      "name": "platform contracts (arm64)",
+      "name": "build macOS tests (arm64)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "platform contracts (1/3, arm64)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "platform contracts (2/3, arm64)",
+      "status": "completed",
+      "conclusion": "success"
+    },
+    {
+      "name": "platform contracts (3/3, arm64)",
       "status": "completed",
       "conclusion": "success"
     },

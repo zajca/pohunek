@@ -38,7 +38,7 @@ from pathlib import Path
 # workflow uploads for it. Jobs without a JUnit report (lint, docs, builds)
 # are absent: the record may name them, but there is nothing to download.
 JOB_JUNIT: dict[str, tuple[str, ...]] = {
-    "platform-contracts": ("macos-lane-junit",),
+    "platform-contracts": ("macos-lane-junit-1", "macos-lane-junit-2", "macos-lane-junit-3"),
     "macos-tier": ("macos-tier-junit",),
     "hermes-compatibility-macos": ("hermes-macos-junit",),
     "fast-tests": ("nextest-junit-fast",),

@@ -316,7 +316,7 @@ jobs:
 
       - name: Upload the platform evidence
         if: ${{ contains(fromJSON(inputs.platforms), matrix.platform) }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: platform-evidence-${{ matrix.platform }}
           path: ${{ runner.temp }}/evidence-${{ matrix.platform }}.json
@@ -333,7 +333,7 @@ jobs:
       id-token: write
     steps:
       - name: Download the platform evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: platform-evidence-*
           path: ${{ runner.temp }}/platforms
@@ -394,12 +394,12 @@ jobs:
           jq -e . "$RUNNER_TEMP/evidence.json" >/dev/null
 
       - name: Attest the evidence
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/evidence.json
 
       - name: Upload the release proof
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-proof-${{ inputs.correlation_id }}
           path: ${{ runner.temp }}/evidence.json

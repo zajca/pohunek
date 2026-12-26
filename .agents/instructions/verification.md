@@ -25,15 +25,28 @@ Start this command only when no earlier run of it is live (the slot locks and
 `pgrep -af 'cargo nextest run'` show one); a retry beside a live run is not
 evidence. The rule and why are in `docs/development.md`, "Heavy runs".
 
-The `platform contracts (arm64)` CI job runs natively on Apple Silicon macOS
+The `build macOS tests (arm64)` CI job runs natively on Apple Silicon macOS
 with `MACOSX_DEPLOYMENT_TARGET=14.0`. It lints twelve packages with one clippy
 run: `pohunek-platform` (including the real-launchd suite `tests/launchd.rs`),
 `pohunek-worker-protocol`, `pohunek-session-worker`,
 `pohunek-service-config`, `pohunek-test-support`, `pohunek-daemon`,
-`pohunek-cli`, `pohunek-cli-daemon-tests`, `pohunek-hostcheck`, `pohunek-host-state`, `pohunek-native-session`, and `pohunek-daemon-store`. Their tests come from one nextest
-archive built with `--profile macos`: `scripts/test-partitions --archive-file
-<archive> check-macos --scope lane` proves each test is selected exactly once,
-and `run-macos` runs them. The `macos` profile in `.config/nextest.toml` runs
+`pohunek-cli`, `pohunek-cli-daemon-tests`, `pohunek-hostcheck`, `pohunek-host-state`, `pohunek-native-session`, and `pohunek-daemon-store`. It builds one nextest
+archive with `--profile macos` (the twelve lane packages on pull requests, or
+all seventeen macOS packages on push, schedule, and dispatch runs so `macOS
+tier packages (arm64)` reuses it without recompiling):
+`scripts/test-partitions --archive-file <archive> check-macos --scope <lane|all> --parts 3`
+proves each test is selected exactly once and that the three hash shards
+partition the lane. It runs the lane packages' doctests natively (nextest runs
+none), runs the APFS foreign-owner test and the root admin-group lookup test as
+root from the extracted archive, and fails hard when the runner's `gui/<uid>`
+launchd domain is absent. It also runs the macOS contributor path first: the
+`scripts/tests/test_dev_bootstrap.py` scenarios under the runner's `python3`
+(>= 3.11, checked) and `scripts/dev-bootstrap --json --path native`, which must
+report `launchd-gui-domain` as `ok`. It then uploads `macos-nextest-archive`.
+Three parallel `platform contracts (K/3, arm64)` shard jobs download that
+archive (with no Rust toolchain, `rust-cache`, or `libghostty-vt-macos`) and run
+`run-macos --part K/3` on independent `macos-15` runners, each requiring its own
+`gui/<uid>` launchd domain. The `macos` profile in `.config/nextest.toml` runs
 five threads, retries twice for diagnosis (a flaky result still fails the run),
 serializes the tests that drive the shared `gui/<uid>` launchd domain, and
 runs at most two of the `assistant_package_upgrade::case_table_*` shards
@@ -50,13 +63,10 @@ takes the same leg ceiling (`wait_for_child_within`); the `macos`
 case-table override sets `failure-output = "immediate-final"` so each
 attempt's captured output (its step marker and panic) is printed even
 when a terminated first attempt is retried and passes. The
-job runs the lane packages' doctests natively (nextest runs none), runs the
+build job runs the lane packages' doctests natively (nextest runs none), runs the
 APFS foreign-owner test and the root admin-group lookup test as root from
 the extracted archive, and fails hard when
-the runner's `gui/<uid>` launchd domain is absent. It also runs the macOS
-contributor path first: the `scripts/tests/test_dev_bootstrap.py` scenarios under the runner's
-`python3` (>= 3.11, checked) and `scripts/dev-bootstrap --json --path native`,
-which must report `launchd-gui-domain` as `ok`. Linux clippy never compiles the
+the runner's `gui/<uid>` launchd domain is absent. Linux clippy never compiles the
 launchd backend or any other `cfg(target_os = "macos")` code, so lint it from
 Linux with `scripts/darwin-check` before pushing (`scripts/darwin-check -p
 <crate>` narrows it; `bacon darwin-check` re-runs it on save). It runs
@@ -69,7 +79,8 @@ job `macOS lint from Linux (aarch64-apple-darwin clippy)` runs the same
 script on every pull request, and the native jobs stay the behavior evidence.
 The `macOS tier packages (arm64)` job covers the other macOS packages,
 `pohunek-client`, `pohunek-netbird`, `pohunek-overlay-tailscale`,
-`pohunek-package`, and `xtask`, with `run-macos-tier` from a 17-package archive. `check-macos --scope all` checks
+`pohunek-package`, and `xtask`, with `run-macos-tier` from the 17-package
+`macos-nextest-archive` built by `build macOS tests (arm64)`. `check-macos --scope all` checks
 the full set. It never runs on a pull request: only pushes, the daily schedule,
 and `main` or `nightly` dispatches start it.
 The Hermes macOS job (`hermes-compatibility-macos`) runs the xtask Hermes
@@ -427,10 +438,9 @@ powerset clippy), `linux-bins` (debug
 default-feature binaries, xtask, the runtime packages and the `ts`-feature
 binding test, on the ubuntu-24.04 glibc floor), `linux-release` (the workspace
 release build), `linux-darwin` (the `aarch64-apple-darwin` cross-lint, alone
-because the target triple is not part of the key), `macos-dev`
-(the macOS lint, test archive and doctests, the dev binaries and the SDK e2e),
-`macos-release` (the signed macOS release build and its packaging) and
-`nightly-udeps` (the nightly `cargo-udeps` build).
+because the target triple is not part of the key), `macos-dev` (the macOS lint, seventeen-package test archive on `main`,
+doctests, and the SDK e2e), `macos-release` (the signed macOS release build
+and its packaging) and `nightly-udeps` (the nightly `cargo-udeps` build).
 
 **Shared build artifacts (#2756).** `build-xtask` builds the head's `xtask` once
 per run (restoring `linux-bins`) and uploads it as `xtask-bin`. `docs`,

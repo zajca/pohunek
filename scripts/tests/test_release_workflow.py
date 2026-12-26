@@ -45,7 +45,7 @@ POLICY = ROOT / "packaging" / "release-policy.json"
 SCRIPTS = ROOT / "scripts" / "release-workflow"
 SCCACHE_ACTION = ROOT / ".github" / "actions" / "setup-sccache" / "action.yml"
 
-DOWNLOAD = "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093"
+DOWNLOAD = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
 ATTEST_ACTION = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
 
 WRITER = "publish"
@@ -246,7 +246,7 @@ TIER_EVIDENCE_LINES = [
         r"      (contents|actions): read",
         r"      (GH_TOKEN|GH_REPO|COMMIT): \$\{\{ github\.(token|repository|sha) \}\}",
         rf"      - name: {_SCALAR}",
-        r"      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262(?: # v[0-9.]+)?",
+        r"      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1(?: # v[0-9.]+)?",
         r"        with:",
         r"          persist-credentials: false",
         r"        run: python3 scripts/ci-evidence --repo \"\$GH_REPO\" --sha \"\$COMMIT\" --tier (main|nightly)",
@@ -256,8 +256,7 @@ TIER_EVIDENCE_LINES = [
 
 EVIDENCE_CALL = "./.github/workflows/release-evidence.yml"
 TIER_EVIDENCE_JOB = "tier-evidence"
-CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
-CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 PUBLISH_ACTIONS = {DOWNLOAD}
 OIDC_ACTIONS = {DOWNLOAD, ATTEST_ACTION}
 
@@ -2218,7 +2217,7 @@ jobs:
       attestations: write
     steps:
       - name: Download
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: build-*
           merge-multiple: true

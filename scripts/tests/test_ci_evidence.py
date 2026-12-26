@@ -599,6 +599,8 @@ class CiEvidenceCliTests(unittest.TestCase):
                 # The heavy matrix legs 1..3 share the job's display name
                 # template; the config lists each leg like the fast shards.
                 workflow_names.update(f"tests (heavy {part}/3, PTY + Hermes)" for part in (1, 2, 3))
+            elif name == "platform contracts (${{ matrix.part }}/3, arm64)":
+                workflow_names.update(f"platform contracts ({part}/3, arm64)" for part in (1, 2, 3))
             else:
                 workflow_names.add(name)
         for tier in ("main", "nightly"):
