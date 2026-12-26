@@ -223,15 +223,17 @@ impl LoginUse {
     /// Whether the two logins reach the same upstream in the same way.
     ///
     /// The identity of a login is its source, its protocol, its origin, its
-    /// base path and the addresses it may reach: a session that runs with one
-    /// of them may not run with the other.
+    /// base path and, for a gateway, the addresses it may reach: a session
+    /// that runs with one of them may not run with the other. An API key or
+    /// subscription login resolves its origin name on every connection, so its
+    /// pinned addresses are not part of its identity.
     #[must_use]
     pub fn same_grant(&self, other: &LoginUse) -> bool {
         self.source == other.source
             && self.protocol == other.protocol
             && self.origin == other.origin
             && self.base_path == other.base_path
-            && self.addresses == other.addresses
+            && (self.source != Source::Gateway || self.addresses == other.addresses)
     }
 
     /// The addresses the login may reach, as one text.
@@ -566,8 +568,24 @@ mod tests {
 
         let mut moved = one.clone();
         moved.addresses = vec![IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 35))];
-        assert!(!one.same_grant(&moved));
+        // An API key login resolves its origin name on every connection, so a
+        // changed pinned address does not move the grant.
+        assert!(one.same_grant(&moved));
         assert_eq!(moved.address_list(), "93.184.216.35");
+
+        let mut gateway = one.clone();
+        gateway.source = Source::Gateway;
+        let mut moved_gateway = LoginUse {
+            source: Source::Gateway,
+            addresses: moved.addresses,
+            ..one.clone()
+        };
+        // A gateway connects only to its confirmed addresses, so a changed
+        // address is a different grant.
+        assert!(!gateway.same_grant(&moved_gateway));
+        moved_gateway.addresses.clone_from(&gateway.addresses);
+        moved_gateway.id = "two".to_owned();
+        assert!(gateway.same_grant(&moved_gateway));
 
         let mut other_origin = one.clone();
         other_origin.origin = "https://api.other.example:443".to_owned();

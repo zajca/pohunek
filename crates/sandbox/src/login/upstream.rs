@@ -1,17 +1,18 @@
 //! A fixed upstream origin that accepts only allowed addresses and one
 //! allowlisted credential.
 //!
-//! For API keys and Claude subscriptions the address class and route are
-//! checked before connecting and again before the first byte. A gateway login
-//! resolves its origin name on every connection and connects only to an
-//! address the owner confirmed in the login file. The credential is injected
+//! For API keys and Claude subscriptions the origin name is resolved on every
+//! connection and the resolved address class and route are checked before
+//! connecting and again before the first byte. A gateway login connects only
+//! to an address the owner confirmed in the login file, and refuses
+//! link-local, multicast and unspecified addresses. The credential is injected
 //! here and is never logged or rendered by [`Debug`].
 
 // Rust guideline compliant 2026-12-22
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs as _};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,8 +31,8 @@ use super::{
 pub const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 /// Port a login origin speaks HTTPS on.
 pub const HTTPS_PORT: u16 = 443;
-/// The origin scheme a login has to use.
-const HTTPS_SCHEME: &str = "https://";
+/// Port a gateway origin speaks plain HTTP on.
+const HTTP_PORT: u16 = 80;
 
 /// The configuration of one login proxy role.
 #[derive(Clone, Debug)]
@@ -174,32 +175,49 @@ impl<'de> Deserialize<'de> for Config {
     }
 }
 
-/// One TLS connection to an allowed address of a login's origin.
+/// The transport of one connection to an upstream origin.
+enum Transport {
+    /// TLS, which every `https` origin speaks.
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    /// Plain TCP, only for a gateway origin with an `http` scheme.
+    Plain(TcpStream),
+}
+
+/// One connection to an allowed address of a login's origin.
 pub struct Connection {
-    stream: StreamOwned<ClientConnection, TcpStream>,
+    transport: Transport,
 }
 
 impl Connection {
+    fn socket(&self) -> &TcpStream {
+        match &self.transport {
+            Transport::Tls(stream) => &stream.sock,
+            Transport::Plain(stream) => stream,
+        }
+    }
+
     /// Sets the read and write timeouts of the underlying socket.
     ///
     /// # Errors
     ///
     /// Returns the socket error of the timeout option.
     pub fn set_timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> io::Result<()> {
-        self.stream.sock.set_read_timeout(read)?;
-        self.stream.sock.set_write_timeout(write)
+        self.socket().set_read_timeout(read)?;
+        self.socket().set_write_timeout(write)
     }
 
     /// Shuts the connection down at once.
     pub fn shutdown(&self) {
-        let _ = self.stream.sock.shutdown(std::net::Shutdown::Both);
+        let _ = self.socket().shutdown(std::net::Shutdown::Both);
     }
 
     /// Sends a TLS close notification and shuts the connection down.
     pub fn close(&mut self) {
-        self.stream.conn.send_close_notify();
-        let _ = self.stream.flush();
-        let _ = self.stream.sock.shutdown(std::net::Shutdown::Both);
+        if let Transport::Tls(stream) = &mut self.transport {
+            stream.conn.send_close_notify();
+            let _ = stream.flush();
+        }
+        let _ = self.socket().shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -211,31 +229,46 @@ impl fmt::Debug for Connection {
 
 impl Read for Connection {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.read(buf)
+        match &mut self.transport {
+            Transport::Tls(stream) => stream.read(buf),
+            Transport::Plain(stream) => stream.read(buf),
+        }
     }
 }
 
 impl Write for Connection {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.write(buf)
+        match &mut self.transport {
+            Transport::Tls(stream) => stream.write(buf),
+            Transport::Plain(stream) => stream.write(buf),
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        match &mut self.transport {
+            Transport::Tls(stream) => stream.flush(),
+            Transport::Plain(stream) => stream.flush(),
+        }
     }
 }
 
 /// An upstream target built from one [`Config`].
 ///
-/// The origin is fixed at construction: it is always `https://`, no redirect
-/// is followed and the credential is held in a redacted type.
+/// The origin is fixed at construction: `https://` for every source, or plain
+/// `http://` for a gateway; no redirect is followed and the credential is held
+/// in a redacted type.
 #[derive(Clone)]
 pub struct Upstream {
     source: Source,
     protocol: Protocol,
     credential_header: &'static str,
+    /// The origin host without IPv6 brackets, for lookup and TLS SNI.
     host: String,
+    /// The origin host as the `Host` header spells it, with IPv6 brackets.
+    host_header: String,
     port: u16,
+    /// Whether the origin speaks TLS.
+    https: bool,
     base_path: String,
     routes: RouteMatcher,
     /// The addresses the owner confirmed when it created the login.
@@ -276,18 +309,27 @@ impl Upstream {
     ///
     /// # Errors
     ///
-    /// Returns an error when the effective origin is not a bare `https://`
-    /// origin or the stand-in CA is not a PEM certificate.
+    /// Returns an error when the effective origin is not a valid origin for
+    /// this source, the origin path and the base path disagree, or the
+    /// stand-in CA is not a PEM certificate.
     pub fn new(config: &Config) -> Result<Self, String> {
         let (origin, tls) = Self::effective_origin(config)?;
-        let (host, port) = parse_origin(&origin)?;
+        let parsed = parse_origin(&origin, config.source)?;
+        let base_path = merge_base_path(&parsed.path, &config.grant.base_path)?;
+        let host_header = if parsed.host.parse::<Ipv6Addr>().is_ok() {
+            format!("[{}]", parsed.host)
+        } else {
+            parsed.host.clone()
+        };
         Ok(Self {
             source: config.source,
             protocol: config.protocol,
             credential_header: config.grant.routes.credential_header(),
-            host,
-            port,
-            base_path: config.grant.base_path.clone(),
+            host: parsed.host,
+            host_header,
+            port: parsed.port,
+            https: parsed.https,
+            base_path,
             routes: config.grant.routes.clone(),
             addresses: config.grant.addresses.clone(),
             credential: Some(config.grant.credential.clone()),
@@ -336,6 +378,15 @@ impl Upstream {
     #[must_use]
     pub fn credential_header(&self) -> &'static str {
         self.credential_header
+    }
+
+    /// The default port of the origin's scheme.
+    const fn default_port(&self) -> u16 {
+        if self.https {
+            HTTPS_PORT
+        } else {
+            HTTP_PORT
+        }
     }
 
     /// The compiled route allowlist of this login.
@@ -388,42 +439,41 @@ impl Upstream {
     }
 
     /// The candidate addresses one connection may try.
+    ///
+    /// A gateway connects only to an address the owner confirmed in the login
+    /// file. An API key or subscription resolves the origin name again on
+    /// every connection, so a provider's DNS change cannot stop the login;
+    /// every resolved address is still checked by [`Self::check_permitted`].
     fn candidates(&self) -> Result<Vec<IpAddr>, String> {
+        let resolved: Vec<IpAddr> = (self.host.as_str(), self.port)
+            .to_socket_addrs()
+            .map_err(|error| format!("upstream origin resolution failed: {error}"))?
+            .map(|address| address.ip().to_canonical())
+            .collect();
         if self.source == Source::Gateway {
-            let resolved: Vec<IpAddr> = (self.host.as_str(), self.port)
-                .to_socket_addrs()
-                .map_err(|error| format!("gateway origin resolution failed: {error}"))?
-                .map(|address| address.ip().to_canonical())
+            let confirmed: Vec<IpAddr> = resolved
+                .into_iter()
                 .filter(|address| self.addresses.contains(address))
                 .collect();
-            if resolved.is_empty() {
+            if confirmed.is_empty() {
                 return Err("no confirmed address for the gateway origin".to_owned());
             }
-            return Ok(resolved);
+            return Ok(confirmed);
         }
-        // API keys and subscriptions are fixed to the addresses the owner
-        // confirmed for the login; no DNS answer can widen that set.
-        let mut allowed = Vec::new();
-        let mut refusal = None;
-        for address in &self.addresses {
-            match self.check_permitted(*address) {
-                Ok(()) => allowed.push(*address),
-                Err(error) => refusal = Some(error),
-            }
+        if resolved.is_empty() {
+            return Err("upstream origin resolved to no address".to_owned());
         }
-        if allowed.is_empty() {
-            return Err(refusal.unwrap_or_else(|| "no allowed address".to_owned()));
-        }
-        Ok(allowed)
+        Ok(resolved)
     }
 
     /// Verifies one address is permitted for this login right now.
     fn check_permitted(&self, address: IpAddr) -> Result<(), String> {
+        let address = address.to_canonical();
         if self.source == Source::Gateway {
             if !self.addresses.contains(&address) {
                 return Err("gateway address is not confirmed".to_owned());
             }
-            return Ok(());
+            return check_gateway_class(address);
         }
         #[cfg(feature = "stand-in-origins")]
         if self.stand_in && self.addresses.contains(&address) {
@@ -438,18 +488,60 @@ impl Upstream {
         Ok(())
     }
 
-    /// Opens a TLS connection to one allowed address of the origin.
+    /// The TLS server name of the origin, or `None` for a plain-HTTP gateway.
+    fn server_name(&self) -> Result<Option<ServerName<'static>>, String> {
+        if !self.https {
+            return Ok(None);
+        }
+        ServerName::try_from(self.host.clone())
+            .map(Some)
+            .map_err(|error| format!("invalid upstream hostname: {error}"))
+    }
+
+    /// Wraps one connected socket in its transport.
+    fn open_transport(
+        &self,
+        stream: TcpStream,
+        server_name: Option<&ServerName<'static>>,
+    ) -> Result<Transport, String> {
+        let Some(server_name) = server_name else {
+            return Ok(Transport::Plain(stream));
+        };
+        // The handshake must not hang on an origin that accepts the connection
+        // and then says nothing, so the socket timeouts go in before it.
+        stream
+            .set_read_timeout(Some(CONNECT_DEADLINE))
+            .map_err(|error| format!("upstream timeout setup failed: {error}"))?;
+        stream
+            .set_write_timeout(Some(CONNECT_DEADLINE))
+            .map_err(|error| format!("upstream timeout setup failed: {error}"))?;
+        let connection = ClientConnection::new(Arc::clone(&self.tls), server_name.clone())
+            .map_err(|error| format!("TLS setup failed: {error}"))?;
+        let mut tls = StreamOwned::new(connection, stream);
+        // The TLS handshake happens on the first write; force it here so an
+        // unreachable address fails before the request is sent.
+        tls.conn
+            .complete_io(&mut tls.sock)
+            .map_err(|error| format!("TLS handshake failed: {error}"))?;
+        Ok(Transport::Tls(Box::new(tls)))
+    }
+
+    /// Opens a connection to one allowed address of the origin.
     ///
     /// # Errors
     ///
     /// Returns an error when no allowed address is reachable, the address class
-    /// or route is refused, the gateway address is unconfirmed or TLS fails.
+    /// or route is refused, the gateway address is unconfirmed or the handshake
+    /// fails.
     pub fn connect(&self) -> Result<Connection, String> {
         let candidates = self.candidates()?;
-        let server_name = ServerName::try_from(self.host.clone())
-            .map_err(|error| format!("invalid upstream hostname: {error}"))?;
+        let server_name = self.server_name()?;
         let mut last_error = String::from("no upstream address answered");
         for address in candidates {
+            if let Err(error) = self.check_permitted(address) {
+                last_error = error;
+                continue;
+            }
             let socket = SocketAddr::new(address, self.port);
             let Ok(stream) = TcpStream::connect_timeout(&socket, CONNECT_DEADLINE) else {
                 continue;
@@ -460,16 +552,10 @@ impl Upstream {
                 last_error = error;
                 continue;
             }
-            let connection = ClientConnection::new(Arc::clone(&self.tls), server_name.clone())
-                .map_err(|error| format!("TLS setup failed: {error}"))?;
-            let mut tls = StreamOwned::new(connection, stream);
-            // The TLS handshake happens on the first write; force it here so
-            // an unreachable address fails before the request is sent.
-            if let Err(error) = tls.conn.complete_io(&mut tls.sock) {
-                last_error = format!("TLS handshake failed: {error}");
-                continue;
+            match self.open_transport(stream, server_name.as_ref()) {
+                Ok(transport) => return Ok(Connection { transport }),
+                Err(error) => last_error = error,
             }
-            return Ok(Connection { stream: tls });
         }
         Err(last_error)
     }
@@ -518,8 +604,8 @@ impl Upstream {
         head.push(b' ');
         head.extend_from_slice(self.upstream_target(target).as_bytes());
         head.extend_from_slice(b" HTTP/1.1\r\nHost: ");
-        head.extend_from_slice(self.host.as_bytes());
-        if self.port != HTTPS_PORT {
+        head.extend_from_slice(self.host_header.as_bytes());
+        if self.port != self.default_port() {
             head.extend_from_slice(b":");
             head.extend_from_slice(self.port.to_string().as_bytes());
         }
@@ -579,29 +665,136 @@ fn tls_config(roots: RootCertStore) -> ClientConfig {
         .with_no_client_auth()
 }
 
-/// Parses a bare `https://host[:port]` origin, refusing any path, query or
-/// scheme other than HTTPS.
-fn parse_origin(origin: &str) -> Result<(String, u16), String> {
-    let rest = origin
-        .strip_prefix(HTTPS_SCHEME)
-        .ok_or_else(|| "login origin must be an https origin".to_owned())?;
-    if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
-        return Err("login origin must be a bare https origin".to_owned());
+/// One parsed login origin: the bare authority and any path below it.
+struct ParsedOrigin {
+    /// The host without IPv6 brackets, for lookup and TLS SNI.
+    host: String,
+    /// The explicit or scheme-default port.
+    port: u16,
+    /// The path below the origin, without a trailing slash.
+    path: String,
+    /// Whether the origin speaks TLS.
+    https: bool,
+}
+
+/// Parses a login origin into its bare authority and any path below it.
+///
+/// The scheme is `https` for every source; a gateway login may also use plain
+/// `http`. The authority is `host[:port]` or a bracketed IPv6 literal, and an
+/// IPv6 host is returned without its brackets.
+fn parse_origin(origin: &str, source: Source) -> Result<ParsedOrigin, String> {
+    let (rest, https) = if let Some(rest) = origin.strip_prefix("https://") {
+        (rest, true)
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        if source != Source::Gateway {
+            return Err(
+                "an API key or Claude subscription login requires an https origin".to_owned(),
+            );
+        }
+        (rest, false)
+    } else {
+        return Err("login origin must use https or, for a gateway, http".to_owned());
+    };
+    if rest.contains('?') || rest.contains('#') {
+        return Err("login origin must not carry a query or a fragment".to_owned());
     }
-    if let Some(bracketed) = rest.strip_prefix('[') {
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{}", path.trim_end_matches('/'))),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() {
+        return Err("login origin has no host".to_owned());
+    }
+    if authority.contains('@') {
+        return Err("login origin must not carry user information".to_owned());
+    }
+    let default_port = if https { HTTPS_PORT } else { HTTP_PORT };
+    let (host, port) = parse_authority(authority, default_port)?;
+    Ok(ParsedOrigin {
+        host,
+        port,
+        path: normalize_path(&path),
+        https,
+    })
+}
+
+/// Splits one origin authority into its host and port.
+fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), String> {
+    if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((host, tail)) = bracketed.split_once(']') else {
             return Err("login origin has an unterminated IPv6 literal".to_owned());
         };
-        let port = match tail {
-            "" => HTTPS_PORT,
-            _ => parse_port(tail.strip_prefix(':').unwrap_or_default())?,
+        if host.parse::<Ipv6Addr>().is_err() {
+            return Err("login origin has an invalid IPv6 literal".to_owned());
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let Some(port) = tail.strip_prefix(':') else {
+                return Err("login origin has a malformed IPv6 authority".to_owned());
+            };
+            parse_port(port)?
         };
-        return Ok((format!("[{host}]"), port));
+        return Ok((host.to_owned(), port));
     }
-    match rest.rsplit_once(':') {
-        Some((host, port)) => Ok((host.to_owned(), parse_port(port)?)),
-        None => Ok((rest.to_owned(), HTTPS_PORT)),
+    if authority.contains('[') || authority.contains(']') {
+        return Err("login origin has a malformed host".to_owned());
     }
+    match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            if host.contains(':') {
+                return Err("login origin has an unbracketed IPv6 literal".to_owned());
+            }
+            if host.is_empty() {
+                return Err("login origin has no host".to_owned());
+            }
+            Ok((host.to_owned(), parse_port(port)?))
+        }
+        None => Ok((authority.to_owned(), default_port)),
+    }
+}
+
+/// Trims trailing slashes from a base path; a bare `/` is no base path.
+fn normalize_path(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Combines the path an origin carried with the grant's base path.
+///
+/// A stored login may name the same prefix twice, once inside the origin and
+/// once in `base_path`; the two must agree whenever both are present.
+fn merge_base_path(origin_path: &str, base_path: &str) -> Result<String, String> {
+    let origin_path = normalize_path(origin_path);
+    let base_path = normalize_path(base_path);
+    if origin_path.is_empty() {
+        return Ok(base_path);
+    }
+    if base_path.is_empty() || base_path == origin_path {
+        return Ok(origin_path);
+    }
+    Err("login origin path and base path disagree".to_owned())
+}
+
+/// Refuses the address classes a gateway login may never reach: link-local
+/// (a cloud metadata endpoint), multicast and unspecified.
+fn check_gateway_class(address: IpAddr) -> Result<(), String> {
+    let class = match address {
+        IpAddr::V4(address) if address.is_link_local() => Some("link-local"),
+        IpAddr::V4(address) if address.is_multicast() => Some("multicast"),
+        IpAddr::V4(address) if address.is_unspecified() => Some("unspecified"),
+        IpAddr::V6(address) if address.is_unicast_link_local() => Some("link-local"),
+        IpAddr::V6(address) if address.is_multicast() => Some("multicast"),
+        IpAddr::V6(address) if address.is_unspecified() => Some("unspecified"),
+        IpAddr::V4(_) | IpAddr::V6(_) => None,
+    };
+    class.map_or(Ok(()), |class| {
+        Err(format!("gateway address is refused: {class}"))
+    })
 }
 
 fn parse_port(port: &str) -> Result<u16, String> {
@@ -610,4 +803,220 @@ fn parse_port(port: &str) -> Result<u16, String> {
     }
     port.parse::<u16>()
         .map_err(|_overflow| "login origin port is invalid".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "sk-real-0123456789abcdef";
+
+    fn config(source: Source, origin: &str, base_path: &str, addresses: Vec<IpAddr>) -> Config {
+        let protocol = if source == Source::ClaudeSubscription {
+            Protocol::Anthropic
+        } else {
+            Protocol::Responses
+        };
+        Config {
+            source,
+            protocol,
+            grant: Grant {
+                origin: origin.to_owned(),
+                base_path: base_path.to_owned(),
+                routes: RouteMatcher::compile(source, protocol, AuthHeader::Default)
+                    .expect("route matcher"),
+                credential: SandboxSecret::new(SECRET).expect("secret"),
+                addresses,
+            },
+            #[cfg(feature = "stand-in-origins")]
+            test_origin: None,
+            #[cfg(feature = "stand-in-origins")]
+            test_ca: None,
+        }
+    }
+
+    #[test]
+    fn a_gateway_origin_may_be_plain_http_with_its_path_as_base() {
+        let upstream = Upstream::new(&config(
+            Source::Gateway,
+            "http://10.20.0.5:4000/api/v1",
+            "/api/v1",
+            Vec::new(),
+        ))
+        .expect("gateway origin");
+        assert_eq!(upstream.host(), "10.20.0.5");
+        assert_eq!(upstream.port(), 4000);
+        assert_eq!(
+            upstream.upstream_target("/v1/responses"),
+            "/api/v1/responses"
+        );
+        let head = upstream.request_head_without_credential("GET", "/v1/responses", &[], None);
+        let head = String::from_utf8(head).expect("utf-8 head");
+        assert!(
+            head.starts_with("GET /api/v1/responses HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("Host: 10.20.0.5:4000\r\n"), "{head}");
+    }
+
+    #[test]
+    fn the_origin_path_serves_when_the_grant_has_no_base_path() {
+        let upstream = Upstream::new(&config(
+            Source::Gateway,
+            "https://gateway.example/api/v1/",
+            "/",
+            Vec::new(),
+        ))
+        .expect("https gateway origin");
+        assert_eq!(upstream.port(), HTTPS_PORT);
+        assert_eq!(
+            upstream.upstream_target("/v1/responses"),
+            "/api/v1/responses"
+        );
+        let head = upstream.request_head_without_credential("GET", "/v1/responses", &[], None);
+        let head = String::from_utf8(head).expect("utf-8 head");
+        assert!(head.contains("Host: gateway.example\r\n"), "{head}");
+    }
+
+    #[test]
+    fn an_origin_path_and_a_base_path_may_not_disagree() {
+        let error = Upstream::new(&config(
+            Source::Gateway,
+            "https://gateway.example/a",
+            "/b",
+            Vec::new(),
+        ))
+        .expect_err("disagreement refused");
+        assert!(error.contains("disagree"), "{error}");
+    }
+
+    #[test]
+    fn only_a_gateway_may_use_plain_http() {
+        for source in [Source::ApiKey, Source::ClaudeSubscription] {
+            let error = Upstream::new(&config(source, "http://api.example.com", "", Vec::new()))
+                .expect_err("plain http refused");
+            assert!(error.contains("https"), "{error}");
+        }
+        Upstream::new(&config(
+            Source::Gateway,
+            "http://api.example.com",
+            "",
+            Vec::new(),
+        ))
+        .expect("a gateway may use http");
+    }
+
+    #[test]
+    fn an_ipv6_literal_keeps_brackets_only_in_the_host_header() {
+        let upstream = Upstream::new(&config(
+            Source::Gateway,
+            "http://[2001:db8::5]:8080/api",
+            "/api",
+            Vec::new(),
+        ))
+        .expect("ipv6 gateway origin");
+        assert_eq!(upstream.host(), "2001:db8::5");
+        assert_eq!(upstream.port(), 8080);
+        let head = upstream.request_head_without_credential("GET", "/v1/responses", &[], None);
+        let head = String::from_utf8(head).expect("utf-8 head");
+        assert!(head.contains("Host: [2001:db8::5]:8080\r\n"), "{head}");
+
+        let default_port = Upstream::new(&config(
+            Source::Gateway,
+            "https://[2001:db8::5]",
+            "",
+            Vec::new(),
+        ))
+        .expect("default port");
+        assert_eq!(default_port.port(), HTTPS_PORT);
+        let head = default_port.request_head_without_credential("GET", "/v1/responses", &[], None);
+        let head = String::from_utf8(head).expect("utf-8 head");
+        assert!(head.contains("Host: [2001:db8::5]\r\n"), "{head}");
+
+        for origin in ["http://[2001:db8::5", "http://::1:8080", "https://[not-ip]"] {
+            assert!(
+                Upstream::new(&config(Source::Gateway, origin, "", Vec::new())).is_err(),
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gateway_refuses_link_local_multicast_and_unspecified_addresses() {
+        let refused = [
+            ("169.254.169.254", "link-local"),
+            ("224.0.0.1", "multicast"),
+            ("0.0.0.0", "unspecified"),
+            ("fe80::1", "link-local"),
+            ("ff02::1", "multicast"),
+            ("::", "unspecified"),
+        ];
+        for (text, class) in refused {
+            let address = text.parse::<IpAddr>().expect("address");
+            let host = if address.is_ipv6() {
+                format!("[{text}]")
+            } else {
+                text.to_owned()
+            };
+            let origin = format!("http://{host}:4000");
+            let upstream = Upstream::new(&config(Source::Gateway, &origin, "", vec![address]))
+                .expect("gateway origin");
+            let error = upstream.check_permitted(address).expect_err("refused");
+            assert!(error.contains("refused"), "{text}: {error}");
+            assert!(error.contains(class), "{text}: {error}");
+            let error = upstream.connect().expect_err("connect refused");
+            assert!(error.contains(class), "{text}: {error}");
+        }
+        let private = "10.20.0.5".parse::<IpAddr>().expect("address");
+        let upstream = Upstream::new(&config(
+            Source::Gateway,
+            "http://10.20.0.5:4000",
+            "",
+            vec![private],
+        ))
+        .expect("gateway origin");
+        assert_eq!(upstream.check_permitted(private), Ok(()));
+    }
+
+    #[test]
+    fn a_gateway_connects_only_to_a_confirmed_address() {
+        let upstream = Upstream::new(&config(
+            Source::Gateway,
+            "http://127.0.0.1:4000",
+            "",
+            vec!["192.0.2.10".parse().expect("address")],
+        ))
+        .expect("gateway origin");
+        let error = upstream.candidates().expect_err("unconfirmed refused");
+        assert!(error.contains("confirmed"), "{error}");
+        let unconfirmed = "127.0.0.1".parse::<IpAddr>().expect("address");
+        let error = upstream
+            .check_permitted(unconfirmed)
+            .expect_err("unconfirmed refused");
+        assert!(error.contains("confirmed"), "{error}");
+    }
+
+    #[test]
+    fn an_api_key_login_resolves_its_origin_on_every_connection() {
+        // The pinned address is a documentation range address; the origin name
+        // resolves to loopback. A key login keeps no pinned set, so the
+        // resolution is what the address policy checks.
+        let pinned = "192.0.2.10".parse::<IpAddr>().expect("address");
+        let upstream = Upstream::new(&config(
+            Source::ApiKey,
+            "https://127.0.0.1",
+            "",
+            vec![pinned],
+        ))
+        .expect("api key origin");
+        let resolved = upstream.candidates().expect("resolved candidates");
+        assert_eq!(
+            resolved,
+            vec!["127.0.0.1".parse::<IpAddr>().expect("address")]
+        );
+        let error = upstream
+            .check_permitted(resolved[0])
+            .expect_err("loopback refused");
+        assert!(error.contains("refused"), "{error}");
+    }
 }

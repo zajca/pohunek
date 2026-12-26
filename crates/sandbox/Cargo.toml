@@ -32,10 +32,10 @@ tempfile.workspace = true
 zeroize.workspace = true
 
 [features]
-# The proxy role is opt-in: its TLS stack pulls in C-compiled crypto (`ring`),
-# which the statically linked musl guest must not need. Build the supervisor
-# with `--features roles`.
-default = []
+# The supervisor ships the login proxy role; the statically linked musl guest
+# helper is built with `--no-default-features` so its `/init` stays tiny and
+# free of the TLS stack's C-compiled crypto (`ring`).
+default = ["roles"]
 # The jailed login HTTP proxy role: TLS, strict HTTP framing and credential
 # injection.
 roles = ["dep:httparse", "dep:rustls", "dep:webpki-roots"]

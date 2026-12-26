@@ -27,6 +27,14 @@ fn login(id: &str, addresses: &[&str]) -> LoginUse {
     }
 }
 
+/// A gateway login that reaches the given addresses.
+fn gateway_login(id: &str, addresses: &[&str]) -> LoginUse {
+    LoginUse {
+        source: Source::Gateway,
+        ..login(id, addresses)
+    }
+}
+
 #[test]
 fn a_session_runs_with_the_login_the_store_holds_now() {
     let stored = login("login-a", &["93.184.216.34"]);
@@ -41,9 +49,9 @@ fn a_session_runs_with_the_login_the_store_holds_now() {
 }
 
 #[test]
-fn a_login_that_reaches_another_address_is_refused() {
-    let stored = login("login-a", &["93.184.216.34"]);
-    let current = login("login-b", &["93.184.216.35"]);
+fn a_gateway_login_that_reaches_another_address_is_refused() {
+    let stored = gateway_login("login-a", &["93.184.216.34"]);
+    let current = gateway_login("login-b", &["93.184.216.35"]);
 
     let error = LoginUse::resumed(&stored, &current).expect_err("another address");
     let SandboxError::LoginRefused { message } = error else {
@@ -51,6 +59,17 @@ fn a_login_that_reaches_another_address_is_refused() {
     };
     assert!(message.contains("93.184.216.34"), "{message}");
     assert!(message.contains("93.184.216.35"), "{message}");
+}
+
+#[test]
+fn an_api_key_login_that_reaches_another_address_resumes() {
+    // An API key login resolves its origin name on every connection, so the
+    // addresses pinned when it was added are not part of the grant.
+    let stored = login("login-a", &["93.184.216.34"]);
+    let current = login("login-b", &["93.184.216.35"]);
+
+    let resumed = LoginUse::resumed(&stored, &current).expect("the same upstream");
+    assert_eq!(resumed.id, "login-b");
 }
 
 #[test]
