@@ -22,7 +22,17 @@ use std::io;
 pub fn restrict() -> io::Result<()> {
     no_core_dump()?;
     not_dumpable()?;
+    restrict_sockets()
+}
+
+#[cfg(target_os = "linux")]
+fn restrict_sockets() -> io::Result<()> {
     crate::egress::restrict_sockets()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restrict_sockets() -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 #[cfg(target_os = "linux")]

@@ -1339,10 +1339,10 @@ fn config_from_login_file(file: &LoginFile) -> UpstreamConfigMarker {
 #[test]
 fn daemon_login_file_plain_http_gateway_with_base_path_reaches_upstream() {
     let upstream = PlainUpstream::start();
-    let json = daemon_gateway_login_json(&upstream, "/v1", &[], Some(REAL_SECRET));
+    let json = daemon_gateway_login_json(&upstream, "/team-a", &[], Some(REAL_SECRET));
     let file: LoginFile = serde_json::from_value(json).expect("stored login file");
     let config = config_from_login_file(&file);
-    assert_eq!(config.grant.base_path, "/v1");
+    assert_eq!(config.grant.base_path, "/team-a");
     let proxy = Server::with_options(
         &config,
         Options {
@@ -1367,7 +1367,7 @@ fn daemon_login_file_plain_http_gateway_with_base_path_reaches_upstream() {
     let recorded = upstream.requests();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].method, "POST");
-    assert_eq!(recorded[0].target, "/v1/responses");
+    assert_eq!(recorded[0].target, "/team-a/responses");
     assert_eq!(recorded[0].body, b"{\"input\":\"hello\"}");
     assert_eq!(
         recorded[0].header_values("authorization"),

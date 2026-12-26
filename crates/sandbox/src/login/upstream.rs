@@ -484,8 +484,7 @@ impl Upstream {
         }
         crate::egress::check_class(address)
             .map_err(|refusal| format!("upstream address refused: {refusal}"))?;
-        crate::egress::check_route(address)
-            .map_err(|refusal| format!("upstream route refused: {refusal}"))?;
+        check_route(address)?;
         Ok(())
     }
 
@@ -763,6 +762,21 @@ fn merge_base_path(origin_path: &str, base_path: &str) -> Result<String, String>
         return Ok(origin_path);
     }
     Err("login origin path and base path disagree".to_owned())
+}
+
+/// Refuses an address whose kernel route leaves the permitted network.
+///
+/// The kernel route lookup only exists on Linux; elsewhere the route cannot be
+/// judged and the address is refused.
+#[cfg(target_os = "linux")]
+fn check_route(address: IpAddr) -> Result<(), String> {
+    crate::egress::check_route(address)
+        .map_err(|refusal| format!("upstream route refused: {refusal}"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_route(_address: IpAddr) -> Result<(), String> {
+    Err("upstream route check requires Linux".to_owned())
 }
 
 /// Refuses the address classes a gateway login may never reach: link-local
