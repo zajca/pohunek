@@ -1215,6 +1215,235 @@ fn upstream_protocol_header_and_base_path_mapping() {
     assert!(recorded[0].header("authorization").is_none());
 }
 
+struct PlainUpstream {
+    _listener: TcpListener,
+    addr: SocketAddr,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PlainUpstream {
+    fn start() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind plain upstream");
+        let addr = listener.local_addr().expect("plain upstream address");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_listener = listener.try_clone().expect("clone listener");
+        let thread_requests = Arc::clone(&requests);
+        let thread_stop = Arc::clone(&stop);
+        let thread = thread::spawn(move || loop {
+            match thread_listener.accept() {
+                Ok(_) if thread_stop.load(Ordering::Relaxed) => break,
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .expect("plain upstream read timeout");
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(10)))
+                        .expect("plain upstream write timeout");
+                    let Ok(request) = read_request(&mut stream) else {
+                        continue;
+                    };
+                    thread_requests
+                        .lock()
+                        .expect("requests lock")
+                        .push(RecordedRequest {
+                            method: request.method,
+                            target: request.target,
+                            headers: request.headers,
+                            body: request.body,
+                        });
+                    let _ = stream.write_all(&ok_bytes("{\"ok\":true}"));
+                    let _ = stream.flush();
+                }
+                Err(_) => break,
+            }
+        });
+        Self {
+            _listener: listener,
+            addr,
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn requests(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.lock().expect("requests lock").len()
+    }
+}
+
+impl Drop for PlainUpstream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // The listener is blocking; one connection to it wakes the accept loop
+        // so it observes the stop flag and leaves.
+        let _ = TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Builds the on-disk JSON the daemon writes for a gateway login.
+fn daemon_gateway_login_json(
+    upstream: &PlainUpstream,
+    base_path: &str,
+    extra_paths: &[&str],
+    secret_value: Option<&str>,
+) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    object.insert("format".to_owned(), serde_json::json!(1));
+    object.insert(
+        "id".to_owned(),
+        serde_json::json!("01900000-0000-7000-8000-000000000001"),
+    );
+    object.insert("name".to_owned(), serde_json::json!("gateway"));
+    object.insert("source".to_owned(), serde_json::json!("gateway"));
+    object.insert("protocol".to_owned(), serde_json::json!("responses"));
+    object.insert(
+        "origin".to_owned(),
+        serde_json::json!(format!("http://127.0.0.1:{}", upstream.addr.port())),
+    );
+    object.insert("base_path".to_owned(), serde_json::json!(base_path));
+    object.insert("extra_paths".to_owned(), serde_json::json!(extra_paths));
+    object.insert("addresses".to_owned(), serde_json::json!(["127.0.0.1"]));
+    object.insert("auth".to_owned(), serde_json::json!("default"));
+    object.insert("models".to_owned(), serde_json::json!([]));
+    if let Some(value) = secret_value {
+        object.insert("secret".to_owned(), serde_json::json!(value));
+    }
+    object.insert(
+        "created_at".to_owned(),
+        serde_json::json!("2026-12-26T00:00:00Z"),
+    );
+    serde_json::Value::Object(object)
+}
+
+/// Builds the proxy configuration through the real grant of a stored login.
+fn config_from_login_file(file: &LoginFile) -> UpstreamConfigMarker {
+    UpstreamConfigMarker {
+        source: file.source,
+        protocol: file.protocol,
+        grant: file.grant().expect("grant"),
+        test_origin: file.test_origin.clone(),
+        test_ca: file.test_ca.clone(),
+    }
+}
+
+#[test]
+fn daemon_login_file_plain_http_gateway_with_base_path_reaches_upstream() {
+    let upstream = PlainUpstream::start();
+    let json = daemon_gateway_login_json(&upstream, "/v1", &[], Some(REAL_SECRET));
+    let file: LoginFile = serde_json::from_value(json).expect("stored login file");
+    let config = config_from_login_file(&file);
+    assert_eq!(config.grant.base_path, "/v1");
+    let proxy = Server::with_options(
+        &config,
+        Options {
+            leak_check: true,
+            no_key: false,
+        },
+    )
+    .expect("proxy server");
+    let answer = send(
+        &proxy,
+        &simple_request(
+            "POST",
+            "/v1/responses",
+            "Content-Type: application/json\r\n",
+            "{\"input\":\"hello\"}",
+        ),
+    );
+    assert_eq!(status_of(&answer), 200, "{answer:?}");
+    let (head, body) = response_head_body(&answer);
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+    assert_eq!(body, b"{\"ok\":true}");
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].target, "/v1/responses");
+    assert_eq!(recorded[0].body, b"{\"input\":\"hello\"}");
+    assert_eq!(
+        recorded[0].header_values("authorization"),
+        vec![format!("Bearer {REAL_SECRET}").as_str()]
+    );
+}
+
+#[test]
+fn daemon_login_file_no_key_gateway_serves_and_drop_token_revokes() {
+    let upstream = PlainUpstream::start();
+    let json = daemon_gateway_login_json(&upstream, "/v1", &[], None);
+    let file: LoginFile = serde_json::from_value(json).expect("stored login file");
+    assert!(file.secret.is_none());
+    let config = config_from_login_file(&file);
+    assert!(config.grant.credential.is_none());
+    let proxy = Server::with_options(
+        &config,
+        Options {
+            leak_check: false,
+            no_key: true,
+        },
+    )
+    .expect("proxy server");
+    let allowed = send(
+        &proxy,
+        &simple_request("POST", "/v1/responses", "", "{\"input\":\"hello\"}"),
+    );
+    assert_eq!(status_of(&allowed), 200, "{allowed:?}");
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].target, "/v1/responses");
+    assert!(recorded[0].header("authorization").is_none());
+    assert!(recorded[0].header("x-api-key").is_none());
+    assert!(recorded[0].header("x-goog-api-key").is_none());
+
+    proxy.control().drop_token();
+    let denied = send(
+        &proxy,
+        &simple_request("POST", "/v1/responses", "", "{\"input\":\"hello\"}"),
+    );
+    assert_eq!(status_of(&denied), 403, "{denied:?}");
+    assert_eq!(upstream.request_count(), 1);
+}
+
+#[test]
+fn daemon_login_file_extra_paths_through_real_proxy() {
+    let upstream = PlainUpstream::start();
+    let json = daemon_gateway_login_json(&upstream, "", &["GET /custom/health"], Some(REAL_SECRET));
+    let file: LoginFile = serde_json::from_value(json).expect("stored login file");
+    assert_eq!(file.extra_paths, vec!["GET /custom/health"]);
+    let config = config_from_login_file(&file);
+    let proxy = Server::with_options(
+        &config,
+        Options {
+            leak_check: true,
+            no_key: false,
+        },
+    )
+    .expect("proxy server");
+    let allowed = send(&proxy, &simple_request("GET", "/custom/health", "", ""));
+    assert_eq!(status_of(&allowed), 200, "{allowed:?}");
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].method, "GET");
+    assert_eq!(recorded[0].target, "/custom/health");
+    assert_eq!(
+        recorded[0].header_values("authorization"),
+        vec![format!("Bearer {REAL_SECRET}").as_str()]
+    );
+
+    let denied = send(&proxy, &simple_request("POST", "/custom/health", "", "{}"));
+    assert_eq!(status_of(&denied), 403, "{denied:?}");
+    assert_eq!(upstream.request_count(), 1);
+}
+
 #[test]
 fn upstream_marks_stand_in_origins_in_test_builds() {
     let config = UpstreamConfigMarker::from_login(&login_file(

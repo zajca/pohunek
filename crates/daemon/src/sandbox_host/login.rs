@@ -1723,4 +1723,102 @@ mod tests {
         let error = add_with_resolver(&dir, request, offline).expect_err("confirmation");
         assert_eq!(error.code, SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE);
     }
+
+    #[test]
+    fn plain_http_gateway_add_stores_bare_origin_and_use_of_grant_succeeds() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut request = params("gateway", SandboxLoginSource::Gateway);
+        request.origin = Some("http://127.0.0.1:8080/v1".to_owned());
+        request.secret = Some(protocol::SandboxSecret::new(SECRET).expect("valid secret"));
+        save(&dir, request);
+
+        let file = store::read(&dir, "gateway").expect("read");
+        assert_eq!(file.origin, "http://127.0.0.1:8080");
+        assert_eq!(file.base_path, "/v1");
+        assert_eq!(
+            file.secret.as_ref().map(StoreSecret::expose_secret),
+            Some(SECRET)
+        );
+        assert_eq!(file.addresses, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let grant = file.grant().expect("grant");
+        assert_eq!(grant.origin, "http://127.0.0.1:8080");
+        assert_eq!(grant.base_path, "/v1");
+        assert_eq!(grant.addresses, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        assert!(matches!(
+            grant.routes.classify("POST", "/v1/responses"),
+            RouteDecision::Allowed(_)
+        ));
+
+        let used = use_of(&dir, "gateway").expect("use_of");
+        assert_eq!(used.path, dir.join("gateway.json"));
+        assert_eq!(used.id, file.id);
+        assert_eq!(used.source, Source::Gateway);
+        assert_eq!(used.protocol, Protocol::Responses);
+        assert_eq!(used.origin, "http://127.0.0.1:8080");
+        assert_eq!(used.base_path, "/v1");
+        assert_eq!(used.addresses, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        assert!(used.handover.is_none());
+    }
+
+    #[test]
+    fn no_key_gateway_add_grant_and_remove_end_to_end() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut request = params("gateway", SandboxLoginSource::Gateway);
+        request.origin = Some("http://127.0.0.1:8080".to_owned());
+        request.no_key = true;
+        let saved = save(&dir, request);
+        assert_eq!(saved.name, "gateway");
+
+        let file = store::read(&dir, "gateway").expect("read");
+        assert!(file.secret.is_none());
+        assert_eq!(file.auth, AuthHeader::Default);
+        let grant = file.grant().expect("grant without a secret");
+        assert_eq!(grant.origin, "http://127.0.0.1:8080");
+        assert!(grant.credential.is_none());
+
+        let used = use_of(&dir, "gateway").expect("use_of");
+        assert_eq!(used.origin, "http://127.0.0.1:8080");
+        assert_eq!(used.base_path, "");
+
+        let removed = remove(
+            &dir,
+            &SandboxLoginRemoveParams {
+                name: "gateway".to_owned(),
+            },
+        )
+        .expect("remove");
+        assert!(removed.removed);
+        assert!(!dir.join("gateway.json").exists());
+        let error = use_of(&dir, "gateway").expect_err("removed login is gone");
+        assert_eq!(error.code, SANDBOX_LOGIN_NOT_ENABLED_CODE);
+    }
+
+    #[test]
+    fn gateway_extra_paths_are_accepted_stored_and_classified() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let mut request = params("gateway", SandboxLoginSource::Gateway);
+        request.origin = Some("http://127.0.0.1:8080/v1".to_owned());
+        request.no_key = true;
+        request.extra_paths = vec!["GET /custom/health".to_owned()];
+        save(&dir, request);
+
+        let file = store::read(&dir, "gateway").expect("read");
+        assert_eq!(file.extra_paths, vec!["GET /custom/health"]);
+        let matcher = file.route_matcher().expect("route matcher");
+        match matcher.classify("GET", "/custom/health") {
+            RouteDecision::Allowed(route) => {
+                assert_eq!(route.method, "GET");
+                assert_eq!(route.template, "/custom/health");
+            }
+            other => panic!("extra path should be allowed, got {other:?}"),
+        }
+        assert_eq!(
+            matcher.classify("POST", "/custom/health"),
+            RouteDecision::Forbidden
+        );
+    }
 }
