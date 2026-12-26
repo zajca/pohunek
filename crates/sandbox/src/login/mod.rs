@@ -233,7 +233,12 @@ impl LoginFile {
     ///
     /// Returns an error for an unsupported source/protocol pairing.
     pub fn route_matcher(&self) -> Result<RouteMatcher, LoginError> {
-        RouteMatcher::compile(self.source, self.protocol, self.auth)
+        RouteMatcher::compile_with_extra_paths(
+            self.source,
+            self.protocol,
+            self.auth,
+            &self.extra_paths,
+        )
     }
 
     /// Builds the grant a sandbox uses to reach the upstream.
@@ -281,12 +286,12 @@ pub enum RouteDecision {
 }
 
 /// An allowed route matched by [`RouteMatcher::classify`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AllowedRoute {
     /// Required HTTP method.
-    pub method: &'static str,
+    pub method: String,
     /// Guest path template.
-    pub template: &'static str,
+    pub template: String,
     /// Lower-case header that receives the credential.
     pub credential_header: &'static str,
 }
@@ -295,7 +300,14 @@ pub struct AllowedRoute {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RouteMatcher {
     routes: Vec<RoutePattern>,
+    extra_routes: Vec<ExactRoute>,
     credential_header: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ExactRoute {
+    method: String,
+    target: String,
 }
 
 impl RouteMatcher {
@@ -310,6 +322,21 @@ impl RouteMatcher {
         protocol: Protocol,
         auth: AuthHeader,
     ) -> Result<Self, LoginError> {
+        Self::compile_with_extra_paths(source, protocol, auth, &[])
+    }
+
+    /// Compiles the protocol routes together with exact `METHOD /path` extras.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unsupported source/protocol pairing or an extra
+    /// path that is not a `METHOD /path` pair.
+    pub fn compile_with_extra_paths(
+        source: Source,
+        protocol: Protocol,
+        auth: AuthHeader,
+        extra_paths: &[String],
+    ) -> Result<Self, LoginError> {
         let templates = match (source, protocol) {
             (Source::ClaudeSubscription, Protocol::Anthropic) => CLAUDE_SUBSCRIPTION_ROUTES,
             (Source::ClaudeSubscription, _) => return Err(LoginError::InvalidSourceProtocol),
@@ -322,8 +349,13 @@ impl RouteMatcher {
             .iter()
             .map(|template| parse_pattern(template.method, template.template))
             .collect();
+        let extra_routes = extra_paths
+            .iter()
+            .map(|spec| parse_exact_route(spec))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             routes,
+            extra_routes,
             credential_header: auth.header_name(source, protocol),
         })
     }
@@ -343,8 +375,17 @@ impl RouteMatcher {
         for route in &self.routes {
             if route.method == method && route.matches_target(target) {
                 return RouteDecision::Allowed(AllowedRoute {
-                    method: route.method,
-                    template: route.template,
+                    method: route.method.to_owned(),
+                    template: route.template.to_owned(),
+                    credential_header: self.credential_header,
+                });
+            }
+        }
+        for route in &self.extra_routes {
+            if route.method == method && route.target == target {
+                return RouteDecision::Allowed(AllowedRoute {
+                    method: route.method.clone(),
+                    template: route.target.clone(),
                     credential_header: self.credential_header,
                 });
             }
@@ -365,6 +406,8 @@ pub const ALLOWED_REQUEST_HEADERS: &[&str] = &[
     "idempotency-key",
     "openai-beta",
     "user-agent",
+    "x-app",
+    "x-claude-1p-request-class",
     "x-goog-api-client",
     "x-stainless-arch",
     "x-stainless-lang",
@@ -402,9 +445,10 @@ pub fn is_dropped_request_header(name: &str) -> bool {
 #[must_use]
 pub fn request_header_allowed(name: &str) -> bool {
     !is_dropped_request_header(name)
-        && ALLOWED_REQUEST_HEADERS
+        && (ALLOWED_REQUEST_HEADERS
             .iter()
             .any(|allowed| name.eq_ignore_ascii_case(allowed))
+            || has_prefix_ignore_ascii_case(name, "x-claude-code-"))
 }
 
 /// Filters a request header list down to the headers that may be forwarded.
@@ -637,6 +681,23 @@ fn valid_model(model: &str) -> bool {
     bytes
         .iter()
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn parse_exact_route(spec: &str) -> Result<ExactRoute, LoginError> {
+    let Some((method, target)) = spec.split_once(' ') else {
+        return Err(LoginError::InvalidField("extra_paths"));
+    };
+    if method.is_empty()
+        || !method.bytes().all(|byte| byte.is_ascii_uppercase())
+        || !target.starts_with('/')
+        || !target.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return Err(LoginError::InvalidField("extra_paths"));
+    }
+    Ok(ExactRoute {
+        method: method.to_owned(),
+        target: target.to_owned(),
+    })
 }
 
 fn parse_pattern(method: &'static str, template: &'static str) -> RoutePattern {

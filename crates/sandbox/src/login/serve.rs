@@ -16,7 +16,7 @@ use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,7 @@ const MAX_CONNECTIONS: usize = 128;
 /// How long the guest may take to send its request.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// How long the upstream may take to send its response head.
-const RESPONSE_HEAD_DEADLINE: Duration = Duration::from_secs(30);
+const RESPONSE_HEAD_DEADLINE: Duration = Duration::from_secs(600);
 /// How long an idle upstream body read or guest write may take.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(300);
 /// Shortest interval between two subscription renewal attempts.
@@ -88,10 +88,16 @@ pub struct Stats {
     pub refused: u64,
 }
 
+struct RenewalGate {
+    in_progress: bool,
+    last_renewal: Option<Instant>,
+}
+
 struct Shared {
     upstream: RwLock<Upstream>,
     renewal: Mutex<Option<Arc<dyn Renewal>>>,
-    last_renewal: Mutex<Option<Instant>>,
+    renewal_gate: Mutex<RenewalGate>,
+    renewal_changed: Condvar,
     active: Mutex<HashMap<u64, UnixStream>>,
     next_id: AtomicU64,
     open: AtomicUsize,
@@ -115,6 +121,14 @@ impl Shared {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    fn credential(&self) -> Option<SandboxSecret> {
+        self.upstream
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .credential()
+            .cloned()
     }
 }
 
@@ -193,7 +207,11 @@ impl Server {
             shared: Arc::new(Shared {
                 upstream: RwLock::new(upstream),
                 renewal: Mutex::new(None),
-                last_renewal: Mutex::new(None),
+                renewal_gate: Mutex::new(RenewalGate {
+                    in_progress: false,
+                    last_renewal: None,
+                }),
+                renewal_changed: Condvar::new(),
                 active: Mutex::new(HashMap::new()),
                 next_id: AtomicU64::new(0),
                 open: AtomicUsize::new(0),
@@ -576,17 +594,12 @@ fn exchange(shared: &Arc<Shared>, mut guest: UnixStream) -> io::Result<()> {
         };
         if response.status == 401 && !retried && upstream.renews_on_401() {
             retried = true;
-            if let Some(secret) = renew(shared) {
-                if upstream.credential() == Some(&secret) {
+            let used = upstream.credential().cloned();
+            if let Some(secret) = renew(shared, used.as_ref()) {
+                if used.as_ref() == Some(&secret) {
                     break (connection, response, leftover);
                 }
-                let mut stored = shared
-                    .upstream
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner);
-                stored.set_credential(Some(secret));
-                upstream = stored.clone();
-                drop(stored);
+                upstream = shared.upstream();
                 drop(connection);
                 continue;
             }
@@ -599,22 +612,68 @@ fn exchange(shared: &Arc<Shared>, mut guest: UnixStream) -> io::Result<()> {
     guest.shutdown(Shutdown::Write)
 }
 
-fn renew(shared: &Arc<Shared>) -> Option<SandboxSecret> {
-    let renewal = shared
-        .renewal
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()?;
-    let mut last = shared
-        .last_renewal
+struct RenewalLeader<'a> {
+    shared: &'a Arc<Shared>,
+}
+
+impl Drop for RenewalLeader<'_> {
+    fn drop(&mut self) {
+        let mut gate = self
+            .shared
+            .renewal_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        gate.in_progress = false;
+        self.shared.renewal_changed.notify_all();
+    }
+}
+
+fn renew(shared: &Arc<Shared>, used: Option<&SandboxSecret>) -> Option<SandboxSecret> {
+    let mut gate = shared
+        .renewal_gate
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if last.is_some_and(|at| at.elapsed() < RENEWAL_COOLDOWN) {
-        return None;
+    loop {
+        let current = shared.credential();
+        if current.as_ref() != used {
+            return current;
+        }
+        if gate.in_progress {
+            gate = shared
+                .renewal_changed
+                .wait(gate)
+                .unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
+        if gate
+            .last_renewal
+            .is_some_and(|at| at.elapsed() < RENEWAL_COOLDOWN)
+        {
+            return None;
+        }
+        let renewal = shared
+            .renewal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        gate.in_progress = true;
+        gate.last_renewal = Some(Instant::now());
+        drop(gate);
+        let result = {
+            let _leader = RenewalLeader { shared };
+            renewal.renew().inspect(|secret| {
+                let current = shared.credential();
+                if current.as_ref() != Some(secret) {
+                    shared
+                        .upstream
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .set_credential(Some(secret.clone()));
+                }
+            })
+        };
+        return result;
     }
-    *last = Some(Instant::now());
-    drop(last);
-    renewal.renew()
 }
 
 fn send_and_read(
@@ -843,6 +902,12 @@ fn stream_close(
             write_chunk(guest, &safe)?;
         }
     }
+    let tail = scanner.finish();
+    if !tail.is_empty() {
+        write_chunk(guest, &tail)?;
+    }
+    guest.write_all(b"0\r\n\r\n")?;
+    guest.flush()?;
     Ok(false)
 }
 
@@ -1132,6 +1197,11 @@ mod tests {
             let current = credential_of(server);
             (current.as_deref() == expected).then_some(current)
         });
+    }
+
+    #[test]
+    fn response_head_deadline_is_ten_minutes() {
+        assert_eq!(RESPONSE_HEAD_DEADLINE, Duration::from_secs(600));
     }
 
     #[test]

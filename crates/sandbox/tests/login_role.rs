@@ -18,7 +18,10 @@ use std::time::Duration;
 use pohunek_sandbox::login::http::read_request;
 use pohunek_sandbox::login::serve::{Options, Renewal, Server, Stats};
 use pohunek_sandbox::login::upstream::{Config as UpstreamConfigMarker, Upstream};
-use pohunek_sandbox::login::{AuthHeader, LoginFile, Protocol, SandboxSecret, Source};
+use pohunek_sandbox::login::{
+    filter_request_headers, request_header_allowed, AuthHeader, LoginError, LoginFile, Protocol,
+    RouteDecision, RouteMatcher, SandboxSecret, Source,
+};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -325,6 +328,28 @@ fn response_head_body(response: &[u8]) -> (String, Vec<u8>) {
     )
 }
 
+fn decode_chunked_body(mut bytes: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::new();
+    loop {
+        let line_end = bytes
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .expect("chunk size line");
+        let line = std::str::from_utf8(&bytes[..line_end]).expect("chunk size ascii");
+        let size = usize::from_str_radix(line, 16).expect("chunk size");
+        bytes = &bytes[line_end + 2..];
+        if size == 0 {
+            assert_eq!(bytes, b"\r\n", "final chunk terminator");
+            break;
+        }
+        assert!(bytes.len() >= size + 2, "chunk body complete");
+        decoded.extend_from_slice(&bytes[..size]);
+        assert_eq!(&bytes[size..size + 2], b"\r\n", "chunk terminator");
+        bytes = &bytes[size + 2..];
+    }
+    decoded
+}
+
 fn ok_bytes(body: &str) -> Vec<u8> {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -357,6 +382,22 @@ struct RenewalCounter {
 impl Renewal for RenewalCounter {
     fn renew(&self) -> Option<SandboxSecret> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        Some(self.next.clone())
+    }
+}
+
+struct GatedRenewal {
+    calls: AtomicUsize,
+    started: Arc<Gate>,
+    release: Arc<Gate>,
+    next: SandboxSecret,
+}
+
+impl Renewal for GatedRenewal {
+    fn renew(&self) -> Option<SandboxSecret> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.started.release();
+        self.release.wait();
         Some(self.next.clone())
     }
 }
@@ -890,6 +931,214 @@ fn gateway_without_key_sends_no_credential_and_skips_scan() {
     assert!(recorded[0].header("authorization").is_none());
     assert!(recorded[0].header("x-api-key").is_none());
     assert!(String::from_utf8_lossy(&answer).contains(REAL_SECRET));
+}
+
+#[test]
+fn extra_paths_are_compiled_and_forwarded_exactly() {
+    let server = MockServer::start(Box::new(|_, _| ok_response("{\"ok\":true}")));
+    let mut file = login_file(
+        Source::Gateway,
+        Protocol::Responses,
+        &server.origin(),
+        REAL_SECRET,
+    );
+    file.extra_paths = vec![
+        "GET /v1/extra".to_owned(),
+        "POST /v1/extra?mode=1".to_owned(),
+    ];
+    let matcher = file.route_matcher().expect("route matcher");
+    match matcher.classify("GET", "/v1/extra") {
+        RouteDecision::Allowed(route) => {
+            assert_eq!(route.method, "GET");
+            assert_eq!(route.template, "/v1/extra");
+        }
+        other => panic!("extra path should be allowed, got {other:?}"),
+    }
+    match matcher.classify("POST", "/v1/extra?mode=1") {
+        RouteDecision::Allowed(route) => {
+            assert_eq!(route.method, "POST");
+            assert_eq!(route.template, "/v1/extra?mode=1");
+        }
+        other => panic!("exact extra target should be allowed, got {other:?}"),
+    }
+    assert_eq!(
+        matcher.classify("POST", "/v1/extra"),
+        RouteDecision::Forbidden
+    );
+    assert_eq!(
+        matcher.classify("GET", "/v1/extra?mode=1"),
+        RouteDecision::Forbidden
+    );
+    assert_eq!(
+        matcher.classify("GET", "/v1/extra/child"),
+        RouteDecision::Forbidden
+    );
+    let error = RouteMatcher::compile_with_extra_paths(
+        Source::Gateway,
+        Protocol::Responses,
+        AuthHeader::Default,
+        &["GET extra".to_owned()],
+    )
+    .expect_err("malformed extra path must be refused");
+    assert!(matches!(error, LoginError::InvalidField("extra_paths")));
+
+    let config = UpstreamConfigMarker::from_login(&file).expect("upstream config");
+    let proxy = Server::new(&config).expect("proxy server");
+    let answer = send(&proxy, &simple_request("GET", "/v1/extra", "", ""));
+    assert_eq!(status_of(&answer), 200, "{answer:?}");
+    let denied = send(&proxy, &simple_request("GET", "/v1/extra/child", "", ""));
+    assert_eq!(status_of(&denied), 403, "{denied:?}");
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].method, "GET");
+    assert_eq!(recorded[0].target, "/v1/extra");
+}
+
+#[test]
+fn claude_subscription_headers_are_forwarded() {
+    for allowed in [
+        "x-app",
+        "X-App",
+        "x-claude-code-session-id",
+        "X-Claude-Code-Tool",
+        "x-claude-1p-request-class",
+        "X-Claude-1p-Request-Class",
+    ] {
+        assert!(request_header_allowed(allowed), "{allowed}");
+    }
+    for denied in ["x-claude-other", "x-claude-code", "x-claudecode-x"] {
+        assert!(!request_header_allowed(denied), "{denied}");
+    }
+    let filtered = filter_request_headers([
+        ("X-App", "cli"),
+        ("x-claude-code-session-id", "session-1"),
+        ("X-Claude-1p-Request-Class", "class-1"),
+        ("x-claude-other", "drop"),
+    ]);
+    assert_eq!(
+        filtered,
+        vec![
+            ("X-App", "cli"),
+            ("x-claude-code-session-id", "session-1"),
+            ("X-Claude-1p-Request-Class", "class-1"),
+        ]
+    );
+
+    let server = MockServer::start(Box::new(|_, _| ok_response("{\"ok\":true}")));
+    let proxy = gateway_server(&server);
+    let request = simple_request(
+        "GET",
+        "/v1/models",
+        "X-App: cli\r\n\
+         x-claude-code-session-id: session-1\r\n\
+         X-Claude-Code-Tool: tool-1\r\n\
+         X-Claude-1p-Request-Class: class-1\r\n\
+         X-Claude-Other: drop-me\r\n",
+        "",
+    );
+    let answer = send(&proxy, &request);
+    assert_eq!(status_of(&answer), 200, "{answer:?}");
+    let recorded = server.requests();
+    assert_eq!(recorded[0].header("x-app"), Some("cli"));
+    assert_eq!(
+        recorded[0].header("x-claude-code-session-id"),
+        Some("session-1")
+    );
+    assert_eq!(recorded[0].header("x-claude-code-tool"), Some("tool-1"));
+    assert_eq!(
+        recorded[0].header("x-claude-1p-request-class"),
+        Some("class-1")
+    );
+    assert!(recorded[0].header("x-claude-other").is_none());
+}
+
+#[test]
+fn parallel_401_renewals_are_coalesced() {
+    let new_auth = format!("Bearer {NEW_SECRET}");
+    let new_auth_reply = new_auth.clone();
+    let server = MockServer::start(Box::new(move |_, recorded| {
+        if recorded.header("authorization") == Some(new_auth_reply.as_str()) {
+            ok_response("{\"ok\":true}")
+        } else {
+            Reply::Bytes(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_vec())
+        }
+    }));
+    let file = login_file(
+        Source::ClaudeSubscription,
+        Protocol::Anthropic,
+        &server.origin(),
+        REAL_SECRET,
+    );
+    let config = UpstreamConfigMarker::from_login(&file).expect("upstream config");
+    let started = Gate::new();
+    let release = Gate::new();
+    let renewal = Arc::new(GatedRenewal {
+        calls: AtomicUsize::new(0),
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        next: secret(NEW_SECRET),
+    });
+    let proxy = Server::new(&config)
+        .expect("proxy server")
+        .with_renewal(Arc::clone(&renewal) as Arc<dyn Renewal>);
+    let request = simple_request(
+        "POST",
+        "/v1/messages?beta=true",
+        "Content-Type: application/json\r\n",
+        "{}",
+    );
+    let first = {
+        let proxy = proxy.clone();
+        let request = request.clone();
+        thread::spawn(move || send(&proxy, &request))
+    };
+    let second = thread::spawn(move || send(&proxy, &request));
+    started.wait();
+    pohunek_test_support::wait::poll_until("both 401 requests to reach the origin", || {
+        (server.request_count() >= 2).then_some(())
+    });
+    release.release();
+    let first = first.join().expect("first request thread");
+    let second = second.join().expect("second request thread");
+    assert_eq!(status_of(&first), 200, "{first:?}");
+    assert_eq!(status_of(&second), 200, "{second:?}");
+    assert_eq!(renewal.calls.load(Ordering::SeqCst), 1);
+    let old_auth = format!("Bearer {REAL_SECRET}");
+    let recorded = server.requests();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|request| request.header("authorization") == Some(old_auth.as_str()))
+            .count(),
+        2
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|request| request.header("authorization") == Some(new_auth.as_str()))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn close_framed_response_completes_chunked_body() {
+    let body = "close-framed-body-".repeat(500);
+    let reply_body = body.clone();
+    let server = MockServer::start(Box::new(move |_, _| {
+        Reply::Bytes(
+            format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n{reply_body}").into_bytes(),
+        )
+    }));
+    let proxy = gateway_server(&server);
+    let answer = send(&proxy, &simple_request("GET", "/v1/models", "", ""));
+    assert_eq!(status_of(&answer), 200, "{answer:?}");
+    let (head, chunked_body) = response_head_body(&answer);
+    let lower_head = head.to_ascii_lowercase();
+    assert!(lower_head.contains("transfer-encoding: chunked"), "{head}");
+    assert!(answer.ends_with(b"0\r\n\r\n"), "missing final chunk");
+    assert_eq!(decode_chunked_body(&chunked_body), body.as_bytes());
 }
 
 #[test]
