@@ -51,7 +51,7 @@ pohunek-service-config = { workspace = true }
 pohunek-terminal = { workspace = true, default-features = false }
 pohunek-client = { workspace = true }
 # The plan and the requests of `pohunek-sandbox`; jails run in that program.
-pohunek-sandbox = { path = "../sandbox" }
+pohunek-sandbox = { path = "../sandbox", default-features = false }
 pohunek-worker-protocol = { workspace = true }
 # Reads the liveness facts of a worker journal an older release wrote, so
 # journal collection decodes it with the worker's own reader.

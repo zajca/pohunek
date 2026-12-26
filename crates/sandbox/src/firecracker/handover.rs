@@ -30,6 +30,38 @@ use crate::plan::{ClaudeHandover, LoginUse};
 pub(super) const HANDOVER_DEADLINE: Duration = Duration::from_secs(30);
 /// Pause between two looks for the lock, the child or its connection.
 const POLL: Duration = Duration::from_millis(5);
+/// Longest the child has to finish after it was answered, before it is killed.
+const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
+/// Arguments that keep the owner's settings, tools, MCP servers and saved
+/// sessions out of the handover child.
+const CHILD_ARGS: &[&str] = &[
+    "-p",
+    "--setting-sources=",
+    "--strict-mcp-config",
+    "--no-session-persistence",
+    "--tools=",
+    "hi",
+];
+/// Environment values that keep the child off owner traffic and updates.
+const CHILD_ENV: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("DISABLE_UPDATES", "1"),
+];
+/// Complete streamed answer of the handover listener.
+const HANDOVER_SSE: &str = concat!(
+    "event: message_start\n",
+    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_pohunek_handover\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+    "event: content_block_start\n",
+    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "event: content_block_delta\n",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+    "event: content_block_stop\n",
+    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: message_delta\n",
+    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n",
+    "event: message_stop\n",
+    "data: {\"type\":\"message_stop\"}\n\n",
+);
 /// Longest request head the listener reads.
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 /// Bytes of random path prefix, written as twice as many hexadecimal digits.
@@ -149,23 +181,42 @@ fn run(handover: &ClaudeHandover, deadline: Instant) -> Result<SandboxSecret, Ha
         HandoverError::Failed(format!("the random handover path failed: {error}"))
     })?;
     let base_url = format!("http://{address}/{prefix}");
-    let mut child = spawn(handover, &base_url)?;
-    let outcome = capture(&listener, &mut child, deadline);
+    let private_dir = tempfile::Builder::new()
+        .prefix("pohunek-handover-")
+        .tempdir()
+        .map_err(|error| {
+            HandoverError::Failed(format!("the private handover directory failed: {error}"))
+        })?;
+    let mut child = spawn(handover, &base_url, private_dir.path())?;
+    let outcome = capture(&listener, &mut child, &prefix, deadline);
+    if outcome.is_ok() {
+        leave_gracefully(&mut child, deadline);
+    }
     let _ = child.kill();
     let _ = child.wait();
     outcome
 }
 
-/// Spawns the program with the minimal environment, no standard streams and
-/// without the signals the supervisor holds back.
-fn spawn(handover: &ClaudeHandover, base_url: &str) -> Result<Child, HandoverError> {
+/// Spawns the program with the minimal environment, no standard streams, an
+/// empty private working directory and without the signals the supervisor
+/// holds back.
+fn spawn(
+    handover: &ClaudeHandover,
+    base_url: &str,
+    directory: &Path,
+) -> Result<Child, HandoverError> {
     let mut command = Command::new(&handover.program);
     command
-        .args(["-p", "hello", "--max-turns", "1"])
+        .args(CHILD_ARGS)
+        .current_dir(directory)
         .env_clear()
         .env("HOME", &handover.home)
         .env("PATH", &handover.path)
-        .env("ANTHROPIC_BASE_URL", base_url)
+        .env("ANTHROPIC_BASE_URL", base_url);
+    for (name, value) in CHILD_ENV {
+        command.env(name, value);
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -206,10 +257,11 @@ fn spawn(handover: &ClaudeHandover, base_url: &str) -> Result<Child, HandoverErr
 fn capture(
     listener: &TcpListener,
     child: &mut Child,
+    prefix: &str,
     deadline: Instant,
 ) -> Result<SandboxSecret, HandoverError> {
     loop {
-        if let Some(secret) = accept_request(listener, deadline)? {
+        if let Some(secret) = accept_request(listener, prefix, deadline)? {
             return Ok(secret);
         }
         if let Some(status) = child.try_wait().map_err(|error| {
@@ -224,9 +276,25 @@ fn capture(
     }
 }
 
+/// Waits a bounded grace period for the answered child to exit by itself.
+fn leave_gracefully(child: &mut Child, deadline: Instant) {
+    let grace_end = (Instant::now() + CHILD_EXIT_GRACE).min(deadline);
+    loop {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
+        }
+        let now = Instant::now();
+        if now >= grace_end {
+            return;
+        }
+        thread::sleep(POLL.min(grace_end - now));
+    }
+}
+
 /// Reads one request from a pending connection in the listener, if any.
 fn accept_request(
     listener: &TcpListener,
+    prefix: &str,
     deadline: Instant,
 ) -> Result<Option<SandboxSecret>, HandoverError> {
     let (mut stream, _address) = match listener.accept() {
@@ -247,14 +315,19 @@ fn accept_request(
         .and_then(|()| stream.set_write_timeout(Some(remaining)))
         .map_err(|error| HandoverError::Failed(format!("the connection setup failed: {error}")))?;
     let head = read_head(&mut stream)?;
-    let Some(inspection) = inspect(&head) else {
-        let _ = respond(&mut stream, 404, "Not Found", "not found\n");
+    let Some(inspection) = inspect(&head, prefix) else {
+        let _ = respond(
+            &mut stream,
+            404,
+            "Not Found",
+            "application/json",
+            "not found\n",
+        );
         return Ok(None);
     };
     match inspection {
         Inspection::Bearer(secret) => {
-            let body = r#"{"id":"msg_pohunek_handover","type":"message","role":"assistant","model":"claude","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}"#;
-            let _ = respond(&mut stream, 200, "OK", body);
+            let _ = respond(&mut stream, 200, "OK", "text/event-stream", HANDOVER_SSE);
             Ok(Some(secret))
         }
         Inspection::ApiKey | Inspection::Refused => Err(HandoverError::NotSubscription(
@@ -298,8 +371,9 @@ fn read_head(stream: &mut TcpStream) -> Result<Vec<u8>, HandoverError> {
     Ok(buffer)
 }
 
-/// Reads the credential header of a request head.
-fn inspect(head: &[u8]) -> Option<Inspection> {
+/// Reads the credential header of a request head that targets the random
+/// handover path and its Messages route.
+fn inspect(head: &[u8], prefix: &str) -> Option<Inspection> {
     let end = head
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -307,6 +381,16 @@ fn inspect(head: &[u8]) -> Option<Inspection> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut headers);
     request.parse(&head[..end]).ok()?;
+    if request.method != Some("POST") {
+        return None;
+    }
+    let target = request.path?;
+    let rest = target
+        .strip_prefix('/')
+        .and_then(|path| path.strip_prefix(prefix))?;
+    if rest != "/v1/messages" && !rest.starts_with("/v1/messages?") {
+        return None;
+    }
     let mut bearer = None;
     let mut api_key = false;
     for header in request.headers.iter() {
@@ -336,9 +420,15 @@ fn inspect(head: &[u8]) -> Option<Inspection> {
 }
 
 /// Answers the request with a small fixed response.
-fn respond(stream: &mut TcpStream, status: u16, reason: &str, body: &str) -> io::Result<()> {
+fn respond(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &str,
+) -> io::Result<()> {
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -422,6 +512,123 @@ mod tests {
         let handover = fake_claude(temp.path(), "claude", &body);
         let secret = acquire(&login(temp.path(), handover)).expect("handover");
         assert_eq!(secret.expose_secret(), SUBSCRIPTION_SECRET);
+    }
+
+    #[test]
+    fn handover_accepts_only_the_prefixed_post_messages_path() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let body = format!(
+            "import os, urllib.error, urllib.request\n\
+             base = os.environ['ANTHROPIC_BASE_URL']\n\
+             headers = {{'authorization': 'Bearer {SUBSCRIPTION_SECRET}', 'content-type': 'application/json'}}\n\
+             wrong_path = urllib.request.Request(base + '/v1/models', data=b'{{}}', headers=headers, method='POST')\n\
+             try: urllib.request.urlopen(wrong_path, timeout=10)\n\
+             except urllib.error.HTTPError as error: assert error.code == 404, error.code\n\
+             else: raise SystemExit('wrong path was answered')\n\
+             wrong_method = urllib.request.Request(base + '/v1/messages?beta=true', headers=headers, method='GET')\n\
+             try: urllib.request.urlopen(wrong_method, timeout=10)\n\
+             except urllib.error.HTTPError as error: assert error.code == 404, error.code\n\
+             else: raise SystemExit('wrong method was answered')\n\
+             right = urllib.request.Request(base + '/v1/messages?beta=true', data=b'{{}}', headers=headers, method='POST')\n\
+             answer = urllib.request.urlopen(right, timeout=10)\n\
+             assert answer.status == 200\n\
+             answer.read()"
+        );
+        let handover = fake_claude(temp.path(), "claude", &body);
+        let secret = acquire(&login(temp.path(), handover)).expect("handover");
+        assert_eq!(secret.expose_secret(), SUBSCRIPTION_SECRET);
+    }
+
+    #[test]
+    fn handover_runs_the_child_without_owner_settings_in_a_private_directory() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let marker = temp.path().join("invocation.json");
+        let body = format!(
+            "import json, os, sys, urllib.request\n\
+             record = {{'args': sys.argv[1:], 'env': dict(os.environ), 'cwd': os.getcwd(), 'entries': os.listdir('.')}}\n\
+             open({marker:?}, 'w').write(json.dumps(record))\n\
+             base = os.environ['ANTHROPIC_BASE_URL']\n\
+             request = urllib.request.Request(base + '/v1/messages?beta=true', data=b'{{}}', headers={{'authorization': 'Bearer {SUBSCRIPTION_SECRET}'}}, method='POST')\n\
+             answer = urllib.request.urlopen(request, timeout=10)\n\
+             assert answer.status == 200\n\
+             answer.read()",
+            marker = marker.to_string_lossy(),
+        );
+        let handover = fake_claude(temp.path(), "claude", &body);
+        let home = handover.home.clone();
+        let project = temp.path().to_path_buf();
+        acquire(&login(temp.path(), handover)).expect("handover");
+        let recorded: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&marker).expect("invocation record"))
+                .expect("invocation json");
+        let args = recorded["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .map(|value| value.as_str().expect("arg string"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            [
+                "-p",
+                "--setting-sources=",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+                "--tools=",
+                "hi"
+            ]
+        );
+        let env = recorded["env"].as_object().expect("env object");
+        // Python's locale coercion adds LC_CTYPE at startup; it is not inherited.
+        let mut names = env
+            .keys()
+            .filter(|name| name.as_str() != "LC_CTYPE")
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "ANTHROPIC_BASE_URL",
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+                "DISABLE_UPDATES",
+                "HOME",
+                "PATH"
+            ]
+        );
+        assert_eq!(env["HOME"], home.to_string_lossy().as_ref());
+        assert_eq!(env["PATH"], "/usr/bin:/bin");
+        assert_eq!(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
+        assert_eq!(env["DISABLE_UPDATES"], "1");
+        let cwd = recorded["cwd"].as_str().expect("cwd");
+        assert_ne!(cwd, home.to_string_lossy());
+        assert_ne!(cwd, project.to_string_lossy());
+        assert_eq!(
+            recorded["entries"].as_array().expect("entries"),
+            &Vec::<serde_json::Value>::new()
+        );
+    }
+
+    #[test]
+    fn handover_answers_a_complete_stream_and_lets_the_child_exit() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let marker = temp.path().join("exited");
+        let body = format!(
+            "import os, pathlib, time, urllib.request\n\
+             base = os.environ['ANTHROPIC_BASE_URL']\n\
+             request = urllib.request.Request(base + '/v1/messages?beta=true', data=b'{{}}', headers={{'authorization': 'Bearer {SUBSCRIPTION_SECRET}'}}, method='POST')\n\
+             answer = urllib.request.urlopen(request, timeout=10)\n\
+             stream = answer.read().decode()\n\
+             assert 'event: message_start' in stream, stream\n\
+             assert 'event: message_stop' in stream, stream\n\
+             time.sleep(0.1)\n\
+             pathlib.Path({marker:?}).write_text('exited')",
+            marker = marker.to_string_lossy(),
+        );
+        let handover = fake_claude(temp.path(), "claude", &body);
+        let secret = acquire(&login(temp.path(), handover)).expect("handover");
+        assert_eq!(secret.expose_secret(), SUBSCRIPTION_SECRET);
+        assert!(marker.exists(), "the child was killed before it ended");
     }
 
     #[test]
