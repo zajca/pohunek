@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
 
+use futures::stream::{self, StreamExt as _};
 use pohunek_client::Client;
 use pohunek_test_support::tempdir;
 use protocol::{method, Request, Response, SessionNewParams, MAX_CONTROL_LINE_BYTES};
@@ -42,6 +43,11 @@ const SMALL_SESSIONS: usize = 25;
 /// Records of one page in the paging scenario.
 const PAGE: usize = 10;
 
+/// Concurrent `session.new` calls during paging fixture setup; bounded so
+/// worker spawns overlap without exhausting host PTYs or timing out on
+/// slower 3-vCPU macOS runners.
+const START_CONCURRENCY: usize = 8;
+
 /// Starts `count` shell sessions whose metadata has `keys` values of
 /// `value_bytes` bytes and returns their ids in ascending order.
 async fn start_sessions(
@@ -51,28 +57,34 @@ async fn start_sessions(
     value_bytes: usize,
 ) -> Vec<String> {
     let cwd = tempdir().expect("create the session working directory");
-    let mut client = Client::connect_local(harness.socket())
-        .await
-        .expect("connect to the daemon");
-    let mut ids = Vec::new();
-    for index in 0..count {
-        let metadata: BTreeMap<String, String> = (0..keys)
-            .map(|key| (format!("k{key}"), "m".repeat(value_bytes)))
-            .collect();
-        let created = client
-            .call::<method::SessionNew>(SessionNewParams {
-                agent: "shell".to_owned(),
-                name: Some(format!("paging-{index}")),
-                cwd: Some(cwd.path().to_path_buf()),
-                cols: 80,
-                rows: 24,
-                metadata,
-                ..Default::default()
-            })
-            .await
-            .expect("start a session");
-        ids.push(created.session.id.0);
-    }
+    let socket = harness.socket();
+    let socket = socket.as_path();
+    let cwd_path = cwd.path();
+    let mut ids: Vec<String> = stream::iter(0..count)
+        .map(|index| async move {
+            let mut client = Client::connect_local(socket)
+                .await
+                .expect("connect to the daemon");
+            let metadata: BTreeMap<String, String> = (0..keys)
+                .map(|key| (format!("k{key}"), "m".repeat(value_bytes)))
+                .collect();
+            let created = client
+                .call::<method::SessionNew>(SessionNewParams {
+                    agent: "shell".to_owned(),
+                    name: Some(format!("paging-{index}")),
+                    cwd: Some(cwd_path.to_path_buf()),
+                    cols: 80,
+                    rows: 24,
+                    metadata,
+                    ..Default::default()
+                })
+                .await
+                .expect("start a session");
+            created.session.id.0
+        })
+        .buffer_unordered(START_CONCURRENCY)
+        .collect()
+        .await;
     ids.sort();
     ids
 }

@@ -40,7 +40,9 @@ hermes-pty = { max-threads = 1 }
 # Used by profile.macos only; see its overrides below.
 assistant-case-table = { max-threads = 2 }
 # Scenarios that boot a virtual machine take memory and processors of the host.
-sandbox-vm = { max-threads = 1 }
+# Each Firecracker microVM is configured for 1 vCPU and 512 MiB, so two run
+# beside each other within the 4-vCPU, 16-GiB ubuntu-24.04 runner.
+sandbox-vm = { max-threads = 2 }
 
 [[profile.default.overrides]]
 filter = '''
@@ -56,7 +58,7 @@ or (package(=pohunek-cli-daemon-tests) and binary(=all) and test(=claude_package
 '''
 test-group = 'unreadable-holders'
 
-# One virtual machine at a time.
+# At most two virtual machines at a time.
 [[profile.default.overrides]]
 filter = '(package(=pohunek-sandbox) and test(/^vm::/)) or (package(=pohunek-daemon) and test(/^sandbox_(worker|setup|restart|take|seed|tools)::/))'
 test-group = 'sandbox-vm'
@@ -198,9 +200,11 @@ retries = { backoff = "fixed", count = 2, delay = "1s" }
 
 # The deadline tests of this binary (worker connect 1 s, worker initialize
 # 6 s, stale-job initialize 3 s) expect the host to answer within their
-# bound, so no other test may share the CPU while one runs.
+# bound, so no other test may share the CPU while one runs. The remaining
+# `supervised_lifecycle::` tests stay serialized with other launchd tests
+# in `launchd-gui` below without blocking the other test threads.
 [[profile.macos.overrides]]
-filter = 'package(=pohunek-daemon) and test(/^supervised_lifecycle::/)'
+filter = 'package(=pohunek-daemon) and test(/^supervised_lifecycle::(late_worker_is_retired_and_every_path_converges_to_one_generation|foreign_malformed_stale_and_incompatible_inputs_fail_closed)$/)'
 threads-required = "num-test-threads"
 
 # The session worker's resource test prints its measurements on success.
