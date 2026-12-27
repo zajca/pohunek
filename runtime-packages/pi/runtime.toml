@@ -6,9 +6,9 @@
 
 schema = 1
 id = "pohunek.runtime.pi"
-version = "1.6.0"
+version = "1.7.0"
 runtime_api = 1
-requires = ["input-refuse-while-blocked-v1", "naming-launch-args-v1", "placement-v1", "program-status-gate-v1", "integration-pi-launch-hook-v1", "transfer-v1"]
+requires = ["input-refuse-while-blocked-v1", "naming-launch-args-v1", "placement-v1", "program-status-gate-v1", "integration-pi-launch-hook-v1", "transfer-v1", "sandbox-recipe-v1"]
 
 [runtime]
 id = "pi"
@@ -108,3 +108,97 @@ folder = "pi-cwd-v1"
 id_path = ["id"]
 cwd_header = ["cwd"]
 timestamp_path = ["timestamp"]
+
+# How Pi runs inside an isolated VM sandbox (feature `sandbox-recipe-v1`).
+# Credentials stay in the host login proxy and only the placeholder enters the
+# guest. Each protocol selects its own provider entry in `models.json`.
+[sandbox]
+args = []
+
+[[sandbox.program]]
+root = "/usr/lib/node_modules/pi"
+exec = "packages/coding-agent/dist/bundle/cli.js"
+
+[[sandbox.program]]
+root = "/usr/local/lib/node_modules/pi"
+exec = "packages/coding-agent/dist/bundle/cli.js"
+
+[[sandbox.program]]
+root = "/usr/lib/node_modules/@earendil-works/pi-coding-agent"
+exec = "dist/bundle/cli.js"
+
+[[sandbox.program]]
+root = "/usr/local/lib/node_modules/@earendil-works/pi-coding-agent"
+exec = "dist/bundle/cli.js"
+
+[[sandbox.login]]
+source = "api-key"
+protocol = "responses"
+base = "api"
+args = ["--provider", "pohunek-responses", "--model", "{model}"]
+env = { PI_OFFLINE = "1", PI_SKIP_VERSION_CHECK = "1", PI_TELEMETRY = "0", OPENAI_API_KEY = "{placeholder}" }
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "responses"
+base = "api"
+args = ["--provider", "pohunek-responses", "--model", "{model}"]
+env = { PI_OFFLINE = "1", PI_SKIP_VERSION_CHECK = "1", PI_TELEMETRY = "0", OPENAI_API_KEY = "{placeholder}" }
+
+[[sandbox.login]]
+source = "api-key"
+protocol = "chat"
+base = "api"
+args = ["--provider", "pohunek-chat", "--model", "{model}"]
+env = { PI_OFFLINE = "1", PI_SKIP_VERSION_CHECK = "1", PI_TELEMETRY = "0", OPENAI_API_KEY = "{placeholder}" }
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "chat"
+base = "api"
+args = ["--provider", "pohunek-chat", "--model", "{model}"]
+env = { PI_OFFLINE = "1", PI_SKIP_VERSION_CHECK = "1", PI_TELEMETRY = "0", OPENAI_API_KEY = "{placeholder}" }
+
+[[sandbox.login]]
+source = "api-key"
+protocol = "anthropic"
+base = "origin"
+args = ["--provider", "pohunek-anthropic", "--model", "{model}"]
+env = { PI_OFFLINE = "1", PI_SKIP_VERSION_CHECK = "1", PI_TELEMETRY = "0", ANTHROPIC_API_KEY = "{placeholder}" }
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "anthropic"
+base = "origin"
+args = ["--provider", "pohunek-anthropic", "--model", "{model}"]
+env = { PI_OFFLINE = "1", PI_SKIP_VERSION_CHECK = "1", PI_TELEMETRY = "0", ANTHROPIC_API_KEY = "{placeholder}" }
+
+[[sandbox.login]]
+source = "api-key"
+protocol = "gemini"
+base = "api"
+args = ["--provider", "pohunek-gemini", "--model", "{model}"]
+env = { PI_OFFLINE = "1", PI_SKIP_VERSION_CHECK = "1", PI_TELEMETRY = "0", GEMINI_API_KEY = "{placeholder}" }
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "gemini"
+base = "api"
+args = ["--provider", "pohunek-gemini", "--model", "{model}"]
+env = { PI_OFFLINE = "1", PI_SKIP_VERSION_CHECK = "1", PI_TELEMETRY = "0", GEMINI_API_KEY = "{placeholder}" }
+
+[[sandbox.file]]
+path = ".pi/agent/models.json"
+source = "sandbox/models.json"
+
+[[sandbox.file]]
+path = ".pi/agent/settings.json"
+source = "sandbox/settings.json"
+
+[[sandbox.refused]]
+login = "Browser sign-in / OAuth (~/.pi/agent/auth.json)"
+reason = "Only responses, chat, anthropic and gemini api-key and gateway logins are routed through the sandbox login proxy."
+
+[[sandbox.refused]]
+login = "Cloud provider credentials (Bedrock, Vertex, Azure)"
+reason = "Not routed through the sandbox login proxy."

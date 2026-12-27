@@ -7,9 +7,9 @@
 
 schema = 1
 id = "pohunek.runtime.codex"
-version = "1.13.0"
+version = "1.14.0"
 runtime_api = 1
-requires = ["transcripts-head-paths-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "version-probe-prerelease-v1", "integration-codex-launch-hook-v1", "transfer-v1"]
+requires = ["transcripts-head-paths-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "version-probe-prerelease-v1", "integration-codex-launch-hook-v1", "transfer-v1", "sandbox-recipe-v1"]
 
 [runtime]
 id = "codex"
@@ -109,3 +109,54 @@ login_check = ["login", "status"]
 file = "config.toml"
 path = ["projects", "{folder}", "trust_level"]
 trusted = "trusted"
+
+# How Codex runs inside an isolated VM sandbox (feature `sandbox-recipe-v1`).
+# Both `codex` and `codex-code-mode-host` must exist beside each other;
+# credentials stay in the host login proxy and only the placeholder enters the
+# guest.
+[sandbox]
+args = []
+
+[[sandbox.program]]
+root = "/usr/lib/openai-codex"
+exec = "bin/codex"
+siblings = ["codex-code-mode-host"]
+
+[[sandbox.program]]
+root = "/usr/local/lib/openai-codex"
+exec = "bin/codex"
+siblings = ["codex-code-mode-host"]
+
+[[sandbox.program]]
+root = "/opt/openai-codex"
+exec = "bin/codex"
+siblings = ["codex-code-mode-host"]
+
+[[sandbox.program]]
+root = "~/.codex/packages/standalone"
+exec = "codex"
+siblings = ["codex-code-mode-host"]
+
+[[sandbox.login]]
+source = "api-key"
+protocol = "responses"
+base = "api"
+env = { CODEX_PROXY_API_KEY = "{placeholder}" }
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "responses"
+base = "api"
+env = { CODEX_PROXY_API_KEY = "{placeholder}" }
+
+[[sandbox.file]]
+path = ".codex/config.toml"
+source = "sandbox/config.toml"
+
+[[sandbox.refused]]
+login = "ChatGPT browser or device sign-in (~/.codex/auth.json)"
+reason = "Only responses api-key and gateway logins are routed through the sandbox login proxy."
+
+[[sandbox.refused]]
+login = "Non-responses API protocols (chat, anthropic, gemini)"
+reason = "Codex speaks the OpenAI Responses API only."

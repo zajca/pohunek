@@ -2,9 +2,9 @@
 
 schema = 1
 id = "pohunek.runtime.hermes"
-version = "1.3.1"
+version = "1.4.0"
 runtime_api = 1
-requires = ["placement-v1"]
+requires = ["placement-v1", "sandbox-recipe-v1"]
 
 [runtime]
 id = "hermes"
@@ -43,3 +43,64 @@ strategy = "hook"
 [integration]
 handler = "hermes-hook-v1"
 hook_schema = "identity-v1"
+
+# How Hermes Agent runs inside an isolated VM sandbox (feature
+# `sandbox-recipe-v1`). The venv must be self-contained inside
+# `~/.hermes/hermes-agent`; host Python venvs are refused. Credentials stay in
+# the host login proxy and only the placeholder enters the guest.
+[sandbox]
+args = []
+
+[[sandbox.program]]
+root = "~/.hermes/hermes-agent"
+exec = "venv/bin/hermes"
+
+[[sandbox.login]]
+source = "api-key"
+protocol = "chat"
+base = "api"
+env = { OPENAI_API_KEY = "{placeholder}", OPENAI_BASE_URL = "{base_url}", HERMES_SKIP_NODE_BOOTSTRAP = "1" }
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "chat"
+base = "api"
+env = { OPENAI_API_KEY = "{placeholder}", OPENAI_BASE_URL = "{base_url}", HERMES_SKIP_NODE_BOOTSTRAP = "1" }
+
+[[sandbox.login]]
+source = "api-key"
+protocol = "responses"
+base = "api"
+env = { OPENAI_API_KEY = "{placeholder}", OPENAI_BASE_URL = "{base_url}", HERMES_SKIP_NODE_BOOTSTRAP = "1" }
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "responses"
+base = "api"
+env = { OPENAI_API_KEY = "{placeholder}", OPENAI_BASE_URL = "{base_url}", HERMES_SKIP_NODE_BOOTSTRAP = "1" }
+
+[[sandbox.file]]
+path = ".hermes/config.yaml"
+source = "sandbox/config-chat.yaml"
+protocol = "chat"
+
+[[sandbox.file]]
+path = ".hermes/config.yaml"
+source = "sandbox/config-responses.yaml"
+protocol = "responses"
+
+[[sandbox.file]]
+path = ".hermes/plugins/pohunek/plugin.yaml"
+source = "sandbox/plugin/plugin.yaml"
+
+[[sandbox.file]]
+path = ".hermes/plugins/pohunek/__init__.py"
+source = "sandbox/plugin/__init__.py"
+
+[[sandbox.refused]]
+login = "Personal provider or OAuth credentials (~/.hermes/.env)"
+reason = "Only chat and responses api-key and gateway logins are routed through the sandbox login proxy."
+
+[[sandbox.refused]]
+login = "Non-OpenAI API protocols (anthropic, gemini)"
+reason = "Hermes sandbox sessions support chat and responses protocols only."

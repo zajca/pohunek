@@ -1,0 +1,40 @@
+model:
+  default: "{model}"
+  provider: pohunek
+  api_mode: chat_completions
+model_catalog:
+  enabled: false
+providers:
+  pohunek:
+    name: pohunek
+    api: "{base_url}"
+    transport: chat_completions
+    default_model: "{model}"
+    discover_models: false
+    models:
+      "{model}": {}
+fallback_providers: []
+auxiliary:
+  title_generation:
+    enabled: false
+  vision:
+    provider: pohunek
+    model: "{model}"
+  web_extract:
+    provider: pohunek
+    model: "{model}"
+  compression:
+    provider: pohunek
+    model: "{model}"
+  session_search:
+    provider: pohunek
+    model: "{model}"
+  skills_hub:
+    provider: pohunek
+    model: "{model}"
+  approval:
+    provider: pohunek
+    model: "{model}"
+telemetry:
+  shared_metrics:
+    enabled: false
