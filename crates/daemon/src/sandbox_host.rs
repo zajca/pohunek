@@ -151,6 +151,8 @@ pub struct Prepared {
     pub launch: SandboxLaunch,
     /// SHA-256 of the root image it boots.
     pub image: String,
+    /// Guest path of the agent executable when prepared for a sandbox recipe.
+    pub guest_program: Option<PathBuf>,
 }
 
 /// The sandbox of one host.
@@ -456,6 +458,37 @@ impl SandboxHost {
         login: Option<LoginUse>,
         budget: Budget,
     ) -> Result<Prepared, ProtocolError> {
+        self.prepare_inner(id, work, login, None, budget).await
+    }
+
+    /// [`Self::prepare_with_budget`] for an agent runtime whose recipe names
+    /// candidate program install layouts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::prepare_with_budget`] plus
+    /// `sandbox_agent_unsupported` when no program layout matches or is allowed.
+    pub async fn prepare_agent_with_budget(
+        &self,
+        id: &str,
+        work: &Work,
+        login: Option<LoginUse>,
+        runtime_id: &str,
+        programs: &[crate::agent::host::SandboxProgram],
+        budget: Budget,
+    ) -> Result<Prepared, ProtocolError> {
+        self.prepare_inner(id, work, login, Some((runtime_id, programs)), budget)
+            .await
+    }
+
+    async fn prepare_inner(
+        &self,
+        id: &str,
+        work: &Work,
+        login: Option<LoginUse>,
+        agent: Option<(&str, &[crate::agent::host::SandboxProgram])>,
+        budget: Budget,
+    ) -> Result<Prepared, ProtocolError> {
         if let Some(refusal) = self.refusal() {
             return Err(refusal);
         }
@@ -487,9 +520,27 @@ impl SandboxHost {
         let seed = self.seed(&files.images, work, budget).await?;
         let mut notes = Vec::new();
         let pinned = self.pinned_toolchain(work, Some(budget)).await;
-        let tool_disks = self
+        let mut tool_disks = self
             .tool_disks(&files.images, pinned, &mut notes, Some(budget))
             .await?;
+        let guest_program = match agent {
+            Some((runtime_id, programs)) => {
+                let program = self
+                    .program_disk(&files.images, runtime_id, programs, &mut notes, Some(budget))
+                    .await?;
+                let max_regular = pohunek_sandbox::tools::MAX_TOOL_DISKS.saturating_sub(1);
+                if tool_disks.len() > max_regular {
+                    tool_disks.truncate(max_regular);
+                    notes.push(
+                        "a tool disk was left out to make room for the agent program disk"
+                            .to_owned(),
+                    );
+                }
+                tool_disks.push(program.disk);
+                Some(program.exec)
+            }
+            None => None,
+        };
         let image = files.images.root_disk.sha256.as_str().to_owned();
         let size = self.config.machine;
         let plan = Plan {
@@ -536,6 +587,7 @@ impl SandboxHost {
                 },
                 image,
                 notes,
+                guest_program,
             }),
             reply => Err(refused(reply)),
         }

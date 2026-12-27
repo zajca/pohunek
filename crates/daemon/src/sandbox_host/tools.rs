@@ -20,11 +20,12 @@ use std::time::{Duration, Instant};
 use pohunek_sandbox::firecracker::Images;
 use pohunek_sandbox::host_command::{Action, Reply};
 use pohunek_sandbox::tools::{ToolDisk, ToolFolders, MAX_TOOL_FOLDERS};
-use protocol::ProtocolError;
+use protocol::{ErrorClass, ProtocolError, SANDBOX_AGENT_UNSUPPORTED_CODE};
 use sha2::{Digest as _, Sha256};
 
 use super::probe::PROBE;
 use super::{create_private_directory, unavailable, Budget, SandboxHost, Work};
+use crate::agent::host::{is_allowed_program_root, SandboxProgram, PROGRAM_ROOTS};
 
 /// What the last build of tool disks left out, in their directory.
 pub(super) const NOTES: &str = "left-out.json";
@@ -147,6 +148,10 @@ const CARGO_HOME_MARKS: &[&str] = &["registry", "bin/cargo"];
 /// anywhere, moved by what only a shell knows, so below a folder of
 /// `[sandbox] read` a file of such a name is left out wherever it is.
 const LOGIN_FILES: &[&str] = &["auth.json", ".credentials.json", "oauth_creds.json"];
+/// Environment files left out of agent program disks so a credential beside an
+/// install never enters a guest.
+const ENV_FILE: &str = ".env";
+const ENV_FILE_PREFIX: &str = ".env.";
 /// One more, of which every file whose name starts with it is left out too:
 /// its agent keeps dated copies beside it.
 const COPIED_LOGIN_FILE: &str = ".claude.json";
@@ -198,6 +203,14 @@ enum Found {
     Unanswered,
 }
 
+/// A built (or cached) agent program disk and the absolute path of its
+/// executable inside the guest overlay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ProgramDisk {
+    pub(super) disk: ToolDisk,
+    pub(super) exec: PathBuf,
+}
+
 /// One disk to be built: folders of the host, and of each the entries that go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Source {
@@ -210,6 +223,9 @@ pub(super) struct Source {
     added: Vec<Added>,
     /// Directories of programs.
     bins: Vec<PathBuf>,
+    /// Whether this disk carries an agent program (applies credential and
+    /// `.env` exclusions across the walk).
+    program_walk: bool,
 }
 
 /// A folder of `[sandbox] read`, or a part of one, in a folder of a source. It
@@ -422,6 +438,7 @@ fn add_folders(found: &mut Vec<Source>, mut folders: Vec<PathBuf>) {
         folders: Vec::new(),
         added: Vec::new(),
         bins: Vec::new(),
+        program_walk: false,
     };
     for folder in folders {
         let holding = tops
@@ -571,6 +588,7 @@ fn plain(
         folders: vec![(top, entries)],
         added: Vec::new(),
         bins,
+        program_walk: false,
     })
 }
 
@@ -621,6 +639,7 @@ fn rust(home: &Path, pinned: Option<&str>) -> Option<Source> {
         folders,
         added: Vec::new(),
         bins,
+        program_walk: false,
     })
 }
 
@@ -652,6 +671,7 @@ fn node(home: &Path) -> Option<Source> {
         bins: vec![nvm.join(&entry).join("bin")],
         folders: vec![(nvm, vec![entry])],
         added: Vec::new(),
+        program_walk: false,
     })
 }
 
@@ -683,6 +703,7 @@ fn uv(home: &Path) -> Option<Source> {
             folders: Vec::new(),
             added: Vec::new(),
             bins: Vec::new(),
+            program_walk: false,
         });
         source.bins.push(bin.clone());
         source.folders.push((bin, entries));
@@ -863,6 +884,9 @@ fn walk_part(
         walk.visit(added.folder, top, &added.entry)?;
         vec![added.folder]
     } else {
+        if source.program_walk {
+            walk.root = source.folders.first().map(|(top, _)| top.clone());
+        }
         for (index, (top, entries)) in source.folders.iter().enumerate() {
             for entry in entries {
                 walk.visit(index, top, entry)?;
@@ -1042,6 +1066,10 @@ fn home_places() -> impl Iterator<Item = &'static Path> {
 fn is_place_within(root: &Path, path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default();
     if LOGIN_FILES.iter().any(|login| name == *login)
+        || name == ENV_FILE
+        || name
+            .as_encoded_bytes()
+            .starts_with(ENV_FILE_PREFIX.as_bytes())
         || name
             .as_encoded_bytes()
             .starts_with(COPIED_LOGIN_FILE.as_bytes())
@@ -1495,6 +1523,80 @@ impl SandboxHost {
         Ok(disks)
     }
 
+    /// Finds the first existing, policy-compliant program layout of `programs`
+    /// and builds (or reuses) its cached tool disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns `sandbox_agent_unsupported` listing every candidate path looked
+    /// at when no layout matches or when a layout resolves outside the allowed
+    /// roots or into a credential directory.
+    pub(super) async fn program_disk(
+        &self,
+        images: &Images,
+        runtime_id: &str,
+        programs: &[SandboxProgram],
+        notes: &mut Vec<String>,
+        budget: Option<Budget>,
+    ) -> Result<ProgramDisk, ProtocolError> {
+        let home = self.config.home.clone();
+        let private = self.config.directory.clone();
+        let candidates = programs.to_vec();
+        let allowed = self.part_limit(budget);
+        let backstop = backstop_limit(budget, allowed);
+        let resolved = tokio::time::timeout(
+            backstop,
+            tokio::task::spawn_blocking(move || {
+                resolve_program_layout(&home, &[private], &candidates)
+            }),
+        )
+        .await
+        .map_err(|_elapsed| {
+            agent_unsupported(format!(
+                "finding the installed program for `{runtime_id}` timed out"
+            ))
+        })?
+        .map_err(|error| {
+            agent_unsupported(format!(
+                "finding the installed program for `{runtime_id}` failed: {error}"
+            ))
+        })?;
+        let (source, exec) = match resolved {
+            Ok(found) => found,
+            Err(reason) => return Err(agent_unsupported(format!("{runtime_id}: {reason}"))),
+        };
+        let directory = self.config.directory.join(TOOLS);
+        create_private_directory(&directory)
+            .map_err(|error| unavailable(&error.to_string(), "run `pohunek doctor`"))?;
+        let excluded = {
+            let home = self.config.home.clone();
+            Excluded {
+                all: Arc::from(excluded_places(&home)),
+                below: Arc::from(Vec::new()),
+            }
+        };
+        let source = Arc::new(source);
+        let mut program_notes = Vec::new();
+        let parts = self
+            .parts(&source, &excluded, &[], &mut program_notes, budget)
+            .await;
+        let Some(disk) = self
+            .tool_disk(images, &directory, &source, parts, &mut program_notes, budget)
+            .await
+        else {
+            let detail = if program_notes.is_empty() {
+                "its program disk could not be built".to_owned()
+            } else {
+                program_notes.join("; ")
+            };
+            return Err(agent_unsupported(format!(
+                "no usable program disk for `{runtime_id}`: {detail}"
+            )));
+        };
+        notes.extend(program_notes);
+        Ok(ProgramDisk { disk, exec })
+    }
+
     /// The folders of `[sandbox] read`, resolved, and the places left out below
     /// them; `notes` takes the ones that are not there or not read in time.
     async fn added_folders(
@@ -1871,6 +1973,204 @@ fn remove_leftovers(directory: &Path) {
 
 fn refused_read(refusal: &str) -> ProtocolError {
     unavailable(refusal, "change `[sandbox] read` in the host configuration")
+}
+
+fn agent_unsupported(message: String) -> ProtocolError {
+    ProtocolError::new(
+        ErrorClass::Daemon,
+        SANDBOX_AGENT_UNSUPPORTED_CODE,
+        message,
+        Some("install the agent in a supported location or start a shell session in the sandbox".to_owned()),
+    )
+}
+
+/// Resolves the first existing, policy-compliant program layout from
+/// `programs` under `home`.
+fn resolve_program_layout(
+    home: &Path,
+    private: &[PathBuf],
+    programs: &[SandboxProgram],
+) -> Result<(Source, PathBuf), String> {
+    if programs.is_empty() {
+        return Err("the runtime recipe declares no [[sandbox.program]] layout".to_owned());
+    }
+    let canonical_home = fs::canonicalize(home).unwrap_or_else(|_missing| home.to_path_buf());
+    let mut looked = Vec::new();
+    for candidate in programs {
+        let declared_root = candidate.root();
+        if !is_allowed_program_root(declared_root) {
+            return Err(format!(
+                "program root `{declared_root}` is outside the allowed locations"
+            ));
+        }
+        let expanded_root = if let Some(rest) = declared_root.strip_prefix("~/") {
+            home.join(rest)
+        } else {
+            PathBuf::from(declared_root)
+        };
+        looked.push(format!(
+            "{}",
+            expanded_root.join(candidate.exec()).display()
+        ));
+        let resolved_root = match fs::canonicalize(&expanded_root) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "program root `{}` could not be resolved: {error}",
+                    expanded_root.display()
+                ));
+            }
+        };
+        if !fs::metadata(&resolved_root)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "program root `{}` is not a directory",
+                expanded_root.display()
+            ));
+        }
+        check_resolved_program_root(&canonical_home, private, declared_root, &resolved_root)?;
+        let Some((entries, exec_guest)) =
+            resolve_program_exec(home, &resolved_root, declared_root, candidate.exec())?
+        else {
+            continue;
+        };
+        let mut bins = Vec::new();
+        if let Some(parent) = exec_guest.parent() {
+            if parent != Path::new("/") && parent.starts_with(&resolved_root) {
+                bins.push(parent.to_path_buf());
+            }
+        }
+        return Ok((
+            Source {
+                name: "agent",
+                folders: vec![(resolved_root, entries)],
+                added: Vec::new(),
+                bins,
+                program_walk: true,
+            },
+            exec_guest,
+        ));
+    }
+    Err(format!(
+        "no supported program install was found; looked at: {}",
+        looked.join(", ")
+    ))
+}
+
+/// Ensures the canonicalized program root still lies inside an allowed root
+/// and never touches a secret directory (other than the exact parent of a
+/// compiled `PROGRAM_ROOTS` entry, e.g. `.codex` for
+/// `.codex/packages/standalone`).
+fn check_resolved_program_root(
+    canonical_home: &Path,
+    private: &[PathBuf],
+    declared_root: &str,
+    resolved_root: &Path,
+) -> Result<(), String> {
+    let program_root_match = declared_root.strip_prefix("~/").and_then(|rest| {
+        let rest_path = Path::new(rest);
+        PROGRAM_ROOTS
+            .iter()
+            .copied()
+            .find(|allowed| rest_path.starts_with(allowed))
+    });
+    let in_allowed_system = ["/usr/lib", "/usr/local/lib", "/opt"]
+        .iter()
+        .any(|parent| {
+            let parent = Path::new(parent);
+            let canonical_parent =
+                fs::canonicalize(parent).unwrap_or_else(|_missing| parent.to_path_buf());
+            (resolved_root.starts_with(parent) && resolved_root != parent)
+                || (resolved_root.starts_with(&canonical_parent)
+                    && resolved_root != canonical_parent)
+        });
+    let in_allowed_home = declared_root.strip_prefix("~/").is_some_and(|rest| {
+        let expected = canonical_home.join(rest);
+        resolved_root.starts_with(&expected)
+            || fs::canonicalize(&expected).is_ok_and(|c| resolved_root.starts_with(&c))
+    });
+    if !in_allowed_system && !in_allowed_home {
+        return Err(format!(
+            "program root `{declared_root}` resolves to `{}`, outside the allowed locations",
+            resolved_root.display()
+        ));
+    }
+    let exempted_parent = program_root_match.and_then(|allowed| {
+        let first = Path::new(allowed).components().next()?;
+        Some(canonical_home.join(first))
+    });
+    let secrets = SECRETS
+        .iter()
+        .map(|name| canonical_home.join(name))
+        .chain(private.iter().cloned())
+        .chain(moved_secrets());
+    for secret in secrets {
+        let secret = fs::canonicalize(&secret).unwrap_or_else(|_missing| secret.clone());
+        if exempted_parent.as_deref() == Some(secret.as_path()) {
+            continue;
+        }
+        if resolved_root.starts_with(&secret) || secret.starts_with(resolved_root) {
+            return Err(format!(
+                "program root `{declared_root}` resolves to `{}`, which is, holds or lies in `{}`",
+                resolved_root.display(),
+                secret.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves the executable inside `resolved_root` and decides which entries to
+/// copy onto the program disk.
+///
+/// For Claude's `~/.local/share/claude` layout with `exec = "versions"`, only
+/// the version targeted by `~/.local/bin/claude` is copied.
+fn resolve_program_exec(
+    home: &Path,
+    resolved_root: &Path,
+    declared_root: &str,
+    exec: &str,
+) -> Result<Option<(Vec<PathBuf>, PathBuf)>, String> {
+    if declared_root == "~/.local/share/claude" && exec == "versions" {
+        let link = home.join(".local/bin/claude");
+        let Ok(target) = fs::canonicalize(&link) else {
+            return Ok(None);
+        };
+        let Ok(relative) = target.strip_prefix(resolved_root) else {
+            return Ok(None);
+        };
+        return Ok(Some((vec![relative.to_path_buf()], target)));
+    }
+    let candidate = resolved_root.join(exec);
+    let resolved_exec = match fs::canonicalize(&candidate) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "program executable `{}` could not be resolved: {error}",
+                candidate.display()
+            ));
+        }
+    };
+    if !resolved_exec.starts_with(resolved_root) {
+        return Err(format!(
+            "program executable `{}` resolves outside `{}`",
+            candidate.display(),
+            resolved_root.display()
+        ));
+    }
+    if !fs::metadata(&resolved_exec)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    // Keep the whole root directory so sibling helpers (e.g. codex-code-mode-host
+    // or a Python venv) stay available inside the guest overlay.
+    Ok(Some((vec![PathBuf::new()], candidate)))
 }
 
 /// The note about a folder of `[sandbox] read` that does not go.

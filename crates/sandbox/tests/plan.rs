@@ -134,3 +134,32 @@ fn a_program_is_checked_and_never_printed() {
     };
     assert_eq!(large.validate(), Err(PlanError::ProgramSize(256 * 1024)));
 }
+
+#[test]
+fn seven_tool_disks_validate_and_an_eighth_is_refused() {
+    let tool_disk = |index: usize| {
+        json!({
+            "path": format!("/tools/disk-{index}.ext4"),
+            "mounts": {
+                "folders": [format!("/opt/tool-{index}")],
+                "bins": [format!("/opt/tool-{index}/bin")],
+            }
+        })
+    };
+    let seven: Vec<Value> = (0..7).map(tool_disk).collect();
+    let mut with_seven = plan();
+    with_seven["tool_disks"] = Value::Array(seven);
+    parse(with_seven)
+        .expect("seven tool disks parse")
+        .validate()
+        .expect("A19: seven tool disks validate");
+
+    let eight: Vec<Value> = (0..8).map(tool_disk).collect();
+    let mut with_eight = plan();
+    with_eight["tool_disks"] = Value::Array(eight);
+    let error = parse(with_eight)
+        .expect("eight tool disks parse")
+        .validate()
+        .expect_err("A19: an eighth tool disk must be refused");
+    assert_eq!(error, PlanError::DiskCount(8));
+}
