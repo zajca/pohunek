@@ -434,11 +434,8 @@ fn terminate_process_group(child: &mut Child, grace: Duration) -> Result<ExitSta
     reason = "libc kill(2) is the existing dependency API for a negative process-group PID"
 )]
 fn kill_process_group(child_id: u32, signal: libc::c_int) {
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "Linux PIDs are bounded below i32::MAX, so conversion to pid_t cannot wrap"
-    )]
-    let process_group = child_id as libc::pid_t;
+    // Linux PIDs are bounded below i32::MAX, so reinterpreting as signed pid_t cannot wrap.
+    let process_group = child_id.cast_signed();
     // SAFETY: `process_group(0)` made the direct child's PID its process-group
     // identifier. WNOWAIT or a still-running direct child reserves the PID, so
     // it cannot be recycled; negative PID targets precisely that process group.
