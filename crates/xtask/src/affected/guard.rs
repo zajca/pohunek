@@ -270,6 +270,16 @@ pub(crate) const SCANS: &[(&str, &[&str], &str)] = &[
         "goldens and TOML files of the Codex package, read through helpers that take the path",
     ),
     (
+        "crates/cli-daemon-tests/tests/codex_package/program_status.rs",
+        &["compat/codex/screens"],
+        "captured screens of the Codex package, read through a helper that takes the directory",
+    ),
+    (
+        "crates/cli-daemon-tests/tests/codex_package/screens.rs",
+        &["compat/codex/screens"],
+        "captured screens, popup captures and startup dialogs of the Codex package, read through helpers that take the directory",
+    ),
+    (
         "crates/cli-daemon-tests/tests/hermes_package.rs",
         &["runtime-packages/hermes", "compat/hermes"],
         "goldens and TOML files of the Hermes package, read through helpers that take the path",
