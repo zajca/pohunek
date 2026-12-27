@@ -109,7 +109,13 @@ const PACKAGE_ACTIVE_TURN_PROMPT: &str = "# Hermes staff symbol, and an empty co
 const PACKAGE_ID: &str = "pohunek.runtime.hermes";
 
 /// Version of the package the descriptor declares.
-const PACKAGE_VERSION: &str = "1.3.1";
+const PACKAGE_VERSION: &str = "1.4.0";
+const SANDBOX_FILES: &[&str] = &[
+    "sandbox/config-chat.yaml",
+    "sandbox/config-responses.yaml",
+    "sandbox/plugin/__init__.py",
+    "sandbox/plugin/plugin.yaml",
+];
 
 /// Profile that pins the runtime package in the installation scenario.
 const PROFILE: &str = "hermes-package-test";
@@ -238,14 +244,13 @@ fn set_version(entries: &mut [ArchiveEntry], version: &str) {
 fn package_entries() -> Vec<ArchiveEntry> {
     let root = package_dir();
     let mut entries = Vec::new();
-    for (path, file) in [
-        ("detect.toml", root.join("detect.toml")),
-        ("runtime.toml", root.join("runtime.toml")),
-        ("operator.toml", root.join("operator.toml")),
-    ] {
+    for path in ["detect.toml", "runtime.toml", "operator.toml"]
+        .into_iter()
+        .chain(SANDBOX_FILES.iter().copied())
+    {
         entries.push(ArchiveEntry {
             path: path.to_owned(),
-            contents: fs::read(file).expect("read package file"),
+            contents: fs::read(root.join(path)).expect("read package file"),
             executable: false,
         });
     }
@@ -610,24 +615,16 @@ async fn install_official(
     let paths: Vec<&str> = archive_entries
         .entries()
         .iter()
-        .map(|entry| entry.path.as_str())
+        .map(|e| e.path.as_str())
         .collect();
-    assert_eq!(
-        paths,
-        [
-            "detect.toml",
-            "operator.toml",
-            "operator/__init__.py",
-            "operator/cli.py",
-            "operator/hooks.py",
-            "operator/plugin.yaml",
-            "operator/policy.py",
-            "operator/redact.py",
-            "operator/skills/pohunek/SKILL.md",
-            "operator/tools.py",
-            "runtime.toml"
-        ]
-    );
+    let mut expected: Vec<String> = ["detect.toml", "operator.toml", "runtime.toml"]
+        .into_iter()
+        .chain(SANDBOX_FILES.iter().copied())
+        .map(str::to_owned)
+        .chain(OPERATOR_PAYLOAD.iter().map(|p| format!("operator/{p}")))
+        .collect();
+    expected.sort();
+    assert_eq!(paths, expected);
 
     (bytes, digest, archive, catalog)
 }
@@ -3700,13 +3697,13 @@ fn a_release_with_a_newer_package_version_installs_beside_the_old_one() {
     let key = test_key();
     let first = sealed_release(&env, &key, |_| {});
     assert!(install_release(&env, &first, &["--yes"]).status.success());
-    let second = second_release(&env, &key, "1.4.0");
+    let second = second_release(&env, &key, "1.4.1");
 
     let output = install_release(&env, &second, &["--yes"]);
 
     assert!(output.status.success(), "{}", json_of(&output));
     let document = json_of(&output);
-    assert_eq!(document["ok"]["packages"][0]["version"], "1.4.0");
+    assert_eq!(document["ok"]["packages"][0]["version"], "1.4.1");
     assert_eq!(
         document["ok"]["preview"]["packages"][0]["status"],
         "install"
@@ -3714,7 +3711,7 @@ fn a_release_with_a_newer_package_version_installs_beside_the_old_one() {
     let registry = fs::read_to_string(env.state_home().join("pohunek/plugins/registry.json"))
         .expect("registry");
     assert!(
-        registry.contains("1.3.1") && registry.contains("1.4.0"),
+        registry.contains("1.4.0") && registry.contains("1.4.1"),
         "{registry}"
     );
 }

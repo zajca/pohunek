@@ -12,7 +12,7 @@
 # raised: crates/daemon/src/worktree/tests.rs 3369 #2937 the request fixture names the hook question; #1563 a session that moved back binds two checkouts and removing one keeps the other
 # raised: crates/service-config/tests/service_config.rs 3539 #1563 one required ConfigSpec field
 crates/cli-daemon-tests/tests/claude_package.rs 6311
-crates/cli-daemon-tests/tests/hermes_package.rs 3947
+crates/cli-daemon-tests/tests/hermes_package.rs 3944
 crates/cli-daemon-tests/tests/pi_package.rs 3682
 crates/cli/src/commands/attach.rs 3792
 crates/cli/src/commands/session.rs 4817

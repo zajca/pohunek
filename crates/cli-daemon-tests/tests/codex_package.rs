@@ -136,7 +136,7 @@ const GOLDEN_MANIFEST_NAME: &str = "codex";
 pub(super) const PACKAGE_ID: &str = "pohunek.runtime.codex";
 
 /// Version of the package the descriptor declares.
-const PACKAGE_VERSION: &str = "1.13.0";
+const PACKAGE_VERSION: &str = "1.14.0";
 
 /// Package version the golden built-in descriptor declares.
 const GOLDEN_PACKAGE_VERSION: &str = "1.0.0";
@@ -219,7 +219,7 @@ fn read_toml(relative: &str) -> toml::Table {
 }
 
 #[test]
-fn the_package_directory_builds_reproducibly_with_only_its_two_files() {
+fn the_package_directory_builds_reproducibly_with_its_declared_files() {
     let (first, digest) = built_archive();
     let (second, again) = built_archive();
     assert_eq!(first, second, "two builds produce the same bytes");
@@ -232,8 +232,8 @@ fn the_package_directory_builds_reproducibly_with_only_its_two_files() {
         .collect();
     assert_eq!(
         paths,
-        ["detect.toml", "runtime.toml"],
-        "the archive holds only descriptor and manifest; the hook reporter stays core-owned and evidence lives in compat/codex"
+        ["detect.toml", "runtime.toml", "sandbox/config.toml"],
+        "the archive holds descriptor, manifest and sandbox config; the hook reporter stays core-owned and evidence lives in compat/codex"
     );
 }
 
@@ -385,6 +385,11 @@ fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
     assert!(
         package.remove("transfer").is_some(),
         "[transfer] is declared"
+    );
+    // The `[sandbox]` recipe table exists only in the package, not v0.34.2.
+    assert!(
+        package.remove("sandbox").is_some_and(|v| v.is_table()),
+        "[sandbox] is declared"
     );
     // The `--no-daemon` launch input comes from the Codex handler, and the
     // placement feature exists only in the package.

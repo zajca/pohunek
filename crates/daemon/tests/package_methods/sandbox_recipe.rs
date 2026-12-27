@@ -1275,3 +1275,375 @@ args = []
     drop(local);
     servers.stop().await;
 }
+
+/// P3b: shipped Codex, Pi, and Hermes packages each install over real
+/// `package.install` RPC with their `[sandbox]` recipes and guest config files.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "installs and checks all three P3b official packages (Codex, Pi, Hermes) in one scenario"
+)]
+async fn shipped_codex_pi_and_hermes_packages_install_over_rpc_with_sandbox_recipes() {
+    let root = pohunek_test_support::workspace_root().join("runtime-packages");
+    let servers = spawn_servers("pkg-p3b-recipes-rpc").await;
+    let mut local = connect_unix(&servers.socket).await;
+
+    // Codex: verify config.toml keys and install.
+    let codex_dir = root.join("codex");
+    let codex_toml = std::fs::read_to_string(codex_dir.join("runtime.toml")).expect("codex toml");
+    let codex_cfg =
+        std::fs::read_to_string(codex_dir.join("sandbox/config.toml")).expect("codex cfg");
+    for expected in [
+        "model_provider = \"pohunek\"",
+        "env_key = \"CODEX_PROXY_API_KEY\"",
+        "wire_api = \"responses\"",
+        "requires_openai_auth = false",
+        "supports_websockets = false",
+        "base_url = \"{base_url}\"",
+        "check_for_update_on_startup = false",
+        "enabled = false",
+    ] {
+        assert!(
+            codex_cfg.contains(expected),
+            "codex sandbox/config.toml missing `{expected}`"
+        );
+    }
+    assert!(codex_toml.contains("codex-code-mode-host"));
+    let codex_installable = codex_toml
+        .replace(
+            "id = \"pohunek.runtime.codex\"",
+            "id = \"acme.runtime.codex-recipe-check\"",
+        )
+        .replace("id = \"codex\"", "id = \"codex-recipe-check\"");
+    let (_d, res) = install_entries(
+        &mut local,
+        &servers.plugins,
+        "codex-recipe",
+        &[
+            ("runtime.toml", codex_installable.as_bytes()),
+            (
+                "detect.toml",
+                &std::fs::read(codex_dir.join("detect.toml")).expect("codex detect"),
+            ),
+            ("sandbox/config.toml", codex_cfg.as_bytes()),
+        ],
+    )
+    .await;
+    res.expect("codex recipe package installs");
+
+    // Pi: verify all 4 protocols, base URLs, PI_OFFLINE=1, and JSON validity.
+    let pi_dir = root.join("pi");
+    let pi_toml = std::fs::read_to_string(pi_dir.join("runtime.toml")).expect("pi toml");
+    let pi_models = std::fs::read_to_string(pi_dir.join("sandbox/models.json")).expect("pi models");
+    let pi_settings =
+        std::fs::read_to_string(pi_dir.join("sandbox/settings.json")).expect("pi settings");
+    let parsed_models: Value = serde_json::from_str(&pi_models).expect("pi models.json is JSON");
+    let _: Value = serde_json::from_str(&pi_settings).expect("pi settings.json is JSON");
+    assert_eq!(
+        parsed_models["providers"]["pohunek-responses"]["baseUrl"],
+        "http://127.0.0.1:15002/v1"
+    );
+    assert_eq!(
+        parsed_models["providers"]["pohunek-chat"]["baseUrl"],
+        "http://127.0.0.1:15002/v1"
+    );
+    assert_eq!(
+        parsed_models["providers"]["pohunek-anthropic"]["baseUrl"],
+        "http://127.0.0.1:15002"
+    );
+    assert_eq!(
+        parsed_models["providers"]["pohunek-gemini"]["baseUrl"],
+        "http://127.0.0.1:15002/v1beta"
+    );
+    assert_eq!(
+        pi_toml.matches("PI_OFFLINE = \"1\"").count(),
+        8,
+        "all 8 Pi [[sandbox.login]] rules must set PI_OFFLINE=1"
+    );
+    let pi_installable = pi_toml
+        .replace(
+            "id = \"pohunek.runtime.pi\"",
+            "id = \"acme.runtime.pi-recipe-check\"",
+        )
+        .replace("id = \"pi\"", "id = \"pi-recipe-check\"");
+    let (_d, res) = install_entries(
+        &mut local,
+        &servers.plugins,
+        "pi-recipe",
+        &[
+            ("runtime.toml", pi_installable.as_bytes()),
+            (
+                "detect.toml",
+                &std::fs::read(pi_dir.join("detect.toml")).expect("pi detect"),
+            ),
+            ("sandbox/models.json", pi_models.as_bytes()),
+            ("sandbox/settings.json", pi_settings.as_bytes()),
+        ],
+    )
+    .await;
+    res.expect("pi recipe package installs");
+
+    // Hermes: verify both protocol configs disable catalogue/telemetry and route
+    // auxiliary tasks to `pohunek`, and that the hook-only guest plugin installs.
+    let hermes_dir = root.join("hermes");
+    let hermes_toml =
+        std::fs::read_to_string(hermes_dir.join("runtime.toml")).expect("hermes toml");
+    let hermes_chat =
+        std::fs::read_to_string(hermes_dir.join("sandbox/config-chat.yaml")).expect("hermes chat");
+    let hermes_responses =
+        std::fs::read_to_string(hermes_dir.join("sandbox/config-responses.yaml"))
+            .expect("hermes responses");
+    for (label, cfg, expected_mode) in [
+        ("chat", &hermes_chat, "api_mode: chat_completions"),
+        ("responses", &hermes_responses, "api_mode: responses"),
+    ] {
+        assert!(cfg.contains(expected_mode), "{label} missing mode");
+        assert!(
+            cfg.contains("model_catalog:\n  enabled: false"),
+            "{label} must disable model_catalog"
+        );
+        assert!(
+            cfg.contains("telemetry:\n  shared_metrics:\n    enabled: false"),
+            "{label} must disable telemetry"
+        );
+        assert!(
+            cfg.contains("title_generation:\n    enabled: false"),
+            "{label} must disable title_generation"
+        );
+        assert_eq!(
+            cfg.matches("provider: pohunek").count(),
+            7,
+            "{label} must point model + all 6 auxiliary tasks at pohunek"
+        );
+    }
+    let hermes_plugin_yaml =
+        std::fs::read(hermes_dir.join("sandbox/plugin/plugin.yaml")).expect("plugin.yaml");
+    let hermes_plugin_init =
+        std::fs::read(hermes_dir.join("sandbox/plugin/__init__.py")).expect("__init__.py");
+    let hermes_installable = hermes_toml
+        .replace(
+            "id = \"pohunek.runtime.hermes\"",
+            "id = \"acme.runtime.hermes-recipe-check\"",
+        )
+        .replace("id = \"hermes\"", "id = \"hermes-recipe-check\"");
+    let (_d, res) = install_entries(
+        &mut local,
+        &servers.plugins,
+        "hermes-recipe",
+        &[
+            ("runtime.toml", hermes_installable.as_bytes()),
+            (
+                "detect.toml",
+                &std::fs::read(hermes_dir.join("detect.toml")).expect("hermes detect"),
+            ),
+            ("sandbox/config-chat.yaml", hermes_chat.as_bytes()),
+            ("sandbox/config-responses.yaml", hermes_responses.as_bytes()),
+            ("sandbox/plugin/plugin.yaml", &hermes_plugin_yaml),
+            ("sandbox/plugin/__init__.py", &hermes_plugin_init),
+        ],
+    )
+    .await;
+    res.expect("hermes recipe package installs");
+
+    drop(local);
+    servers.stop().await;
+}
+
+/// P3b install-time validation for the new optional recipe fields:
+/// `sandbox.program[].siblings`, `sandbox.login[].args`, and
+/// `sandbox.file[].protocol`, plus bare-placeholder rejection inside JSON files.
+#[tokio::test]
+async fn sandbox_recipe_validates_siblings_login_args_and_file_protocol() {
+    let servers = spawn_servers("pkg-p3b-validation").await;
+    let mut local = connect_unix(&servers.socket).await;
+
+    let refused = [
+        (
+            "sibling-traversal",
+            "[[sandbox.program]]\nroot = \"/opt/agent\"\nexec = \"bin/agent\"\nsiblings = [\"../etc/passwd\"]\n",
+        ),
+        (
+            "login-arg-token",
+            "[[sandbox.login]]\nsource = \"api-key\"\nprotocol = \"responses\"\nargs = [\"{token}\"]\n",
+        ),
+        (
+            "file-bad-protocol",
+            "[[sandbox.file]]\npath = \".a/cfg.yaml\"\nsource = \"sandbox/cfg.yaml\"\nprotocol = \"unknown\"\n",
+        ),
+        (
+            "file-dup-same-protocol",
+            "[[sandbox.file]]\npath = \".a/cfg.yaml\"\nsource = \"sandbox/cfg.yaml\"\nprotocol = \"chat\"\n[[sandbox.file]]\npath = \".a/cfg.yaml\"\nsource = \"sandbox/cfg2.yaml\"\nprotocol = \"chat\"\n",
+        ),
+    ];
+    for (label, table) in refused {
+        let doc = descriptor_requiring(&format!("\"{SANDBOX_FEATURE}\""), &format!("\n{table}"));
+        let (_d, res) = install_descriptor(&mut local, &servers.plugins, label, &doc, false).await;
+        let err = res.expect_err(label);
+        assert_eq!(err.code, "package_descriptor_invalid", "{label}");
+    }
+
+    // Bare unknown placeholder with whitespace inside JSON is still refused (E5).
+    let with_json = descriptor_requiring(
+        &format!("\"{SANDBOX_FEATURE}\""),
+        "[[sandbox.file]]\npath = \".a/models.json\"\nsource = \"sandbox/models.json\"\n",
+    );
+    let (_d, res) = install_entries(
+        &mut local,
+        &servers.plugins,
+        "json-bad-placeholder",
+        &[
+            ("runtime.toml", with_json.as_bytes()),
+            ("detect.toml", DETECT_MANIFEST.as_bytes()),
+            ("sandbox/models.json", br#"{ "key": "{ secret }" }"#),
+        ],
+    )
+    .await;
+    assert_eq!(
+        res.expect_err("bare { secret } must be refused").code,
+        "package_descriptor_invalid"
+    );
+
+    drop(local);
+    servers.stop().await;
+}
+
+/// P3b row A10 & Hermes venv probe:
+/// - Codex without `codex-code-mode-host` is refused naming the missing sibling;
+///   with it beside `codex`, both enter the program disk.
+/// - Hermes venv pointing at host Python (`/usr/bin`) via symlink or
+///   `pyvenv.cfg` is refused; a self-contained venv inside
+///   `~/.hermes/hermes-agent` walks cleanly.
+#[cfg(unix)]
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers A10 missing/present codex-code-mode-host and Hermes host vs self-contained venv probes together"
+)]
+async fn codex_requires_code_mode_host_and_hermes_refuses_host_python_venv() {
+    let host_dir = pohunek_test_support::tempdir_with_prefix("ph-p3b-probe-").expect("tempdir");
+    let home = host_dir.path().join("home");
+    let host = test_sandbox_host(home.clone(), &host_dir.path().join("sandbox"));
+
+    let make_program = |root: &str, exec: &str, siblings: &str| {
+        let toml = format!(
+            r#"schema = 1
+id = "acme.runtime.p3bprobe"
+version = "1.0.0"
+runtime_api = 1
+requires = ["{SANDBOX_FEATURE}"]
+[runtime]
+id = "p3bprobe"
+name = "Probe"
+program = "p3bprobe"
+args = []
+detect_manifest = "detect.toml"
+[input]
+bracketed_paste = false
+submit_delay_ms = 0
+text_policy = "unrestricted"
+[resume]
+supported = false
+[native_reference]
+strategy = "none"
+[sandbox]
+[[sandbox.program]]
+root = "{root}"
+exec = "{exec}"
+siblings = {siblings}
+"#
+        );
+        let manifest = Arc::new(pohunek_daemon::detect::generic_shell_manifest().clone());
+        pohunek_daemon::agent::host::RuntimeDefinition::from_toml(
+            &toml,
+            |package| pohunek_daemon::agent::host::DefinitionOrigin::Package {
+                package,
+                digest: PackageDigest::parse(&format!("sha256:{}", "2".repeat(64)))
+                    .expect("digest"),
+            },
+            |_name| Ok(manifest),
+        )
+        .expect("parse")
+        .sandbox()
+        .expect("recipe")
+        .programs()[0]
+            .clone()
+    };
+
+    // A10: codex without codex-code-mode-host is refused naming it.
+    let standalone = home.join(".codex/packages/standalone");
+    std::fs::create_dir_all(&standalone).expect("mkdir standalone");
+    std::fs::write(standalone.join("codex"), "#!/bin/sh\n").expect("write codex");
+    let codex_prog = make_program(
+        "~/.codex/packages/standalone",
+        "codex",
+        "[\"codex-code-mode-host\"]",
+    );
+    let err = host
+        .resolve_program_path("codex", std::slice::from_ref(&codex_prog))
+        .expect_err("A10: missing codex-code-mode-host must refuse");
+    assert_eq!(err.code, protocol::SANDBOX_AGENT_UNSUPPORTED_CODE);
+    assert!(
+        err.msg.contains("codex-code-mode-host"),
+        "expected missing sibling name in error, got: {}",
+        err.msg
+    );
+
+    // A10: adding codex-code-mode-host lets the program disk walk include both.
+    std::fs::write(standalone.join("codex-code-mode-host"), "#!/bin/sh\n").expect("write helper");
+    let (_exec, included, _left_out) = host
+        .inspect_program_disk_entries("codex", &[codex_prog])
+        .await
+        .expect("A10: codex + codex-code-mode-host must walk");
+    assert!(included.iter().any(|p| p.ends_with("codex")));
+    assert!(included.iter().any(|p| p.ends_with("codex-code-mode-host")));
+
+    // Hermes venv: symlinked to host /usr/bin/python3 must be refused.
+    let hermes_root = home.join(".hermes/hermes-agent");
+    let venv_dir = hermes_root.join("venv");
+    let venv_bin = venv_dir.join("bin");
+    std::fs::create_dir_all(&venv_bin).expect("mkdir venv/bin");
+    std::fs::write(venv_bin.join("hermes"), "#!/bin/sh\n").expect("write hermes");
+    std::fs::write(venv_dir.join("pyvenv.cfg"), "home = /usr/bin\n").expect("write pyvenv.cfg");
+    std::os::unix::fs::symlink("/usr/bin/python3", venv_bin.join("python"))
+        .expect("symlink host python");
+    let hermes_prog = make_program("~/.hermes/hermes-agent", "venv/bin/hermes", "[]");
+    let err = host
+        .resolve_program_path("hermes", std::slice::from_ref(&hermes_prog))
+        .expect_err("host python venv must be refused");
+    assert_eq!(err.code, protocol::SANDBOX_AGENT_UNSUPPORTED_CODE);
+    assert!(
+        err.msg.contains("host Python") || err.msg.contains("outside"),
+        "expected host Python refusal, got: {}",
+        err.msg
+    );
+
+    // Hermes venv: copied python binary but pyvenv.cfg still points at /usr/bin.
+    std::fs::remove_file(venv_bin.join("python")).expect("remove symlink");
+    let local_py_dir = hermes_root.join("python/bin");
+    std::fs::create_dir_all(&local_py_dir).expect("mkdir local python");
+    std::fs::write(local_py_dir.join("python3"), "#!/bin/sh\n").expect("write local python3");
+    std::os::unix::fs::symlink(local_py_dir.join("python3"), venv_bin.join("python"))
+        .expect("symlink local python");
+    let err = host
+        .resolve_program_path("hermes", std::slice::from_ref(&hermes_prog))
+        .expect_err("pyvenv.cfg pointing to /usr/bin must be refused");
+    assert_eq!(err.code, protocol::SANDBOX_AGENT_UNSUPPORTED_CODE);
+
+    // Hermes venv: both symlink and pyvenv.cfg home inside ~/.hermes/hermes-agent pass.
+    std::fs::write(
+        venv_dir.join("pyvenv.cfg"),
+        format!("home = {}\n", local_py_dir.display()),
+    )
+    .expect("rewrite pyvenv.cfg");
+    let (hermes_exec, hermes_included, _left_out) = host
+        .inspect_program_disk_entries("hermes", &[hermes_prog])
+        .await
+        .expect("self-contained venv must walk");
+    assert!(hermes_exec.ends_with("venv/bin/hermes"));
+    assert!(hermes_included
+        .iter()
+        .any(|p| p.ends_with("venv/bin/hermes")));
+    assert!(hermes_included
+        .iter()
+        .any(|p| p.ends_with("python/bin/python3")));
+}
