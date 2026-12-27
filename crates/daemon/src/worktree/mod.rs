@@ -2522,12 +2522,8 @@ fn terminate_process_group(child: &mut Child) {
     #[cfg(unix)]
     {
         // A process id always fits in `pid_t` (bounded by the kernel's PID_MAX,
-        // far below `i32::MAX`); the wrap-around clippy warns about cannot occur.
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "process id is bounded by PID_MAX, far below i32::MAX"
-        )]
-        let pgid = child.id() as libc::pid_t;
+        // far below `i32::MAX`), so reinterpreting as signed `pid_t` cannot wrap.
+        let pgid = child.id().cast_signed();
         // SAFETY: `kill(2)` is a plain syscall with no memory-safety contract. A
         // negative pid targets the process group created by `process_group(0)`;
         // `child` is not yet reaped here, so its pid (hence the pgid) cannot have
