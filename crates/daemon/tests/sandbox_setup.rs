@@ -339,12 +339,14 @@ fn with_host_variables(
 }
 
 /// Daemon, control connection, and fixture directories for a sandbox scenario.
+/// Fields drop in declaration order: the connection and daemon servers stop
+/// before the temporary directories they use are removed.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct SandboxRunFixture {
-    directory: tempfile::TempDir,
-    _host_environment: pohunek_test_support::env::TestEnv,
-    servers: crate::package_methods::Servers,
     local: Framed<UnixStream, LinesCodec>,
+    servers: crate::package_methods::Servers,
+    _host_environment: pohunek_test_support::env::TestEnv,
+    directory: tempfile::TempDir,
 }
 
 /// Starts a daemon configured with an installed agent catalog, scrubbed host

@@ -19,6 +19,7 @@ use std::time::Duration;
 use pohunek_daemon::sandbox_host::{SandboxHost, Work, TOOL_SPARE_BYTES};
 use pohunek_sandbox::egress::{Policy, WEB_PORTS};
 use pohunek_sandbox::Checkout;
+use pohunek_test_support::host_lock::HostLock;
 use pohunek_test_support::process_env::{in_own_process, ProcessEnv};
 use protocol::{method, SandboxNetwork, SessionInfo, SessionNewResult, SessionWarningKind};
 use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
@@ -38,6 +39,10 @@ const PATH_LIMIT: usize = 4095;
 /// Longest `daemon.doctor` may take beside a folder that never answers: less
 /// than its client waits.
 const DOCTOR_ANSWERS: Duration = Duration::from_secs(20);
+/// Host-wide lock serializing scenarios that calibrate `tool_spare_bytes`
+/// against live `/dev/shm` free space so concurrent image copies cannot push
+/// free space below the calibrated spare threshold.
+const SHM_FREE_SPACE_LOCK: &str = "sandbox-shm-free-space";
 
 /// Every place a credential can be, below the home. Written out here rather
 /// than taken from the daemon, so that a place it stops leaving out is seen.
@@ -795,6 +800,10 @@ async fn an_added_folder_that_does_not_go_never_costs_the_tool() {
     let Some(files) = machine_files() else {
         return;
     };
+    let _shm_lock = HostLock::acquire(
+        SHM_FREE_SPACE_LOCK,
+        "sandbox_tools::an_added_folder_that_does_not_go_never_costs_the_tool",
+    );
     // In memory, where the builds of other work take none of the room.
     // hermetic-allowed: #2933 the scenario measures the free room of its file system
     let directory = tempfile::Builder::new()
@@ -956,6 +965,10 @@ async fn a_folder_inside_a_tool_that_does_not_fit_arrives() {
     let Some(files) = machine_files() else {
         return;
     };
+    let _shm_lock = HostLock::acquire(
+        SHM_FREE_SPACE_LOCK,
+        "sandbox_tools::a_folder_inside_a_tool_that_does_not_fit_arrives",
+    );
     // hermetic-allowed: #2933 the scenario measures the free room of its file system
     let directory = tempfile::Builder::new()
         .prefix("ph-inside-")
