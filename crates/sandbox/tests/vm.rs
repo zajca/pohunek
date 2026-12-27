@@ -788,7 +788,7 @@ fn a_guest_that_cannot_run_the_program_says_why() {
     // A program too large to be sent is refused before any machine starts.
     let plan = host.plan("s-oversized");
     let mut command = host.command(&plan, "echo ran");
-    for name in ["ONE", "TWO", "THREE"] {
+    for name in ["ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX"] {
         command.env(name, "x".repeat(100 * 1024));
     }
     let disk = host.session_disk("s-oversized");

@@ -790,16 +790,12 @@ fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
     let placement = package.remove("placement").expect("a [placement] table");
     assert_eq!(placement["mode"].as_str(), Some("in_process"));
     // The agent skill location exists only in the package.
-    let agent_skill = package
-        .remove("agent_skill")
-        .expect("an [agent_skill] table");
-    assert_eq!(agent_skill["root"].as_str(), Some("config_home"));
-    assert_eq!(agent_skill["dir"].as_str(), Some("skills"));
-    assert_eq!(
-        package["requires"].as_array().map(Vec::len),
-        Some(8),
-        "the descriptor requires exactly the naming, placement, program-status gate, agent skill, staleness, setup, launch-hook and transfer features"
-    );
+    let skill = package.remove("agent_skill").expect("an [agent_skill]");
+    assert_eq!(skill["root"].as_str(), Some("config_home"));
+    assert_eq!(skill["dir"].as_str(), Some("skills"));
+    // The descriptor requires naming, placement, program-status gate, agent
+    // skill, staleness, setup, launch-hook, transfer and sandbox-recipe-v1.
+    assert_eq!(package["requires"].as_array().map(Vec::len), Some(9));
     package.remove("requires");
     // The package delivers the built-in's hooks per launch instead of
     // installing them; the rest of `[integration]` stays the built-in's.
@@ -834,6 +830,10 @@ fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
         Some("screen_idle"),
         "Claude's prompt box is its only input readiness signal"
     );
+    // The `[sandbox]` recipe table exists only in the package, not v0.34.2.
+    // Remove it before comparing against the stripped golden descriptor.
+    // Verify it is a table so a malformed value cannot slip through.
+    assert!(package.remove("sandbox").is_some_and(|v| v.is_table()));
     let golden_text = golden_body(GOLDEN_DESCRIPTOR, BUILTIN_DESCRIPTOR);
     let golden: toml::Table = golden_text.parse().expect("the golden is TOML");
     assert!(

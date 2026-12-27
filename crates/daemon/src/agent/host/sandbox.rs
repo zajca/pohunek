@@ -129,12 +129,23 @@ impl SandboxProgram {
 }
 
 /// One login source/protocol combination a recipe supports.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SandboxLoginRule {
     source: Source,
     protocol: Option<Protocol>,
     base: SandboxBase,
     env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for SandboxLoginRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxLoginRule")
+            .field("source", &self.source)
+            .field("protocol", &self.protocol)
+            .field("base", &self.base)
+            .field("env_entries", &self.env.len())
+            .finish()
+    }
 }
 
 impl SandboxLoginRule {

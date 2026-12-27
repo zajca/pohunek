@@ -1529,6 +1529,7 @@ impl SandboxHost {
         &self,
         runtime_id: &str,
         programs: &[SandboxProgram],
+        program_notes: &mut Vec<String>,
         budget: Option<Budget>,
     ) -> Result<(Arc<Source>, PathBuf, Vec<Part>), ProtocolError> {
         let home = self.config.home.clone();
@@ -1597,9 +1598,8 @@ impl SandboxHost {
             }
         };
         let source = Arc::new(source);
-        let mut program_notes = Vec::new();
         let parts = self
-            .parts(&source, &excluded, &[], &mut program_notes, budget)
+            .parts(&source, &excluded, &[], program_notes, budget)
             .await;
         Ok((source, exec, parts))
     }
@@ -1619,8 +1619,9 @@ impl SandboxHost {
         runtime_id: &str,
         programs: &[SandboxProgram],
     ) -> Result<(PathBuf, Vec<PathBuf>, Vec<String>), ProtocolError> {
+        let mut walk_notes = Vec::new();
         let (source, exec, parts) = self
-            .prepare_program_parts(runtime_id, programs, None)
+            .prepare_program_parts(runtime_id, programs, &mut walk_notes, None)
             .await?;
         let mut included = Vec::new();
         let mut left_out = Vec::new();
@@ -1650,13 +1651,13 @@ impl SandboxHost {
         notes: &mut Vec<String>,
         budget: Option<Budget>,
     ) -> Result<ProgramDisk, ProtocolError> {
+        let mut program_notes = Vec::new();
         let (source, exec, parts) = self
-            .prepare_program_parts(runtime_id, programs, budget)
+            .prepare_program_parts(runtime_id, programs, &mut program_notes, budget)
             .await?;
         let directory = self.config.directory.join(TOOLS);
         create_private_directory(&directory)
             .map_err(|error| unavailable(&error.to_string(), "run `pohunek doctor`"))?;
-        let mut program_notes = Vec::new();
         let Some(disk) = self
             .tool_disk(
                 images,

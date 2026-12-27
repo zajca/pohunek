@@ -409,7 +409,13 @@ async fn a_sandboxed_session_runs_in_its_guest_and_its_clone() {
     let repository = host_repository(directory);
     tool_folders(directory);
 
-    refuses_a_host_profile(&mut fixture.local, &fixture.servers.agents, &repository).await;
+    refuses_a_host_profile(
+        &mut fixture.local,
+        &fixture.servers.agents,
+        &fixture.servers.plugins,
+        &repository,
+    )
+    .await;
 
     let created: protocol::SessionNewResult = call(
         &mut fixture.local,
@@ -1621,14 +1627,81 @@ fn says_what_it_left_out(session: &protocol::SessionInfo) {
     );
 }
 
-/// An agent runtime, and a profile that sets a host variable, a program or its
-/// arguments, are for a session on the host.
+/// An agent runtime without a `[sandbox]` recipe, and a profile that sets a
+/// host variable, a program or its arguments, are for a session on the host.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 async fn refuses_a_host_profile(
     local: &mut Framed<UnixStream, LinesCodec>,
     agents: &Path,
+    plugins: &Path,
     repository: &Path,
 ) {
+    // Install a minimal recipe-less package runtime so this assertion stays
+    // independent of official packages gaining `[sandbox]` recipes.
+    let plain_toml = r#"schema = 1
+id = "acme.runtime.plain-agent"
+version = "1.0.0"
+runtime_api = 1
+
+[runtime]
+id = "plain-agent"
+name = "Plain Agent"
+program = "plain-agent"
+args = []
+detect_manifest = "detect.toml"
+
+[input]
+bracketed_paste = false
+submit_delay_ms = 0
+text_policy = "unrestricted"
+
+[resume]
+supported = false
+
+[native_reference]
+strategy = "none"
+"#;
+    let detect_toml = r#"[[rules]]
+id = "idle_prompt"
+state = "idle"
+priority = 100
+region = "whole_recent"
+any = [{ contains = "READY" }]
+"#;
+    let entries = vec![
+        package::ArchiveEntry {
+            path: "runtime.toml".to_owned(),
+            executable: false,
+            contents: plain_toml.as_bytes().to_vec(),
+        },
+        package::ArchiveEntry {
+            path: "detect.toml".to_owned(),
+            executable: false,
+            contents: detect_toml.as_bytes().to_vec(),
+        },
+    ];
+    let bytes = package::build_archive(&entries, &package::Limits::DEFAULT).expect("archive");
+    let digest = package::read_archive(&bytes, &package::Limits::DEFAULT)
+        .expect("read archive")
+        .digest()
+        .clone();
+    let archive_path = plugins.with_file_name("plain-agent.tar.zst");
+    std::fs::write(&archive_path, &bytes).expect("write plain-agent archive");
+    let installed: serde_json::Value = call(
+        local,
+        method::PACKAGE_INSTALL,
+        json!({
+            "archive_path": archive_path,
+            "trust": { "kind": "explicit_digest", "digest": digest },
+            "enable": true,
+            "select": true,
+            "dry_run": false,
+            "accept_commands": true
+        }),
+    )
+    .await;
+    assert_eq!(installed["status"], "installed", "{installed:?}");
+
     for (name, setting, named) in [
         (
             "tuned",
@@ -1637,7 +1710,11 @@ async fn refuses_a_host_profile(
         ),
         ("another", "program = \"/bin/sh\"", "the profile's program"),
         ("argued", "args = [\"-c\", \"true\"]", "the profile's args"),
-        ("claude", "", "an agent runtime"),
+        (
+            "plain-agent",
+            "",
+            "an agent runtime without a [sandbox] recipe",
+        ),
     ] {
         if !setting.is_empty() {
             let profile = format!("base = \"shell\"\n{setting}\n");

@@ -110,13 +110,15 @@ impl SessionRegistry {
     /// sandboxed sessions on in a release.
     #[cfg(feature = "test-util")]
     pub fn enable_sandbox(&self, config: crate::sandbox_host::SandboxHostConfig) {
+        self.enable_sandbox_host(Arc::new(SandboxHost::new(config)));
+    }
+
+    /// Lets this registry set up and report the given pre-configured sandbox
+    /// host (for example one whose downloads are pinned to fixture files).
+    #[cfg(feature = "test-util")]
+    pub fn enable_sandbox_host(&self, host: Arc<SandboxHost>) {
         // The first configuration stays.
-        if self
-            .inner
-            .sandbox
-            .set(Arc::new(SandboxHost::new(config)))
-            .is_ok()
-        {
+        if self.inner.sandbox.set(host).is_ok() {
             self.follow_sandboxed_sessions();
         }
     }

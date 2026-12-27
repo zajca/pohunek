@@ -1612,9 +1612,14 @@ impl Drop for RecipeUpstream {
 }
 
 /// Installs the stand-in `recipe-vm` package over `package.install` using
-/// `[[sandbox.program]]` pointing at `~/.codex/packages/standalone`, an
-/// `assigned` native reference strategy, a static `[[sandbox.file]]`, and a
-/// gateway login rule for Anthropic.
+/// `[[sandbox.program]]` pointing at `~/.codex/packages/standalone`, the
+/// `claude-launch-hook-v1` handler with `strategy = "hook"`, `working`/`blocked`/
+/// `idle` detect rules, a static `[[sandbox.file]]`, a `[[sandbox.first_run]]`
+/// entry for `.claude.json`, and a gateway login rule for Anthropic.
+#[expect(
+    clippy::too_many_lines,
+    reason = "embeds full runtime.toml and detect.toml fixtures for the stand-in package"
+)]
 async fn install_recipe_vm_package(
     local: &mut tokio_util::codec::Framed<tokio::net::UnixStream, tokio_util::codec::LinesCodec>,
     directory: &Path,
@@ -1623,7 +1628,7 @@ async fn install_recipe_vm_package(
 id = "acme.runtime.recipe-vm"
 version = "1.0.0"
 runtime_api = 1
-requires = ["sandbox-recipe-v1"]
+requires = ["sandbox-recipe-v1", "integration-claude-launch-hook-v1"]
 
 [runtime]
 id = "recipe-vm"
@@ -1643,12 +1648,11 @@ reference_kind = "id"
 args = ["--resume", "{reference}"]
 
 [native_reference]
-strategy = "assigned"
-launch_args = ["--session-id", "{reference}"]
-assign_fork = false
+strategy = "hook"
 
-[native_reference.existence]
-check = "none"
+[integration]
+handler = "claude-launch-hook-v1"
+hook_schema = "identity-subagent-v1"
 
 [sandbox]
 args = ["--standin-arg"]
@@ -1666,8 +1670,26 @@ env = { ANTHROPIC_BASE_URL = "{base_url}", ANTHROPIC_AUTH_TOKEN = "{placeholder}
 [[sandbox.file]]
 path = ".recipe-vm/config.toml"
 source = "sandbox/config.toml"
+
+[[sandbox.first_run]]
+file = ".claude.json"
+keys = ["hasCompletedOnboarding", "theme", "nested", "count", "tooLong"]
 "#;
     let detect_toml = r#"[[rules]]
+id = "blocked_prompt"
+state = "blocked"
+priority = 200
+region = "whole_recent"
+any = [{ contains = "STATE:BLOCKED" }]
+
+[[rules]]
+id = "working_turn"
+state = "working"
+priority = 150
+region = "whole_recent"
+any = [{ contains = "STATE:WORKING" }]
+
+[[rules]]
 id = "idle_prompt"
 state = "idle"
 priority = 100
@@ -1773,42 +1795,57 @@ fn assert_secret_absent_with_control(
         "A5: secret leaked to session.inspect"
     );
     let guest_files = instance_dir.join(pohunek_sandbox::firecracker::GUEST_FILES_RECORD);
-    if guest_files.is_file() {
-        let body = std::fs::read_to_string(&guest_files).expect("read guest-files.json");
-        assert!(
-            !contains_secret(&body),
-            "A5: secret leaked to guest-files.json"
-        );
-    }
+    assert!(
+        guest_files.is_file(),
+        "A5: guest-files.json must exist at {}",
+        guest_files.display()
+    );
+    let body = std::fs::read_to_string(&guest_files).expect("read guest-files.json");
+    assert!(
+        !contains_secret(&body),
+        "A5: secret leaked to guest-files.json"
+    );
 }
 
 /// End-to-end Firecracker microVM scenario for Core 3 P3a (rows A1..A6, A10a,
-/// A14, A18, and resume argv gating) using a stand-in `sandbox-recipe-v1` agent
+/// A11, A12, A13, A14, A18, and E6) using a stand-in `sandbox-recipe-v1` agent
 /// installed over RPC:
 /// - **A1**: recipe env (`ANTHROPIC_BASE_URL`, placeholder token) and args reach
 ///   the guest; the first turn completes via the jailed login proxy.
 /// - **A2**: a file written by the agent inside the guest workspace arrives via
-///   `sandbox.take` and never touches the host checkout.
+///   `sandbox.take` (`outcome == created`, listed in `uncommitted`) and never
+///   touches the host checkout.
 /// - **A3**: a 401 from the upstream is surfaced cleanly to the guest agent.
 /// - **A4**: `session.stop` + `session.resume` relaunches the agent from its
-///   pinned program disk with `--resume <ref>` and without create-time
-///   `--session-id`.
-/// - **A5**: secret scan across screen, `session.inspect`, and `guest-files.json`
-///   passes with a positive control.
-/// - **A6/A18**: `session.inspect` reports `capabilities.fork == false` and
-///   `attestation == channel` while keeping the assigned native reference.
+///   pinned program disk with `--resume <ref>`.
+/// - **A5**: secret scan across screen, `session.inspect`, and an existing
+///   `guest-files.json` passes with a positive control.
+/// - **A6**: `working`, `blocked`, and `idle` state transitions are observed via
+///   `session.inspect.activity`, and launch hook files exist under
+///   `/run/pohunek/launch`.
 /// - **A10a**: the real `agent-<digest>.ext4` program disk excludes `auth.json`
 ///   and `.env` inside and beside `~/.codex/packages/standalone`.
+/// - **A11**: legacy hooks planted in host `~/.claude/settings.json` are
+///   ignored; `/run/pohunek/launch/claude-hooks.json` and reporter scripts are
+///   injected cleanly.
+/// - **A12/A13**: a primary guest `identity_report` over
+///   `POHUNEK_WORKER_SOCKET_PATH` is recorded on stop; subsequent nested,
+///   unsafe, and path-kind reports on resume never overwrite the first identity.
 /// - **A14**: overwriting `.recipe-vm/config.toml` inside the guest is undone
 ///   by rewriting `guest-files.json` on resume, leaving the host untouched.
+/// - **A18**: `session.inspect` reports `capabilities.fork == false` and
+///   `attestation == channel`.
+/// - **E6**: `first_run` `.claude.json` copies only allowed scalar keys on
+///   create and is not rewritten on resume.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "runs the full A1..A6, A10a, A14, A18 recipe microVM lifecycle in one boot"
+    reason = "runs the full A1..A6, A10a, A11..A14, A18, E6 recipe microVM lifecycle in one boot"
 )]
 async fn a_sandboxed_recipe_agent_runs_on_program_disk_and_rewrites_guest_files() {
     const LOGIN_NAME: &str = "recipe-gw";
     const TEST_SECRET: &str = "sk-recipe-vm-e2e-0123456789abcdef";
+    const PRIMARY_REF: &str = "11111111-1111-4111-8111-111111111111";
 
     let Some(files) = machine_files() else {
         return;
@@ -1819,7 +1856,8 @@ async fn a_sandboxed_recipe_agent_runs_on_program_disk_and_rewrites_guest_files(
     let worktrees = directory.path().join("worktrees");
 
     // Stage the stand-in recipe agent inside ~/.codex/packages/standalone along
-    // with auth.json and .env (inside and sibling) for real A10a verification.
+    // with auth.json and .env (inside and sibling) for real A10a verification,
+    // plus legacy host settings.json (A11) and .claude.json (E6).
     let home = directory.path().join("home");
     let codex_home = home.join(".codex");
     let standalone = codex_home.join("packages/standalone");
@@ -1828,6 +1866,23 @@ set -u
 echo "ENV_BASE=${ANTHROPIC_BASE_URL:-missing}"
 echo "ENV_TOKEN=${ANTHROPIC_AUTH_TOKEN:-missing}"
 echo "ARGS:$*"
+if [ -f /run/pohunek/launch/claude-hooks.json ] && [ -x /run/pohunek/launch/claude-state.sh ] && [ -x /run/pohunek/launch/claude-notify.sh ]; then
+  echo "HOOKS:OK"
+  if grep -q '/host/legacy-hook.sh' /run/pohunek/launch/claude-hooks.json /run/pohunek/launch/claude-state.sh /run/pohunek/launch/claude-notify.sh 2>/dev/null; then
+    echo "A11:LEAK"
+  else
+    echo "A11:CLEAN"
+  fi
+else
+  echo "HOOKS:MISSING"
+fi
+fr="$HOME/.claude.json"
+if [ -f "$fr" ]; then
+  echo "FIRSTRUN:$(tr -d '\n' < "$fr")"
+  rm -f "$fr"
+else
+  echo "FIRSTRUN:MISSING"
+fi
 cfg="$HOME/.recipe-vm/config.toml"
 if [ -f "$cfg" ]; then
   echo "CFG:$(tr -d '\n' < "$cfg")"
@@ -1852,6 +1907,75 @@ while IFS= read -r line; do
       body=$(curl -sS -m 15 -w '\nCODE:%{http_code}' -X POST "${ANTHROPIC_BASE_URL}/v1/messages" -H 'Content-Type: application/json' -d '{"model":"trigger-401","messages":[]}')
       printf 'AUTH401:%s\n' "$body"
       ;;
+    working)
+      printf '\033[2J\033[HSTATE:WORKING\n'
+      ;;
+    blocked)
+      printf '\033[2J\033[HSTATE:BLOCKED\n'
+      ;;
+    idle)
+      printf '\033[2J\033[HREADY\n'
+      ;;
+    primary_ref)
+      ok=$(python3 -I -c '
+import datetime, json, os, socket
+until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30)
+claim = {
+    "type": "identity_report",
+    "runtime_id": os.environ["POHUNEK_WORKER_INSTANCE_ID"],
+    "provider": "recipe-vm",
+    "pid": 1,
+    "start_identity": 1,
+    "sequence": 1,
+    "expires_at": until.isoformat().replace("+00:00", "Z"),
+    "reference_kind": "id",
+    "native_reference": "11111111-1111-4111-8111-111111111111",
+}
+s = socket.socket(socket.AF_UNIX)
+s.connect(os.environ["POHUNEK_WORKER_SOCKET_PATH"])
+s.sendall((json.dumps(claim) + "\n").encode())
+print(json.loads(s.makefile().readline()).get("ok"))
+')
+      echo "PRIMARY_REF_OK:$ok"
+      ;;
+    nested_and_bad_refs)
+      python3 -I -c '
+import datetime, json, os, socket
+until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30)
+exp = until.isoformat().replace("+00:00", "Z")
+seq = 1
+def send(kind, ref):
+    global seq
+    claim = {
+        "type": "identity_report",
+        "runtime_id": os.environ["POHUNEK_WORKER_INSTANCE_ID"],
+        "provider": "recipe-vm",
+        "pid": 1,
+        "start_identity": 1,
+        "sequence": seq,
+        "expires_at": exp,
+        "reference_kind": kind,
+        "native_reference": ref,
+    }
+    seq += 1
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(os.environ["POHUNEK_WORKER_SOCKET_PATH"])
+    s.sendall((json.dumps(claim) + "\n").encode())
+    s.makefile().readline()
+    s.close()
+for kind, ref in [
+    ("id", "22222222-2222-4222-8222-222222222222"),
+    ("id", "../escape"),
+    ("id", "/etc/passwd"),
+    ("id", "a/b"),
+    ("id", ".hidden"),
+    ("id", ""),
+    ("path", "/work/transcript.jsonl"),
+]:
+    send(kind, ref)
+print("NESTED_REFS_DONE")
+'
+      ;;
     exit)
       exit 0
       ;;
@@ -1862,6 +1986,23 @@ done
     write(&standalone.join("auth.json"), "{\"leak\":\"nested\"}");
     write(&standalone.join(".env"), "NESTED_SECRET=1\n");
     write(&codex_home.join("auth.json"), "{\"leak\":\"sibling\"}");
+    write(
+        &home.join(".claude/settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/host/legacy-hook.sh"}]}]}}"#,
+    );
+    let long_string = "a".repeat(80);
+    write(
+        &home.join(".claude.json"),
+        &json!({
+            "hasCompletedOnboarding": true,
+            "theme": "dark",
+            "oauthAccount": {"email": "secret@example.com"},
+            "nested": {"x": 1},
+            "count": 42,
+            "tooLong": long_string,
+        })
+        .to_string(),
+    );
 
     let servers = spawn_servers_configured("recipe-agent-vm", Some(""), |cfg| {
         cfg.worktree_root = Some(worktrees);
@@ -1897,12 +2038,8 @@ done
     )
     .await;
     let session = created.session;
-    let native_ref = session
-        .native_session_id
-        .clone()
-        .expect("assigned native reference recorded at create");
 
-    // A1, A10a, A14 (create launch): env, args, config, and clean program disk.
+    // A1, A10a, A11, A14, E6 (create launch).
     let boot_screen = pohunek_test_support::wait::wait_until("recipe agent ready", || {
         read_screen(&servers.socket, &session.id, &["A10A:", "READY"])
     })
@@ -1915,9 +2052,25 @@ done
         boot_screen.contains("ENV_TOKEN=pohunek-proxy-placeholder"),
         "{boot_screen}"
     );
+    assert!(boot_screen.contains("--standin-arg"), "{boot_screen}");
     assert!(
-        boot_screen.contains(&format!("ARGS:--standin-arg --session-id {native_ref}")),
-        "{boot_screen}"
+        boot_screen.contains("--settings /run/pohunek/launch/claude-hooks.json"),
+        "A11: launch args must load guest hook settings: {boot_screen}"
+    );
+    assert!(
+        boot_screen.contains("HOOKS:OK") && boot_screen.contains("A11:CLEAN"),
+        "A11: guest hooks must exist without legacy host hook: {boot_screen}"
+    );
+    let firstrun_line = boot_screen
+        .lines()
+        .find_map(|line| line.strip_prefix("FIRSTRUN:"))
+        .expect("E6: FIRSTRUN line must appear on create");
+    let firstrun_json: serde_json::Value =
+        serde_json::from_str(firstrun_line.trim()).expect("E6: parse FIRSTRUN JSON");
+    assert_eq!(
+        firstrun_json,
+        json!({"hasCompletedOnboarding": true, "theme": "dark"}),
+        "E6: only allowed scalar keys may be copied on create"
     );
     assert!(
         boot_screen.contains("CFG:base_url = \"http://127.0.0.1:15002\""),
@@ -1961,13 +2114,52 @@ done
     .await;
     let recorded = upstream.requests();
     assert_eq!(recorded.len(), 2, "{recorded:?}");
-    assert_eq!(recorded[0].target, "/messages");
+    assert_eq!(recorded[0].target, "/v1/messages");
     assert_eq!(
         recorded[0].authorization.as_deref(),
         Some(format!("Bearer {TEST_SECRET}").as_str())
     );
 
-    // A5, A6 & A18: inspect session, verify fork disabled and secret absent.
+    // A12: emit primary identity_report over POHUNEK_WORKER_SOCKET_PATH.
+    let _: serde_json::Value = call(
+        &mut local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id, "text": "primary_ref"}),
+    )
+    .await;
+    let _ref_screen = pohunek_test_support::wait::wait_until("primary identity report", || {
+        read_screen(&servers.socket, &session.id, &["PRIMARY_REF_OK:True"])
+    })
+    .await;
+
+    // A6: verify working, blocked, and idle activity transitions.
+    for (cmd, expected_activity) in [
+        ("working", protocol::AgentActivity::Working),
+        ("blocked", protocol::AgentActivity::Blocked),
+        ("idle", protocol::AgentActivity::Idle),
+    ] {
+        let _: serde_json::Value = call(
+            &mut local,
+            method::SESSION_INPUT,
+            json!({"session_id": session.id, "text": cmd}),
+        )
+        .await;
+        let socket = servers.socket.clone();
+        let id = session.id.clone();
+        pohunek_test_support::wait::wait_until(&format!("activity {cmd}"), || async {
+            let mut client = connect_unix(&socket).await;
+            let info: SessionInfo = call(
+                &mut client,
+                method::SESSION_INSPECT,
+                json!({"session_id": id}),
+            )
+            .await;
+            (info.activity == Some(expected_activity)).then_some(info)
+        })
+        .await;
+    }
+
+    // A5 & A18: inspect session, verify fork disabled and secret absent.
     let inspected: SessionInfo = call(
         &mut local,
         method::SESSION_INSPECT,
@@ -1994,55 +2186,103 @@ done
         &serde_json::to_string(&inspected).expect("serialize session"),
     );
 
-    // A4, A14 & resume-argv gating: stop and resume; recipe config file must be
-    // rewritten cleanly and launch args must carry --resume without --session-id.
+    // Stop so the daemon imports the primary guest identity_report (A12).
     let _: serde_json::Value = call(
         &mut local,
         method::SESSION_STOP,
         json!({"session_id": session.id}),
     )
     .await;
+    let stopped: SessionInfo = call(
+        &mut local,
+        method::SESSION_INSPECT,
+        json!({"session_id": session.id}),
+    )
+    .await;
+    assert_eq!(
+        stopped.native_session_id.as_deref(),
+        Some(PRIMARY_REF),
+        "A12: primary guest identity report must be recorded on stop"
+    );
+
+    // A4, A11, A14 & E6: resume; recipe config and hooks must be rewritten,
+    // first_run must NOT be rewritten, and args must carry --resume <ref>.
     let _: serde_json::Value = call(
         &mut local,
         method::SESSION_RESUME,
         json!({"session_id": session.id}),
     )
     .await;
-    let expected_resume_args = format!("ARGS:--standin-arg --resume {native_ref}");
+    let expected_resume_arg = format!("--resume {PRIMARY_REF}");
     let resume_needles = [
-        expected_resume_args.as_str(),
+        expected_resume_arg.as_str(),
+        "--settings /run/pohunek/launch/claude-hooks.json",
+        "HOOKS:OK",
+        "A11:CLEAN",
+        "FIRSTRUN:MISSING",
         "CFG:base_url = \"http://127.0.0.1:15002\"",
         "A10A:CLEAN",
+        "READY",
     ];
-    let resumed_screen = pohunek_test_support::wait::wait_until("recipe resumed", || {
+    let _resumed_screen = pohunek_test_support::wait::wait_until("recipe resumed", || {
         read_screen(&servers.socket, &session.id, &resume_needles)
     })
     .await;
-    assert!(
-        !resumed_screen.contains("--session-id"),
-        "resume must NOT include create-time --session-id: {resumed_screen}"
-    );
     assert!(
         !home.join(".recipe-vm").exists(),
         "A14: host home must remain untouched"
     );
 
-    // Stop so guest exports uncommitted changes, then assert A2 via sandbox.take.
+    // A12 & A13: emit nested, unsafe, and path-kind identity_reports on resume.
+    let _: serde_json::Value = call(
+        &mut local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id, "text": "nested_and_bad_refs"}),
+    )
+    .await;
+    let _nested_screen = pohunek_test_support::wait::wait_until("nested refs sent", || {
+        read_screen(&servers.socket, &session.id, &["NESTED_REFS_DONE"])
+    })
+    .await;
+
+    // Stop so guest exports uncommitted changes and daemon re-checks identity.
     let _: serde_json::Value = call(
         &mut local,
         method::SESSION_STOP,
         json!({"session_id": session.id}),
     )
     .await;
-    let taken: serde_json::Value = call(
+    let after_nested: SessionInfo = call(
+        &mut local,
+        method::SESSION_INSPECT,
+        json!({"session_id": session.id}),
+    )
+    .await;
+    assert_eq!(
+        after_nested.native_session_id.as_deref(),
+        Some(PRIMARY_REF),
+        "A12/A13: nested, unsafe, and path-kind reports must not overwrite first identity"
+    );
+
+    // A2: verify sandbox.take creates the branch carrying guest-tool-output.txt.
+    let taken: protocol::SandboxTakeResult = call(
         &mut local,
         method::SANDBOX_TAKE,
         json!({"session_id": session.id, "uncommitted": true}),
     )
     .await;
+    assert_eq!(
+        taken.outcome,
+        protocol::SandboxTakeOutcome::Created,
+        "A2: sandbox.take should create the branch: {taken:?}"
+    );
     assert!(
-        taken["outcome"].is_string(),
-        "A2: sandbox.take should export guest work: {taken:?}"
+        taken
+            .uncommitted
+            .names
+            .iter()
+            .any(|entry| entry.name == "guest-tool-output.txt"),
+        "A2: guest-tool-output.txt must be present in taken uncommitted files: {taken:?}"
     );
     let _: serde_json::Value = call(
         &mut local,
