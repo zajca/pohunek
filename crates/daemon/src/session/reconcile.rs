@@ -159,7 +159,10 @@ fn ended_loss(
         {
             (LossProof::Ended, RUNTIME_LOST)
         }
-        (true, Cleanup::Unconfirmed) => (LossProof::Unproven, RUNTIME_LOST_CLEANUP_UNCONFIRMED),
+        // Callers defer before reaching `ended_loss`; fail closed if one does not.
+        (true, Cleanup::Unconfirmed | Cleanup::Deferred) => {
+            (LossProof::Unproven, RUNTIME_LOST_CLEANUP_UNCONFIRMED)
+        }
     }
 }
 
@@ -1732,15 +1735,15 @@ impl SessionRegistry {
                 let session_id = record.session_id.clone();
                 // A pending stop ends only with confirmed cleanup, whichever
                 // way the worker's end is proven.
-                if is_pending_stop(&record)
-                    && matches!(socket, SocketEvidence::Absent)
-                    && !self
-                        .stop_cleanup_confirmed(&record.session_id, generation.as_ref())
+                if is_pending_stop(&record) && matches!(socket, SocketEvidence::Absent) {
+                    if let Some((state, reason)) = self
+                        .stop_cleanup(&record.session_id, generation.as_ref())
                         .await
-                {
-                    self.mark_pending(record, RuntimeState::Conflict, SUPERVISION_AMBIGUOUS, retry)
-                        .await;
-                    return true;
+                        .pending()
+                    {
+                        self.mark_pending(record, state, reason, retry).await;
+                        return true;
+                    }
                 }
                 let worker = evidence.worker().identity();
                 if !self.import_terminal_journal(record, *evidence).await {
@@ -1854,18 +1857,7 @@ impl SessionRegistry {
         ) {
             Unreachable::Unavailable(detail) => {
                 tracing::debug!(session_id = %id.0, detail, "worker supervisor is unavailable; nothing is touched");
-                if !retry || self.classification_unpersisted(&record.session_id) {
-                    // An uncommitted classification leaves the session pending
-                    // all the same.
-                    let _persisted = self
-                        .insert_unavailable_record(
-                            record,
-                            RuntimeState::Reconnecting,
-                            SUPERVISION_UNAVAILABLE,
-                        )
-                        .await;
-                }
-                true
+                return self.defer_unavailable(record, retry).await;
             }
             Unreachable::Ambiguous(detail) => {
                 tracing::debug!(session_id = %id.0, detail, "worker generation is ambiguous; nothing is touched");
@@ -1905,6 +1897,9 @@ impl SessionRegistry {
                     }
                     None => SweepOutcome::complete(),
                 };
+                if swept.cleanup == Cleanup::Deferred {
+                    return self.defer_unavailable(record, retry).await;
+                }
                 let exit = match lifecycle {
                     Some(lifecycle) => {
                         Box::pin(self.read_exit(&id.0, lifecycle, &generation)).await
@@ -1931,18 +1926,7 @@ impl SessionRegistry {
                         self.compensate_abandoned_create(&id).await;
                         return false;
                     }
-                    if !retry || self.classification_unpersisted(&record.session_id) {
-                        // An uncommitted classification leaves the session
-                        // pending all the same.
-                        let _persisted = self
-                            .insert_unavailable_record(
-                                record,
-                                RuntimeState::Reconnecting,
-                                SUPERVISION_UNAVAILABLE,
-                            )
-                            .await;
-                    }
-                    return true;
+                    return self.defer_unavailable(record, retry).await;
                 }
                 // `Lost` counts as ended, so a later removal skips retirement:
                 // it is published only once the job is gone, and a failed
@@ -1976,36 +1960,19 @@ impl SessionRegistry {
         }
     }
 
-    /// Whether the marked processes of every runtime of `generation` are
-    /// proven gone, the cleanup a stop requires before it can end.
-    ///
-    /// The sweep covers only runtimes the journals of the generation prove
-    /// and never accepts unreadable-marker processes. Without a generation
-    /// there is nothing to sweep.
-    async fn stop_cleanup_confirmed(
-        &self,
-        session_id: &str,
-        generation: Option<&super::Generation>,
-    ) -> bool {
-        if generation.is_none() {
-            return true;
+    /// Holds `record` `reconnecting` with `runtime_supervision_unavailable`
+    /// and returns `true` so the background retry checks it again.
+    async fn defer_unavailable(&self, record: SessionRecord, retry: bool) -> bool {
+        if !retry || self.classification_unpersisted(&record.session_id) {
+            let _persisted = self
+                .insert_unavailable_record(
+                    record,
+                    RuntimeState::Reconnecting,
+                    SUPERVISION_UNAVAILABLE,
+                )
+                .await;
         }
-        match self
-            .sweep_removed_runtimes(
-                &SessionId(session_id.to_owned()),
-                generation,
-                None,
-                UnconfirmedCleanup::Refuse,
-                false,
-            )
-            .await
-        {
-            Ok(_accepted) => true,
-            Err(error) => {
-                tracing::warn!(session_id, error = %error, "the stop waits for its cleanup to be confirmed");
-                false
-            }
-        }
+        true
     }
 
     /// Settles the stop of a runtime proven ended: its worker gone and its
@@ -2016,9 +1983,9 @@ impl SessionRegistry {
     /// journal can prove the stop. The record's own stop evidence does: a
     /// stop intent that was not committed yet is finished as `stopped`, and a
     /// stop that was committed is kept as it is. Cleanup that is not confirmed
-    /// ([`Self::stop_cleanup_confirmed`]) decides nothing; the session stays
-    /// pending and the re-check sweeps again. Returns whether the session
-    /// needs that re-check.
+    /// ([`Self::stop_cleanup`]) decides nothing; the session stays pending
+    /// (deferred sweeps as `reconnecting`) and the re-check sweeps again.
+    /// Returns whether the session needs that re-check.
     ///
     /// The caller imported the generation journal's native reference into
     /// `record` before classifying the unreachable worker, so the stop keeps
@@ -2029,12 +1996,12 @@ impl SessionRegistry {
         generation: Option<&super::Generation>,
         retry: bool,
     ) -> bool {
-        if !self
-            .stop_cleanup_confirmed(&record.session_id, generation)
+        if let Some((state, reason)) = self
+            .stop_cleanup(&record.session_id, generation)
             .await
+            .pending()
         {
-            self.mark_pending(record, RuntimeState::Conflict, SUPERVISION_AMBIGUOUS, retry)
-                .await;
+            self.mark_pending(record, state, reason, retry).await;
             return true;
         }
         let id = SessionId(record.session_id.clone());

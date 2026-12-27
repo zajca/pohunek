@@ -411,6 +411,11 @@ impl SessionRegistry {
         let outcome = self
             .sweep_lost_runtime_detailed(&id.0, worker_instance_id, worker.bounds())
             .await;
+        if outcome.cleanup == Cleanup::Deferred {
+            return Err(refusal(
+                "marked process sweep was deferred by the startup budget".to_owned(),
+            ));
+        }
         if outcome.cleanup == Cleanup::Unconfirmed {
             let mut detail = "marked process cleanup is still unconfirmed".to_owned();
             if outcome.only_unreadable_candidates_blocked() {
@@ -522,6 +527,13 @@ impl SessionRegistry {
                     self.sweep_lost_runtime_detailed(&id.0, &worker_instance_id, bounds)
                         .await
                 };
+                if outcome.cleanup == Cleanup::Deferred {
+                    let message = format!(
+                        "session {} runtime sweep of {worker_instance_id} was deferred by the startup budget",
+                        id.0
+                    );
+                    return Err(deferred_sweep_error(message));
+                }
                 if outcome.cleanup != Cleanup::Unconfirmed {
                     continue;
                 }
@@ -1050,4 +1062,80 @@ impl SessionRegistry {
         self.insert_unavailable_record(record, RuntimeState::Terminal, "worker_journal_terminal")
             .await
     }
+
+    /// Checks whether the marked processes of every runtime of `generation`
+    /// are proven gone, the cleanup a stop requires before it can end.
+    ///
+    /// The sweep covers only runtimes the journals of the generation prove
+    /// and never accepts unreadable-marker processes. Without a generation
+    /// there is nothing to sweep.
+    pub(super) async fn stop_cleanup(
+        &self,
+        session_id: &str,
+        generation: Option<&super::super::Generation>,
+    ) -> StopCleanup {
+        if generation.is_none() {
+            return StopCleanup::Confirmed;
+        }
+        match self
+            .sweep_removed_runtimes(
+                &SessionId(session_id.to_owned()),
+                generation,
+                None,
+                UnconfirmedCleanup::Refuse,
+                false,
+            )
+            .await
+        {
+            Ok(_accepted) => StopCleanup::Confirmed,
+            Err(error) if error.code == SUPERVISION_UNAVAILABLE => {
+                tracing::info!(
+                    session_id,
+                    error = %error,
+                    "the stop cleanup sweep was deferred by the startup budget"
+                );
+                StopCleanup::Deferred
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session_id,
+                    error = %error,
+                    "the stop waits for its cleanup to be confirmed"
+                );
+                StopCleanup::Unconfirmed
+            }
+        }
+    }
+}
+
+/// Outcome of checking a stop's runtime cleanup before ending the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StopCleanup {
+    /// Every runtime of the generation is proven gone.
+    Confirmed,
+    /// The startup budget ran out before the sweep finished.
+    Deferred,
+    /// Cleanup could not be confirmed for another reason.
+    Unconfirmed,
+}
+
+impl StopCleanup {
+    /// Pending runtime state and reason when the stop must wait for cleanup.
+    pub(super) fn pending(self) -> Option<(RuntimeState, &'static str)> {
+        match self {
+            Self::Confirmed => None,
+            Self::Deferred => Some((RuntimeState::Reconnecting, SUPERVISION_UNAVAILABLE)),
+            Self::Unconfirmed => Some((RuntimeState::Conflict, SUPERVISION_AMBIGUOUS)),
+        }
+    }
+}
+
+/// Error returned when a removal sweep is deferred by the startup budget.
+fn deferred_sweep_error(message: String) -> ProtocolError {
+    ProtocolError::new(
+        protocol::ErrorClass::Runtime,
+        crate::runtime::lifecycle::SUPERVISION_UNAVAILABLE,
+        message,
+        None,
+    )
 }

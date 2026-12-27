@@ -401,10 +401,11 @@ Interpret runtime states as follows:
   A session is reported `lost` only after the service manager retired its job;
   until then it stays `reconnecting` with `runtime_supervision_unavailable`.
   Right after a daemon start this also covers ended generations the startup
-  retirement budget (15 s for all of them) did not reach: a job that cannot
-  retire, typically a process in uninterruptible sleep, spends it. The retry
-  takes the sessions one at a time, so each stuck job ahead can delay the
-  others by the supervisor's settle bound (65 s for a 30 s stop timeout).
+  sweep and retirement budget (15 s for all of them) did not finish: a sweep
+  or job blocked by a process in uninterruptible sleep spends it, and nothing
+  is published as ended before its processes are proven gone. The retry serves
+  up to eight sessions at once (one pass per session), so a stuck job does
+  not delay healthy sessions behind it.
   The same classification runs when a worker dies while the daemon is running:
   a proven crash is reported `lost` immediately, and a worker that stays
   unreachable is classified after the worker connect deadline (`conflict`
