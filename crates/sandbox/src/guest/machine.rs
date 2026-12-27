@@ -503,6 +503,10 @@ struct Ports {
 
 /// Runs `program` on a new terminal and returns its exit status and the bytes
 /// of terminal output sent to the host.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "unpacks the single Start control message for one guest session"
+)]
 fn serve(
     control: &mut File,
     program: &Program,

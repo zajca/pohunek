@@ -959,13 +959,13 @@ exec = "bin/claude"
 
 [[sandbox.login]]
 source = "claude-subscription"
-env = { ANTHROPIC_BASE_URL = "{base_url}", CLAUDE_CODE_OAUTH_TOKEN = "{placeholder}" }
+env = { ANTHROPIC_BASE_URL = "{base_url}", EXAMPLE_LOGIN_VALUE = "{placeholder}" }
 
 [[sandbox.login]]
 source = "gateway"
 protocol = "anthropic"
 base = "origin"
-env = { ANTHROPIC_BASE_URL = "{base_url}", ANTHROPIC_AUTH_TOKEN = "{placeholder}" }
+env = { ANTHROPIC_BASE_URL = "{base_url}", EXAMPLE_LOGIN_VALUE = "{placeholder}" }
 
 [[sandbox.file]]
 path = ".example/config.toml"

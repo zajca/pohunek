@@ -1853,15 +1853,12 @@ impl SessionRegistry {
 /// `command` as a sandboxed session runs it: the guest executable and recipe
 /// arguments for an agent, or `/bin/bash` without arguments for `shell`.
 fn sandboxed_command(mut command: LaunchCommand, start: &SandboxStart) -> LaunchCommand {
-    match &start.guest_program {
-        Some(program) => {
-            command.program.clone_from(program);
-            command.args.clone_from(&start.guest_args);
-        }
-        None => {
-            sandbox_create::GUEST_SHELL.clone_into(&mut command.program);
-            command.args = Vec::new();
-        }
+    if let Some(program) = &start.guest_program {
+        command.program.clone_from(program);
+        command.args.clone_from(&start.guest_args);
+    } else {
+        sandbox_create::GUEST_SHELL.clone_into(&mut command.program);
+        command.args = Vec::new();
     }
     command.worker_file = None;
     command.sandbox = Some(Box::new(start.launch.clone()));

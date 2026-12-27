@@ -118,6 +118,10 @@ fn tell(socket: &Path, confirmation: &SandboxConfirmation) -> io::Result<()> {
 }
 
 /// [`run`], which clears `confirm` once the worker was told the launch holds.
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequentially prepares, jails, gates and serves one sandbox instance"
+)]
 fn run_session(
     state: &Path,
     instance: &InstanceId,

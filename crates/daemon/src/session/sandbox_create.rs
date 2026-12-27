@@ -176,6 +176,23 @@ pub(super) fn is_safe_guest_reference(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+/// Checks whether a native-id hook report may update a session (A12 & A13).
+///
+/// Host sessions always pass; sandboxed sessions require a safe id reference
+/// and preserve the first recorded launch identity against nested reports.
+#[must_use]
+pub(super) fn admit_guest_reference(
+    sandboxed: bool,
+    ref_kind: crate::agent::SessionRefKind,
+    value: &str,
+    already_recorded: bool,
+) -> bool {
+    !sandboxed
+        || (ref_kind == crate::agent::SessionRefKind::Id
+            && is_safe_guest_reference(value)
+            && !already_recorded)
+}
+
 /// Expands the four recipe placeholders (`{base_url}`, `{placeholder}`,
 /// `{model}`, `{workdir}`) and leaves all other braces untouched.
 fn render_placeholders(
@@ -309,7 +326,7 @@ fn resolve_guest_file_placeholders(value: &str) -> String {
             .join(pohunek_platform::paths::launch_input_file_name(name))
             .to_string_lossy()
             .into_owned();
-        out.replace_range(start..start + "{file:".len() + end + 1, &replacement);
+        out.replace_range(start..=(start + "{file:".len() + end), &replacement);
     }
     out
 }
@@ -325,6 +342,10 @@ fn resolve_guest_file_placeholders(value: &str) -> String {
 ///
 /// Returns an error if the recipe login rule fails, a hook contributor refuses
 /// the launch, or a declared static guest file is missing or not UTF-8.
+/// Rendered files, root arguments and environment pairs for one sandboxed
+/// agent launch.
+pub(super) type GuestLaunch = (Vec<GuestFile>, Vec<String>, Vec<(String, String)>);
+
 #[expect(
     clippy::too_many_arguments,
     reason = "renders hook contributor, static files, first_run keys and login env in one step"
@@ -338,7 +359,7 @@ pub(super) fn build_guest_launch(
     login: Option<&SandboxLoginContext>,
     workdir: &Path,
     frozen_args: &[String],
-) -> Result<(Vec<GuestFile>, Vec<String>, Vec<(String, String)>), ProtocolError> {
+) -> Result<GuestLaunch, ProtocolError> {
     let (mut env, base_url) = match login {
         Some(login) => render_recipe_env(recipe, login, workdir)?,
         None => (Vec::new(), format!("http://127.0.0.1:{GUEST_LOGIN_PORT}")),
@@ -385,7 +406,7 @@ pub(super) fn build_guest_launch(
     for entry in recipe.files() {
         let raw = recipe.file_bytes(entry.source()).ok_or_else(|| {
             unavailable(
-                &format!(
+                format!(
                     "sandbox recipe file `{}` is missing from the loaded package",
                     entry.source()
                 ),
@@ -394,7 +415,7 @@ pub(super) fn build_guest_launch(
         })?;
         let text = std::str::from_utf8(raw).map_err(|_err| {
             unavailable(
-                &format!("sandbox recipe file `{}` is not UTF-8", entry.source()),
+                format!("sandbox recipe file `{}` is not UTF-8", entry.source()),
                 "fix the runtime package",
             )
         })?;
@@ -491,6 +512,10 @@ pub(super) fn check_login(params: &SessionNewParams) -> Result<(), ProtocolError
 impl SessionRegistry {
     /// [`Self::resolve_target`] of a host session, [`Self::sandbox_target`] of
     /// a sandboxed one.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches between host target resolution and sandbox recipe preparation"
+    )]
     pub(super) async fn target_of(
         &self,
         id: &SessionId,
@@ -573,6 +598,10 @@ impl SessionRegistry {
     ///
     /// Returns the errors of project resolution, of a request without a git
     /// repository and of the instance.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "resolves git checkout, login, program disk and prepared sandbox instance together"
+    )]
     pub(super) async fn sandbox_target(
         &self,
         id: &SessionId,
@@ -623,24 +652,21 @@ impl SessionRegistry {
         let path = path_of.worktree_path(&id.0, &repo, &branch)?;
         let checkout = guest_checkout(&git, &repo, &path, &branch, &start).await?;
         let recipe = resolved.definition.sandbox();
-        let (login_name, login_use, login_context) = match recipe {
-            Some(recipe) => {
-                let selected = crate::sandbox_host::login::select_for_recipe(
-                    &host.logins_dir(),
-                    params.sandbox_login.as_deref(),
-                    recipe,
-                )?;
-                let context = SandboxLoginContext {
-                    source: selected.login_use.source,
-                    protocol: selected.login_use.protocol,
-                    model: selected.model,
-                };
-                (Some(selected.name), Some(selected.login_use), Some(context))
-            }
-            None => {
-                let login = Self::sandbox_login_of(host.as_ref(), params.sandbox_login.as_deref())?;
-                (params.sandbox_login.clone(), login, None)
-            }
+        let (login_name, login_use, login_context) = if let Some(recipe) = recipe {
+            let selected = crate::sandbox_host::login::select_for_recipe(
+                &host.logins_dir(),
+                params.sandbox_login.as_deref(),
+                recipe,
+            )?;
+            let context = SandboxLoginContext {
+                source: selected.login_use.source,
+                protocol: selected.login_use.protocol,
+                model: selected.model,
+            };
+            (Some(selected.name), Some(selected.login_use), Some(context))
+        } else {
+            let login = Self::sandbox_login_of(host.as_ref(), params.sandbox_login.as_deref())?;
+            (params.sandbox_login.clone(), login, None)
         };
         let budget = budget.unwrap_or_else(|| host.start_budget());
         let prepared = match recipe {

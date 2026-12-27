@@ -383,6 +383,10 @@ fn recipe_login_selection_handles_none_one_many_and_refused_protocols() {
 
 #[cfg(unix)]
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises guest hooks, first_run filtering, ref checks, profile overrides, A9 and E4 together"
+)]
 fn recipe_agent_launch_uses_guest_hooks_safe_first_run_and_rejects_profile_overrides() {
     use super::super::sandbox_create::{
         build_guest_launch, check_agent_of, is_safe_guest_reference, SandboxLoginContext,

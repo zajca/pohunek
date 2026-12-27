@@ -481,6 +481,10 @@ impl SandboxHost {
             .await
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "prepares seed, tool disks, optional program disk, plan and instance in one lock scope"
+    )]
     async fn prepare_inner(
         &self,
         id: &str,

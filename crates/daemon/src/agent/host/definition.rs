@@ -780,6 +780,10 @@ impl RuntimeDefinition {
 
     /// [`Self::from_toml`] checking `requires` and the feature-gated keys
     /// against `features`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "parses and validates every top-level runtime.toml table in one sequence"
+    )]
     pub(super) fn from_toml_with(
         source: &str,
         features: &FeatureTables<'_>,

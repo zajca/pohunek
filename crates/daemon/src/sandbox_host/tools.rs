@@ -2032,10 +2032,7 @@ pub(super) fn resolve_program_layout(
                 ));
             }
         };
-        if !fs::metadata(&resolved_root)
-            .map(|meta| meta.is_dir())
-            .unwrap_or(false)
-        {
+        if !fs::metadata(&resolved_root).is_ok_and(|meta| meta.is_dir()) {
             return Err(format!(
                 "program root `{}` is not a directory",
                 expanded_root.display()
@@ -2169,10 +2166,7 @@ fn resolve_program_exec(
             resolved_root.display()
         ));
     }
-    if !fs::metadata(&resolved_exec)
-        .map(|meta| meta.is_file())
-        .unwrap_or(false)
-    {
+    if !fs::metadata(&resolved_exec).is_ok_and(|meta| meta.is_file()) {
         return Ok(None);
     }
     // Keep the whole root directory so sibling helpers (e.g. codex-code-mode-host

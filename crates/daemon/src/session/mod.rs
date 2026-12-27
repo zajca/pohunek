@@ -5448,76 +5448,6 @@ impl SessionRegistry {
         }
     }
 
-    /// Refuses a first launch whose agent would keep its conversations where
-    /// the existence check of its recovery cannot find them.
-    ///
-    /// Runs the relocation part of the check recovery will run (the assigned
-    /// reference's, else the hook runtime's) against the launch environment,
-    /// program arguments and working directory, off the async runtime because
-    /// it reads settings files. A runtime without native recovery launches
-    /// unchecked.
-    ///
-    /// # Errors
-    ///
-    /// Returns `agent_native_store_relocated` with the store variable to set.
-    async fn check_store_relocation(
-        &self,
-        resolved: &ResolvedAgent,
-        cwd: &std::path::Path,
-        search_path: &crate::runtime::SearchPath,
-    ) -> Result<(), ProtocolError> {
-        let Some(native) = resolved.native_launch() else {
-            return Ok(());
-        };
-        let existence = match native.assigned() {
-            Some(assigned) => assigned.existence().clone(),
-            None => match resolved.definition.hook_existence() {
-                Some(existence) => existence.clone(),
-                None => return Ok(()),
-            },
-        };
-        let base_environment = self.launch_base_environment(search_path)?;
-        let profile_env = resolved
-            .profile
-            .as_ref()
-            .map(|profile| profile.env.clone())
-            .unwrap_or_default();
-        let args = resolved.snapshot_args();
-        let cwd = cwd.to_path_buf();
-        let checked = existence.clone();
-        let verdict = tokio::task::spawn_blocking(move || {
-            let lookup = |name: &str| {
-                crate::runtime::environment::effective_variable(
-                    &base_environment,
-                    profile_env.as_slice(),
-                    name,
-                )
-            };
-            checked.check_relocation(&crate::agent::LaunchView {
-                env: &lookup,
-                args: &args,
-                cwd: &cwd,
-            })
-        })
-        .await
-        .map_err(|_join_error| {
-            ProtocolError::new(
-                ErrorClass::Daemon,
-                "native_store_check_task_panicked",
-                "the native session store check of the launch panicked; nothing was launched",
-                None,
-            )
-        })?;
-        verdict.map_err(|failure| {
-            warn!(
-                name: "session.create.store_relocated",
-                failure = %failure,
-                "the agent would keep its sessions outside its declared store; launch refused"
-            );
-            existence.refusal(failure, crate::agent::RefusalPhase::Launch)
-        })
-    }
-
     /// Builds the first-launch registration of a `session.new` in `target`,
     /// with the initial input its launch command does not carry.
     #[expect(
@@ -6094,26 +6024,13 @@ impl SessionRegistry {
             let Some(entry) = sessions.get_mut(&session_id) else {
                 return not_recorded;
             };
-            // A12 & A13: for sandboxed sessions, validate that the reported
-            // reference is a safe id (never a path or `..`) and preserve the
-            // first recorded launch identity when a nested process reports.
-            if entry.info.sandbox.is_some() {
-                if ref_kind != SessionRefKind::Id
-                    || !sandbox_create::is_safe_guest_reference(session_ref.value())
-                {
-                    debug!(
-                        session_id = %session_id.0,
-                        "guest native-id report failed safe id validation; ignoring"
-                    );
-                    return not_recorded;
-                }
-                if entry.info.native_session_id.is_some() {
-                    debug!(
-                        session_id = %session_id.0,
-                        "sandboxed session already recorded its launch identity; ignoring nested report"
-                    );
-                    return not_recorded;
-                }
+            if !sandbox_create::admit_guest_reference(
+                entry.info.sandbox.is_some(),
+                ref_kind,
+                session_ref.value(),
+                entry.info.native_session_id.is_some(),
+            ) {
+                return not_recorded;
             }
             let current_runtime_matches = entry
                 .info

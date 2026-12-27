@@ -56,6 +56,10 @@ impl SessionRegistry {
     /// Returns `session_runtime_not_recoverable` unless the runtime is terminal
     /// or lost, `sandbox_unavailable` for a sandbox that cannot run again, and
     /// the errors of a launch.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reloads sandbox state, login, program path, resume args and registers recovery in one flow"
+    )]
     pub(in crate::session) async fn resume_sandboxed(
         &self,
         id: &SessionId,
@@ -91,30 +95,27 @@ impl SessionRegistry {
         let recipe = resolved.definition.sandbox();
         // The login is read again, so the session runs with the credential the
         // owner stored now. A login the owner removed stops the session.
-        let (login_name, login, login_context) = match recipe {
-            Some(recipe) => {
-                let selected = crate::sandbox_host::login::select_for_recipe(
+        let (login_name, login, login_context) = if let Some(recipe) = recipe {
+            let selected = crate::sandbox_host::login::select_for_recipe(
+                &sandbox_host.logins_dir(),
+                sandbox.login.as_deref(),
+                recipe,
+            )?;
+            let context = sandbox_create::SandboxLoginContext {
+                source: selected.login_use.source,
+                protocol: selected.login_use.protocol,
+                model: selected.model,
+            };
+            (Some(selected.name), Some(selected.login_use), Some(context))
+        } else {
+            let login = match sandbox.login.as_deref() {
+                Some(name) => Some(crate::sandbox_host::login::use_of(
                     &sandbox_host.logins_dir(),
-                    sandbox.login.as_deref(),
-                    recipe,
-                )?;
-                let context = sandbox_create::SandboxLoginContext {
-                    source: selected.login_use.source,
-                    protocol: selected.login_use.protocol,
-                    model: selected.model,
-                };
-                (Some(selected.name), Some(selected.login_use), Some(context))
-            }
-            None => {
-                let login = match sandbox.login.as_deref() {
-                    Some(name) => Some(crate::sandbox_host::login::use_of(
-                        &sandbox_host.logins_dir(),
-                        name,
-                    )?),
-                    None => None,
-                };
-                (sandbox.login.clone(), login, None)
-            }
+                    name,
+                )?),
+                None => None,
+            };
+            (sandbox.login.clone(), login, None)
         };
         // Whatever a lost worker left must be gone before the disk is used.
         sandbox_host.reap(&id.0).await?;

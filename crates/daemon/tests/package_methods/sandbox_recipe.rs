@@ -42,6 +42,10 @@ where
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "lists every install-time refusal case of rows E1..E6 in one scenario"
+)]
 async fn sandbox_recipe_requires_feature_and_rejects_disallowed_fields() {
     let servers = spawn_servers("pkg-sandbox-recipe").await;
     let mut local = connect_unix(&servers.socket).await;
