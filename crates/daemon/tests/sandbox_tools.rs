@@ -1826,8 +1826,8 @@ fn assert_secret_absent_with_control(
 /// - **A10a**: the real `agent-<digest>.ext4` program disk excludes `auth.json`
 ///   and `.env` inside and beside `~/.codex/packages/standalone`.
 /// - **A11**: legacy hooks planted in host `~/.claude/settings.json` are
-///   ignored; `/run/pohunek/launch/claude-hooks.json` and reporter scripts are
-///   injected cleanly.
+///   ignored; `/run/pohunek/launch/launch-input.claude-hooks.json` and reporter
+///   scripts are injected cleanly.
 /// - **A12/A13**: a primary guest `identity_report` over
 ///   `POHUNEK_WORKER_SOCKET_PATH` is recorded on stop; subsequent nested,
 ///   unsafe, and path-kind reports on resume never overwrite the first identity.
@@ -1866,9 +1866,9 @@ set -u
 echo "ENV_BASE=${ANTHROPIC_BASE_URL:-missing}"
 echo "ENV_TOKEN=${ANTHROPIC_AUTH_TOKEN:-missing}"
 echo "ARGS:$*"
-if [ -f /run/pohunek/launch/claude-hooks.json ] && [ -x /run/pohunek/launch/claude-state.sh ] && [ -x /run/pohunek/launch/claude-notify.sh ]; then
+if [ -f /run/pohunek/launch/launch-input.claude-hooks.json ] && [ -x /run/pohunek/launch/launch-input.claude-state.sh ] && [ -x /run/pohunek/launch/launch-input.claude-notify.sh ]; then
   echo "HOOKS:OK"
-  if grep -q '/host/legacy-hook.sh' /run/pohunek/launch/claude-hooks.json /run/pohunek/launch/claude-state.sh /run/pohunek/launch/claude-notify.sh 2>/dev/null; then
+  if grep -q 'pohunek-agent-state.sh' /run/pohunek/launch/launch-input.claude-hooks.json /run/pohunek/launch/launch-input.claude-state.sh /run/pohunek/launch/launch-input.claude-notify.sh 2>/dev/null; then
     echo "A11:LEAK"
   else
     echo "A11:CLEAN"
@@ -1986,9 +1986,23 @@ done
     write(&standalone.join("auth.json"), "{\"leak\":\"nested\"}");
     write(&standalone.join(".env"), "NESTED_SECRET=1\n");
     write(&codex_home.join("auth.json"), "{\"leak\":\"sibling\"}");
+    let legacy_hook_cmd = format!(
+        "sh '{}' session",
+        home.join(".claude/hooks/pohunek-agent-state.sh").display()
+    );
     write(
         &home.join(".claude/settings.json"),
-        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/host/legacy-hook.sh"}]}]}}"#,
+        &json!({
+            "hooks": {
+                "SessionStart": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": legacy_hook_cmd,
+                    }]
+                }]
+            }
+        })
+        .to_string(),
     );
     let long_string = "a".repeat(80);
     write(
@@ -2054,7 +2068,7 @@ done
     );
     assert!(boot_screen.contains("--standin-arg"), "{boot_screen}");
     assert!(
-        boot_screen.contains("--settings /run/pohunek/launch/claude-hooks.json"),
+        boot_screen.contains("--settings /run/pohunek/launch/launch-input.claude-hooks.json"),
         "A11: launch args must load guest hook settings: {boot_screen}"
     );
     assert!(
@@ -2216,7 +2230,7 @@ done
     let expected_resume_arg = format!("--resume {PRIMARY_REF}");
     let resume_needles = [
         expected_resume_arg.as_str(),
-        "--settings /run/pohunek/launch/claude-hooks.json",
+        "--settings /run/pohunek/launch/launch-input.claude-hooks.json",
         "HOOKS:OK",
         "A11:CLEAN",
         "FIRSTRUN:MISSING",
