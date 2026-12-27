@@ -330,6 +330,7 @@ def main():
     macos_expressions = fixture.get("macos_expressions", {})
     if expression in macos_expressions:
         mode = argv[argv.index("--run-ignored") + 1] if "--run-ignored" in argv else "default"
+        partition = argv[argv.index("--partition") + 1] if "--partition" in argv else None
         kind, scope = macos_expressions[expression]
         suites = {}
         for entry in fixture["binaries"]:
@@ -338,9 +339,12 @@ def main():
                 in_set = macos_member(kind, scope, test)
                 ignored = bool(test.get("ignored", False))
                 wanted = mode == "all" or (mode == "only") == ignored
+                status = "matches" if in_set and wanted else "mismatch"
+                if status == "matches" and partition is not None:
+                    status = "matches" if part_member(entry["id"], name, partition) else "mismatch"
                 cases[name] = {
                     "ignored": ignored,
-                    "filter-match": {"status": "matches" if in_set and wanted else "mismatch"},
+                    "filter-match": {"status": status},
                 }
             suites[entry["id"]] = {"testcases": cases}
         print(json.dumps({"rust-suites": suites}))
@@ -1832,6 +1836,39 @@ class MacosLaneTests(ScriptScenario):
             extra_env={"PARTITIONS_FAKE_RUN_STATUS": "3"},
         )
         self.assertEqual(result.returncode, 3, result.stderr)
+
+    def test_check_macos_with_parts_proves_the_lane_part_union(self):
+        result = self.check("--parts", "3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("macOS lane parts OK: 3 parts hold 12 tests exactly once", result.stdout)
+        calls = self.nextest_calls()
+        part_args = [
+            call["argv"][call["argv"].index("--partition") + 1]
+            for call in calls if "--partition" in call["argv"]
+        ]
+        self.assertEqual(part_args, ["hash:1/3", "hash:2/3", "hash:3/3"])
+
+    def test_run_macos_part_passes_partition_to_nextest(self):
+        result = self.run_script(
+            "run-macos", "--archive-file", str(self.archive), "--part", "2/3",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.nextest_calls()
+        self.assertEqual(len(calls), 1)
+        argv = calls[0]["argv"]
+        self.assertEqual(argv[argv.index("--partition") + 1], "hash:2/3")
+        self.assertEqual(argv[argv.index("-E") + 1], partitions.LANE_SET)
+        self.assertNotIn("--no-tests", argv)
+
+    def test_run_macos_tier_refuses_part_and_check_refuses_zero_parts(self):
+        result = self.run_script(
+            "run-macos-tier", "--archive-file", str(self.archive), "--part", "1/3",
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--part applies to run heavy and run-macos only", result.stderr)
+        result = self.check("--parts", "0")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--parts is not a positive number of parts", result.stderr)
 
     def test_the_macos_actions_refuse_a_build_and_a_shard(self):
         for arguments in (("check-macos",), ("run-macos",), ("run-macos-tier",)):

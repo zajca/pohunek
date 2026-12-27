@@ -288,7 +288,7 @@ Release packaging and contributor verification:
   copies, the Hermes test interpreter check (explicit, policy, version,
   `yaml`, action-derived fix, a pin problem failing only its row, the real CI files), the byte-exact default report, every contribution path, each
   path's focused checks and final-gate pointer (listed only with an explicit
-  `--path`), the `--json` contract and its error codes. The `platform contracts (arm64)` CI
+  `--path`), the `--json` contract and its error codes. The `build macOS tests (arm64)` CI
   job runs it on macOS and asserts the real host's `launchd-gui-domain` row.
 - `scripts/ci-timings` — reproduction of CI timing evidence from `gh` run
   data: per-job wall clock and workflow medians (`runs`, `compare`), per-shard

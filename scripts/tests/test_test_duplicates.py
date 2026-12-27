@@ -306,12 +306,12 @@ class RepositoryRuntimePackageTests(DuplicateScenario):
         # The entries are Linux-only: when the macOS lane stops skipping the
         # test the Hermes macOS job owns, no allowance may cover the pair.
         name = f"hermes_package::{self.MODULE_CASES['hermes_package']}"
-        self.artifact("macos-lane-junit", [(self.BINARY, name, 1.0)])
+        self.artifact("macos-lane-junit-1", [(self.BINARY, name, 1.0)])
         self.artifact("hermes-macos-junit", [(self.BINARY, name, 3.0)], file="package")
         result = self.run_check()
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(
-            "1 test(s) of pohunek-cli-daemon-tests::all ran on macos in hermes-macos-junit/package and macos-lane-junit",
+            "1 test(s) of pohunek-cli-daemon-tests::all ran on macos in hermes-macos-junit/package and macos-lane-junit-1",
             result.stderr,
         )
 

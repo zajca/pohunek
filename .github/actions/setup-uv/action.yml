@@ -11,6 +11,13 @@ inputs:
   enable-cache:
     description: Whether setup-uv saves and restores the uv cache ("true" or "false").
     required: true
+  cache-dependency-glob:
+    description: >-
+      File glob hashed into setup-uv's cache key. Required when enable-cache is
+      "true", so astral-sh/setup-uv never emits an empty-glob warning or creates
+      an uninvalidated cache entry.
+    required: false
+    default: ""
 
 outputs:
   hit:
@@ -22,6 +29,18 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Require cache-dependency-glob when caching is enabled
+      shell: bash
+      env:
+        ENABLE_CACHE: ${{ inputs.enable-cache }}
+        CACHE_DEPENDENCY_GLOB: ${{ inputs.cache-dependency-glob }}
+      run: |
+        set -euo pipefail
+        if [ "$ENABLE_CACHE" = "true" ] && [ -z "$CACHE_DEPENDENCY_GLOB" ]; then
+          echo "::error::setup-uv: cache-dependency-glob is required when enable-cache is true" >&2
+          exit 1
+        fi
+
     - name: Restore the pinned uv
       id: pinned
       uses: ./.github/actions/pinned-cache
@@ -134,6 +153,7 @@ runs:
       with:
         version: ${{ steps.seed.outputs.version }}
         enable-cache: ${{ inputs.enable-cache }}
+        cache-dependency-glob: ${{ inputs.cache-dependency-glob }}
 
     - name: Require the seeded uv
       shell: bash

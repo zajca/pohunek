@@ -673,7 +673,7 @@ else:
         # Reverse pairs direction: a narrowed source never reuses the
         # lane, so a green Hermes job in that source leaves `skip`
         # too (its consumer `macos-release-build` then runs).
-        jobs = [current for current in green_jobs() if current["name"] != "platform contracts (arm64)"]
+        jobs = [current for current in green_jobs() if current["name"] != "platform contracts (1/3, arm64)"]
         self.write_fixture(
             runs=[run_doc()],
             jobs_by_run={"777": jobs},

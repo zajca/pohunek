@@ -9,9 +9,30 @@
   },
   {
    "event": "push",
-   "job": "platform contracts (arm64)",
-   "median_seconds_max": 1198,
-   "reason": "Window 2026-11-15..2026-11-19, 30 green push runs of ci.yml on main: step median 1089 s, +10 %.",
+   "job": "build macOS tests (arm64)",
+   "median_seconds_max": 660,
+   "reason": "Splits platform contracts (arm64) into one archive builder plus three hash shards (#2514): build macOS tests runs lint, the 17-package archive build (~6m-7m), check-macos --parts 3, doctests, root trust tests, and archive upload (~9m30s total, +15% margin).",
+   "step": null
+  },
+  {
+   "event": "push",
+   "job": "platform contracts (1/3, arm64)",
+   "median_seconds_max": 960,
+   "reason": "3-way hash shard of the macOS lane (#2514): measured simulation over run 51783830422 gives 720 s (12m00s) for shard 1/3; budget 960 s (16m00s), comfortably below the 18m target.",
+   "step": "Run macOS lane tests"
+  },
+  {
+   "event": "push",
+   "job": "platform contracts (2/3, arm64)",
+   "median_seconds_max": 960,
+   "reason": "3-way hash shard of the macOS lane (#2514): measured simulation over run 51783830422 gives 843 s (14m03s) for shard 2/3; budget 960 s (16m00s), comfortably below the 18m target.",
+   "step": "Run macOS lane tests"
+  },
+  {
+   "event": "push",
+   "job": "platform contracts (3/3, arm64)",
+   "median_seconds_max": 960,
+   "reason": "3-way hash shard of the macOS lane (#2514): measured simulation over run 51783830422 gives 780 s (13m00s) for shard 3/3; budget 960 s (16m00s), comfortably below the 18m target.",
    "step": "Run macOS lane tests"
   },
   {

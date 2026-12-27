@@ -85,7 +85,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -134,7 +134,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -148,7 +148,7 @@ jobs:
       # after the download. A rerun of the job replaces the upload of its
       # failed attempt.
       - name: Upload xtask
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xtask-bin-${{ matrix.runner }}
           path: target/debug/xtask
@@ -172,7 +172,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -210,7 +210,7 @@ jobs:
 
       # A rerun of the job replaces the uploads of its failed attempt.
       - name: Upload the library for the macOS jobs
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: libghostty-vt-darwin-release-build
           path: ${{ steps.library.outputs.dir }}
@@ -219,7 +219,7 @@ jobs:
           overwrite: true
 
       - name: Upload the library for the Arm64 Linux gnu job
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: libghostty-vt-aarch64-unknown-linux-gnu-release-build
           path: ${{ steps.library-gnu.outputs.dir }}
@@ -228,7 +228,7 @@ jobs:
           overwrite: true
 
       - name: Upload the library for the Arm64 Linux musl job
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: libghostty-vt-aarch64-unknown-linux-musl-release-build
           path: ${{ steps.library-musl.outputs.dir }}
@@ -237,7 +237,7 @@ jobs:
           overwrite: true
 
       - name: Upload the pin record
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: libghostty-vt-evidence
           path: ${{ runner.temp }}/libghostty-vt-evidence
@@ -270,14 +270,14 @@ jobs:
           - target: x86_64-unknown-linux-musl
             components: cli daemon
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # The run's shared xtask (issue #2786): this job runs it for the docs
       # site, the throwaway anchor and the Hermes checks, and builds none.
       - name: Download the prebuilt xtask
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: xtask-bin-ubuntu-24.04
           path: ${{ runner.temp }}/xtask-bin
@@ -291,7 +291,7 @@ jobs:
 
       - name: Install Python for Hermes release verification
         if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -299,7 +299,7 @@ jobs:
         if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
         uses: ./.github/actions/setup-uv
         with:
-          enable-cache: true
+          enable-cache: false
 
       - name: Install musl toolchain
         if: ${{ endsWith(matrix.target, '-musl') }}
@@ -497,7 +497,7 @@ jobs:
       # attempt instead of failing on a name the attempt already used.
       - name: Upload the cli archive
         if: ${{ contains(matrix.components, 'cli') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-cli-${{ matrix.target }}
           path: |
@@ -508,7 +508,7 @@ jobs:
 
       - name: Upload the daemon archive
         if: ${{ contains(matrix.components, 'daemon') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-daemon-${{ matrix.target }}
           path: |
@@ -547,7 +547,7 @@ jobs:
           - target: aarch64-unknown-linux-musl
             components: cli daemon
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -558,7 +558,7 @@ jobs:
       # The run's shared xtask (issue #2786): this job runs it for the docs
       # site, the throwaway anchor and the Hermes checks, and builds none.
       - name: Download the prebuilt xtask
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: xtask-bin-ubuntu-24.04-arm
           path: ${{ runner.temp }}/xtask-bin
@@ -572,7 +572,7 @@ jobs:
 
       - name: Install Python for Hermes release verification
         if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -580,7 +580,7 @@ jobs:
         if: ${{ (inputs.mode == 'release' || inputs.nightly == 'true') && contains(matrix.components, 'daemon') }}
         uses: ./.github/actions/setup-uv
         with:
-          enable-cache: true
+          enable-cache: false
 
       - name: Install musl toolchain
         if: ${{ endsWith(matrix.target, '-musl') }}
@@ -745,7 +745,7 @@ jobs:
       # attempt instead of failing on a name the attempt already used.
       - name: Upload the cli archive
         if: ${{ contains(matrix.components, 'cli') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-cli-${{ matrix.target }}
           path: |
@@ -756,7 +756,7 @@ jobs:
 
       - name: Upload the daemon archive
         if: ${{ contains(matrix.components, 'daemon') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-daemon-${{ matrix.target }}
           path: |
@@ -793,7 +793,7 @@ jobs:
       RUSTFLAGS: -D warnings
       TARGET: x86_64-unknown-linux-gnu
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -854,7 +854,7 @@ jobs:
 
       # A rerun of the job replaces the uploads of its failed attempt.
       - name: Upload the kit bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-kit-${{ env.TARGET }}
           path: |
@@ -875,7 +875,7 @@ jobs:
       RUSTFLAGS: -D warnings
       TARGET: aarch64-apple-darwin
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -946,7 +946,7 @@ jobs:
 
       # A rerun of the job replaces the uploads of its failed attempt.
       - name: Upload the kit bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: build-kit-${{ env.TARGET }}
           path: |
@@ -967,7 +967,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -975,7 +975,7 @@ jobs:
       # runtime packages with it, and packs the SDK tarballs with Bun. It
       # compiles nothing and restores no compile cache.
       - name: Download the prebuilt xtask
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: xtask-bin-ubuntu-24.04
           path: ${{ runner.temp }}/xtask-bin
@@ -999,7 +999,7 @@ jobs:
       # A rerun of the job, for example after a failed SDK pack, replaces the
       # uploads of its failed attempt.
       - name: Upload the package archives
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-archives
           path: ${{ runner.temp }}/package-archives
@@ -1010,7 +1010,7 @@ jobs:
       # is a workflow artifact only: no release job downloads it, so it never
       # reaches the assembler's inputs or the published bundle.
       - name: Upload the package evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-evidence
           path: ${{ runner.temp }}/package-evidence
@@ -1058,7 +1058,7 @@ jobs:
           ( cd "$SDK_ASSET_DIR" && sha256sum -c ./*.sha256 )
 
       - name: Upload SDK tarballs
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sdk-release-assets
           path: sdk-dist
@@ -1087,7 +1087,7 @@ jobs:
     env:
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -1098,7 +1098,7 @@ jobs:
       # The run's shared xtask (issue #2786): this job runs it for the docs site
       # and the throwaway anchor, and builds none.
       - name: Download the prebuilt xtask
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: xtask-bin-macos-15
           path: ${{ runner.temp }}/xtask-bin
@@ -1201,7 +1201,7 @@ jobs:
 
       # A rerun of the job replaces the uploads of its failed attempt.
       - name: Upload the signed cli archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-signed-cli
           path: ${{ runner.temp }}/signed-upload/cli
@@ -1209,7 +1209,7 @@ jobs:
           overwrite: true
 
       - name: Upload the signed daemon archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-signed-daemon
           path: ${{ runner.temp }}/signed-upload/daemon

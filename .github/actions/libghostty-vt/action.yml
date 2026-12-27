@@ -105,7 +105,7 @@ runs:
     - name: Restore the built library
       id: restore
       if: inputs.force-build != 'true'
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.key.outputs.dir }}
         key: ${{ steps.key.outputs.key }}
@@ -135,7 +135,7 @@ runs:
     - name: Restore the pinned tarballs
       id: tarballs
       if: steps.report.outputs.hit != 'true'
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.key.outputs.tarballs-dir }}
         key: ${{ steps.key.outputs.tarballs-key }}
@@ -168,7 +168,7 @@ runs:
 
     - name: Save the pinned tarballs
       if: steps.report.outputs.hit != 'true' && steps.tarballs-report.outputs.hit != 'true'
-      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.key.outputs.tarballs-dir }}
         key: ${{ steps.key.outputs.tarballs-key }}
@@ -204,7 +204,7 @@ runs:
     # The saved entry is the verified build; a hit restored this exact key.
     - name: Save the built library
       if: steps.report.outputs.hit != 'true' && inputs.force-build != 'true'
-      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.key.outputs.dir }}
         key: ${{ steps.key.outputs.key }}

@@ -1299,7 +1299,7 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
             self.assertIn("systemctl is not on PATH", rows["systemd-user-manager"]["detail"])
             self.assertIn("real systemd supervision", rows["systemd-user-manager"]["fix"])
             ci = rows["launchd-suite"]
-            self.assertIn("platform contracts (arm64)", ci["fix"])
+            self.assertIn("platform contracts (1/3..3/3, arm64)", ci["fix"])
         elif IS_DARWIN:
             self.assertEqual(rows["launchd-gui-domain"]["status"], "unavailable")
             ci = rows["systemd-suites"]
@@ -1409,7 +1409,7 @@ class DevBootstrapSubprocessTests(unittest.TestCase):
             "docs": [],
             "rust": [],
             "scripts": [],
-            "macos-lint": ["platform contracts (arm64)"],
+            "macos-lint": ["platform contracts (1/3..3/3, arm64)"],
             "native": [],
         }
         if IS_LINUX:

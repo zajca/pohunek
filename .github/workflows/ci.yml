@@ -132,7 +132,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -153,7 +153,7 @@ jobs:
           export-env: "false"
 
       - name: Upload the library for the macOS lanes
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: libghostty-vt-darwin-ci
           path: ${{ steps.library.outputs.dir }}
@@ -162,7 +162,7 @@ jobs:
           overwrite: true
 
       - name: Upload the library for the Arm64 Linux lane
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: libghostty-vt-aarch64-unknown-linux-gnu-ci
           path: ${{ steps.library-arm.outputs.dir }}
@@ -192,7 +192,7 @@ jobs:
       # keep the default linker on the Arm64 Linux runner.
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -259,27 +259,33 @@ jobs:
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
-  platform-contracts:
-    name: platform contracts (arm64)
+  # Builds the macOS test archive once per run (#2514): all 17 macOS packages
+  # on main/nightly/dispatch (shared with `macos-tier`), or the 12 lane packages
+  # on pull requests (no wasted tier-unit build). Also runs native lint,
+  # doctests, and the root-only trust rejections; the 3 `platform-contracts`
+  # shards download the archive and run without Rust, rust-cache, or
+  # libghostty-vt-macos.
+  build-macos-tests:
+    name: build macOS tests (arm64)
     # macOS runners are costly (#125): the main/nightly tiers, or a pull request with
     # the `macos-gate` label and changed platform inputs; a narrowed selection without
     # lane packages skips it (#1225).
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.tier == 'main' || inputs.tier == 'nightly')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-gate') && needs.changes.outputs.macos == 'true' && (needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.lane != 'false'))) && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'platform-contracts') }}
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.tier == 'main' || inputs.tier == 'nightly')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-gate') && needs.changes.outputs.macos == 'true' && (needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.lane != 'false'))) && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'build-macos-tests') }}
     needs: [changes, test-selection, libghostty-darwin, reuse]
     runs-on: macos-15
     permissions:
       contents: read
       actions: write
-    # The test phase takes up to about 35 minutes on macos-15 and a cold build about
-    # 11 minutes; the rest covers toolchain and cache restore.
-    timeout-minutes: 75
+    # Lint + 17-package archive + doctests + root trust tests + upload (~10m warm,
+    # ~20m cold).
+    timeout-minutes: 45
     env:
       # Compile against the oldest supported macOS, 14.0; acceptance runs on 15 only.
       MACOSX_DEPLOYMENT_TARGET: "14.0"
       # mold is Linux-only: keep the default linker on macOS runners.
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -323,8 +329,8 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           # Designated `macos-dev` saver, the only writer of this key (#2774): it runs the
-          # lint, the archive, the doctests and the wider dev build below ("Known gaps" in
-          # .agents/instructions/verification.md).
+          # lint, the 17-package archive (on main), and the doctests below ("Known gaps"
+          # in .agents/instructions/verification.md).
           shared-key: macos-dev
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -349,54 +355,39 @@ jobs:
       - name: Lint macOS lane packages
         run: cargo clippy --locked -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-native-session -p pohunek-daemon-store --all-targets -- -D warnings
 
-      # One archive holds the twelve lane packages' test binaries and the binaries they
-      # spawn; the `macos` nextest profile sets thread count, retries and the test group.
-      - name: Build macOS lane archive
-        if: ${{ !cancelled() }}
-        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-native-session -p pohunek-daemon-store --archive-file "$RUNNER_TEMP/macos-lane.tar.zst"
-
-      # Designated `macos-dev` saver (#2774): that bucket's members archive and run a
-      # wider package set, so this step widens the dev tree they restore.
-      # `cargo test --no-run` and `cargo nextest archive` produce the same build units in
-      # the same cargo profile; what a member compiles under its own `-p` selection is
-      # measured and accepted ("Known gaps" in .agents/instructions/verification.md).
-      - name: Build the macOS dev units of the wider bucket
-        if: ${{ !cancelled() }}
-        run: cargo test --locked --no-run -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask
-
-      # Fails when a lane test is absent from the archive or selected twice.
-      - name: Check macOS lane partition
-        if: ${{ !cancelled() }}
-        run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/macos-lane.tar.zst" check-macos --scope lane
-
-      # Covers the Darwin process backend (same-user facts, descendants, cwd,
-      # controlling-terminal groups, the kqueue NOTE_EXIT watch), the Darwin peer backend
-      # (LOCAL_PEERCRED, LOCAL_PEERPID, the last_pid drift Binding::revalidate must
-      # reject) and the real gui/<uid> launchd suites: native only.
-      - name: Download test selection
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' }}
-        id: infra-3
-        uses: actions/download-artifact@v4
-        with:
-          name: test-selection
-          path: ${{ runner.temp }}/test-selection
-
-      # A narrowed selection runs the lane tests of its lane part; lint and doctests stay
-      # whole. `SKIP_OWNED_BY` repeats the `hermes-compatibility-macos` condition, whose
-      # job runs that module with the ignored real-Hermes tests (#1226).
-      - name: Run macOS lane tests
+      # One archive holds the macOS test binaries and the binaries they spawn: the 12 lane
+      # packages on pull requests (skipping the tier units that never run there), and all
+      # 17 macOS packages on push/schedule/dispatch so `macos-tier` reuses this archive
+      # without recompiling.
+      - name: Build macOS test archive
         if: ${{ !cancelled() }}
         shell: bash
         env:
-          NARROWED: ${{ github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' }}
-          SKIP_OWNED_BY: ${{ (github.event_name != 'pull_request' || needs.changes.outputs.hermes_macos == 'true') && 'hermes-macos' || '' }}
+          INCLUDE_TIER: ${{ github.event_name != 'pull_request' }}
         run: |
           set -euo pipefail
-          if [ "$NARROWED" = true ]; then
-            python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/macos-lane.tar.zst" run-macos --selection "$RUNNER_TEMP/test-selection/selection.json" ${SKIP_OWNED_BY:+--skip-owned-by "$SKIP_OWNED_BY"}
-          else
-            python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/macos-lane.tar.zst" run-macos ${SKIP_OWNED_BY:+--skip-owned-by "$SKIP_OWNED_BY"}
+          pkgs=(
+            -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker
+            -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon
+            -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck
+            -p pohunek-host-state -p pohunek-native-session -p pohunek-daemon-store
+          )
+          if [ "$INCLUDE_TIER" = true ]; then
+            pkgs+=(
+              -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale
+              -p pohunek-package -p xtask
+            )
           fi
+          cargo nextest archive --locked --profile macos "${pkgs[@]}" --archive-file "$RUNNER_TEMP/macos-nextest-archive.tar.zst"
+
+      # Fails when a test is absent from the archive, selected twice, or not covered
+      # by the 3 hash shards.
+      - name: Check macOS partition
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          SCOPE: ${{ github.event_name == 'pull_request' && 'lane' || 'all' }}
+        run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/macos-nextest-archive.tar.zst" check-macos --scope "$SCOPE" --parts 3
 
       # nextest runs no doctests, so the lane packages' doc examples run here
       # natively, where their Darwin code paths are compiled.
@@ -451,53 +442,156 @@ jobs:
           run_as_root pohunek-platform::all executable_trust_root::root_never_reads_the_anchor_through_an_admin_group_writable_directory
           run_as_root pohunek-platform::all executable_trust_root::root_built_fixtures_are_judged_by_an_unprivileged_process
 
+      - name: Report archive size
+        if: ${{ !cancelled() }}
+        run: |
+          size="$(stat -f %z "$RUNNER_TEMP/macos-nextest-archive.tar.zst")"
+          echo "macos nextest archive: ${size} bytes" >> "$GITHUB_STEP_SUMMARY"
+
+      # The archive is already zstd-compressed: store it as is (level 0).
+      - name: Upload macOS test archive
+        if: ${{ !cancelled() }}
+        id: infra-3
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-nextest-archive
+          path: ${{ runner.temp }}/macos-nextest-archive.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Cancel the run (fail fast)
+        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && steps.infra-3.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/cancel-run
+      - name: Note the infrastructure failure (no cancel)
+        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure' || steps.infra-3.outcome == 'failure')
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
+
+  # Three parallel hash shards of the macOS lane tests (#2514), running from the
+  # archive `build-macos-tests` uploaded. Each shard runs on its own macos-15 VM
+  # with an independent gui/<uid> launchd domain and needs no Rust toolchain,
+  # rust-cache, or libghostty-vt-macos.
+  platform-contracts:
+    name: platform contracts (${{ matrix.part }}/3, arm64)
+    # macOS runners are costly (#125): the main/nightly tiers, or a pull request with
+    # the `macos-gate` label and changed platform inputs; a narrowed selection without
+    # lane packages skips it (#1225).
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.tier == 'main' || inputs.tier == 'nightly')) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-gate') && needs.changes.outputs.macos == 'true' && (needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.lane != 'false'))) && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'platform-contracts') && needs.build-macos-tests.result == 'success' }}
+    needs: [changes, test-selection, build-macos-tests, reuse]
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    permissions:
+      contents: read
+      actions: write
+    # Each shard takes ~12-15m on macos-15.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: infra-1
+        with:
+          persist-credentials: false
+
+      - name: Verify native runner architecture
+        shell: bash
+        run: test "$(uname -m)" = "arm64"
+
+      - name: Require the Hermes test interpreter
+        uses: ./.github/actions/hermes-test-python
+
+      - name: Restore the pinned cargo-nextest
+        id: infra-2
+        uses: ./.github/actions/pinned-cache
+        with:
+          item: nextest
+          version: ${{ env.NEXTEST_VERSION }}
+
+      # Every launchd suite needs the logged-in GUI session's `gui/<uid>` domain
+      # (#100); its absence is a hard failure, never a skip.
+      - name: Require the launchd gui domain
+        run: /bin/launchctl print "gui/$(id -u)" >/dev/null
+
+      - name: Download macOS test archive
+        id: infra-3
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-nextest-archive
+          path: ${{ runner.temp }}/macos-nextest-archive
+
+      # Covers the Darwin process backend (same-user facts, descendants, cwd,
+      # controlling-terminal groups, the kqueue NOTE_EXIT watch), the Darwin peer backend
+      # (LOCAL_PEERCRED, LOCAL_PEERPID, the last_pid drift Binding::revalidate must
+      # reject) and the real gui/<uid> launchd suites: native only.
+      - name: Download test selection
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' }}
+        id: infra-4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-selection
+          path: ${{ runner.temp }}/test-selection
+
+      # A narrowed selection runs the lane tests of its lane part. `SKIP_OWNED_BY`
+      # repeats the `hermes-compatibility-macos` condition, whose job runs that module
+      # with the ignored real-Hermes tests (#1226).
+      - name: Run macOS lane tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          NARROWED: ${{ github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' }}
+          SKIP_OWNED_BY: ${{ (github.event_name != 'pull_request' || needs.changes.outputs.hermes_macos == 'true') && 'hermes-macos' || '' }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/macos-nextest-archive/macos-nextest-archive.tar.zst"
+          if [ "$NARROWED" = true ]; then
+            python3 scripts/test-partitions --archive-file "$archive" run-macos --part "${{ matrix.part }}/3" --selection "$RUNNER_TEMP/test-selection/selection.json" ${SKIP_OWNED_BY:+--skip-owned-by "$SKIP_OWNED_BY"}
+          else
+            python3 scripts/test-partitions --archive-file "$archive" run-macos --part "${{ matrix.part }}/3" ${SKIP_OWNED_BY:+--skip-owned-by "$SKIP_OWNED_BY"}
+          fi
+
       - name: Summarize flaky tests
         if: always()
-        run: python3 scripts/junit-flaky-summary --label "macos lane" target/nextest/macos/junit.xml
+        run: python3 scripts/junit-flaky-summary --label "macos lane ${{ matrix.part }}/3" target/nextest/macos/junit.xml
 
       - name: Upload macOS lane test report
         if: always()
-        id: infra-4
-        uses: actions/upload-artifact@v4
+        id: infra-5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-lane-junit
+          name: macos-lane-junit-${{ matrix.part }}
           path: target/nextest/macos/junit.xml
           if-no-files-found: warn
       - name: Cancel the run (fail fast)
-        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && steps.infra-3.outcome != 'failure' && steps.infra-4.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+        if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && steps.infra-3.outcome != 'failure' && steps.infra-4.outcome != 'failure' && steps.infra-5.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
         uses: ./.github/actions/cancel-run
       - name: Note the infrastructure failure (no cancel)
-        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure' || steps.infra-3.outcome == 'failure' || steps.infra-4.outcome == 'failure')
+        if: failure() && (env.CI_INFRA_FAILURE != '' || steps.infra-1.outcome == 'failure' || steps.infra-2.outcome == 'failure' || steps.infra-3.outcome == 'failure' || steps.infra-4.outcome == 'failure' || steps.infra-5.outcome == 'failure')
         shell: bash
         run: |
           set -euo pipefail
           echo "::notice title=Infrastructure failure::${CI_INFRA_FAILURE:-a network step}: tagged as infrastructure (an exhausted retry or a failed network step); check the step log: a deterministic failure of a retried command is tagged too; not cancelling, rerun this job alone"
 
   # The macOS packages the pull request lane does not test (#361): their
-  # macOS-only test code runs here on main and nightly only.
+  # macOS-only test code runs here on main and nightly only, reusing the
+  # 17-package archive `build-macos-tests` uploaded (#2514).
   macos-tier:
     name: macOS tier packages (arm64)
     # No pull_request branch: this job never starts on a pull request.
-    needs: [libghostty-darwin, reuse]
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.tier == 'main' || inputs.tier == 'nightly'))) && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'macos-tier') }}
+    needs: [build-macos-tests, reuse]
+    if: ${{ !cancelled() && needs.build-macos-tests.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.tier == 'main' || inputs.tier == 'nightly'))) && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'macos-tier') }}
     runs-on: macos-15
     permissions:
       contents: read
-    timeout-minutes: 60
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
-      # mold is Linux-only: keep the default linker on macOS runners.
-      RUSTFLAGS: -D warnings
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # The cross-built aarch64-apple-darwin libghostty from `libghostty-darwin`; exports LIBGHOSTTY_VT_DIR.
-      - name: Provide libghostty-vt
-        uses: ./.github/actions/libghostty-vt-macos
-        with:
-          artifact: libghostty-vt-darwin-ci
       - name: Verify native runner architecture
         shell: bash
         run: test "$(uname -m)" = "arm64"
@@ -507,17 +601,6 @@ jobs:
 
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
-
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          # The macOS test archive restores the `macos-dev` bucket that
-          # `platform-contracts` writes, the only writer of that key (#2774).
-          # It is not a superset of this archive: one of this lane's 320
-          # third-party units is in no saver command (the "Known gaps" list in
-          # .agents/instructions/verification.md).
-          shared-key: macos-dev
-          save-if: false
 
       - name: Restore the pinned cargo-nextest
         uses: ./.github/actions/pinned-cache
@@ -542,18 +625,17 @@ jobs:
       - name: Require the launchd gui domain
         run: /bin/launchctl print "gui/$(id -u)" >/dev/null
 
-      - name: Build macOS tier archive
-        run: cargo nextest archive --locked --profile macos -p pohunek-platform -p pohunek-worker-protocol -p pohunek-session-worker -p pohunek-service-config -p pohunek-test-support -p pohunek-daemon -p pohunek-cli -p pohunek-cli-daemon-tests -p pohunek-hostcheck -p pohunek-host-state -p pohunek-native-session -p pohunek-daemon-store -p pohunek-client -p pohunek-netbird -p pohunek-overlay-tailscale -p pohunek-package -p xtask --archive-file "$RUNNER_TEMP/macos-all.tar.zst"
-
-      # Covers all 17 macOS packages: the lane's twelve and the tier's five.
-      - name: Check macOS partition
-        run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/macos-all.tar.zst" check-macos --scope all
+      - name: Download macOS test archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-nextest-archive
+          path: ${{ runner.temp }}/macos-nextest-archive
 
       # The Hermes macOS job runs in every workflow run that starts this job and
       # runs the xtask Hermes harness tests itself, so they are left out here (#1226).
       - name: Run macOS tier tests
         if: ${{ !cancelled() }}
-        run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/macos-all.tar.zst" run-macos-tier --skip-owned-by hermes-macos
+        run: python3 scripts/test-partitions --archive-file "$RUNNER_TEMP/macos-nextest-archive/macos-nextest-archive.tar.zst" run-macos-tier --skip-owned-by hermes-macos
 
       - name: Summarize flaky tests
         if: always()
@@ -561,7 +643,7 @@ jobs:
 
       - name: Upload macOS tier test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-tier-junit
           path: target/nextest/macos/junit.xml
@@ -584,7 +666,7 @@ jobs:
       # mold is Linux-only: keep the default linker on macOS runners.
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -625,7 +707,7 @@ jobs:
 
       - name: Upload the daemon binaries
         id: infra-2
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-release-daemon
           path: ${{ runner.temp }}/macos-release-daemon.tar
@@ -664,7 +746,7 @@ jobs:
       # mold is Linux-only: keep the default linker on macOS runners.
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -699,7 +781,7 @@ jobs:
 
       # The version-A binaries come from `macos-release-build`.
       - name: Download the daemon binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-release-daemon
           path: ${{ runner.temp }}/macos-release-daemon-download
@@ -811,7 +893,7 @@ jobs:
       # cache key, so the bucket runs without mold (#2774).
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -890,7 +972,7 @@ jobs:
       # `--target` RUSTFLAGS apply to the Apple target only.
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -965,7 +1047,7 @@ jobs:
       heavy: ${{ steps.plan.outputs.heavy }}
       lane: ${{ steps.plan.outputs.lane }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The merge base of a pull request needs history; every other event
           # runs every test from this commit alone.
@@ -1078,7 +1160,7 @@ jobs:
           python3 scripts/test-partitions plan --selection "$RUNNER_TEMP/test-selection/selection.json" >> "$GITHUB_OUTPUT"
 
       - name: Upload test selection
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-selection
           path: ${{ runner.temp }}/test-selection/
@@ -1113,7 +1195,7 @@ jobs:
       source_runs: ${{ steps.decide.outputs.source_runs || steps.nopus.outputs.source_runs || '[]' }}
       tree: ${{ steps.decide.outputs.tree || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -1143,7 +1225,7 @@ jobs:
 
       - name: Upload the reuse record
         if: github.event_name != 'push' || env.CI_REUSE_PUSH == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-reuse-${{ steps.decide.outputs.tree }}
           path: ${{ runner.temp }}/ci-reuse-${{ steps.decide.outputs.tree }}.json
@@ -1173,7 +1255,7 @@ jobs:
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -1224,7 +1306,7 @@ jobs:
       # The archive is already zstd-compressed: store it as is (level 0).
       - name: Upload test archive
         id: infra-3
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive
           path: ${{ runner.temp }}/nextest-archive.tar.zst
@@ -1264,7 +1346,7 @@ jobs:
       run:
         working-directory: relocated
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           path: relocated
@@ -1287,7 +1369,7 @@ jobs:
 
       - name: Download test archive
         id: infra-3
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive
           path: ${{ runner.temp }}/nextest-archive
@@ -1295,7 +1377,7 @@ jobs:
       - name: Download test selection
         if: github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true'
         id: infra-4
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-selection
           path: ${{ runner.temp }}/test-selection
@@ -1402,7 +1484,7 @@ jobs:
       - name: Upload the fast shards' reports
         if: always()
         id: infra-5
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-junit-fast
           path: ${{ runner.temp }}/junit/*.xml
@@ -1446,7 +1528,7 @@ jobs:
       docs_only: ${{ steps.filter.outputs.docs_only_paths_count == steps.filter.outputs.docs_only_all_count && steps.filter.outputs.docs_only_mapped_count == '0' }}
     steps:
       # Push events diff against the previous commit, which needs full history.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           fetch-depth: 2
@@ -1465,7 +1547,7 @@ jobs:
           echo "Tested tree \`$tree\` of commit \`$(git rev-parse HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the tested-tree record
         id: infra-2
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tested-tree-${{ steps.tree.outputs.tree }}
           path: ${{ runner.temp }}/tested-tree
@@ -1505,7 +1587,7 @@ jobs:
             fi
             echo "::notice title=Replaced main run::a pending push run was replaced (#1209), so the paths filter diffs ${base:0:12}..$GITHUB_SHA and nothing merged since CI last ran is lost (#2755)"
           fi
-      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
           base: ${{ steps.push-base.outputs.base }}
@@ -1896,7 +1978,7 @@ jobs:
       run:
         working-directory: relocated
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           path: relocated
@@ -1947,7 +2029,7 @@ jobs:
       run:
         working-directory: relocated
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           path: relocated
@@ -1985,7 +2067,7 @@ jobs:
 
       - name: Download test archive
         id: infra-3
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive
           path: ${{ runner.temp }}/nextest-archive
@@ -1993,7 +2075,7 @@ jobs:
       - name: Download test selection
         if: github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true'
         id: infra-4
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: test-selection
           path: ${{ runner.temp }}/test-selection
@@ -2055,7 +2137,7 @@ jobs:
       - name: Upload integration test report
         if: always()
         id: infra-5
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-junit-heavy-${{ matrix.part }}
           path: relocated/target/nextest/heavy/junit.xml
@@ -2087,7 +2169,7 @@ jobs:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
       POHUNEK_SYSTEMD_E2E: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -2253,8 +2335,8 @@ jobs:
   # the path-bound jail scenarios. Here a scenario that cannot run fails.
   sandbox-vm:
     name: sandbox VM scenarios
-    needs: [changes]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.sandbox_vm == 'true') }}
+    needs: [changes, reuse]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.sandbox_vm == 'true') && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'sandbox-vm') }}
     runs-on: ubuntu-24.04 # the AppArmor restriction of this release
     timeout-minutes: 60
     permissions:
@@ -2263,7 +2345,7 @@ jobs:
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -2297,25 +2379,15 @@ jobs:
             exit 1
           fi
 
-      - name: Install bubblewrap
+      - name: Install bubblewrap and fusermount3
         run: |
           set -euo pipefail
-          "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label apt-bubblewrap \
+          "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label apt-sandbox-tools \
             --attempts "${CI_RETRY_ATTEMPTS:?}" \
             --attempt-timeout "${CI_RETRY_ATTEMPT_TIMEOUT_APT_SECONDS:?}" \
             --backoff "${CI_RETRY_BACKOFF_SECONDS:?}" -- \
-            sudo sh -c 'apt-get -o Acquire::http::Timeout=30 update && apt-get -o Acquire::http::Timeout=30 install -y bubblewrap'
+            sudo sh -c 'apt-get -o Acquire::http::Timeout=30 update && apt-get -o Acquire::http::Timeout=30 install -y bubblewrap fuse3'
           /usr/bin/bwrap --version
-
-      # A scenario mounts a file system that never answers.
-      - name: Install fusermount3
-        run: |
-          set -euo pipefail
-          "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label apt-fuse3 \
-            --attempts "${CI_RETRY_ATTEMPTS:?}" \
-            --attempt-timeout "${CI_RETRY_ATTEMPT_TIMEOUT_APT_SECONDS:?}" \
-            --backoff "${CI_RETRY_BACKOFF_SECONDS:?}" -- \
-            sudo sh -c 'apt-get -o Acquire::http::Timeout=30 update && apt-get -o Acquire::http::Timeout=30 install -y fuse3'
           fusermount3 --version
           if [ ! -r /dev/fuse ] || [ ! -w /dev/fuse ]; then
             echo "::error::the runner user cannot open /dev/fuse, which a sandbox scenario mounts"
@@ -2399,7 +2471,7 @@ jobs:
           set -euo pipefail
           cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond \
             -p pohunek-test-support --bin pohunek-test-reaper
-          cargo nextest run --locked -p pohunek-sandbox -p pohunek-daemon --no-run
+          cargo nextest run --locked -p pohunek-sandbox --test all -p pohunek-daemon --test all --no-run
 
       - name: Name the machine files
         run: |
@@ -2422,7 +2494,7 @@ jobs:
       - name: Report the restriction of the untouched host
         run: |
           set -euo pipefail
-          cargo nextest run --locked --profile ci -p pohunek-sandbox --test all \
+          cargo nextest run --locked --profile ci -p pohunek-sandbox --test all -p pohunek-daemon --test all \
             --run-ignored ignored-only \
             -E 'test(=vm::a_host_that_apparmor_restricts_is_missing_with_the_step_that_fixes_it)'
       - name: Load the profile the remedy names
@@ -2453,7 +2525,7 @@ jobs:
       - name: Run the sandbox scenarios
         run: |
           set -euo pipefail
-          cargo nextest run --locked --profile ci -p pohunek-sandbox -p pohunek-daemon \
+          cargo nextest run --locked --profile ci -p pohunek-sandbox --test all -p pohunek-daemon --test all \
             -E 'package(=pohunek-sandbox) or (package(=pohunek-daemon) and test(/^sandbox_(worker|setup|restart|take|seed|tools)::/))'
       - name: Cancel the run (fail fast)
         if: failure() && env.CI_INFRA_FAILURE == '' && steps.infra-1.outcome != 'failure' && steps.infra-2.outcome != 'failure' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
@@ -2479,7 +2551,7 @@ jobs:
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -2521,7 +2593,7 @@ jobs:
 
       # The selector stays out of target/, where the archive extracts.
       - name: Download the prebuilt selector
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: xtask-bin
           path: ${{ runner.temp }}/xtask-bin
@@ -2530,7 +2602,7 @@ jobs:
         run: chmod 0755 "$RUNNER_TEMP/xtask-bin/xtask"
 
       - name: Download test archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive
           path: ${{ runner.temp }}/nextest-archive
@@ -2569,7 +2641,7 @@ jobs:
 
       - name: Upload the audit reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-selection-audit
           path: ${{ runner.temp }}/test-selection-audit/
@@ -2588,7 +2660,7 @@ jobs:
   # own, and its producers are `needs` below.
   test-selection-verdict:
     name: test selection verdict
-    needs: [changes, test-selection, build-tests, fast-tests, integration, script-tests, test, docs, darwin-check, doctests, build-bins, sdk-fast, sdk, audit, shear, platform-contracts, worker-contracts-arm, macos-release-build, macos-tier, hermes-compatibility-macos, hermes-package, pi-package, codex-package, claude-package, sandbox-vm, reuse]
+    needs: [changes, test-selection, build-tests, fast-tests, integration, script-tests, test, docs, darwin-check, doctests, build-bins, sdk-fast, sdk, audit, shear, build-macos-tests, platform-contracts, worker-contracts-arm, macos-release-build, macos-tier, hermes-compatibility-macos, hermes-package, pi-package, codex-package, claude-package, sandbox-vm, terminal-vt100-fallback, reuse]
     if: ${{ always() }}
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     # `actions: read` reads other runs' artifacts by run id (the reuse record's
@@ -2611,7 +2683,7 @@ jobs:
       # overwrite them, so each job contributes the report it ran here.
       - name: Check out the duplicate check
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           sparse-checkout: |
             scripts
@@ -2619,7 +2691,7 @@ jobs:
 
       - name: Download the reuse record
         if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.reuse.outputs.tree != '' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-reuse-${{ needs.reuse.outputs.tree }}
           path: ${{ runner.temp }}/ci-reuse-record
@@ -2638,9 +2710,9 @@ jobs:
 
       - name: Download the run's JUnit reports
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: '{nextest-junit-*,package-junit-*,macos-lane-junit,macos-tier-junit,hermes-macos-junit}'
+          pattern: '{nextest-junit-*,package-junit-*,macos-lane-junit-*,macos-tier-junit,hermes-macos-junit}'
           path: ${{ runner.temp }}/junit
 
       - name: Check for same-OS duplicates
@@ -2680,11 +2752,11 @@ jobs:
         run: |
           echo "::error::the file-size ratchet did not pass a run that requires it: $RESULTS"
           exit 1
-      - name: Fail a macOS lane that failed or was skipped without a reuse skip or a reason
-        if: ${{ needs.platform-contracts.result == 'failure' || needs.platform-contracts.result == 'cancelled' || (needs.platform-contracts.result == 'skipped' && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'platform-contracts') && !(github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.macos != 'true' || !contains(github.event.pull_request.labels.*.name, 'macos-gate') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.lane == 'false')))) }}
+      - name: Fail a macOS test build or lane that failed or was skipped without a reuse skip or a reason
+        if: ${{ needs.build-macos-tests.result == 'failure' || needs.build-macos-tests.result == 'cancelled' || (needs.build-macos-tests.result == 'skipped' && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'build-macos-tests') && !(github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.macos != 'true' || !contains(github.event.pull_request.labels.*.name, 'macos-gate') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.lane == 'false')))) || needs.platform-contracts.result == 'failure' || needs.platform-contracts.result == 'cancelled' || (needs.platform-contracts.result == 'skipped' && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'platform-contracts') && !(github.event_name == 'pull_request' && (needs.changes.result != 'success' || needs.changes.outputs.macos != 'true' || !contains(github.event.pull_request.labels.*.name, 'macos-gate') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.lane == 'false')))) }}
         shell: bash
         env:
-          RESULTS: "lane=${{ needs.platform-contracts.result }} changes=${{ needs.changes.result }} macos=${{ needs.changes.outputs.macos }} selection=${{ needs.test-selection.result }} narrowed=${{ needs.test-selection.outputs.narrowed }} lane_plan=${{ needs.test-selection.outputs.lane }}"
+          RESULTS: "build=${{ needs.build-macos-tests.result }} lane=${{ needs.platform-contracts.result }} changes=${{ needs.changes.result }} macos=${{ needs.changes.outputs.macos }} selection=${{ needs.test-selection.result }} narrowed=${{ needs.test-selection.outputs.narrowed }} lane_plan=${{ needs.test-selection.outputs.lane }}"
         run: |
           echo "::error::the macOS lane did not run as the selection requires: $RESULTS"
           exit 1
@@ -2708,13 +2780,21 @@ jobs:
         run: |
           echo "::error::the Arm64 Linux lane did not run as the selection requires: $RESULTS"
           exit 1
-      - name: Fail the sandbox VM job that failed or was skipped without its paths filter
-        if: ${{ needs.sandbox-vm.result != 'success' && !(needs.sandbox-vm.result == 'skipped' && github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.sandbox_vm != 'true') }}
+      - name: Fail the sandbox VM job that failed or was skipped without a reuse skip or its paths filter
+        if: ${{ needs.sandbox-vm.result != 'success' && !(needs.sandbox-vm.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'sandbox-vm') || (github.event_name == 'pull_request' && needs.changes.result == 'success' && needs.changes.outputs.sandbox_vm != 'true'))) }}
         shell: bash
         env:
           RESULTS: "sandbox-vm=${{ needs.sandbox-vm.result }} changes=${{ needs.changes.result }} sandbox_vm=${{ needs.changes.outputs.sandbox_vm }}"
         run: |
           echo "::error::the sandbox VM scenarios did not run as the paths filter requires: $RESULTS"
+          exit 1
+      - name: Fail the vt100 fallback job that failed or was skipped without a reuse skip or the docs-only path
+        if: ${{ needs.terminal-vt100-fallback.result != 'success' && !(needs.terminal-vt100-fallback.result == 'skipped' && (contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'terminal-vt100-fallback') || (github.event_name == 'pull_request' && needs.test-selection.result == 'success' && needs.test-selection.outputs.narrowed == 'true' && needs.test-selection.outputs.mode == 'none' && needs.test-selection.outputs.docs_only == 'true'))) }}
+        shell: bash
+        env:
+          RESULTS: "vt100=${{ needs.terminal-vt100-fallback.result }} selection=${{ needs.test-selection.result }} narrowed=${{ needs.test-selection.outputs.narrowed }} mode=${{ needs.test-selection.outputs.mode }} docs_only=${{ needs.test-selection.outputs.docs_only }}"
+        run: |
+          echo "::error::the vt100 fallback job did not run as the selection requires: $RESULTS"
           exit 1
 
   # Skipped on the docs-only path of a pull request (#1218): a narrowed selection
@@ -2730,7 +2810,7 @@ jobs:
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -2796,7 +2876,7 @@ jobs:
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -2917,14 +2997,14 @@ jobs:
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # The prebuilt xtask of `build-xtask`; a failed build fails this download
       # instead of skipping the job.
       - name: Download the prebuilt xtask
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: xtask-bin
           path: ${{ runner.temp }}/xtask-bin
@@ -2973,7 +3053,7 @@ jobs:
           bun-version: 1.4.5
 
       - name: Cache Bun packages
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-1.4.5-${{ hashFiles('bun.lock') }}
@@ -3021,7 +3101,7 @@ jobs:
     # test features, plus Hermes provisioning and the compatibility gate.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -3034,20 +3114,21 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install uv
         uses: ./.github/actions/setup-uv
         with:
-          enable-cache: true
+          enable-cache: false
 
       # Cache the staged pinned runtime, keyed on the lock, the provisioner (it pins the
       # venv's CPython), its test, and the stage layout and manifests of `cargo xtask
       # compat stage-upstream`.
       - name: Cache Hermes runtime
-        uses: actions/cache/restore@v4
+        id: hermes-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hermes-compat-cache
           key: >-
@@ -3058,7 +3139,7 @@ jobs:
             ${{ hashFiles('crates/xtask/src/upstream_stage.rs') }}
 
       - name: Download the prebuilt xtask
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: xtask-bin
           path: ${{ runner.temp }}/xtask-bin
@@ -3066,7 +3147,7 @@ jobs:
       # The binaries under test, kept outside target/ because later cargo steps rebuild
       # binaries there; the gate refuses a group- or world-writable executable.
       - name: Download the built binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pohunek-bins
           path: ${{ runner.temp }}/pohunek-bins
@@ -3155,7 +3236,7 @@ jobs:
 
       # Uploaded right after the build, so the evidence survives a failing test run.
       - name: Upload the package evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-evidence-hermes
           path: ${{ runner.temp }}/package-evidence-hermes
@@ -3188,6 +3269,9 @@ jobs:
             --package "${{ steps.package.outputs.archive }}"
 
       # The test daemon spawns the session worker beside the test profile; the release-install scenarios stage both as a sealed archive.
+      # Keep the binary build free of test-only dependency features (such as tokio/test-util)
+      # so it reuses the warm `linux-bins` cache; the nextest step below builds
+      # `pohunek-cli-daemon-tests` once with its dev-dependencies.
       - name: Build the session worker and the daemon
         run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
@@ -3273,8 +3357,8 @@ jobs:
       # Persist the staged runtime only after the gate passed, so a broken or partial
       # runtime is never uploaded under the immutable cache key.
       - name: Persist Hermes runtime cache
-        if: success()
-        uses: actions/cache/save@v4
+        if: success() && steps.hermes-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hermes-compat-cache
           key: >-
@@ -3290,7 +3374,7 @@ jobs:
 
       - name: Upload the package test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-junit-hermes
           path: target/nextest/package/junit.xml
@@ -3326,7 +3410,7 @@ jobs:
       claude_baseline_digest: ${{ steps.select.outputs.claude_baseline_digest }}
       hermes_baseline_digest: ${{ steps.select.outputs.hermes_baseline_digest }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The merge base of the pull request needs history.
           fetch-depth: 0
@@ -3336,7 +3420,7 @@ jobs:
       # prebuilt binary and start neither cargo nor rustc, so it needs no toolchain.
       - name: Download the prebuilt xtask
         id: infra-1
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: xtask-bin
           path: ${{ runner.temp }}/xtask-bin
@@ -3456,7 +3540,7 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           # The release commit of the baseline has to be in the history.
@@ -3466,7 +3550,7 @@ jobs:
       # `package bump` runs the prebuilt binary, so the job needs no toolchain.
       - name: Download the prebuilt xtask
         id: infra-2
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: xtask-bin
           path: ${{ runner.temp }}/xtask-bin
@@ -3591,7 +3675,7 @@ jobs:
       POHUNEK_PI_E2E: "1"
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -3613,7 +3697,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Install Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ steps.lock.outputs.node }}
 
@@ -3677,7 +3761,7 @@ jobs:
 
       # Uploaded right after the build, so the archive's evidence survives a failing run.
       - name: Upload the package evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-evidence-pi
           path: ${{ runner.temp }}/package-evidence-pi
@@ -3716,7 +3800,7 @@ jobs:
 
       - name: Upload the package test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-junit-pi
           path: target/nextest/package/junit.xml
@@ -3745,7 +3829,7 @@ jobs:
       POHUNEK_CODEX_E2E: "1"
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -3823,7 +3907,7 @@ jobs:
 
       # Uploaded right after the build, so the archive's evidence survives a failing run.
       - name: Upload the package evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-evidence-codex
           path: ${{ runner.temp }}/package-evidence-codex
@@ -3862,7 +3946,7 @@ jobs:
 
       - name: Upload the package test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-junit-codex
           path: target/nextest/package/junit.xml
@@ -3897,7 +3981,7 @@ jobs:
     # end before the job timeout (.config/nextest.toml, profile.package).
     timeout-minutes: 71
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -3983,7 +4067,7 @@ jobs:
 
       # Uploaded right after the build, so the archive's evidence survives a failing run.
       - name: Upload the package evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-evidence-claude
           path: ${{ runner.temp }}/package-evidence-claude
@@ -4022,7 +4106,7 @@ jobs:
 
       - name: Upload the package test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-junit-claude
           path: target/nextest/package/junit.xml
@@ -4051,7 +4135,7 @@ jobs:
     # cold run; the release daemon comes from `macos-release-build`.
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -4069,14 +4153,14 @@ jobs:
       # installs the python.org framework build, whose bin/python3.x re-executes
       # Python.app, so the venv runs the pinned standalone CPython instead.
       - name: Install Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install uv
         uses: ./.github/actions/setup-uv
         with:
-          enable-cache: true
+          enable-cache: false
 
       # scripts/provision-hermes-compat needs curl, git, pkill, python3, tar, uv and a
       # SHA-256 tool (macOS ships shasum).
@@ -4094,7 +4178,7 @@ jobs:
       # provisioned on Linux is never restored here.
       - name: Cache Hermes runtime
         id: infra-2
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hermes-compat-cache
           key: >-
@@ -4186,7 +4270,7 @@ jobs:
       # The version-A binaries come from `macos-release-build`.
       - name: Download the daemon binaries
         id: infra-4
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-release-daemon
           path: ${{ runner.temp }}/macos-release-daemon-download
@@ -4309,6 +4393,9 @@ jobs:
             "${{ steps.hermes.outputs.bin }}"
 
       # The test daemon spawns the session worker beside the test profile; the release-install scenarios stage both as a sealed archive.
+      # Keep the binary build free of test-only dependency features (such as tokio/test-util)
+      # so it reuses the warm `macos-dev` cache; the nextest step below builds
+      # `pohunek-cli-daemon-tests` once with its dev-dependencies.
       - name: Build the session worker and the daemon
         run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
@@ -4349,7 +4436,7 @@ jobs:
       - name: Upload Hermes macOS test reports
         if: always()
         id: infra-5
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hermes-macos-junit
           path: ${{ runner.temp }}/hermes-junit/
@@ -4357,8 +4444,8 @@ jobs:
 
       # Persist the staged runtime only after the gate and smoke passed.
       - name: Persist Hermes runtime cache
-        if: success()
-        uses: actions/cache/save@v4
+        if: success() && steps.infra-2.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/hermes-compat-cache
           key: >-
@@ -4393,7 +4480,7 @@ jobs:
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -4433,7 +4520,7 @@ jobs:
       # archive: the consumers run in the same run.
       - name: Upload xtask
         id: infra-2
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xtask-bin
           path: target/debug/xtask
@@ -4469,7 +4556,7 @@ jobs:
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -4514,7 +4601,7 @@ jobs:
 
       - name: Upload built binaries
         id: infra-2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pohunek-bins
           path: |
@@ -4541,7 +4628,7 @@ jobs:
 
       - name: Upload the Hermes package and its throwaway catalog
         id: infra-3
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hermes-e2e-package
           path: target/hermes-e2e
@@ -4571,7 +4658,7 @@ jobs:
     needs: [test-selection]
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.mode != 'none' || needs.test-selection.outputs.docs_only != 'true') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -4586,7 +4673,7 @@ jobs:
       # package cache, keyed by bun.lock and the setup-bun pin above.
       - name: Cache Bun packages
         id: infra-3
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-1.4.5-${{ hashFiles('bun.lock') }}
@@ -4622,7 +4709,7 @@ jobs:
       # runs the whole contract once per Node major.
       - name: Install Node 20 for the SDK Node contract
         id: infra-4
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "20"
 
@@ -4631,7 +4718,7 @@ jobs:
 
       - name: Install Node 22 for the SDK Node contract
         id: infra-5
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -4656,7 +4743,7 @@ jobs:
     needs: [build-bins, test-selection]
     if: ${{ !cancelled() && needs.build-bins.result == 'success' && (github.event_name != 'pull_request' || needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.mode != 'none' || needs.test-selection.outputs.docs_only != 'true') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -4671,7 +4758,7 @@ jobs:
       # package cache, keyed by bun.lock and the setup-bun pin above.
       - name: Cache Bun packages
         id: infra-3
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-1.4.5-${{ hashFiles('bun.lock') }}
@@ -4694,7 +4781,7 @@ jobs:
       # or cargo cache is needed in this job.
       - name: Download built binaries
         id: infra-4
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pohunek-bins
           path: target/debug
@@ -4704,7 +4791,7 @@ jobs:
 
       - name: Download the Hermes package and its throwaway catalog
         id: infra-5
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: hermes-e2e-package
           path: target/hermes-e2e
@@ -4750,7 +4837,7 @@ jobs:
       # mold is Linux-only: keep the default linker on macOS runners.
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -4769,7 +4856,7 @@ jobs:
           bun-version: 1.4.5
 
       - name: Cache Bun packages
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ runner.arch }}-1.4.5-${{ hashFiles('bun.lock') }}
@@ -4829,7 +4916,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # `cargo audit` goes through the rustup proxy, which resolves the
       # rust-toolchain.toml pin in the repository root.
@@ -4870,7 +4957,7 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           # The file-size ratchet needs the merge base with the event's base.
@@ -4882,7 +4969,7 @@ jobs:
       # instead of skipping the job.
       - name: Download the prebuilt xtask
         id: infra-2
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: xtask-bin
           path: ${{ runner.temp }}/xtask-bin
@@ -5018,7 +5105,7 @@ jobs:
       # (#2774).
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -5078,7 +5165,7 @@ jobs:
     env:
       RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -5139,7 +5226,7 @@ jobs:
       contents: read
       actions: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         id: infra-1
         with:
           persist-credentials: false
@@ -5172,17 +5259,33 @@ jobs:
   # kit builds its vt100 daemon variant (round 3 of the review).
   terminal-vt100-fallback:
     name: terminal vt100 fallback (--no-default-features)
-    if: ${{ !cancelled() }}
+    needs: [test-selection, reuse]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.test-selection.result != 'success' || needs.test-selection.outputs.narrowed != 'true' || needs.test-selection.outputs.mode != 'none' || needs.test-selection.outputs.docs_only != 'true') && !contains(fromJSON(needs.reuse.outputs.skip || '[]'), 'terminal-vt100-fallback') }}
     runs-on: ubuntu-24.04 # not yet run on ubuntu-26.04 (#1731)
     permissions:
       contents: read
+    env:
+      RUSTFLAGS: -D warnings -C link-arg=-fuse-ld=mold
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Install mold linker
+        uses: ./.github/actions/setup-mold
+        timeout-minutes: 10
+        with:
+          version: ${{ env.MOLD_VERSION }}
+          sha256: ${{ env.MOLD_SHA256 }}
+
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: linux-bins
+          save-if: false
 
       - name: Refuse a Zig on PATH
         run: |
@@ -5196,7 +5299,7 @@ jobs:
       # pins the flipped default and is skipped here: the fallback build
       # reports vt100 by design (pinned by with_model_selects_the_requested_backend).
       - name: Test pohunek-terminal without default features
-        run: cargo test -p pohunek-terminal --no-default-features -- --skip new_reports_libghostty_in_its_snapshot_after_the_p3b_flip
+        run: cargo test --locked -p pohunek-terminal --no-default-features -- --skip new_reports_libghostty_in_its_snapshot_after_the_p3b_flip
 
       # The whole vt100 product builds without the library (LIBGHOSTTY_VT_DIR
       # is never set in this job): the CLI keeps the embedded agent skill —
@@ -5207,9 +5310,9 @@ jobs:
       - name: Build the vt100 product without default features
         run: |
           set -euo pipefail
-          cargo build -p pohunek-cli --no-default-features --features embed-agent-skill
-          cargo build -p pohunek-daemon --no-default-features
-          cargo build -p pohunek-plugin-kit --no-default-features --features daemon
+          cargo build --locked -p pohunek-cli --no-default-features --features embed-agent-skill
+          cargo build --locked -p pohunek-daemon --no-default-features
+          cargo build --locked -p pohunek-plugin-kit --no-default-features --features daemon
 
       # The worker and daemon scenarios run on the fallback model too: the
       # hub snapshot rows and the daemon screen/links boundary report vt100
@@ -5225,10 +5328,10 @@ jobs:
               exit 1
             fi
           done
-          cargo build -p pohunek-test-support --bin pohunek-test-reaper
-          cargo build -p pohunek-session-worker --no-default-features --bin pohunek-sessiond
-          cargo test -p pohunek-session-worker --no-default-features --test all output_snapshot::
-          cargo test -p pohunek-daemon --no-default-features --test all session_screen_links::
+          cargo build --locked -p pohunek-test-support --bin pohunek-test-reaper
+          cargo build --locked -p pohunek-session-worker --no-default-features --bin pohunek-sessiond
+          cargo test --locked -p pohunek-session-worker --no-default-features --test all output_snapshot::
+          cargo test --locked -p pohunek-daemon --no-default-features --test all session_screen_links::
 
       - name: Assert no product package has a ghostty crate in its tree
         run: |

@@ -517,21 +517,21 @@ def part_partition(index, total):
     return f"hash:{index}/{total}"
 
 
-def validate_part_union(heavy_tests, part_lists):
-    """Require the heavy part lists to partition `heavy_tests` exactly.
+def validate_part_union(expected_tests, part_lists, label="heavy"):
+    """Require the part lists to partition `expected_tests` exactly.
 
-    The parts' listed tests, unioned, must equal the heavy list, with none
+    The parts' listed tests, unioned, must equal `expected_tests`, with none
     in two parts: a part that silently dropped or duplicated a test would
     otherwise pass its own run.
     """
     counts = collections.Counter(test for tests in part_lists for test in tests)
     union = set(counts)
-    missing = heavy_tests - union
-    extra = union - heavy_tests
+    missing = expected_tests - union
+    extra = union - expected_tests
     overlap = {test for test, count in counts.items() if count != 1}
     if missing or extra or overlap:
         raise ValueError(
-            f"heavy partition failed: missing={sorted(missing)}, "
+            f"{label} partition failed: missing={sorted(missing)}, "
             f"extra={sorted(extra)}, overlap={sorted(overlap)}"
         )
 
@@ -1039,16 +1039,16 @@ def main():
     )
     parser.add_argument(
         "--part", default=None,
-        help="run heavy only: run one heavy part as K/N (for example 1/3), "
+        help="run heavy or run-macos only: run one part as K/N (for example 1/3), "
         "passed to nextest as `--partition hash:K/N`; the number of parts "
         "comes from the argument itself, never from a literal in this script",
     )
     parser.add_argument(
         "--parts", type=int, default=None,
-        help="check only: also prove that the heavy shard's N parts "
-        "(`--partition hash:K/N`) hold the heavy list exactly once; the "
-        "whole-tree check and this proof run before the narrowed check of "
-        "--selection, so they hold whatever the selection narrows",
+        help="check and check-macos only: also prove that the N parts "
+        "(`--partition hash:K/N`) hold the heavy or macOS lane list exactly once; "
+        "for check, the whole-tree check and this proof run before the narrowed "
+        "check of --selection, so they hold whatever the selection narrows",
     )
     args = parser.parse_args()
     if args.skip_owned_by is not None and args.action not in MACOS_RUN_SETS:
@@ -1057,15 +1057,15 @@ def main():
         parser.error("--selector and --report-dir apply to audit-sparse only")
     part = None
     if args.part is not None:
-        if args.action != "run" or args.shard != "heavy":
-            parser.error("--part applies to run heavy only")
+        if not ((args.action == "run" and args.shard == "heavy") or args.action == "run-macos"):
+            parser.error("--part applies to run heavy and run-macos only")
         try:
             part = parse_part(args.part)
         except ValueError as error:
             parser.error(str(error))
     if args.parts is not None:
-        if args.action != "check":
-            parser.error("--parts applies to check only")
+        if args.action not in ("check", "check-macos"):
+            parser.error("--parts applies to check and check-macos only")
         if args.parts < 1:
             parser.error(f"--parts is not a positive number of parts: {args.parts}")
     if args.action == "plan":
@@ -1117,22 +1117,34 @@ def main():
         if args.shard is not None:
             parser.error(f"{args.action} takes no shard")
         if args.action == "check-macos":
-            check_macos(archive, args.scope or "all")
+            check_macos(archive, args.scope or "all", args.parts)
             return
         if args.scope is not None:
             parser.error("--scope applies to check-macos only")
         whole = macos_run_expression(args.action, args.skip_owned_by)
         expression = whole
+        lane_mode = None
         if selection is not None:
             lane = lane_selection(selection)
-            if lane["mode"] == "none":
+            lane_mode = lane["mode"]
+            if lane_mode == "none":
                 print("test-partitions run-macos: the selection runs no test of the macOS lane")
                 return
-            if lane["mode"] == "packages":
+            if lane_mode == "packages":
                 expression = f"({expression}) and ({lane['filterset']})"
-        # A narrowed lane may hold none of a selected package's filtered tests.
-        run_nextest("macos", expression, archive,
-                    no_tests_pass=selection is not None and expression != whole)
+        partition = part_partition(*part) if part is not None else None
+        # A narrowed lane may hold none of a selected package's filtered tests
+        # (or a shard of a small narrowed lane may hold none).
+        run_nextest(
+            "macos",
+            expression,
+            archive,
+            no_tests_pass=(
+                selection is not None
+                and (expression != whole or (part is not None and lane_mode == "packages"))
+            ),
+            partition=partition,
+        )
     expressions = filters()
     if args.action == "check":
         if args.shard is not None:
@@ -1215,11 +1227,13 @@ def verify_coverage(expressions, archive, selection, plan):
     return universe, selections
 
 
-def check_macos(archive, scope):
+def check_macos(archive, scope, parts=None):
     """List the scope's tests from the archive; exit 1 unless their partition is exact.
 
     Only the groups that intersect the scope are listed: the tier group needs a
     tier package in scope, and a bucket needs one of its packages in scope.
+    With `parts`, also requires the lane's `parts` hash partitions
+    (`--partition hash:K/N`) to hold every lane test exactly once.
     """
     packages, scope_set = MACOS_SCOPES[scope]
     universe = inventory(scope_set, archive, "all", "macos")
@@ -1240,6 +1254,18 @@ def check_macos(archive, scope):
         f"macOS coverage OK: {len(universe)} tests selected exactly once "
         "(including ignored tests)"
     )
+    if parts is not None:
+        lane_tests = groups["lane"]
+        part_lists = [
+            inventory(LANE_SET, archive, "default", "macos", partition=part_partition(index, parts))
+            for index in range(1, parts + 1)
+        ]
+        try:
+            validate_part_union(lane_tests, part_lists, label="macOS lane")
+        except ValueError as error:
+            print(f"error: {error}", file=sys.stderr)
+            sys.exit(1)
+        print(f"macOS lane parts OK: {parts} parts hold {len(lane_tests)} tests exactly once")
 
 
 def unbucketed_ignored(ignored, buckets, allowed):

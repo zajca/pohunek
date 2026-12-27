@@ -253,8 +253,8 @@ this table and prints a note per check):
 | `rust` | `scripts/affected`, `cargo t -p <crate>` | — |
 | `sdk` | `bun install --frozen-lockfile`, `bun run typecheck`, `bun run lint`, `bun test`, `bun test sdk/ts/scripts` | `SDK workspace (macOS arm64)`, off macOS |
 | `scripts` | `python3 -m unittest discover -s scripts/tests -p 'test_*.py'` (one file: `-p test_<name>.py`); `test_claude_accounts.py` runs the Linux-only shell scenario `scripts/tests/claude-accounts-scenario.sh` against the Claude package's `claude-accounts` and its wrapper | — |
-| `macos-lint` | `scripts/darwin-check` | `platform contracts (arm64)` |
-| `native` | `cargo build --locked -p pohunek-daemon -p pohunek-session-worker -p pohunek-cli --bins -p pohunek-test-support --bin pohunek-test-reaper`, then on Linux `POHUNEK_SYSTEMD_E2E=1 cargo test <suite> --ignored --test-threads 1 --skip privileged_` for each `<suite>` of `-p pohunek-platform --test all -- systemd::`, `-p pohunek-daemon --test all -- systemd_durable_worker::`, `-p pohunek-cli --test all -- service_systemd::`, `-p pohunek-cli-daemon-tests --test all -- setup_host_native::`, `-p pohunek-cli-daemon-tests --test all -- setup_host::`, `-p pohunek-daemon --test all -- supervised_lifecycle::`, `-p pohunek-cli --test all -- service_upgrade::`, then `POHUNEK_SYSTEMD_E2E=1 cargo test -p pohunek-cli --test all -- --test-threads 1 service_config_migration::` (no `--ignored`: its tests run in every lane, and here they get the real bus); on macOS `cargo test --locked -p` each of `pohunek-platform`, `pohunek-daemon`, `pohunek-cli`, `pohunek-cli-daemon-tests` | the other OS's suites, as a `ci-only` row: `platform contracts (arm64)` or `real systemd supervision` |
+| `macos-lint` | `scripts/darwin-check` | `platform contracts (1/3..3/3, arm64)` |
+| `native` | `cargo build --locked -p pohunek-daemon -p pohunek-session-worker -p pohunek-cli --bins -p pohunek-test-support --bin pohunek-test-reaper`, then on Linux `POHUNEK_SYSTEMD_E2E=1 cargo test <suite> --ignored --test-threads 1 --skip privileged_` for each `<suite>` of `-p pohunek-platform --test all -- systemd::`, `-p pohunek-daemon --test all -- systemd_durable_worker::`, `-p pohunek-cli --test all -- service_systemd::`, `-p pohunek-cli-daemon-tests --test all -- setup_host_native::`, `-p pohunek-cli-daemon-tests --test all -- setup_host::`, `-p pohunek-daemon --test all -- supervised_lifecycle::`, `-p pohunek-cli --test all -- service_upgrade::`, then `POHUNEK_SYSTEMD_E2E=1 cargo test -p pohunek-cli --test all -- --test-threads 1 service_config_migration::` (no `--ignored`: its tests run in every lane, and here they get the real bus); on macOS `cargo test --locked -p` each of `pohunek-platform`, `pohunek-daemon`, `pohunek-cli`, `pohunek-cli-daemon-tests` | the other OS's suites, as a `ci-only` row: `platform contracts (1/3..3/3, arm64)` or `real systemd supervision` |
 
 Final gates: run the applicable set once, on the final revision, before
 calling the change done: the "Core gate set" of the
@@ -274,8 +274,10 @@ at the `.bun-version` pin (`--path sdk` prints the installer). The system
 the launchd `gui/<uid>` domain as `launchd-gui-domain`; run it, and the
 launchd suites, from the logged-in GUI session, because an SSH-only session
 has no such domain. The `macos-lint` rows are `not-applicable` there:
-`scripts/darwin-check` lints natively. The `platform contracts (arm64)` CI job
-runs the `dev-bootstrap` scenarios and this native check on the macOS runner.
+`scripts/darwin-check` lints natively. The `build macOS tests (arm64)` CI job
+runs the `dev-bootstrap` scenarios and this native check on the macOS runner,
+and the three `platform contracts (1/3..3/3, arm64)` shard jobs run the lane
+tests from its archive.
 The `macOS tier packages (arm64)` job runs the macOS tests of the packages the
 lane does not, on main and nightly only; `scripts/test-partitions` documents
 the selections. The `worker + platform contracts (aarch64-linux)` job
@@ -315,7 +317,8 @@ that path too.
   `doctests`, `build bins (pohunekd + pohunek-sessiond + pohunek)`,
   `SDK workspace checks (typecheck, lint, unit tests, pack contract)`,
   `SDK workspace`, `cargo-audit (RustSec advisories)`,
-  `cargo-shear (unused dependencies)`, `platform contracts (arm64)`,
+  `cargo-shear (unused dependencies)`, `build macOS tests (arm64)`,
+  `platform contracts (1/3..3/3, arm64)`,
   `worker + platform contracts (aarch64-linux)`, `macOS tier packages (arm64)`,
   `macOS release daemon build (macos-15)`,
   `pinned Hermes compatibility (macOS arm64, model-free)`, and the
@@ -413,7 +416,8 @@ ubuntu-26.04` pin marks those jobs).
 
 ### When the macOS lanes run
 
-The macOS jobs of `ci.yml` — `platform contracts (arm64)`, `macOS release
+The macOS jobs of `ci.yml` — `build macOS tests (arm64)`,
+`platform contracts (1/3..3/3, arm64)`, `macOS release
 daemon build (macos-15)`, `macOS package install and upgrade (macos-15)`,
 `pinned Hermes compatibility (macOS arm64, model-free)` and
 `SDK workspace (macOS arm64)` — run on every push to `main`, every nightly

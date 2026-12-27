@@ -22,6 +22,7 @@ runs:
       uses: ./.github/actions/setup-uv
       with:
         enable-cache: true
+        cache-dependency-glob: .github/actions/hermes-test-python/action.yml
 
     # The workflow-level CI_RETRY_* values (documented in ci.yml) flow in
     # through the caller's environment: composite steps accept no defaults.

@@ -152,18 +152,29 @@ class ReuseJunitDownloadTests(unittest.TestCase):
         # must carry its own run's bytes, not the newest run's.
         self.write_record({
             "fast-tests": {"run_id": 666, "names": ["tests (core, fast)"]},
-            "platform-contracts": {"run_id": 777, "names": ["platform contracts (arm64)"]},
+            "platform-contracts": {
+                "run_id": 777,
+                "names": [
+                    "platform contracts (1/3, arm64)",
+                    "platform contracts (2/3, arm64)",
+                    "platform contracts (3/3, arm64)",
+                ],
+            },
         })
         self.write_fixture({
             "artifacts": {
                 "666": [{"name": "nextest-junit-fast", "id": 11}],
                 "777": [{"name": "nextest-junit-fast", "id": 12},
-                        {"name": "macos-lane-junit", "id": 13}],
+                        {"name": "macos-lane-junit-1", "id": 13},
+                        {"name": "macos-lane-junit-2", "id": 14},
+                        {"name": "macos-lane-junit-3", "id": 15}],
             },
             "artifact_zips": {
                 "11": report_zip("from-666"),
                 "12": report_zip("from-777"),
-                "13": report_zip("lane-from-777"),
+                "13": report_zip("lane-1-from-777"),
+                "14": report_zip("lane-2-from-777"),
+                "15": report_zip("lane-3-from-777"),
             },
         })
         result = self.run_script()
@@ -172,10 +183,11 @@ class ReuseJunitDownloadTests(unittest.TestCase):
             "from-666",
             (self.dest / "nextest-junit-fast" / "junit.xml").read_text(),
         )
-        self.assertIn(
-            "lane-from-777",
-            (self.dest / "macos-lane-junit" / "junit.xml").read_text(),
-        )
+        for part in (1, 2, 3):
+            self.assertIn(
+                f"lane-{part}-from-777",
+                (self.dest / f"macos-lane-junit-{part}" / "junit.xml").read_text(),
+            )
 
     def test_jobs_the_record_does_not_name_are_never_touched(self):
         # The record names only `fast-tests`; the untouched `macos-lane-junit`
@@ -354,7 +366,7 @@ class ReuseJunitWiringTests(unittest.TestCase):
         self.assertIn("needs.reuse.outputs.tree", body)
         self.assertIn("ci-reuse-${{ needs.reuse.outputs.tree }}", body)
         self.assertIn("scripts/ci-reuse-junit", body)
-        self.assertIn("actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093", body)
+        self.assertIn("actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", body)
         reused = body.index("scripts/ci-reuse-junit")
         own = body.index("Download the run's JUnit reports")
         self.assertLess(
