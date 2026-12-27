@@ -1027,6 +1027,11 @@ fn attach_sandbox_files(
                 field: "sandbox.file.source",
                 reason: "could not be read from the verified package",
             })?;
+        let text = std::str::from_utf8(&bytes).map_err(|_error| DefinitionError::Field {
+            field: "sandbox.file.source",
+            reason: "must be valid UTF-8",
+        })?;
+        super::sandbox::validate_placeholders(text, "sandbox.file.source")?;
         contents.insert(entry.source().to_owned(), bytes);
     }
     Ok(definition.with_sandbox_files(contents))

@@ -5509,7 +5509,10 @@ impl SessionRegistry {
             None => None,
         };
         let snapshot = ResumeSnapshot {
-            program: resolved.program().to_owned(),
+            program: sandbox
+                .as_deref()
+                .and_then(|start| start.guest_program.clone())
+                .unwrap_or_else(|| resolved.program().to_owned()),
             args: resolved.snapshot_args(),
             native,
             launch_binding: resolved.definition.launch_pin(),
@@ -5538,26 +5541,19 @@ impl SessionRegistry {
             (sandbox.as_deref_mut(), resolved.definition.sandbox())
         {
             let host = self.sandbox_host().ok_or_else(sandbox::not_startable)?;
-            let kind = match &create_request {
-                Some(_) => LaunchKind::Create,
-                None => LaunchKind::Resume,
-            };
-            let (guest_files, hook_root_args, guest_env) = sandbox_create::build_guest_launch(
+            let assigned_argv = assigned
+                .as_ref()
+                .map_or(&[][..], |(_, argv)| argv.as_slice());
+            sandbox_create::apply_guest_launch(
+                host.as_ref(),
                 id,
-                kind,
+                start,
                 &resolved.definition,
                 recipe,
-                host.home(),
-                start.login_context.as_ref(),
                 &launch_cwd,
                 &snapshot.args,
+                assigned_argv,
             )?;
-            host.write_guest_files(&id.0, &guest_files)?;
-            let mut guest_args = resolved.definition.default_args().to_vec();
-            guest_args.extend(recipe.args().iter().cloned());
-            guest_args.extend(hook_root_args);
-            start.guest_args = guest_args;
-            start.guest_env = guest_env;
             launch_input::LaunchInputs {
                 env: LaunchEnv::default(),
                 root_args: Vec::new(),
@@ -5619,6 +5615,7 @@ impl SessionRegistry {
             assigned
                 .as_ref()
                 .map_or(&[][..], |(_, argv)| argv.as_slice()),
+            sandbox.as_deref().and_then(|s| s.guest_program.as_deref()),
             params.input.clone(),
         )?;
         if let (Some(start), true) = (sandbox.as_deref_mut(), plan.prompt_in_argv) {

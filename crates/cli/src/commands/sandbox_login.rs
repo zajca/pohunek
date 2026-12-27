@@ -72,7 +72,7 @@ impl RemoveArgs {
 
 /// Arguments of `sandbox login add`.
 #[derive(Debug, clap::Args)]
-#[command(group = clap::ArgGroup::new("source").required(true).args(["api_key", "gateway", "claude_subscription", "openai_plan"]))]
+#[command(group = clap::ArgGroup::new("source").required(true).args(["api_key", "gateway", "claude_subscription", "openai_plan", "from_package"]))]
 #[expect(clippy::struct_excessive_bools, reason = "one field per command flag")]
 pub(crate) struct AddArgs {
     /// Name of the login.
@@ -92,6 +92,9 @@ pub(crate) struct AddArgs {
     /// Use the `ChatGPT` plan of the owner's account.
     #[arg(long)]
     openai_plan: bool,
+    /// Propose a login from an installed runtime package's `[[sandbox.proposal]]`.
+    #[arg(long, value_name = "RUNTIME", conflicts_with_all = ["origin", "protocol", "no_key", "accept_claude_terms_risk"])]
+    from_package: Option<String>,
     /// Accept the Claude subscription terms without the typed prompt.
     // The other sources are named as conflicts instead of a requirement: a
     // requirement on a member of the exclusive source group is not reported
@@ -99,10 +102,10 @@ pub(crate) struct AddArgs {
     #[arg(long, conflicts_with_all = ["api_key", "gateway", "openai_plan"])]
     accept_claude_terms_risk: bool,
     /// Protocol the provider speaks.
-    #[arg(long, value_enum, conflicts_with_all = ["claude_subscription", "openai_plan"], required_unless_present_any = ["claude_subscription", "openai_plan"])]
+    #[arg(long, value_enum, conflicts_with_all = ["claude_subscription", "openai_plan"], required_unless_present_any = ["claude_subscription", "openai_plan", "from_package"])]
     protocol: Option<CliProtocol>,
     /// Model the login may use; repeat for more.
-    #[arg(long = "model", value_name = "MODEL", required_unless_present_any = ["claude_subscription", "openai_plan"])]
+    #[arg(long = "model", value_name = "MODEL", required_unless_present_any = ["claude_subscription", "openai_plan", "from_package"])]
     models: Vec<String>,
     /// Extra route the login may reach, as `METHOD /path`; repeat for more.
     #[arg(long = "path", value_name = "ROUTE")]
@@ -246,6 +249,7 @@ async fn run_add(host: &str, paths: &Paths, args: AddArgs) -> Result<ExitCode, C
         secret: None,
         expect: None,
         accept_claude_terms_risk: false,
+        from_package: args.from_package.clone(),
     };
 
     let is_claude = params.source == SandboxLoginSource::ClaudeSubscription;
@@ -382,9 +386,11 @@ fn source_of(args: &AddArgs) -> Result<SandboxLoginSource, CliError> {
         Ok(SandboxLoginSource::ClaudeSubscription)
     } else if args.openai_plan {
         Ok(SandboxLoginSource::OpenaiPlan)
+    } else if args.from_package.is_some() {
+        Ok(SandboxLoginSource::ApiKey)
     } else {
         Err(usage(
-            "pass one of --api-key, --gateway, --claude-subscription or --openai-plan",
+            "pass one of --api-key, --gateway, --claude-subscription, --openai-plan or --from-package",
         ))
     }
 }
@@ -1047,6 +1053,7 @@ mod tests {
             gateway: Some("https://gw.example.com".to_owned()),
             claude_subscription: false,
             openai_plan: false,
+            from_package: None,
             accept_claude_terms_risk: false,
             protocol: Some(CliProtocol::OpenaiResponses),
             models: vec!["gpt-5".to_owned()],

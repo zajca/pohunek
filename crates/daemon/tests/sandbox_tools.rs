@@ -1319,6 +1319,7 @@ async fn save_gateway_login(
         secret: None,
         expect: None,
         accept_claude_terms_risk: false,
+        from_package: None,
     };
     let proposed: protocol::SandboxLoginAddResult =
         call(local, method::SANDBOX_LOGIN_ADD, json!(propose_params)).await;

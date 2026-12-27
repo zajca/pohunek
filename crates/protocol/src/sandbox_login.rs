@@ -220,6 +220,11 @@ pub struct SandboxLoginAddParams {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
     pub accept_claude_terms_risk: bool,
+    /// Resolve origin, protocol and extra paths from a runtime package's
+    /// `[[sandbox.proposal]]` entry instead of explicit flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub from_package: Option<String>,
 }
 
 /// What adding a login would do, before the owner confirms it.
@@ -409,6 +414,7 @@ mod tests {
             secret: Some(SandboxSecret::new("sk-abc_DEF.123").expect("valid secret")),
             expect: Some("digest".to_owned()),
             accept_claude_terms_risk: true,
+            from_package: None,
         };
         let json = serde_json::to_string(&params).expect("params serialize");
         let back: SandboxLoginAddParams = serde_json::from_str(&json).expect("params deserialize");

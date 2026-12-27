@@ -122,15 +122,21 @@ impl SessionRegistry {
         let launch = sandbox_host.resume(&id.0, login).await?;
         let recorded_native = info.native_session_id.clone();
         let guest_program = match recipe {
-            Some(recipe) => Some(
-                sandbox_host
-                    .resolve_program_path(
-                        resolved.definition.runtime_id().as_str(),
-                        recipe.programs(),
-                    )?
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
+            Some(recipe) => {
+                if std::path::Path::new(&binding.program).is_absolute() {
+                    Some(binding.program.clone())
+                } else {
+                    Some(
+                        sandbox_host
+                            .resolve_program_path(
+                                resolved.definition.runtime_id().as_str(),
+                                recipe.programs(),
+                            )?
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                }
+            }
             None => None,
         };
         let mut warnings = info.warnings;
@@ -183,6 +189,7 @@ impl SessionRegistry {
                 guest_args: Vec::new(),
                 guest_env: Vec::new(),
                 login_context,
+                launch_kind: crate::integration::launch_input::LaunchKind::Resume,
             })),
         };
         let revision = self.inner.profiles.revision_of(&resolved)?;

@@ -103,6 +103,24 @@ pub(super) fn handle_login_add(request: &Request, state: &DaemonState) -> Respon
     let Some(host) = state.sessions.sandbox_host() else {
         return error_value(request, sandbox_unavailable_for_login());
     };
+    let params = if let Some(runtime_name) = params.from_package.clone() {
+        let Ok(runtime_id) = protocol::RuntimeId::parse(&runtime_name) else {
+            return error_value(
+                request,
+                ProtocolError::bad_request(format!("`{runtime_name}` is not a valid runtime id")),
+            );
+        };
+        let definition = match state.sessions.profiles().runtimes().resolve_id(&runtime_id) {
+            Ok(definition) => definition,
+            Err(error) => return error_value(request, error),
+        };
+        match crate::sandbox_host::login::apply_package_proposal(params, &definition) {
+            Ok(resolved) => resolved,
+            Err(error) => return error_value(request, error),
+        }
+    } else {
+        params
+    };
     match crate::sandbox_host::login::add(&host.logins_dir(), params) {
         Ok(result) => ok_value(request, &result),
         Err(error) => error_value(request, error),

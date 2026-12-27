@@ -251,7 +251,7 @@ pub(super) const RUNTIME_FEATURES: &[RuntimeFeature] = &[
     },
     RuntimeFeature {
         id: "sandbox-recipe-v1",
-        since: "0.50.0",
+        since: "0.51.0",
     },
 ];
 

@@ -41,7 +41,7 @@ pub const PROGRAM_ROOTS: &[&str] = &[
 const SYSTEM_PROGRAM_PARENTS: &[&str] = &["/usr/lib", "/usr/local/lib", "/opt"];
 
 /// Known tool folders below the owner's home that may hold an agent's program.
-const HOME_TOOL_ROOTS: &[&str] = &[
+pub const HOME_TOOL_ROOTS: &[&str] = &[
     ".nvm",
     ".bun",
     ".cargo",
@@ -368,6 +368,18 @@ impl SandboxRecipe {
     #[must_use]
     pub fn accepts_login(&self, source: Source, protocol: Protocol) -> bool {
         self.login_rule(source, protocol).is_some()
+    }
+
+    /// Whether `rule`, the recipe's fixed `args`, or any loaded static
+    /// `[[sandbox.file]]` references `{model}`.
+    #[must_use]
+    pub fn needs_model(&self, rule: &SandboxLoginRule) -> bool {
+        rule.needs_model()
+            || self.args.iter().any(|arg| arg.contains("{model}"))
+            || self
+                .file_contents
+                .values()
+                .any(|bytes| std::str::from_utf8(bytes).is_ok_and(|text| text.contains("{model}")))
     }
 }
 
@@ -795,7 +807,10 @@ fn validate_env_name(name: &str) -> Result<(), DefinitionError> {
 
 /// Rejects any `{...}` placeholder outside [`ALLOWED_PLACEHOLDERS`] and any
 /// unmatched brace.
-fn validate_placeholders(value: &str, name: &'static str) -> Result<(), DefinitionError> {
+pub(super) fn validate_placeholders(
+    value: &str,
+    name: &'static str,
+) -> Result<(), DefinitionError> {
     let mut rest = value;
     while let Some(open) = rest.find(['{', '}']) {
         if rest.as_bytes()[open] == b'}' {

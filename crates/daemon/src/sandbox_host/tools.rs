@@ -25,7 +25,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::probe::PROBE;
 use super::{create_private_directory, unavailable, Budget, SandboxHost, Work};
-use crate::agent::host::{is_allowed_program_root, SandboxProgram, PROGRAM_ROOTS};
+use crate::agent::host::{is_allowed_program_root, SandboxProgram, HOME_TOOL_ROOTS, PROGRAM_ROOTS};
 
 /// What the last build of tool disks left out, in their directory.
 pub(super) const NOTES: &str = "left-out.json";
@@ -1568,10 +1568,42 @@ impl SandboxHost {
         let directory = self.config.directory.join(TOOLS);
         create_private_directory(&directory)
             .map_err(|error| unavailable(&error.to_string(), "run `pohunek doctor`"))?;
+        let linked_root = source.folders[0].0.clone();
+        let linked_allowed = self.part_limit(budget);
+        let linked_backstop = backstop_limit(budget, linked_allowed);
+        let linked_targets = tokio::time::timeout(
+            linked_backstop,
+            tokio::task::spawn_blocking(move || {
+                let mut found = places_on_the_way(&linked_root);
+                found.extend(linked_places(
+                    &linked_root,
+                    Deadline::after(linked_allowed),
+                )?);
+                Ok::<_, io::Error>(found)
+            }),
+        )
+        .await
+        .map_err(|_elapsed| {
+            agent_unsupported(format!(
+                "scanning links in the program directory for `{runtime_id}` timed out"
+            ))
+        })?
+        .map_err(|error| {
+            agent_unsupported(format!(
+                "scanning links in the program directory for `{runtime_id}` failed: {error}"
+            ))
+        })?
+        .map_err(|error| {
+            agent_unsupported(format!(
+                "scanning links in the program directory for `{runtime_id}` failed: {error}"
+            ))
+        })?;
         let excluded = {
             let home = self.config.home.clone();
+            let mut all = excluded_places(&home);
+            all.extend(linked_targets);
             Excluded {
-                all: Arc::from(excluded_places(&home)),
+                all: Arc::from(all),
                 below: Arc::from(Vec::new()),
             }
         };
@@ -2092,9 +2124,17 @@ fn check_resolved_program_root(
             || (resolved_root.starts_with(&canonical_parent) && resolved_root != canonical_parent)
     });
     let in_allowed_home = declared_root.strip_prefix("~/").is_some_and(|rest| {
-        let expected = canonical_home.join(rest);
-        resolved_root.starts_with(&expected)
-            || fs::canonicalize(&expected).is_ok_and(|c| resolved_root.starts_with(&c))
+        let rest_path = Path::new(rest);
+        let expected = canonical_home.join(rest_path);
+        PROGRAM_ROOTS
+            .iter()
+            .chain(HOME_TOOL_ROOTS.iter())
+            .any(|allowed| {
+                let allowed_dir = canonical_home.join(allowed);
+                rest_path.starts_with(allowed)
+                    && resolved_root.starts_with(&allowed_dir)
+                    && resolved_root.starts_with(&expected)
+            })
     });
     if !in_allowed_system && !in_allowed_home {
         return Err(format!(
@@ -2102,10 +2142,6 @@ fn check_resolved_program_root(
             resolved_root.display()
         ));
     }
-    let exempted_parent = program_root_match.and_then(|allowed| {
-        let first = Path::new(allowed).components().next()?;
-        Some(canonical_home.join(first))
-    });
     let secrets = SECRETS
         .iter()
         .map(|name| canonical_home.join(name))
@@ -2113,7 +2149,13 @@ fn check_resolved_program_root(
         .chain(moved_secrets());
     for secret in secrets {
         let secret = fs::canonicalize(&secret).unwrap_or_else(|_missing| secret.clone());
-        if exempted_parent.as_deref() == Some(secret.as_path()) {
+        let exempted = program_root_match.is_some_and(|allowed| {
+            let allowed_dir = canonical_home.join(allowed);
+            resolved_root.starts_with(&allowed_dir)
+                && allowed_dir.starts_with(&secret)
+                && allowed_dir != secret
+        });
+        if exempted {
             continue;
         }
         if resolved_root.starts_with(&secret) || secret.starts_with(resolved_root) {

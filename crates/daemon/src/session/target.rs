@@ -1965,18 +1965,33 @@ pub(super) fn build_launch_command(
     opts: &LaunchOpts,
     root_args: &[String],
     native_args: &[String],
+    guest_program: Option<&str>,
     initial_input: Option<String>,
 ) -> Result<LaunchCommandPlan, ProtocolError> {
     // Shell carries no agent-hook handshake, but it does carry the universal
     // `POHUNEK_SESSION_ID` marker (see `session_pty_env`) so a `pohunek attach`
     // launched inside it is still caught as a self-feeding loop.
-    let mut command = match &resolved.profile {
-        // A host profile overrides the launch program/args; build via the shared
-        // PATH-resolving primitive (the same one a bare runtime launches with). When the
-        // options carry a validated program, that exact path bypasses resolution.
-        Some(profile) => build_pty_command(&profile.program, profile.args.clone(), opts)?,
-        // A bare base kind launches its definition's program and arguments.
-        None => host::launch_command(runtimes, &resolved.definition, opts)?,
+    let mut command = if let Some(program) = guest_program {
+        LaunchCommand {
+            program: program.to_owned(),
+            args: resolved.definition.default_args().to_vec(),
+            env: opts.env_extra.clone(),
+            cwd: opts.cwd.clone(),
+            cols: opts.cols,
+            rows: opts.rows,
+            runtime_version: None,
+            worker_file: None,
+            sandbox: None,
+        }
+    } else {
+        match &resolved.profile {
+            // A host profile overrides the launch program/args; build via the shared
+            // PATH-resolving primitive (the same one a bare runtime launches with). When the
+            // options carry a validated program, that exact path bypasses resolution.
+            Some(profile) => build_pty_command(&profile.program, profile.args.clone(), opts)?,
+            // A bare base kind launches its definition's program and arguments.
+            None => host::launch_command(runtimes, &resolved.definition, opts)?,
+        }
     };
     command.args = super::resume::without_trusted_args(&command.args, &resolved.definition);
     command.args.extend_from_slice(root_args);

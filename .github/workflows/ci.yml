@@ -1921,6 +1921,8 @@ jobs:
               - 'crates/daemon/src/session/sandbox*.rs'
               - 'crates/daemon/src/session/sandbox/**'
               - 'crates/daemon/src/api/handler/sandbox.rs'
+              - 'crates/daemon/src/agent/host/sandbox.rs'
+              - 'runtime-packages/**'
               - 'scripts/sandbox-vm.pin.toml'
               - 'scripts/fetch-sandbox-vm'
               - 'scripts/build-libghostty-vt'

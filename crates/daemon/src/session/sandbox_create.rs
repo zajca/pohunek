@@ -75,6 +75,8 @@ pub(super) struct SandboxStart {
     pub(super) guest_env: Vec<(String, String)>,
     /// Login metadata selected for recipe rendering (never holds a secret).
     pub(super) login_context: Option<SandboxLoginContext>,
+    /// Whether this launch creates a new session or resumes an existing one.
+    pub(super) launch_kind: LaunchKind,
 }
 
 /// Non-secret facts about the login chosen for a recipe launch.
@@ -243,7 +245,7 @@ fn render_recipe_env(
                 Some("choose a login matching this agent's recipe with --login".to_owned()),
             )
         })?;
-    if rule.needs_model() && login.model.is_none() {
+    if recipe.needs_model(rule) && login.model.is_none() {
         return Err(ProtocolError::new(
             ErrorClass::Daemon,
             SANDBOX_LOGIN_REFUSED_CODE,
@@ -342,9 +344,14 @@ fn resolve_guest_file_placeholders(value: &str) -> String {
 ///
 /// Returns an error if the recipe login rule fails, a hook contributor refuses
 /// the launch, or a declared static guest file is missing or not UTF-8.
-/// Rendered files, root arguments and environment pairs for one sandboxed
-/// agent launch.
-pub(super) type GuestLaunch = (Vec<GuestFile>, Vec<String>, Vec<(String, String)>);
+/// Rendered files, hook root arguments, recipe arguments and environment pairs
+/// for one sandboxed agent launch.
+pub(super) struct GuestLaunch {
+    pub(super) files: Vec<GuestFile>,
+    pub(super) root_args: Vec<String>,
+    pub(super) recipe_args: Vec<String>,
+    pub(super) env: Vec<(String, String)>,
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -427,13 +434,62 @@ pub(super) fn build_guest_launch(
         });
     }
 
-    for entry in recipe.first_run() {
-        if let Some(guest_file) = read_first_run_file(home, entry) {
-            files.push(guest_file);
+    if kind == LaunchKind::Create {
+        for entry in recipe.first_run() {
+            if let Some(guest_file) = read_first_run_file(home, entry) {
+                files.push(guest_file);
+            }
         }
     }
 
-    Ok((files, root_args, env))
+    let recipe_args = recipe
+        .args()
+        .iter()
+        .map(|arg| render_placeholders(arg, &base_url, model, workdir))
+        .collect();
+
+    Ok(GuestLaunch {
+        files,
+        root_args,
+        recipe_args,
+        env,
+    })
+}
+
+/// Writes the rendered guest files for `start` and populates its launch args
+/// and environment pairs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bridges SessionRegistry::create_spec and build_guest_launch without growing session/mod.rs"
+)]
+pub(super) fn apply_guest_launch(
+    host: &crate::sandbox_host::SandboxHost,
+    id: &SessionId,
+    start: &mut SandboxStart,
+    definition: &RuntimeDefinition,
+    recipe: &SandboxRecipe,
+    launch_cwd: &Path,
+    frozen_args: &[String],
+    assigned_argv: &[String],
+) -> Result<(), ProtocolError> {
+    let g = build_guest_launch(
+        id,
+        start.launch_kind,
+        definition,
+        recipe,
+        host.home(),
+        start.login_context.as_ref(),
+        launch_cwd,
+        frozen_args,
+    )?;
+    host.write_guest_files(&id.0, &g.files)?;
+    let mut guest_args = definition.default_args().to_vec();
+    guest_args.extend(g.recipe_args);
+    guest_args.extend(g.root_args);
+    guest_args.extend(assigned_argv.iter().cloned());
+    start.guest_args = guest_args;
+    start.guest_env = g.env;
+    Ok(())
 }
 
 fn unavailable(message: impl Into<String>, remedy: &str) -> ProtocolError {
@@ -749,6 +805,7 @@ impl SessionRegistry {
                 guest_args: Vec::new(),
                 guest_env: Vec::new(),
                 login_context,
+                launch_kind: LaunchKind::Create,
             })),
         })
     }

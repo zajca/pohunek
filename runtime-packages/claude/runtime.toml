@@ -134,19 +134,19 @@ exec = "versions"
 [[sandbox.login]]
 source = "claude-subscription"
 base = "origin"
-env = { ANTHROPIC_BASE_URL = "{base_url}", CLAUDE_CODE_OAUTH_TOKEN = "{placeholder}", DISABLE_UPDATES = "1", DISABLE_INSTALLATION_CHECKS = "1" }
+env = { ANTHROPIC_BASE_URL = "{base_url}", CLAUDE_CODE_OAUTH_TOKEN = "{placeholder}", DISABLE_UPDATES = "1", DISABLE_INSTALLATION_CHECKS = "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1" }
 
 [[sandbox.login]]
 source = "api-key"
 protocol = "anthropic"
 base = "origin"
-env = { ANTHROPIC_BASE_URL = "{base_url}", ANTHROPIC_API_KEY = "{placeholder}", DISABLE_UPDATES = "1", DISABLE_INSTALLATION_CHECKS = "1" }
+env = { ANTHROPIC_BASE_URL = "{base_url}", ANTHROPIC_API_KEY = "{placeholder}", DISABLE_UPDATES = "1", DISABLE_INSTALLATION_CHECKS = "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1" }
 
 [[sandbox.login]]
 source = "gateway"
 protocol = "anthropic"
 base = "origin"
-env = { ANTHROPIC_BASE_URL = "{base_url}", ANTHROPIC_AUTH_TOKEN = "{placeholder}", DISABLE_UPDATES = "1", DISABLE_INSTALLATION_CHECKS = "1" }
+env = { ANTHROPIC_BASE_URL = "{base_url}", ANTHROPIC_AUTH_TOKEN = "{placeholder}", DISABLE_UPDATES = "1", DISABLE_INSTALLATION_CHECKS = "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1" }
 
 [[sandbox.first_run]]
 file = ".claude.json"

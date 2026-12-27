@@ -85,6 +85,76 @@ const CLAUDE_SUBSCRIPTION_PATHS: &[(&str, &str)] = &[
 /// Prefix of the digest domain separator.
 const DIGEST_DOMAIN: &[u8] = b"pohunek-sandbox-login-v1\0";
 
+/// Applies a matching `[[sandbox.proposal]]` entry from `definition` to a
+/// `sandbox.login.add` request without storing anything until the owner
+/// confirms the returned proposal digest (rows E7, E8).
+///
+/// # Errors
+///
+/// Returns `bad_request` when conflicting flags are combined with
+/// `from_package`, or `sandbox_login_refused` when the runtime has no matching
+/// proposal.
+pub(crate) fn apply_package_proposal(
+    mut params: SandboxLoginAddParams,
+    definition: &crate::agent::host::RuntimeDefinition,
+) -> Result<SandboxLoginAddParams, ProtocolError> {
+    if params.origin.is_some()
+        || params.protocol.is_some()
+        || params.no_key
+        || !matches!(params.source, SandboxLoginSource::ApiKey)
+    {
+        return Err(ProtocolError::bad_request(
+            "--from-package cannot be combined with --origin, --protocol, --no-key or another login source",
+        ));
+    }
+    let Some(recipe) = definition.sandbox() else {
+        return Err(refused_error(
+            &format!(
+                "runtime `{}` declares no [sandbox] recipe",
+                definition.runtime_id().as_str()
+            ),
+            "pass --api-key or --gateway directly",
+        ));
+    };
+    let proposals = recipe.proposals();
+    let proposal = match proposals.iter().find(|p| p.name() == params.name) {
+        Some(found) => found,
+        None if proposals.len() == 1 => &proposals[0],
+        None if proposals.is_empty() => {
+            return Err(refused_error(
+                &format!(
+                    "runtime `{}` declares no [[sandbox.proposal]] entry",
+                    definition.runtime_id().as_str()
+                ),
+                "pass --api-key or --gateway directly",
+            ));
+        }
+        None => {
+            let names = proposals
+                .iter()
+                .map(crate::agent::host::SandboxProposal::name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(refused_error(
+                &format!(
+                    "runtime `{}` has no login proposal named `{}` (available: {names})",
+                    definition.runtime_id().as_str(),
+                    params.name
+                ),
+                "pass one of the listed proposal names",
+            ));
+        }
+    };
+    params.source = SandboxLoginSource::ApiKey;
+    params.origin = Some(proposal.origin().to_owned());
+    params.protocol = Some(wire_protocol(proposal.protocol()));
+    if params.extra_paths.is_empty() {
+        params.extra_paths = proposal.paths().to_vec();
+    }
+    params.from_package = None;
+    Ok(params)
+}
+
 /// Adds one sandbox login, asking the owner to confirm the resolved origin
 /// before anything is written.
 ///
@@ -1267,6 +1337,7 @@ mod tests {
             secret: None,
             expect: None,
             accept_claude_terms_risk: false,
+            from_package: None,
         }
     }
 
