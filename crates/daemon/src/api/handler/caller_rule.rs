@@ -114,11 +114,13 @@ pub(super) fn caller_rule(name: &str) -> Option<CallerRule> {
         | method::PACKAGE_SETUP_RESOLVE
         | method::SANDBOX_SETUP
         | method::SANDBOX_TAKE
+        | method::SANDBOX_LOGIN_LIST
+        | method::SANDBOX_LOGIN_REMOVE
         | method::SESSION_REMOVE_DISCARDING_WORK
         | method::PROJECT_SET_SANDBOX
         | method::PROJECT_HOOK_SCRIPTS => CallerRule::OwnerOnly,
         method::SESSION_MOVE | method::SESSION_MOVE_CANCEL => CallerRule::OwnerOrSelf,
-        method::PROJECT_ANSWER_HOOKS => CallerRule::OwnerTerminal,
+        method::PROJECT_ANSWER_HOOKS | method::SANDBOX_LOGIN_ADD => CallerRule::OwnerTerminal,
         method::PACKAGE_INSTALL
         | method::PACKAGE_LINK
         | method::PACKAGE_SET_ENABLED

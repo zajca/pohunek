@@ -20,6 +20,7 @@ mod error;
 mod hermes_integration;
 mod hosts;
 mod overlays;
+mod parse_guard;
 mod paths;
 mod process;
 mod project_action;
@@ -1057,6 +1058,10 @@ enum SessionAction {
         // Hidden while no release runs sandboxed sessions.
         #[arg(long, hide = true)]
         sandbox: bool,
+        /// Sandbox login (registered with `pohunek sandbox login add`) the
+        /// sandboxed session may use to reach its model provider.
+        #[arg(long, value_name = "NAME", requires = "sandbox", hide = true)]
+        login: Option<String>,
         /// Initial text to inject into the session after the PTY is spawned.
         #[arg(long, group = "initial_input")]
         input: Option<String>,
@@ -1859,6 +1864,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                     opt,
                     no_repo_hooks,
                     sandbox,
+                    login,
                     input,
                     input_stdin,
                     input_ack_timeout_ms,
@@ -1899,6 +1905,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                             agent_options: commands::session::agent_option_map(opt)?,
                             skip_repo_hooks: no_repo_hooks,
                             sandbox,
+                            sandbox_login: login,
                             input,
                             input_ack_timeout_ms,
                             request_timeout_ms,

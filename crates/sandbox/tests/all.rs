@@ -9,6 +9,7 @@ mod gate;
 mod import;
 #[cfg(target_os = "linux")]
 mod jail;
+mod login;
 #[cfg(target_os = "linux")]
 mod netns;
 mod plan;

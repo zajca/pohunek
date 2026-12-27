@@ -35,7 +35,7 @@ import type { WorktreeSource } from "./WorktreeSource";
  * deserializing a newer daemon's reply simply ignores the extra
  * `applied_input` key — fully additive in both directions.
  *
- * `applied_input` lets a client that sent [`SessionNewParams::input`] tell
+ * `applied_input` lets a client that sent [`SessionNewParams::input`](crate::SessionNewParams::input) tell
  * whether the daemon actually injected it: a daemon that predates initial-input
  * support silently drops the field and returns `None` here, so the client can
  * warn instead of falsely reporting an injected prompt.
@@ -55,12 +55,12 @@ export type SessionNewResult = {
   /**
    * The extra ref the worktree create fetched and pinned. Present on the
    * first response of a worktree session started with
-   * [`SessionNewParams::fetch_ref`], like `worktree_source`; absent on a
+   * [`SessionNewParams::fetch_ref`](crate::SessionNewParams::fetch_ref), like `worktree_source`; absent on a
    * replay and never persisted on [`SessionInfo`].
    */
   fetched_ref?: FetchedRef;
   /**
-   * With [`SessionNewParams::input_ack_timeout_ms`]: `true` when the agent
+   * With [`SessionNewParams::input_ack_timeout_ms`](crate::SessionNewParams::input_ack_timeout_ms): `true` when the agent
    * showed `working` activity after the initial input was submitted within
    * the window. `false` when the window elapsed first, the runtime changed,
    * the session ended, the daemon began shutting down, or the delivery ended
@@ -70,7 +70,7 @@ export type SessionNewResult = {
    */
   prompt_delivered?: boolean;
   /**
-   * `true` when the request's [`SessionNewParams::client_request_id`] named a
+   * `true` when the request's [`SessionNewParams::client_request_id`](crate::SessionNewParams::client_request_id) named a
    * session an earlier request created: nothing was created, no hook ran and
    * no input was injected. `session` is that session as it is now.
    * `worktree_source` and `prompt_delivered` are facts of the first response
@@ -354,7 +354,7 @@ export type SessionNewResult = {
    * hooks and none of git's own hooks (hooks directory and configured
    * hooks) or fsmonitor hook, and whose daemon git applies no filter
    * driver, as
-   * [`SessionNewParams::skip_repo_hooks`] requested. Set at
+   * [`SessionNewParams::skip_repo_hooks`](crate::SessionNewParams::skip_repo_hooks) requested. Set at
    * creation and never changed; persisted, so a resume and a daemon
    * restart keep it. Omitted from the wire form when false.
    */
@@ -369,7 +369,7 @@ export type SessionNewResult = {
   /**
    * Nearest flagged ancestor isolating this session's attention, set only
    * on `session.list` responses. `Some` names the ancestor carrying
-   * [`ATTENTION_CHILDREN_METADATA_KEY`] set to [`ATTENTION_CHILDREN_ISOLATE`];
+   * [`ATTENTION_CHILDREN_METADATA_KEY`](crate::ATTENTION_CHILDREN_METADATA_KEY) set to [`ATTENTION_CHILDREN_ISOLATE`](crate::ATTENTION_CHILDREN_ISOLATE);
    * absent means not isolated or unknown. Clients skip roll-up, `Needs you`
    * and tray counting for a session that carries it. Like
    * [`Self::capability_refusals`], stored records, events and inspect

@@ -128,6 +128,7 @@ impl Host {
             user: None,
             tool_disks: Vec::new(),
             network: None::<Policy>,
+            login: None,
             vsock: vec![VsockPort::Control, VsockPort::Terminal, VsockPort::Hooks],
             cpus: 1,
             memory_mib: 512,

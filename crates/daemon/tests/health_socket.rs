@@ -1224,55 +1224,21 @@ fn session_params(socket: &TestSocket) -> SessionNewParams {
 
 fn session_params_in(cwd: PathBuf) -> SessionNewParams {
     SessionNewParams {
-        client_request_id: None,
-        name: None,
         agent: "shell".to_owned(),
         cwd: Some(cwd),
         cols: 80,
         rows: 24,
-        project: None,
-        repo: None,
-        branch: None,
-        base_branch: None,
-        input: None,
-        extended_input_ready_wait: None,
-        branch_source: None,
-        on_diverged: None,
-        input_ack_timeout_ms: None,
-        metadata: std::collections::BTreeMap::new(),
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: None,
-        agent_options: std::collections::BTreeMap::new(),
-        skip_repo_hooks: false,
-        sandbox: false,
+        ..Default::default()
     }
 }
 
 fn session_params_for_agent(agent: &RuntimeRef, cwd: PathBuf) -> SessionNewParams {
     SessionNewParams {
-        client_request_id: None,
-        name: None,
         agent: agent_name(agent).to_owned(),
         cwd: Some(cwd),
         cols: 80,
         rows: 24,
-        project: None,
-        repo: None,
-        branch: None,
-        base_branch: None,
-        input: None,
-        extended_input_ready_wait: None,
-        branch_source: None,
-        on_diverged: None,
-        input_ack_timeout_ms: None,
-        metadata: std::collections::BTreeMap::new(),
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: None,
-        agent_options: std::collections::BTreeMap::new(),
-        skip_repo_hooks: false,
-        sandbox: false,
+        ..Default::default()
     }
 }
 
@@ -1283,28 +1249,12 @@ fn session_params_for_worktree(
     branch: &str,
 ) -> SessionNewParams {
     SessionNewParams {
-        client_request_id: None,
-        name: None,
         agent: agent_name(agent).to_owned(),
-        cwd: None,
         cols: 80,
         rows: 24,
-        project: None,
         repo: Some(repo),
         branch: Some(branch.to_owned()),
-        base_branch: None,
-        input: None,
-        extended_input_ready_wait: None,
-        branch_source: None,
-        on_diverged: None,
-        input_ack_timeout_ms: None,
-        metadata: std::collections::BTreeMap::new(),
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: None,
-        agent_options: std::collections::BTreeMap::new(),
-        skip_repo_hooks: false,
-        sandbox: false,
+        ..Default::default()
     }
 }
 

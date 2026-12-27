@@ -79,6 +79,8 @@ struct FingerprintView<'a> {
     skip_repo_hooks: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     sandbox: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sandbox_login: Option<&'a str>,
 }
 
 /// The fingerprint of `params`, or `None` for a request without a key: the
@@ -94,8 +96,21 @@ pub(super) fn request_fingerprint(
     if params.client_request_id.is_none() {
         return Ok(None);
     }
-    // Exhaustive on purpose: a new `SessionNewParams` field fails to compile
-    // here until it joins the fingerprint or is named as excluded.
+    let view = fingerprint_view(params);
+    let bytes = serde_json::to_vec(&view).map_err(|_error| {
+        ProtocolError::bad_request("session.new: the parameters cannot be fingerprinted")
+    })?;
+    Ok(Some(format!(
+        "{FINGERPRINT_VERSION}:{:x}",
+        Sha256::digest(bytes)
+    )))
+}
+
+/// The fields of `params` a fingerprint covers.
+///
+/// Exhaustive on purpose: a new `SessionNewParams` field fails to compile
+/// here until it joins the fingerprint or is named as excluded.
+fn fingerprint_view(params: &SessionNewParams) -> FingerprintView<'_> {
     let SessionNewParams {
         agent,
         name,
@@ -119,10 +134,11 @@ pub(super) fn request_fingerprint(
         agent_options,
         skip_repo_hooks,
         sandbox,
+        sandbox_login,
     } = params;
     let mut secret_env_names: Vec<&str> = secret_env.names().collect();
     secret_env_names.sort_unstable();
-    let view = FingerprintView {
+    FingerprintView {
         agent,
         name: name.as_deref(),
         cwd: cwd.as_deref(),
@@ -142,14 +158,8 @@ pub(super) fn request_fingerprint(
         agent_options,
         skip_repo_hooks: *skip_repo_hooks,
         sandbox: *sandbox,
-    };
-    let bytes = serde_json::to_vec(&view).map_err(|_error| {
-        ProtocolError::bad_request("session.new: the parameters cannot be fingerprinted")
-    })?;
-    Ok(Some(format!(
-        "{FINGERPRINT_VERSION}:{:x}",
-        Sha256::digest(bytes)
-    )))
+        sandbox_login: sandbox_login.as_deref(),
+    }
 }
 
 /// The keys whose create is running, with the session each one allocated.
@@ -400,5 +410,46 @@ impl SessionEntry {
             || self.info.runtime.as_ref().is_some_and(|runtime| {
                 runtime.loss_reason.as_deref() == Some(CREATE_COMPENSATION_PENDING)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request that names an agent and carries a key.
+    fn params() -> SessionNewParams {
+        SessionNewParams {
+            client_request_id: Some("c-1".to_owned()),
+            agent: "codex".to_owned(),
+            ..SessionNewParams::default()
+        }
+    }
+
+    #[test]
+    fn a_request_without_a_login_keeps_the_fingerprint_it_had_before() {
+        let view = serde_json::to_value(fingerprint_view(&params())).expect("the view serializes");
+        assert!(
+            view.get("sandbox_login").is_none(),
+            "a request that names no login must not change the fingerprint: {view}"
+        );
+    }
+
+    #[test]
+    fn a_request_with_a_login_has_a_fingerprint_of_its_own() {
+        let mut named = params();
+        named.sandbox_login = Some("work".to_owned());
+        let without = request_fingerprint(&params()).expect("fingerprint");
+        let with = request_fingerprint(&named).expect("fingerprint");
+        assert_ne!(without, with, "a named login is part of the request");
+    }
+
+    #[test]
+    fn a_request_without_a_key_has_no_fingerprint() {
+        let mut unkeyed = params();
+        unkeyed.client_request_id = None;
+        assert!(request_fingerprint(&unkeyed)
+            .expect("fingerprint")
+            .is_none());
     }
 }

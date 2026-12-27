@@ -8,16 +8,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use protocol::{
-    SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider, SessionId,
-    SessionRetentionHold, SessionSandbox,
+    SandboxAttestation, SandboxKind, SandboxLoginUse, SandboxNetwork, SandboxProvider, SessionId,
+    SessionNewParams, SessionRetentionHold, SessionSandbox,
 };
 use time::OffsetDateTime;
 
 use super::super::hooks::SessionHookRequest;
 use super::super::tests::{
-    hermetic_shell, temp_agent_that_exits_then_resumes, temp_dir, terminal_resumable_session,
+    hermetic_shell, params, temp_agent_that_exits_then_resumes, temp_dir,
+    terminal_resumable_session,
 };
 use super::super::{SessionRegistry, SessionRegistryConfig, UnconfirmedCleanup};
+use crate::sandbox_host::{MachineSize, SandboxHostConfig};
 use crate::worktree::HookEvent;
 
 /// A finished session of a registry without a sandbox host, whose record says
@@ -52,6 +54,7 @@ async fn finished_sandboxed_session(tag: &str) -> (SessionRegistry, SessionId, P
         network: SandboxNetwork::Public,
         attestation: SandboxAttestation::Channel,
         login: None,
+        login_use: None,
         image: "0".repeat(64),
         base_commit: "0".repeat(40),
         branch: "sandbox/test".to_owned(),
@@ -81,6 +84,28 @@ async fn a_session_with_a_sandbox_is_not_resumed_on_the_host() {
         before,
         "no process ran on the host"
     );
+}
+
+/// A login belongs to a session that runs in a sandbox: a request that names
+/// one without a sandbox is refused before a session is made.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_new_with_a_login_and_without_a_sandbox_is_refused() {
+    let registry = SessionRegistry::new(SessionRegistryConfig {
+        shell_command: hermetic_shell(),
+        stop_grace: Duration::from_millis(50),
+        ..SessionRegistryConfig::default()
+    });
+
+    let error = registry
+        .create(SessionNewParams {
+            sandbox_login: Some("work".to_owned()),
+            ..params()
+        })
+        .await
+        .expect_err("a login without a sandbox is refused");
+
+    assert_eq!(error.code, "bad_request", "{error:?}");
 }
 
 /// Work in a sandbox is deleted only on request, never by a sweep, and a
@@ -179,4 +204,63 @@ async fn a_hook_of_a_sandboxed_session_runs_in_the_home() {
     let home = fs::canonicalize(home).expect("resolve the home");
     let ran_in = fs::read_to_string(&out).expect("read the hook's directory");
     assert_eq!(ran_in.trim_end(), home.display().to_string());
+}
+
+/// What the login of a sandboxed session has served is listed by inspect, and
+/// nothing of the credential is.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_login_use_of_a_sandboxed_session_is_listed() {
+    let (registry, id, _marker) = finished_sandboxed_session("sandboxed-login-use").await;
+    let directory = temp_dir("sandboxed-login-use-host");
+    let config = SandboxHostConfig {
+        home: directory.join("home"),
+        read: Vec::new(),
+        create_budget: crate::sandbox_host::DEFAULT_CREATE_BUDGET,
+        part_deadline: crate::sandbox_host::DEFAULT_PART_DEADLINE,
+        tool_spare_bytes: crate::sandbox_host::TOOL_SPARE_BYTES,
+        host_root: PathBuf::from("/"),
+        idle_export_interval: Duration::from_mins(10),
+        directory: directory.join("sandbox"),
+        supervisor: directory.join("pohunek-sandbox"),
+        guest: directory.join("pohunek-sandbox-guest"),
+        machine: MachineSize {
+            cpus: 1,
+            memory_mib: 512,
+            disk_mib: 256,
+        },
+        network: pohunek_sandbox::egress::Policy::default(),
+        config_error: None,
+    };
+    // The record the provider keeps for the login of the session.
+    let instance = config.directory.join("state").join("instances").join(&id.0);
+    fs::create_dir_all(&instance).expect("create the instance directory");
+    fs::write(instance.join("login.json"), r#"{"requests":3,"refused":1}"#)
+        .expect("write the usage record");
+    registry.enable_sandbox(config);
+    registry
+        .inner
+        .sessions
+        .write()
+        .await
+        .get_mut(&id)
+        .expect("the session")
+        .info
+        .sandbox
+        .as_mut()
+        .expect("the sandbox")
+        .login = Some("work".to_owned());
+
+    let mut info = registry.inspect(&id).await.expect("the session");
+    registry.add_login_use(&mut info).await;
+
+    let sandbox = info.sandbox.expect("the sandbox of the session");
+    assert_eq!(sandbox.login, Some("work".to_owned()));
+    assert_eq!(
+        sandbox.login_use,
+        Some(SandboxLoginUse {
+            requests: 3,
+            refused: 1,
+        })
+    );
 }

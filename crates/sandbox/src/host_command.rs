@@ -13,7 +13,7 @@ use crate::firecracker::{Firecracker, Images};
 use crate::import::Answer;
 use crate::probe::ToolProbeFailure;
 use crate::tools::ToolDisk;
-use crate::{InstanceId, Plan, Readiness, ReapOutcome, SandboxError};
+use crate::{InstanceId, LoginUse, Plan, Readiness, ReapOutcome, SandboxError};
 
 /// Longest request read; a plan is far smaller.
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
@@ -59,6 +59,10 @@ pub enum Action {
     Resume {
         /// The instance.
         instance: InstanceId,
+        /// The login the session runs with now, as the daemon resolved it
+        /// from the login store. Without one the instance keeps the login its
+        /// plan names.
+        login: Option<LoginUse>,
     },
     /// Ends an instance and removes it with its session disk.
     Remove {
@@ -153,6 +157,11 @@ pub enum Reply {
         /// The protection that is missing.
         reason: String,
     },
+    /// The login of a session is not the one the session may run with.
+    LoginRefused {
+        /// What differs.
+        message: String,
+    },
     /// The operation failed otherwise.
     Failed {
         /// What happened.
@@ -170,6 +179,7 @@ impl From<SandboxError> for Reply {
         match error {
             SandboxError::Unavailable { what, remedy } => Self::Unavailable { what, remedy },
             SandboxError::NotApplied { reason } => Self::NotApplied { reason },
+            SandboxError::LoginRefused { message } => Self::LoginRefused { message },
             other => Self::Failed {
                 message: other.to_string(),
             },
@@ -218,8 +228,8 @@ fn answer(provider: &Firecracker, action: Action) -> Result<Reply, SandboxError>
             provider.prepare(&plan)?;
             prepared(provider, &plan.instance)?
         }
-        Action::Resume { instance } => {
-            provider.resume(&instance)?;
+        Action::Resume { instance, login } => {
+            provider.resume(&instance, login)?;
             prepared(provider, &instance)?
         }
         Action::Import {

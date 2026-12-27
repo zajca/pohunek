@@ -35,6 +35,9 @@ fn main() -> ExitCode {
         // The installer checks each program it copies by this answer.
         Some(role) if role == "--version" => return version(),
         Some(role) if role == "egress" => return egress(arguments),
+        // The jailed login HTTP proxy role; its config arrives on stdin.
+        #[cfg(feature = "roles")]
+        Some(role) if role == "login" => return login(),
         // Lets the provider see that this program starts in a jail that holds
         // nothing else.
         Some(role) if role == "check" => return ExitCode::SUCCESS,
@@ -120,6 +123,14 @@ fn egress(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
         return fail(USAGE);
     };
     match pohunek_sandbox::egress::serve(&policy) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+#[cfg(feature = "roles")]
+fn login() -> ExitCode {
+    match pohunek_sandbox::login::serve::serve_role() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&error.to_string()),
     }

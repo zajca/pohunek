@@ -13,6 +13,7 @@ mod config;
 #[cfg(feature = "test-util")]
 pub mod hold;
 mod kernel;
+pub(crate) mod login;
 mod pins;
 mod probe;
 mod results;
@@ -36,11 +37,12 @@ use pohunek_sandbox::control::GuestUser;
 use pohunek_sandbox::egress::Policy;
 use pohunek_sandbox::firecracker::Images;
 use pohunek_sandbox::host_command::{Action, Reply, Request};
-use pohunek_sandbox::{initrd, Artifact, Checkout, Digest, InstanceId, Plan, VsockPort};
+use pohunek_sandbox::{initrd, Artifact, Checkout, Digest, InstanceId, LoginUse, Plan, VsockPort};
 use pohunek_worker_protocol::SandboxLaunch;
 use protocol::{
     DoctorCheck, DoctorStatus, ErrorClass, ProtocolError, SandboxDownload, SandboxFile,
-    SandboxLimits, SandboxSetupState, SandboxStatus, SANDBOX_UNAVAILABLE_CODE,
+    SandboxLimits, SandboxSetupState, SandboxStatus, SANDBOX_LOGIN_REFUSED_CODE,
+    SANDBOX_UNAVAILABLE_CODE,
 };
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
@@ -224,6 +226,12 @@ impl SandboxHost {
             nix::unistd::getgid().as_raw(),
             self.config.home.to_str()?,
         )
+    }
+
+    /// Owner-only directory storing sandbox login files (`<data-dir>/sandbox/logins`).
+    #[must_use]
+    pub fn logins_dir(&self) -> PathBuf {
+        self.config.directory.join(login::LOGINS_DIRECTORY)
     }
 
     /// [`SandboxHostConfig::idle_export_interval`].
@@ -417,12 +425,20 @@ impl SandboxHost {
 
     /// Writes the seed of `work` and the instance of session `id`.
     ///
+    /// The session runs with `login`, as the daemon resolved it from the
+    /// login store. Without one the session runs without a login.
+    ///
     /// # Errors
     ///
     /// Returns a `sandbox_unavailable` error for a host that is not ready or a
     /// file that cannot be written.
-    pub async fn prepare(&self, id: &str, work: &Work) -> Result<Prepared, ProtocolError> {
-        self.prepare_with_budget(id, work, self.start_budget())
+    pub async fn prepare(
+        &self,
+        id: &str,
+        work: &Work,
+        login: Option<LoginUse>,
+    ) -> Result<Prepared, ProtocolError> {
+        self.prepare_with_budget(id, work, login, self.start_budget())
             .await
     }
 
@@ -437,6 +453,7 @@ impl SandboxHost {
         &self,
         id: &str,
         work: &Work,
+        login: Option<LoginUse>,
         budget: Budget,
     ) -> Result<Prepared, ProtocolError> {
         if let Some(refusal) = self.refusal() {
@@ -490,13 +507,20 @@ impl SandboxHost {
             user: self.guest_user(),
             tool_disks,
             network: Some(self.config.network.clone()),
-            vsock: vec![
-                VsockPort::Control,
-                VsockPort::Terminal,
-                VsockPort::Hooks,
-                VsockPort::Net,
-                VsockPort::Git,
-            ],
+            login: login.clone(),
+            vsock: {
+                let mut ports = vec![
+                    VsockPort::Control,
+                    VsockPort::Terminal,
+                    VsockPort::Hooks,
+                    VsockPort::Net,
+                    VsockPort::Git,
+                ];
+                if login.is_some() {
+                    ports.push(VsockPort::Login);
+                }
+                ports
+            },
             cpus: size.cpus,
             memory_mib: size.memory_mib,
         };
@@ -571,16 +595,26 @@ impl SandboxHost {
 
     /// The launch that runs session `id` again on its session disk.
     ///
+    /// The session runs with `login`, as the daemon resolved it from the
+    /// login store. Without one the instance keeps the login its plan names.
+    ///
     /// # Errors
     ///
     /// Returns a `sandbox_unavailable` error for a host that is not ready and
-    /// for an instance of which something is gone.
-    pub async fn resume(&self, id: &str) -> Result<SandboxLaunch, ProtocolError> {
+    /// for an instance of which something is gone, and a
+    /// `sandbox_login_refused` error for a login the session may not run
+    /// with.
+    pub async fn resume(
+        &self,
+        id: &str,
+        login: Option<LoginUse>,
+    ) -> Result<SandboxLaunch, ProtocolError> {
         let _turn = self.turn.lock().await;
         let (files, instance) = self.addressed(id).await?;
         self.recheck(&files, None).await?;
         let request = Action::Resume {
             instance: instance.clone(),
+            login,
         };
         match self.ask(&files.images, request, None).await? {
             Reply::Prepared { arguments } => Ok(SandboxLaunch {
@@ -1093,20 +1127,30 @@ fn refused(reply: Reply) -> ProtocolError {
 
 /// The status of a host the provider cannot use, from its reply.
 fn stopped(reply: Reply) -> Result<SandboxStatus, ProtocolError> {
-    let (what, remedy) = match reply {
-        Reply::Unavailable { what, remedy } => (what, remedy),
-        Reply::NotApplied { reason } => (
-            reason,
-            "start sessions on this host without a sandbox".to_owned(),
-        ),
-        Reply::Failed { message } => (message, "run `pohunek sandbox setup` again".to_owned()),
-        other => {
-            return Err(unavailable(
-                &format!("pohunek-sandbox answered {other:?}"),
-                "install the daemon and pohunek-sandbox of one release",
-            ))
-        }
-    };
+    let (what, remedy) =
+        match reply {
+            Reply::Unavailable { what, remedy } => (what, remedy),
+            Reply::NotApplied { reason } => (
+                reason,
+                "start sessions on this host without a sandbox".to_owned(),
+            ),
+            Reply::LoginRefused { message } => return Err(ProtocolError::new(
+                ErrorClass::Daemon,
+                SANDBOX_LOGIN_REFUSED_CODE,
+                message,
+                Some(
+                    "run the session with the login it was created with, or start a new session"
+                        .to_owned(),
+                ),
+            )),
+            Reply::Failed { message } => (message, "run `pohunek sandbox setup` again".to_owned()),
+            other => {
+                return Err(unavailable(
+                    &format!("pohunek-sandbox answered {other:?}"),
+                    "install the daemon and pohunek-sandbox of one release",
+                ))
+            }
+        };
     Ok(SandboxStatus {
         state: SandboxSetupState::Unavailable,
         what: Some(what),

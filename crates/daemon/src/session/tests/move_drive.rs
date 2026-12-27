@@ -567,6 +567,7 @@ pub(super) async fn sandboxed(host: &Target) {
         network: protocol::SandboxNetwork::Public,
         attestation: protocol::SandboxAttestation::Channel,
         login: None,
+        login_use: None,
         image: "0".repeat(64),
         base_commit: "0".repeat(40),
         branch: "sandbox/test".to_owned(),

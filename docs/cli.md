@@ -191,6 +191,10 @@ static peers. Errors and output keep the name you typed.
 | `pohunek session lost [--json] [--host <host>]` | List the sessions the host lost, grouped by loss group. Each group line gives the member count, the UTC clock time of the group's first detected loss, the cause tally (the `exit.cause`, else the `loss_cause`, else the `loss_reason`), the group id and the number of members `session recover` would bring back. The command asks for the preflight, so that count is the one a recovery acts on. Lost sessions without a recorded group (a loss recorded before groups existed) follow as `ungrouped`. Needs a daemon that advertises `session_loss_groups_supported`; an older daemon is refused before anything is sent (`daemon/session_loss_groups_unsupported`). `--json` prints the normal envelope with `ok.groups`, `ok.ungrouped` and `ok.members`. |
 | `pohunek session recover (--group <GROUP-ID> \| --latest \| --since <RFC3339> \| <target>...) [--dry-run] [--accept-profile-change] [--no-recovery-note] [--json] [--host <host>]` | Recover lost sessions in place, through `session resume`, one at a time in detection order. Exactly one selector is required: `--group` names a group from `session lost`, `--latest` picks the group whose latest member was detected last (`bad_request` when no lost session has a group), `--since` selects every lost session detected at or after the RFC 3339 time, and positional targets select sessions by id or name (a target that is not lost is reported as `skipped` with reason `session_not_lost`). Each member the preflight reports as `would_recover` is resumed under its own id with a new worker generation; a member reported `not_recoverable` is listed with its reason and, when there is one, a `relaunch` hint (start a new session with the same agent and working directory through `session new`, which creates a new id; nothing is launched for it). `--dry-run` prints the same plan and resumes nothing. `--accept-profile-change` also resumes a member the preflight refused only with `agent_profile_changed`, with the same rule as `session resume`: the local daemon honors it and a remote host refuses it. The command exits non-zero when an attempted member is refused or its outcome is unknown (`session_resume_outcome_unknown`: the resume may still complete, so run `session inspect` before retrying); a `not_recoverable` member is reported, not a failure. Recovery never stops early, and it runs one member at a time on purpose (a host that just ran out of memory is not asked to relaunch many agents at once); each member's crash-recovery note settles (at most 60 s) before the next member is resumed, so notes never stack. `--no-recovery-note` turns the note off for every member; without it the note of each recovered member is delivered as its host configuration and profile ask (see [public API](public-api.md#the-crash-recovery-note)). `--json` prints the usual envelope with `ok.groups` and `ok.members`, one `{session_id, outcome, reason?, error?, session?, relaunch?, name?}` per member, where `outcome` is `recovered`, `refused`, `skipped`, `outcome_unknown`, `would_recover` (dry run) or `not_recoverable`. |
 | `pohunek sandbox take <target> [--branch <name>] [--uncommitted] [--accept-auto-run-files] [--expect <commit:snapshot:branch_at>] [--json]` | Create or fast-forward a branch of the session's repository with what came out of its sandbox; the only step that writes there. Default branch: the session's own. `--uncommitted` adds the uncommitted and untracked files as one commit. Files that tools run by themselves (`.pohunek/`; agent settings, hooks and instructions such as `.claude/`, `.codex/`, `.agents/`, `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `AGENTS.override.md`; `.envrc`; editor and container settings such as `.vscode/`, `.idea/`, `.zed/`, `.devcontainer`; hook managers; CI files; `.gitattributes`, `.gitmodules`; commit pointers, links leaving the tree or holding a NUL, and whatever a link of a listed name leads to, with the links at or below it) are listed and need `--accept-auto-run-files`; a terminal asks about both once. A file that ran by itself on the branch already, with the same content and mode, is not asked about again. A changed link which tools follow out of the repository or into or through a submodule, or which cannot be followed, and a changed submodule of a listed name, are asked about at every take all the same, and the answer says that what lies behind them was not examined. Past a bound on links every changed file is listed and a note says so. A list names at most 200 files and says how many more there are; a name too long for the answer is shown shortened in its middle. A branch that is checked out, or has commits the work does not build on, is refused: give another with `--branch`. A refusal for unaccepted files prints a command with `--expect`, which takes only if the work and the branch are still what was refused; the files taken are listed. An export that did not come out, with no earlier work, is `sandbox_import_refused`. |
+| `pohunek sandbox login add <name> (--api-key --origin <url> \| --gateway <url> \| --claude-subscription \| --openai-plan) [--protocol <protocol>] [--model <model>] [--path <METHOD /path>] [--auth <bearer\|x-api-key\|none>] [--no-key] [--replace] [--key-stdin] [--expect <digest>] [--json]` | Register the credential a sandboxed session uses to reach a model provider. Exactly one source is named: `--api-key` with `--origin` for a key of a provider, `--gateway` for a gateway, `--claude-subscription` for the Claude subscription of the owner, `--openai-plan` for the `ChatGPT` plan of the owner. The last one is refused by the daemon (`sandbox_login_refused`) and names `--api-key` and `--gateway` instead. The credential is never an argument: `--key` and `--secret` are a usage error and their value is never echoed; the key is read from stdin with `--key-stdin` or typed at a terminal that does not echo it. A login is confirmed in two steps: the first call proposes it and names the digest of the proposal, the second names that digest with `--expect` and carries the key. A terminal asks between the two, `--json` prints the proposal. `--claude-subscription` asks for the typed acceptance of its terms (`I accept`), or takes `--accept-claude-terms-risk`. `--no-key` stores a gateway login that sends no credential, `--replace` replaces a login of the same name, `--protocol` names the protocol of the provider (`openai-responses`, `openai-chat`, `anthropic` or `gemini`; `openai-responses` by default and `anthropic` for `--claude-subscription`, which accepts no other), `--model` a model the login may use (repeatable), `--path` an extra route it may reach (repeatable) and `--auth` how the credential is sent. The local daemon only. |
+| `pohunek sandbox login list [--json]` | Name the logins the local daemon holds, sorted by name, one line each: name, source, protocol, origin, models when set and the created time; the last-used time appears only when recorded, and this release records no use. The owner of the daemon only. |
+| `pohunek sandbox login rm <name> [--json]` | Remove a login by name. The owner of the daemon only. |
+| `pohunek sandbox logout <name> [--json]` | Alias of `pohunek sandbox login rm`. The owner of the daemon only. |
 | `pohunek session diff <target> [--base <ref>]` | Unified diff of the session's worktree vs its base. For a sandboxed session, of what came out of the sandbox vs the commit it started from, in two labelled parts, the commits and the uncommitted changes; files that tools run by themselves come first, a terminal is shown control characters written out (a pipe and `--json` get them as they are), and what the diff leaves out is said on stderr, after the diff. |
 | `pohunek session rename / stop / rm` | Rename, stop, or evict a session. `stop` waits for the daemon's own result (up to 90 minutes) instead of the 5 s default and `rm` likewise (up to 110 minutes: the stop budget plus the worktree hooks at their 5 minute timeout); after 5 s of waiting, human output prints a notice on stderr, never with `--json`. A deadline that elapses is `session_stop_outcome_unknown` (run `session inspect`; repeating a stop is harmless) or `session_remove_outcome_unknown` (run `session list` before retrying). A worker that stops answering a removal's stop ends the removal with `worker_operation_failed` after the daemon's own bound, while a stop ends such a worker through the service manager; a stop or removal refused with `session_runtime_reconnecting` is retried. Once a stop or an exit is committed, the daemon acknowledges the worker, which exits, and retires the generation's supervisor job; the stopped session keeps no process. A stop the worker refuses leaves the session running and monitored, with the stop intent still pending. A worker that has stopped the session's processes but not yet committed its terminal outcome within its 10 s wait refuses the stop as retryable; the daemon sends the stop once more and waits up to another 10 s for that commit, so a `stop` or `rm` right after a session ends returns its result. A commit still pending after both waits fails the call with `worker_operation_failed`, and the pending stop intent decides the outcome once the commit lands. A stop whose worker ended the session but whose terminal commit fails (a store outage) returns that error the same way: the session stays monitored with the stop intent pending, and the daemon commits `stopped` as soon as the store accepts the write. `stop` and `rm` refuse locally with `session_runtime_state_unknown`, before sending a request, when the daemon reports a runtime state this client does not know. |
 | `pohunek session rm <target> --with-children` | Remove a session together with its descendants, deepest first (the `session.remove_tree` cascade): every descendant goes through the normal `session rm` safety with one exception (a live descendant is kept and never stopped; only the named root is stopped first), a kept or refused node keeps its ancestors, and a child added mid-cascade is kept. The human output prints one line per walked node with its outcome and reason plus the `removed/kept/refused` counts; the command exits non-zero unless the root is removed. |
@@ -630,6 +634,61 @@ A ready `status` also prints the limits of a new session and the root image,
 and warns about a host kernel older than the upstream fixes of known KVM
 escapes. A host that was set up runs its checks again by itself when a session
 starts or resumes after an update of its kernel or of Pohunek.
+
+### Sandbox logins
+
+A sandboxed session reaches a model provider with a login that the daemon
+holds. The client never sees the credential itself: it registers the login
+with the daemon and the daemon keeps it where only the owner can read it.
+
+```sh
+pohunek sandbox login add work --api-key --origin https://api.example.com --protocol openai-responses --model gpt-5
+pohunek sandbox login list --json
+pohunek sandbox login rm work --json
+pohunek sandbox logout work
+```
+
+`add` names one source and no other:
+
+- `--api-key` with `--origin <https url>`: a key of the provider at that
+  origin.
+- `--gateway <url>`: a login for a gateway.
+- `--claude-subscription`: the Claude subscription of the owner.
+- `--openai-plan`: the `ChatGPT` plan of the owner. This release does not
+  support it: the daemon refuses it with `sandbox_login_refused` and names
+  `--api-key` and `--gateway` instead.
+
+`--protocol` names the protocol of the provider (`openai-responses`,
+`openai-chat`, `anthropic` or `gemini`; `openai-responses` by default and
+`anthropic` for `--claude-subscription`, which accepts no other), `--model` a
+model the login may use (repeatable), `--path <METHOD /path>` an extra route it
+may reach (repeatable) and `--auth` how the credential is sent (`bearer`,
+`x-api-key` or `none`). `--no-key` stores a gateway login that sends no
+credential and `--replace` replaces a login of the same name.
+
+The credential is never an argument. `--key` and `--secret` are a usage error
+and their value is never echoed. The key is read from stdin with `--key-stdin`,
+or typed at a terminal that does not echo it. A `--claude-subscription` login
+asks for the typed acceptance of the terms of the subscription (`I accept`), or
+takes `--accept-claude-terms-risk`.
+
+A login is confirmed in two steps. The first call proposes it and names the
+digest of the proposal (64 lowercase hex digits of a SHA-256, with no
+`sha256:` prefix); the second names that digest with `--expect` and carries
+the key. A terminal asks between the two and repeats the call, a
+script runs them itself. `--json` prints the proposal and the saved login.
+
+`list` names the logins the daemon holds with their name, source, protocol,
+origin, models when set, creation time and, only when recorded, last-used time
+(this release records no use); `rm` removes one by name and `sandbox logout` is
+an alias of `rm`. The local daemon serves all three, and
+only the owner of that daemon may call them.
+
+A sandboxed session uses a login by name:
+
+```sh
+pohunek session new --sandbox --login work
+```
 
 ### Projects that require a sandbox
 

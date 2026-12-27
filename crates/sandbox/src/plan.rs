@@ -5,14 +5,17 @@
 //! refused when a plan is read.
 
 use crate::control::GuestUser;
+use crate::login::{Protocol, Source};
 use crate::tools::{ToolDisk, MAX_TOOL_DISKS};
 use std::fmt;
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::checkout::Checkout;
 use crate::egress::Policy;
+use crate::SandboxError;
 
 /// Most virtual processors a machine is given.
 pub const MAX_CPUS: u8 = 32;
@@ -174,6 +177,101 @@ impl VsockPort {
     }
 }
 
+/// The host program and environment a Claude subscription handover runs with.
+///
+/// The supervisor's own environment belongs to the guest program, so the
+/// daemon passes these host values through the plan instead. They never enter
+/// the guest's environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeHandover {
+    /// Absolute path of the owner's `claude` program.
+    pub program: PathBuf,
+    /// Absolute path of the owner's home.
+    pub home: PathBuf,
+    /// Absolute path of the configured Claude directory, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<PathBuf>,
+    /// The PATH the handover child searches for helpers.
+    pub path: String,
+}
+
+/// Where the guest reaches the host's login service, and what names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginUse {
+    /// Path of the login file on the host.
+    pub path: PathBuf,
+    /// Name of the login service.
+    pub id: String,
+    /// Where the credential comes from.
+    pub source: Source,
+    /// The protocol the login speaks.
+    pub protocol: Protocol,
+    /// The upstream origin the login reaches.
+    pub origin: String,
+    /// The path prefix below the origin.
+    pub base_path: String,
+    /// The addresses the login may reach.
+    pub addresses: Vec<IpAddr>,
+    /// The host handover of a Claude subscription login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<ClaudeHandover>,
+}
+
+impl LoginUse {
+    /// Whether the two logins reach the same upstream in the same way.
+    ///
+    /// The identity of a login is its source, its protocol, its origin, its
+    /// base path and, for a gateway, the addresses it may reach: a session
+    /// that runs with one of them may not run with the other. An API key or
+    /// subscription login resolves its origin name on every connection, so its
+    /// pinned addresses are not part of its identity.
+    #[must_use]
+    pub fn same_grant(&self, other: &LoginUse) -> bool {
+        self.source == other.source
+            && self.protocol == other.protocol
+            && self.origin == other.origin
+            && self.base_path == other.base_path
+            && (self.source != Source::Gateway || self.addresses == other.addresses)
+    }
+
+    /// The addresses the login may reach, as one text.
+    #[must_use]
+    pub fn address_list(&self) -> String {
+        self.addresses
+            .iter()
+            .map(IpAddr::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The login an instance runs with after a resume.
+    ///
+    /// The stored login says what the session was created with; the current
+    /// login says what the store holds now. The instance runs with the current
+    /// one, because the credential of the stored one may be gone, but only when
+    /// the current one reaches the same upstream in the same way.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SandboxError::LoginRefused`] when the two logins do not reach
+    /// the same upstream, naming the addresses of both.
+    pub fn resumed(stored: &LoginUse, current: &LoginUse) -> Result<LoginUse, SandboxError> {
+        if !stored.same_grant(current) {
+            return Err(SandboxError::LoginRefused {
+                message: format!(
+                    "the session was created with a login that reaches {}, but the login of the \
+                     store reaches {}",
+                    stored.address_list(),
+                    current.address_list()
+                ),
+            });
+        }
+        Ok(current.clone())
+    }
+}
+
 /// The machine of one instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,6 +300,9 @@ pub struct Plan {
     pub user: Option<GuestUser>,
     /// What the guest reaches on the network; without it there is none.
     pub network: Option<Policy>,
+    /// The host's login service the guest reaches; without it there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<LoginUse>,
     /// Ports the guest reaches.
     pub vsock: Vec<VsockPort>,
     /// Virtual processors.
@@ -270,6 +371,22 @@ impl Plan {
         if self.network.is_some() != self.vsock.contains(&VsockPort::Net) {
             return Err(PlanError::NetworkPort);
         }
+        if self.login.is_some() != self.vsock.contains(&VsockPort::Login) {
+            return Err(PlanError::LoginPort);
+        }
+        if let Some(login) = &self.login {
+            check_path(&login.path)?;
+            if login.id.is_empty() {
+                return Err(PlanError::LoginId);
+            }
+            if let Some(handover) = &login.handover {
+                check_path(&handover.program)?;
+                check_path(&handover.home)?;
+                if let Some(config_dir) = &handover.config_dir {
+                    check_path(config_dir)?;
+                }
+            }
+        }
         for (index, port) in self.vsock.iter().enumerate() {
             if self.vsock[..index].contains(port) {
                 return Err(PlanError::RepeatedPort(*port));
@@ -337,7 +454,153 @@ pub enum PlanError {
     /// A network policy without its port, or the other way round.
     #[error("the plan needs both a network policy and the net port, or neither")]
     NetworkPort,
+    /// A login use without its port, or the other way round.
+    #[error("the plan needs both a login use and the login port, or neither")]
+    LoginPort,
+    /// The login use names no service.
+    #[error("the login use has no id")]
+    LoginId,
     /// A port is listed twice.
     #[error("port {0:?} is listed twice")]
     RepeatedPort(VsockPort),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest() -> Digest {
+        Digest::new("a".repeat(DIGEST_HEX_BYTES)).expect("digest")
+    }
+
+    fn artifact(path: &str) -> Artifact {
+        Artifact {
+            path: PathBuf::from(path),
+            sha256: digest(),
+        }
+    }
+
+    fn plan() -> Plan {
+        Plan {
+            instance: InstanceId::new("instance").expect("instance id"),
+            kernel: artifact("/images/kernel"),
+            initrd: artifact("/images/initrd"),
+            read_only_disks: vec![artifact("/images/root.img")],
+            session_disk: PathBuf::from("/state/session.ext4"),
+            session_disk_mib: 256,
+            checkout: None,
+            tool_disks: Vec::new(),
+            user: None,
+            network: None,
+            login: None,
+            vsock: vec![VsockPort::Control, VsockPort::Terminal],
+            cpus: 1,
+            memory_mib: 512,
+        }
+    }
+
+    fn login(path: &str, id: &str) -> LoginUse {
+        LoginUse {
+            path: PathBuf::from(path),
+            id: id.to_owned(),
+            source: Source::ApiKey,
+            protocol: Protocol::Responses,
+            origin: "https://api.example.com:443".to_owned(),
+            base_path: String::new(),
+            addresses: vec![IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))],
+            handover: None,
+        }
+    }
+
+    #[test]
+    fn a_login_use_needs_its_port() {
+        let mut with_login = plan();
+        with_login.login = Some(login("/state/login.sock", "service"));
+        assert_eq!(with_login.validate(), Err(PlanError::LoginPort));
+
+        let mut with_port = plan();
+        with_port.vsock.push(VsockPort::Login);
+        assert_eq!(with_port.validate(), Err(PlanError::LoginPort));
+    }
+
+    #[test]
+    fn a_login_use_with_its_port_validates() {
+        let mut plan = plan();
+        plan.login = Some(login("/state/login.sock", "service"));
+        plan.vsock.push(VsockPort::Login);
+        assert_eq!(plan.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_login_use_needs_an_id() {
+        let mut plan = plan();
+        plan.login = Some(login("/state/login.sock", ""));
+        plan.vsock.push(VsockPort::Login);
+        assert_eq!(plan.validate(), Err(PlanError::LoginId));
+    }
+
+    #[test]
+    fn a_login_use_needs_a_direct_absolute_path() {
+        let mut plan = plan();
+        plan.login = Some(login("state/login.sock", "service"));
+        plan.vsock.push(VsockPort::Login);
+        assert_eq!(
+            plan.validate(),
+            Err(PlanError::Path(PathBuf::from("state/login.sock")))
+        );
+    }
+
+    #[test]
+    fn a_login_use_is_optional_in_a_plan() {
+        let json = serde_json::to_value(plan()).expect("serialize");
+        assert!(json.get("login").is_none());
+        let read: Plan = serde_json::from_value(json).expect("deserialize");
+        assert_eq!(read, plan());
+    }
+
+    #[test]
+    fn two_logins_match_only_when_they_reach_the_same_upstream() {
+        let one = login("/state/logins/work.json", "one");
+        let mut same = one.clone();
+        same.id = "two".to_owned();
+        assert!(one.same_grant(&same));
+        assert_eq!(one.address_list(), "93.184.216.34");
+
+        let mut moved = one.clone();
+        moved.addresses = vec![IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 35))];
+        // An API key login resolves its origin name on every connection, so a
+        // changed pinned address does not move the grant.
+        assert!(one.same_grant(&moved));
+        assert_eq!(moved.address_list(), "93.184.216.35");
+
+        let mut gateway = one.clone();
+        gateway.source = Source::Gateway;
+        let mut moved_gateway = LoginUse {
+            source: Source::Gateway,
+            addresses: moved.addresses,
+            ..one.clone()
+        };
+        // A gateway connects only to its confirmed addresses, so a changed
+        // address is a different grant.
+        assert!(!gateway.same_grant(&moved_gateway));
+        moved_gateway.addresses.clone_from(&gateway.addresses);
+        moved_gateway.id = "two".to_owned();
+        assert!(gateway.same_grant(&moved_gateway));
+
+        let mut other_origin = one.clone();
+        other_origin.origin = "https://api.other.example:443".to_owned();
+        assert!(!one.same_grant(&other_origin));
+
+        let mut other_protocol = one.clone();
+        other_protocol.protocol = Protocol::Anthropic;
+        assert!(!one.same_grant(&other_protocol));
+
+        let mut other_source = one.clone();
+        other_source.source = Source::Gateway;
+        assert!(!one.same_grant(&other_source));
+
+        let mut other_base = one.clone();
+        other_base.base_path = "/v1".to_owned();
+        assert!(!one.same_grant(&other_base));
+    }
 }

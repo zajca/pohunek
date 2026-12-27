@@ -27,6 +27,9 @@ test-util = ["dep:pohunek-test-support", "pohunek-host-state/test-util", "pohune
 # The libghostty-vt screen model of the worker terminal snapshot (issue
 # #2538); forwarded so one feature switch controls the whole product.
 libghostty = ["pohunek-terminal/libghostty", "pohunek-session-worker/libghostty"]
+# Test-only stand-in origins of the sandbox login store; forwarded so the
+# login file fields and this crate's construction of them share one switch.
+stand-in-origins = ["pohunek-sandbox/stand-in-origins"]
 
 [dependencies]
 base64 = { workspace = true }
@@ -48,7 +51,7 @@ pohunek-service-config = { workspace = true }
 pohunek-terminal = { workspace = true, default-features = false }
 pohunek-client = { workspace = true }
 # The plan and the requests of `pohunek-sandbox`; jails run in that program.
-pohunek-sandbox = { path = "../sandbox" }
+pohunek-sandbox = { path = "../sandbox", default-features = false }
 pohunek-worker-protocol = { workspace = true }
 # Reads the liveness facts of a worker journal an older release wrote, so
 # journal collection decodes it with the worker's own reader.

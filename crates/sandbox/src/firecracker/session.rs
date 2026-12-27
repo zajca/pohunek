@@ -140,6 +140,23 @@ pub(super) struct Export {
     pub(super) waiting: Sender<(u32, UnixStream)>,
 }
 
+/// The jailed login proxy, ready to start, with what renews its credential.
+#[cfg(feature = "roles")]
+pub(super) struct PreparedLogin {
+    /// The jailed login process, ready to start.
+    pub(super) command: JailCommand,
+    /// The guest port's listener the login proxy serves.
+    pub(super) listener: UnixListener,
+    /// The host's login service the guest reaches.
+    pub(super) login: crate::plan::LoginUse,
+    /// The role configuration the proxy is started with.
+    pub(super) init: crate::login::serve::RoleInit,
+    /// The credential the login file held when the session started.
+    pub(super) secret: Option<crate::login::SandboxSecret>,
+    /// Where the counters of the proxy are kept.
+    pub(super) usage: PathBuf,
+}
+
 /// What a session needs beside the machine.
 pub(super) struct Guest<'a> {
     /// The control connection that passed the gate.
@@ -151,6 +168,9 @@ pub(super) struct Guest<'a> {
     /// The jailed egress and the guest port it serves, when the session has a
     /// network.
     pub(super) egress: Option<(JailCommand, UnixListener, PathBuf)>,
+    /// The jailed login proxy, when the session has a login.
+    #[cfg(feature = "roles")]
+    pub(super) login: Option<PreparedLogin>,
     /// The jailed relay, ready to start.
     pub(super) relay: JailCommand,
     /// Starts the relay's jail.
@@ -179,6 +199,8 @@ pub(super) fn serve(
         export,
         hooks,
         egress,
+        #[cfg(feature = "roles")]
+        login,
         mut relay,
         keeper,
     } = guest;
@@ -190,12 +212,21 @@ pub(super) fn serve(
     let egress = egress
         .map(|(command, listener, refusals)| start_egress(keeper, command, &listener, refusals))
         .transpose()?;
+    #[cfg(feature = "roles")]
+    let has_login = login.is_some();
+    #[cfg(not(feature = "roles"))]
+    let has_login = false;
+    #[cfg(feature = "roles")]
+    let login = login
+        .map(|prepared| start_login(keeper, prepared))
+        .transpose()?;
     send(
         &mut control,
         &HostMessage::Start {
             program,
             size: size(),
             network,
+            login: has_login,
             checkout,
             user,
             tools,
@@ -260,6 +291,13 @@ pub(super) fn serve(
         egress.wait()?;
         refusals.finish();
     }
+    #[cfg(feature = "roles")]
+    if let Some((mut login_child, watcher, usage)) = login {
+        watcher.stop();
+        login_child.kill()?;
+        login_child.wait()?;
+        usage.finish();
+    }
     exit
 }
 
@@ -282,6 +320,46 @@ fn start_egress(
     let refusals = refusals::keep(reports, record);
     egress::hand_over(&handover, listener)?;
     Ok((egress, refusals))
+}
+
+/// Starts the jailed login proxy and hands it its guest port and control
+/// channel.
+#[cfg(feature = "roles")]
+fn start_login(
+    keeper: &JailKeeper,
+    prepared: PreparedLogin,
+) -> io::Result<(Child, super::login::LoginWatcher, super::login::UsageKeeper)> {
+    let PreparedLogin {
+        mut command,
+        listener,
+        login,
+        init,
+        secret,
+        usage,
+    } = prepared;
+    let (handover, stdin) = UnixStream::pair()?;
+    command
+        .stdin(Stdio::from(OwnedFd::from(stdin)))
+        .stdout(Stdio::piped());
+    let mut child = keeper.spawn(command)?;
+    let reports = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("the login proxy has no standard output"))?;
+    let usage = super::login::keep_usage(reports, usage);
+    let (mut parent_control, child_control) = UnixStream::pair()?;
+    super::login::hand_over(&handover, &listener, &child_control)?;
+    drop(child_control);
+    super::login::write_init(&mut parent_control, &init)?;
+    let watcher = match super::login::spawn_watcher(login, secret, parent_control) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    Ok((child, watcher, usage))
 }
 
 fn watch_requests(requests: UnixListener, events: Sender<Event>) {

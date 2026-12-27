@@ -9,7 +9,6 @@
 
 #![cfg(target_os = "linux")]
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -94,28 +93,12 @@ async fn create_session(registry: &SessionRegistry, env: &TestEnv) -> SessionId 
     process_env.remove(ENV_DAEMON_ID).remove(ENV_SESSION_ID);
     let created = registry
         .create(SessionNewParams {
-            client_request_id: None,
             name: Some("framed-resume-restart".to_owned()),
             agent: "shell".to_owned(),
             cwd: Some(env.cwd().to_path_buf()),
             cols: INITIAL_SIZE.0,
             rows: INITIAL_SIZE.1,
-            project: None,
-            repo: None,
-            branch: None,
-            base_branch: None,
-            input: None,
-            extended_input_ready_wait: None,
-            branch_source: None,
-            on_diverged: None,
-            input_ack_timeout_ms: None,
-            metadata: BTreeMap::new(),
-            secret_env: protocol::SessionSecretEnv::default(),
-            context_package_digest: None,
-            fetch_ref: None,
-            agent_options: BTreeMap::new(),
-            skip_repo_hooks: false,
-            sandbox: false,
+            ..Default::default()
         })
         .await
         .expect("create the session");

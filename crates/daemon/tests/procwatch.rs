@@ -392,28 +392,12 @@ async fn procwatch_auto_reports_and_pidfd_clears_real_child_agent() {
         let _process_env = without_pohunek_markers();
         registry
             .create(SessionNewParams {
-                client_request_id: None,
                 name: Some("procwatch-real-child".to_owned()),
                 agent: "shell".to_owned(),
                 cwd: Some(dir.to_path_buf()),
                 cols: TEST_COLS,
                 rows: TEST_ROWS,
-                project: None,
-                repo: None,
-                branch: None,
-                base_branch: None,
-                input: None,
-                extended_input_ready_wait: None,
-                branch_source: None,
-                on_diverged: None,
-                input_ack_timeout_ms: None,
-                metadata: BTreeMap::new(),
-                secret_env: protocol::SessionSecretEnv::default(),
-                context_package_digest: None,
-                fetch_ref: None,
-                agent_options: std::collections::BTreeMap::new(),
-                skip_repo_hooks: false,
-                sandbox: false,
+                ..Default::default()
             })
             .await
             .expect("create shell session")
@@ -487,28 +471,12 @@ async fn assert_foreground_agent_unattributed_without_the_official_package(agent
         let _process_env = without_pohunek_markers();
         registry
             .create(SessionNewParams {
-                client_request_id: None,
                 name: Some(format!("procwatch-unserved-{agent}")),
                 agent: "shell".to_owned(),
                 cwd: Some(dir.to_path_buf()),
                 cols: TEST_COLS,
                 rows: TEST_ROWS,
-                project: None,
-                repo: None,
-                branch: None,
-                base_branch: None,
-                input: None,
-                extended_input_ready_wait: None,
-                branch_source: None,
-                on_diverged: None,
-                input_ack_timeout_ms: None,
-                metadata: BTreeMap::new(),
-                secret_env: protocol::SessionSecretEnv::default(),
-                context_package_digest: None,
-                fetch_ref: None,
-                agent_options: std::collections::BTreeMap::new(),
-                skip_repo_hooks: false,
-                sandbox: false,
+                ..Default::default()
             })
             .await
             .expect("create shell session")
@@ -553,10 +521,6 @@ async fn procwatch_leaves_a_foreground_claude_unattributed_without_the_official_
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario drives the worker-backed session across a daemon restart"
-)]
 async fn procwatch_keeps_worker_agent_after_daemon_restart() {
     if !pohunek_test_support::process_env::in_own_process() {
         return;
@@ -602,28 +566,12 @@ async fn procwatch_keeps_worker_agent_after_daemon_restart() {
                         let _process_env = without_pohunek_markers();
                         first
                             .create(SessionNewParams {
-                                client_request_id: None,
                                 name: Some("procwatch-restart-agent".to_owned()),
                                 agent: "shell".to_owned(),
                                 cwd: Some(dir.to_path_buf()),
                                 cols: TEST_COLS,
                                 rows: TEST_ROWS,
-                                project: None,
-                                repo: None,
-                                branch: None,
-                                base_branch: None,
-                                input: None,
-                                extended_input_ready_wait: None,
-                                branch_source: None,
-                                on_diverged: None,
-                                input_ack_timeout_ms: None,
-                                metadata: BTreeMap::new(),
-                                secret_env: protocol::SessionSecretEnv::default(),
-                                context_package_digest: None,
-                                fetch_ref: None,
-                                agent_options: std::collections::BTreeMap::new(),
-                                skip_repo_hooks: false,
-                                sandbox: false,
+                                ..Default::default()
                             })
                             .await
                             .expect("create shell session")
@@ -729,10 +677,6 @@ impl Drop for ReapOnDrop {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "a scenario that spells out each session.new parameter"
-)]
 async fn procwatch_skips_nested_worker_agent_with_same_session_marker() {
     if !pohunek_test_support::process_env::in_own_process() {
         return;
@@ -769,28 +713,12 @@ async fn procwatch_skips_nested_worker_agent_with_same_session_marker() {
         let _process_env = without_pohunek_markers();
         registry
             .create(SessionNewParams {
-                client_request_id: None,
                 name: Some("procwatch-nested-worker".to_owned()),
                 agent: "shell".to_owned(),
                 cwd: Some(dir.to_path_buf()),
                 cols: TEST_COLS,
                 rows: TEST_ROWS,
-                project: None,
-                repo: None,
-                branch: None,
-                base_branch: None,
-                input: None,
-                extended_input_ready_wait: None,
-                branch_source: None,
-                on_diverged: None,
-                input_ack_timeout_ms: None,
-                metadata: BTreeMap::new(),
-                secret_env: protocol::SessionSecretEnv::default(),
-                context_package_digest: None,
-                fetch_ref: None,
-                agent_options: std::collections::BTreeMap::new(),
-                skip_repo_hooks: false,
-                sandbox: false,
+                ..Default::default()
             })
             .await
             .expect("create shell session")
@@ -863,28 +791,12 @@ async fn procwatch_updates_cwd_after_shell_cd() {
     .await;
     let created = registry
         .create(SessionNewParams {
-            client_request_id: None,
             name: Some("procwatch-cwd".to_owned()),
             agent: "shell".to_owned(),
             cwd: Some(start_dir),
             cols: TEST_COLS,
             rows: TEST_ROWS,
-            project: None,
-            repo: None,
-            branch: None,
-            base_branch: None,
-            input: None,
-            extended_input_ready_wait: None,
-            branch_source: None,
-            on_diverged: None,
-            input_ack_timeout_ms: None,
-            metadata: BTreeMap::new(),
-            secret_env: protocol::SessionSecretEnv::default(),
-            context_package_digest: None,
-            fetch_ref: None,
-            agent_options: std::collections::BTreeMap::new(),
-            skip_repo_hooks: false,
-            sandbox: false,
+            ..Default::default()
         })
         .await
         .expect("create shell session");

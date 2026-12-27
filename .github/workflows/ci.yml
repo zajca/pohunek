@@ -2415,6 +2415,17 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           targets: x86_64-unknown-linux-musl
+      - name: Install musl toolchain
+        # The supervisor's login proxy role pulls in `ring`, which compiles C
+        # sources and needs the musl cross C compiler.
+        timeout-minutes: 10
+        run: |
+          "$GITHUB_WORKSPACE/.github/scripts/ci-retry" --label apt-musl \
+            --attempts "${CI_RETRY_ATTEMPTS:?}" \
+            --attempt-timeout "${CI_RETRY_ATTEMPT_TIMEOUT_APT_SECONDS:?}" \
+            --backoff "${CI_RETRY_BACKOFF_SECONDS:?}" -- \
+            sudo sh -c 'apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y musl-tools'
+          musl-gcc --version
       - name: Cache cargo build
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
@@ -2456,14 +2467,18 @@ jobs:
             cargo fetch --locked
 
       # The guest helper is the initrd's `/init` and the supervisor runs alone
-      # in its jails, so both are static.
+      # in its jails, so both are static. The guest helper keeps no proxy role
+      # (`--no-default-features`), so its `/init` stays tiny and free of TLS.
       - name: Build the static guest helper and supervisor
         env:
           RUSTFLAGS: -D warnings
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
           set -euo pipefail
           cargo build --locked --release --target x86_64-unknown-linux-musl \
-            -p pohunek-sandbox --bin pohunek-sandbox-guest --bin pohunek-sandbox
+            -p pohunek-sandbox --bin pohunek-sandbox-guest --no-default-features
+          cargo build --locked --release --target x86_64-unknown-linux-musl \
+            -p pohunek-sandbox --bin pohunek-sandbox
           install -m 0755 target/x86_64-unknown-linux-musl/release/pohunek-sandbox-guest \
             target/x86_64-unknown-linux-musl/release/pohunek-sandbox "$RUNNER_TEMP/sandbox-vm/"
       - name: Build the worker and the scenarios

@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use pohunek_worker_protocol::SANDBOX_STOP_GRACE;
 
 use protocol::{
-    ErrorClass, ProtocolError, SessionId, SessionInfo, SessionNewParams, SessionWarning,
-    SessionWarningKind, SANDBOX_UNAVAILABLE_CODE, SESSION_NEW_SANDBOX_UNSUPPORTED_CODE,
+    ErrorClass, ProtocolError, SandboxLoginUse, SessionId, SessionInfo, SessionNewParams,
+    SessionWarning, SessionWarningKind, SANDBOX_UNAVAILABLE_CODE,
+    SESSION_NEW_SANDBOX_UNSUPPORTED_CODE,
 };
 
 use super::{SessionRegistry, SessionRegistryConfig};
@@ -153,7 +154,8 @@ impl SessionRegistry {
 /// # Errors
 ///
 /// Returns `session_new_sandbox_unsupported` for a request that asks for a
-/// sandbox of a daemon that runs none.
+/// sandbox of a daemon that runs none, and `bad_request` for a request that
+/// names a sandbox login for a session that runs in no sandbox.
 pub(super) fn admit(params: &SessionNewParams, sandboxes: bool) -> Result<(), ProtocolError> {
     if params.sandbox && !sandboxes {
         return Err(ProtocolError::new(
@@ -163,6 +165,9 @@ pub(super) fn admit(params: &SessionNewParams, sandboxes: bool) -> Result<(), Pr
             Some("start the session without a sandbox".to_owned()),
         ));
     }
+    // Refused before a session id is spent and before the request is claimed:
+    // a login without a sandbox is not a session.
+    super::sandbox_create::check_login(params)?;
     Ok(())
 }
 
@@ -463,5 +468,23 @@ impl SessionRegistry {
             return;
         };
         sandbox.refused = host.refused_connections(&info.id.0).await;
+    }
+
+    /// Puts what the login of a sandboxed session has served onto `info`, for
+    /// the answer of `session.inspect` alone.
+    pub(crate) async fn add_login_use(&self, info: &mut SessionInfo) {
+        let (Some(host), Some(sandbox)) = (self.sandbox_host(), info.sandbox.as_mut()) else {
+            return;
+        };
+        if sandbox.login.is_none() {
+            return;
+        }
+        sandbox.login_use = host
+            .login_usage(&info.id.0)
+            .await
+            .map(|usage| SandboxLoginUse {
+                requests: usage.requests,
+                refused: usage.refused,
+            });
     }
 }

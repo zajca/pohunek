@@ -32,7 +32,7 @@ export type SessionResumeParams =
        */
       recovery_note?: boolean;
       /**
-       * As [`SessionNewParams::ask_repo_hooks`], for the relaunch.
+       * As [`SessionNewParams::ask_repo_hooks`](crate::SessionNewParams::ask_repo_hooks), for the relaunch.
        */
       ask_repo_hooks?: boolean;
     };

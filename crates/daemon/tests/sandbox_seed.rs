@@ -129,7 +129,7 @@ async fn a_seed_is_built_within_a_deadline_under_any_setting_of_the_owner() {
          exec /usr/bin/git \"$@\"",
     );
     let refused = hurried
-        .prepare("s-01STALLED", &work(&stalls, &repository))
+        .prepare("s-01STALLED", &work(&stalls, &repository), None)
         .await
         .expect_err("a build that does not end");
     assert!(refused.msg.contains("not built within"), "{refused:?}");
@@ -145,7 +145,7 @@ async fn a_seed_is_built_within_a_deadline_under_any_setting_of_the_owner() {
         "exec /usr/bin/git -c safe.bareRepository=explicit \
          -c init.defaultObjectFormat=sha256 \"$@\"",
     );
-    host.prepare("s-01SETTINGS", &work(&settings, &repository))
+    host.prepare("s-01SETTINGS", &work(&settings, &repository), None)
         .await
         .expect("a seed under the owner's settings");
 
@@ -153,9 +153,13 @@ async fn a_seed_is_built_within_a_deadline_under_any_setting_of_the_owner() {
     std::fs::create_dir(&sha256).expect("create the repository");
     git(&sha256, &["init", "-q", "--object-format=sha256"]);
     git(&sha256, &["commit", "-q", "--allow-empty", "-m", "base"]);
-    host.prepare("s-01SHA256", &work(Path::new("/usr/bin/git"), &sha256))
-        .await
-        .expect("a seed of a SHA-256 repository");
+    host.prepare(
+        "s-01SHA256",
+        &work(Path::new("/usr/bin/git"), &sha256),
+        None,
+    )
+    .await
+    .expect("a seed of a SHA-256 repository");
 
     // Another history, so that no seed of it is there yet.
     let origin = directory.path().join("origin");
@@ -169,7 +173,7 @@ async fn a_seed_is_built_within_a_deadline_under_any_setting_of_the_owner() {
     clone_of(&origin, &partial, &["--filter=blob:none", "--no-checkout"]);
     let wanted = work(Path::new("/usr/bin/git"), &partial);
     let refused = host
-        .prepare("s-01PARTIAL", &wanted)
+        .prepare("s-01PARTIAL", &wanted, None)
         .await
         .expect_err("objects only the remote has");
     let remedy = refused.recover.clone().expect("a remedy");
@@ -184,7 +188,7 @@ async fn a_seed_is_built_within_a_deadline_under_any_setting_of_the_owner() {
         .status()
         .expect("run the remedy");
     assert!(completed.success(), "{remedy}");
-    host.prepare("s-01PARTIAL", &wanted)
+    host.prepare("s-01PARTIAL", &wanted, None)
         .await
         .expect("a seed after the remedy");
 }
@@ -209,7 +213,7 @@ async fn a_waiting_build_holds_up_no_status(host: &std::sync::Arc<SandboxHost>, 
     let waiting = work(&waits, &gated);
     let preparing = tokio::spawn({
         let host = std::sync::Arc::clone(host);
-        async move { host.prepare("s-01WAITING", &waiting).await }
+        async move { host.prepare("s-01WAITING", &waiting, None).await }
     });
     pohunek_test_support::wait::wait_until("the waiting git", || async {
         started.exists().then_some(())
@@ -249,7 +253,7 @@ async fn no_room_for_the_seed_is_named(host: &SandboxHost, directory: &Path) {
          exec /usr/bin/git \"$@\"",
     );
     let refused = host
-        .prepare("s-01FULL", &work(&fills, &full))
+        .prepare("s-01FULL", &work(&fills, &full), None)
         .await
         .expect_err("no room for the seed");
     for said in ["index-pack", "No space left on device", "MiB free"] {

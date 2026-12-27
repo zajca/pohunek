@@ -288,6 +288,7 @@ pub(super) async fn handle_session_inspect(
                 .await;
             info.placement = sessions.live_placement(&id).await;
             sessions.add_refused_connections(&mut info).await;
+            sessions.add_login_use(&mut info).await;
             ok_value(request, &info)
         }
         Err(err) => error_value(request, err),

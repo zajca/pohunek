@@ -511,7 +511,7 @@ async fn a_folder_that_does_not_answer_costs_no_other() {
     // The disks are built here, with the ordinary deadline.
     let whole = SandboxHost::new(config(directory.path(), supervisor.clone(), guest.clone()));
     let prepared = whole
-        .prepare("s-01WHOLE", &work)
+        .prepare("s-01WHOLE", &work, None)
         .await
         .expect("an instance without the mount");
     assert!(prepared.notes.is_empty(), "{:?}", prepared.notes);
@@ -536,7 +536,7 @@ async fn a_folder_that_does_not_answer_costs_no_other() {
     settings.create_budget = Duration::from_secs(60);
     settings.part_deadline = Duration::from_secs(10);
     let prepared = SandboxHost::new(settings)
-        .prepare("s-01UNANSWERED", &work)
+        .prepare("s-01UNANSWERED", &work, None)
         .await;
     // Ahead of the runtime, which waits for the threads held in the mount.
     drop(mount);
@@ -1152,6 +1152,371 @@ async fn a_session_of_a_listed_network_is_recorded_as_one() {
             .network,
         SandboxNetwork::List
     );
+    let _: serde_json::Value = call(
+        &mut local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session.id}),
+    )
+    .await;
+}
+
+/// One HTTP request recorded by [`GatewayUpstream`].
+#[derive(Debug, Clone)]
+struct RecordedGatewayRequest {
+    method: String,
+    target: String,
+    authorization: Option<String>,
+    body: Vec<u8>,
+}
+
+/// A loopback HTTP/1.1 gateway upstream that records each request and serves a
+/// fixed JSON response without echoing any credential.
+struct GatewayUpstream {
+    addr: std::net::SocketAddr,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<RecordedGatewayRequest>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GatewayUpstream {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind gateway upstream");
+        let addr = listener.local_addr().expect("gateway upstream address");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recorded = std::sync::Arc::clone(&requests);
+        let stopped = std::sync::Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            for accepted in listener.incoming() {
+                if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = accepted else {
+                    break;
+                };
+                if let Some(request) = read_gateway_request(&mut stream) {
+                    recorded.lock().expect("requests lock").push(request);
+                    let body = br#"{"served":"gw-ok"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+                    let _ = std::io::Write::write_all(&mut stream, body);
+                    let _ = std::io::Write::flush(&mut stream);
+                }
+            }
+        });
+        Self {
+            addr,
+            requests,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn requests(&self) -> Vec<RecordedGatewayRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+}
+
+impl Drop for GatewayUpstream {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        // Wake the blocking accept loop so it observes `stop` and exits.
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn read_gateway_request(stream: &mut std::net::TcpStream) -> Option<RecordedGatewayRequest> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let read = std::io::Read::read(stream, &mut buffer).ok()?;
+        if read == 0 {
+            return None;
+        }
+        data.extend_from_slice(&buffer[..read]);
+        if data.len() > 64 * 1024 {
+            return None;
+        }
+    };
+    let head_text = std::str::from_utf8(&data[..head_end]).ok()?;
+    let mut lines = head_text.split("\r\n");
+    let mut request_line = lines.next()?.split_whitespace();
+    let method = request_line.next()?.to_owned();
+    let target = request_line.next()?.to_owned();
+    let mut content_length = 0usize;
+    let mut authorization = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.parse().ok()?;
+        } else if name.eq_ignore_ascii_case("authorization") {
+            authorization = Some(value.to_owned());
+        }
+    }
+    let mut body = data[head_end..].to_vec();
+    while body.len() < content_length {
+        let want = (content_length - body.len()).min(buffer.len());
+        let read = std::io::Read::read(stream, &mut buffer[..want]).ok()?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&buffer[..read]);
+    }
+    body.truncate(content_length);
+    Some(RecordedGatewayRequest {
+        method,
+        target,
+        authorization,
+        body,
+    })
+}
+
+async fn save_gateway_login(
+    local: &mut tokio_util::codec::Framed<tokio::net::UnixStream, tokio_util::codec::LinesCodec>,
+    name: &str,
+    port: u16,
+    base_path: &str,
+    secret: &str,
+) {
+    let bare_origin = format!("http://127.0.0.1:{port}");
+    let propose_params = protocol::SandboxLoginAddParams {
+        name: name.to_owned(),
+        source: protocol::SandboxLoginSource::Gateway,
+        protocol: Some(protocol::SandboxLoginProtocol::OpenaiResponses),
+        origin: Some(format!("{bare_origin}{base_path}")),
+        extra_paths: Vec::new(),
+        auth: None,
+        models: Vec::new(),
+        no_key: false,
+        replace: false,
+        secret: None,
+        expect: None,
+        accept_claude_terms_risk: false,
+    };
+    let proposed: protocol::SandboxLoginAddResult =
+        call(local, method::SANDBOX_LOGIN_ADD, json!(propose_params)).await;
+    let protocol::SandboxLoginAddResult::Proposed(proposal) = proposed else {
+        panic!("expected a proposal, got {proposed:?}");
+    };
+    assert_eq!(proposal.origin, bare_origin);
+    assert_eq!(proposal.addresses, vec!["127.0.0.1"]);
+
+    let save_params = protocol::SandboxLoginAddParams {
+        secret: Some(protocol::SandboxSecret::new(secret).expect("test secret")),
+        expect: Some(proposal.digest),
+        ..propose_params
+    };
+    let saved: protocol::SandboxLoginAddResult =
+        call(local, method::SANDBOX_LOGIN_ADD, json!(save_params)).await;
+    assert!(
+        matches!(&saved, protocol::SandboxLoginAddResult::Saved(summary) if summary.name == name),
+        "expected saved login, got {saved:?}"
+    );
+}
+
+/// Runs `curl` against the guest login forwarder before and after removing the
+/// login through the daemon, verifying the served response, header injection,
+/// base-path rewrite, and post-removal 403 refusal.
+async fn verify_gateway_login_round_trip(
+    local: &mut tokio_util::codec::Framed<tokio::net::UnixStream, tokio_util::codec::LinesCodec>,
+    socket: &Path,
+    session_id: &protocol::SessionId,
+    upstream: &GatewayUpstream,
+    login_name: &str,
+    secret: &str,
+) {
+    let first_command = "body=$(curl -sS -m 15 -w '\\nCODE:%{http_code}' -X POST http://127.0.0.1:15002/v1/responses -H 'Content-Type: application/json' -d '{\"input\":\"hi\"}'); printf '\\n%s\\n' \"FIRST:$body\"";
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session_id, "text": first_command}),
+    )
+    .await;
+    let screen = pohunek_test_support::wait::wait_until("the first gateway response", || {
+        read_screen(socket, session_id, &["CODE:200", "gw-ok"])
+    })
+    .await;
+    assert!(
+        !screen.contains(secret),
+        "the login secret must never reach the guest screen: {screen}"
+    );
+
+    let recorded = upstream.requests();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].method, "POST");
+    assert_eq!(recorded[0].target, "/team-a/responses");
+    assert_eq!(
+        recorded[0].authorization.as_deref(),
+        Some(format!("Bearer {secret}").as_str())
+    );
+    assert_eq!(recorded[0].body, br#"{"input":"hi"}"#);
+
+    let removed: protocol::SandboxLoginRemoveResult = call(
+        local,
+        method::SANDBOX_LOGIN_REMOVE,
+        json!(protocol::SandboxLoginRemoveParams {
+            name: login_name.to_owned(),
+        }),
+    )
+    .await;
+    assert!(removed.removed, "{removed:?}");
+
+    // `LoginWatcher` polls the removed login file on a 100 ms interval before
+    // delivering `DropToken`, so wait with a bounded poll loop until the proxy
+    // answers 403, then verify a subsequent request is refused without reaching
+    // the upstream.
+    let revoke_poll = "tries=0; last=none; while [ $tries -lt 50 ]; do code=$(curl -sS -m 5 -o after-body -w '%{http_code}' -X POST http://127.0.0.1:15002/v1/responses -H 'Content-Type: application/json' -d '{\"input\":\"poll\"}' 2>/dev/null || echo err); last=\"$code\"; if [ \"$code\" = \"403\" ]; then printf '\\nREVOKED:%s\\n' \"$code\"; break; fi; tries=$((tries + 1)); sleep 0.2; done; if [ \"$last\" != \"403\" ]; then printf '\\nREVOKED_TIMEOUT:%s\\n' \"$last\"; fi";
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session_id, "text": revoke_poll}),
+    )
+    .await;
+    let revoked_screen =
+        pohunek_test_support::wait::wait_until("the login proxy to revoke", || async {
+            let mut client = connect_unix(socket).await;
+            let read: protocol::SessionReadResult = call(
+                &mut client,
+                method::SESSION_READ,
+                json!({"session_id": session_id, "source": "recent_unwrapped"}),
+            )
+            .await;
+            (read.text.contains("\nREVOKED:403") || read.text.contains("\nREVOKED_TIMEOUT:"))
+                .then_some(read.text)
+        })
+        .await;
+    assert!(
+        revoked_screen.contains("\nREVOKED:403"),
+        "login proxy did not revoke with HTTP 403 within the bounded poll: {revoked_screen}"
+    );
+    let count_when_revoked = upstream.requests().len();
+
+    let after_command = "code=$(curl -sS -m 5 -o after-body -w '%{http_code}' -X POST http://127.0.0.1:15002/v1/responses -H 'Content-Type: application/json' -d '{\"input\":\"after-revoked\"}' 2>/dev/null || echo err); printf '\\nAFTER:%s\\n' \"$code\"";
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session_id, "text": after_command}),
+    )
+    .await;
+    let after_screen = pohunek_test_support::wait::wait_until("the refused response", || async {
+        let mut client = connect_unix(socket).await;
+        let read: protocol::SessionReadResult = call(
+            &mut client,
+            method::SESSION_READ,
+            json!({"session_id": session_id, "source": "recent_unwrapped"}),
+        )
+        .await;
+        read.text.contains("\nAFTER:").then_some(read.text)
+    })
+    .await;
+    assert!(
+        after_screen.contains("\nAFTER:403"),
+        "expected HTTP 403 after revocation, got: {after_screen}"
+    );
+    let after_requests = upstream.requests();
+    assert!(
+        after_requests
+            .iter()
+            .skip(1)
+            .all(|req| req.body == br#"{"input":"poll"}"#),
+        "only poll requests sent before DropToken may reach the upstream: {after_requests:?}"
+    );
+    assert_eq!(
+        after_requests.len(),
+        count_when_revoked,
+        "a refused request after login removal must not reach the upstream: {after_requests:?}"
+    );
+}
+
+/// Stores a gateway login with a non-`/v1` base path through the daemon,
+/// starts a sandboxed `shell` session with `--login`, sends a request through
+/// the guest forwarder, real supervisor and jailed `login` proxy role using
+/// `curl`, removes the login through the daemon, and observes the next request
+/// refused with HTTP 403 without reaching the upstream.
+#[tokio::test]
+async fn a_sandboxed_shell_sends_requests_through_a_gateway_login_until_removed() {
+    const LOGIN_NAME: &str = "gw-e2e";
+    const TEST_SECRET: &str = "sk-gw-vm-e2e-0123456789abcdef";
+
+    let Some(files) = machine_files() else {
+        return;
+    };
+    let [kernel, rootfs, monitor, helper, guest, supervisor] = files;
+    let upstream = GatewayUpstream::start();
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let worktrees = directory.path().join("worktrees");
+    let servers = spawn_servers_configured("gateway-login-vm", Some(""), |config| {
+        config.worktree_root = Some(worktrees);
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    servers
+        .registry
+        .enable_sandbox(config(directory.path(), supervisor, guest));
+    set_up(
+        &mut local,
+        directory.path(),
+        [&monitor, &helper, &rootfs, &kernel],
+    )
+    .await;
+    save_gateway_login(
+        &mut local,
+        LOGIN_NAME,
+        upstream.addr.port(),
+        "/team-a",
+        TEST_SECRET,
+    )
+    .await;
+
+    let repository = host_repository(directory.path());
+    let created: SessionNewResult = call(
+        &mut local,
+        method::SESSION_NEW,
+        json!({
+            "agent": "shell",
+            "cols": 100,
+            "rows": 30,
+            "sandbox": true,
+            "sandbox_login": LOGIN_NAME,
+            "repo": repository,
+            "name": "gw-e2e",
+            "skip_repo_hooks": true
+        }),
+    )
+    .await;
+    let session = created.session;
+    assert_eq!(
+        session
+            .sandbox
+            .as_ref()
+            .expect("sandboxed session")
+            .login
+            .as_deref(),
+        Some(LOGIN_NAME)
+    );
+    verify_gateway_login_round_trip(
+        &mut local,
+        &servers.socket,
+        &session.id,
+        &upstream,
+        LOGIN_NAME,
+        TEST_SECRET,
+    )
+    .await;
     let _: serde_json::Value = call(
         &mut local,
         method::SESSION_REMOVE_DISCARDING_WORK,

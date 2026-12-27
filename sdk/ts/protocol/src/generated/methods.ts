@@ -87,6 +87,11 @@ import type {
   ProjectSetSandboxParams,
   ProjectShowParams,
   ProjectShowResult,
+  SandboxLoginAddParams,
+  SandboxLoginAddResult,
+  SandboxLoginListResult,
+  SandboxLoginRemoveParams,
+  SandboxLoginRemoveResult,
   SandboxSetupParams,
   SandboxStatus,
   SandboxTakeParams,
@@ -215,6 +220,9 @@ export interface Methods {
   "project.rename": { params: ProjectRenameParams; output: ProjectInfo };
   "project.set_sandbox": { params: ProjectSetSandboxParams; output: ProjectInfo };
   "project.show": { params: ProjectShowParams; output: ProjectShowResult };
+  "sandbox.login.add": { params: SandboxLoginAddParams; output: SandboxLoginAddResult };
+  "sandbox.login.list": { params: null; output: SandboxLoginListResult };
+  "sandbox.login.remove": { params: SandboxLoginRemoveParams; output: SandboxLoginRemoveResult };
   "sandbox.setup": { params: SandboxSetupParams; output: SandboxStatus };
   "sandbox.status": { params: null; output: SandboxStatus };
   "sandbox.take": { params: SandboxTakeParams; output: SandboxTakeResult };
@@ -312,6 +320,9 @@ export const METHOD_NAMES = [
   "project.rename",
   "project.set_sandbox",
   "project.show",
+  "sandbox.login.add",
+  "sandbox.login.list",
+  "sandbox.login.remove",
   "sandbox.setup",
   "sandbox.status",
   "sandbox.take",

@@ -144,6 +144,7 @@ impl Host {
             user: None,
             tool_disks: Vec::new(),
             network: None,
+            login: None,
             vsock: vec![VsockPort::Control, VsockPort::Terminal, VsockPort::Hooks],
             cpus: 1,
             memory_mib: 512,
@@ -1458,6 +1459,7 @@ fn stopped_instance_runs_again_and_goes(ask: impl Fn(Action) -> Reply, plan: &Pl
     let resume = || {
         ask(Action::Resume {
             instance: instance(),
+            login: None,
         })
     };
     let missing = |reply: Reply, expected: &str| {

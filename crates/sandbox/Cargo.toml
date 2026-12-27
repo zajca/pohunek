@@ -11,6 +11,11 @@ publish = false
 [dependencies]
 # The sizes of a pack's objects, read before anything is unpacked.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Strict HTTP/1.1 framing of the jailed login proxy role.
+httparse = { workspace = true, optional = true }
+# TLS to the fixed origin of the jailed login proxy role.
+rustls = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 # What a supervisor tells the worker about its launch.
 pohunek-worker-protocol.workspace = true
 # Descriptor flags and the kill of a held jail.
@@ -22,11 +27,22 @@ serde_json.workspace = true
 # Digests of the files a launch uses.
 sha2.workspace = true
 thiserror.workspace = true
+# Atomic 0600 login files and redacted credential storage.
+tempfile.workspace = true
+zeroize.workspace = true
+
+[features]
+# The supervisor ships the login proxy role; the statically linked musl guest
+# helper is built with `--no-default-features` so its `/init` stays tiny and
+# free of the TLS stack's C-compiled crypto (`ring`).
+default = ["roles"]
+# The jailed login HTTP proxy role: TLS, strict HTTP framing and credential
+# injection.
+roles = ["dep:httparse", "dep:rustls", "dep:webpki-roots"]
+stand-in-origins = []
 
 [dev-dependencies]
 pohunek-test-support = { workspace = true }
-# `tempfile::TempDir` names the guard type that pohunek-test-support returns.
-tempfile.workspace = true
 # Exclusive file locks that prove a jailed process is gone.
 rustix = { workspace = true, features = ["fs"] }
 
@@ -47,6 +63,15 @@ path = "src/guest/main.rs"
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[[test]]
+name = "login_store"
+path = "tests/login_store.rs"
+
+[[test]]
+name = "login_role"
+path = "tests/login_role.rs"
+required-features = ["roles", "stand-in-origins"]
 
 [lints]
 workspace = true

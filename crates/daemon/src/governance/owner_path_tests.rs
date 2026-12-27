@@ -2,7 +2,6 @@
 
 // Rust guideline compliant 2026-09-30
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -537,28 +536,11 @@ where
         "owner-path-session-new",
         method::SESSION_NEW,
         serde_json::to_value(SessionNewParams {
-            client_request_id: None,
-            name: None,
             agent: "shell".to_owned(),
             cwd: Some(cwd.to_path_buf()),
             cols: 80,
             rows: 24,
-            project: None,
-            repo: None,
-            branch: None,
-            base_branch: None,
-            input: None,
-            extended_input_ready_wait: None,
-            branch_source: None,
-            on_diverged: None,
-            input_ack_timeout_ms: None,
-            metadata: BTreeMap::default(),
-            secret_env: protocol::SessionSecretEnv::default(),
-            context_package_digest: None,
-            fetch_ref: None,
-            agent_options: std::collections::BTreeMap::new(),
-            skip_repo_hooks: false,
-            sandbox: false,
+            ..Default::default()
         })
         .expect("serialize real session parameters"),
     )

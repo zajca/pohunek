@@ -801,6 +801,9 @@ async fn handle_negotiated(
         method::SANDBOX_STATUS => sandbox::handle_status(request, &state.sessions).await,
         method::SANDBOX_SETUP => sandbox::handle_setup(request, state).await,
         method::SANDBOX_TAKE => sandbox::handle_take(request, state).await,
+        method::SANDBOX_LOGIN_ADD => sandbox::handle_login_add(request, state),
+        method::SANDBOX_LOGIN_LIST => sandbox::handle_login_list(request, state),
+        method::SANDBOX_LOGIN_REMOVE => sandbox::handle_login_remove(request, state),
         method::HOST_INSPECT => {
             host::handle_host_inspect(request, &state.health, &state.sessions).await
         }
@@ -1381,28 +1384,11 @@ mod tests {
         let cwd = crate::test_support::thread_scoped_dir("pohunek-cwd-");
         let created = sessions
             .create(SessionNewParams {
-                client_request_id: None,
                 agent: "shell".to_owned(),
-                name: None,
                 cwd: Some(cwd),
                 cols: 80,
                 rows: 24,
-                project: None,
-                repo: None,
-                branch: None,
-                base_branch: None,
-                input: None,
-                extended_input_ready_wait: None,
-                branch_source: None,
-                on_diverged: None,
-                input_ack_timeout_ms: None,
-                metadata: BTreeMap::new(),
-                secret_env: protocol::SessionSecretEnv::default(),
-                context_package_digest: None,
-                fetch_ref: None,
-                agent_options: std::collections::BTreeMap::new(),
-                skip_repo_hooks: false,
-                sandbox: false,
+                ..Default::default()
             })
             .await
             .expect("create session");
@@ -1479,28 +1465,12 @@ mod tests {
         let cwd = pohunek_test_support::tempdir().expect("create the session working directory");
         let created = sessions
             .create(SessionNewParams {
-                client_request_id: None,
                 agent: "shell".to_owned(),
-                name: None,
                 cwd: Some(cwd.path().to_path_buf()),
                 cols: 80,
                 rows: 24,
-                project: None,
-                repo: None,
-                branch: None,
-                base_branch: None,
-                input: None,
-                extended_input_ready_wait: None,
-                branch_source: None,
-                on_diverged: None,
-                input_ack_timeout_ms: None,
                 metadata: metadata(&[("owner", "cli")]),
-                secret_env: protocol::SessionSecretEnv::default(),
-                context_package_digest: None,
-                fetch_ref: None,
-                agent_options: std::collections::BTreeMap::new(),
-                skip_repo_hooks: false,
-                sandbox: false,
+                ..Default::default()
             })
             .await
             .expect("create session");
@@ -1548,28 +1518,11 @@ mod tests {
         let cwd = pohunek_test_support::tempdir().expect("create the session working directory");
         let created = sessions
             .create(SessionNewParams {
-                client_request_id: None,
                 agent: "shell".to_owned(),
-                name: None,
                 cwd: Some(cwd.path().to_path_buf()),
                 cols: 80,
                 rows: 24,
-                project: None,
-                repo: None,
-                branch: None,
-                base_branch: None,
-                input: None,
-                extended_input_ready_wait: None,
-                branch_source: None,
-                on_diverged: None,
-                input_ack_timeout_ms: None,
-                metadata: BTreeMap::new(),
-                secret_env: protocol::SessionSecretEnv::default(),
-                context_package_digest: None,
-                fetch_ref: None,
-                agent_options: std::collections::BTreeMap::new(),
-                skip_repo_hooks: false,
-                sandbox: false,
+                ..Default::default()
             })
             .await
             .expect("create shell session");
@@ -1779,28 +1732,11 @@ mod tests {
             async move {
                 sessions
                     .create(SessionNewParams {
-                        client_request_id: None,
                         agent: "shell".to_owned(),
-                        name: None,
                         cwd: Some(cwd),
                         cols: 80,
                         rows: 24,
-                        project: None,
-                        repo: None,
-                        branch: None,
-                        base_branch: None,
-                        input: None,
-                        extended_input_ready_wait: None,
-                        branch_source: None,
-                        on_diverged: None,
-                        input_ack_timeout_ms: None,
-                        metadata: BTreeMap::new(),
-                        secret_env: protocol::SessionSecretEnv::default(),
-                        context_package_digest: None,
-                        fetch_ref: None,
-                        agent_options: std::collections::BTreeMap::new(),
-                        skip_repo_hooks: false,
-                        sandbox: false,
+                        ..Default::default()
                     })
                     .await
             }

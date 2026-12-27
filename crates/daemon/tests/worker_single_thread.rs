@@ -17,7 +17,6 @@
 
 #![cfg(target_os = "linux")]
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -125,28 +124,12 @@ impl Fixture {
             process_env.remove(ENV_DAEMON_ID).remove(ENV_SESSION_ID);
             registry
                 .create(SessionNewParams {
-                    client_request_id: None,
                     name: Some(name.to_owned()),
                     agent: "shell".to_owned(),
                     cwd: Some(env.cwd().to_path_buf()),
                     cols: SIZES[1].0,
                     rows: SIZES[1].1,
-                    project: None,
-                    repo: None,
-                    branch: None,
-                    base_branch: None,
-                    input: None,
-                    extended_input_ready_wait: None,
-                    branch_source: None,
-                    on_diverged: None,
-                    input_ack_timeout_ms: None,
-                    metadata: BTreeMap::new(),
-                    secret_env: protocol::SessionSecretEnv::default(),
-                    context_package_digest: None,
-                    fetch_ref: None,
-                    agent_options: BTreeMap::new(),
-                    skip_repo_hooks: false,
-                    sandbox: false,
+                    ..Default::default()
                 })
                 .await
                 .expect("create the session")

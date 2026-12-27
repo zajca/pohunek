@@ -859,28 +859,11 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let params = protocol::SessionNewParams {
-        client_request_id: None,
-        name: None,
         agent: RUNTIME.to_owned(),
         cwd: Some(cwd.to_path_buf()),
         cols: 80,
         rows: 24,
-        project: None,
-        repo: None,
-        branch: None,
-        base_branch: None,
-        input: None,
-        extended_input_ready_wait: None,
-        branch_source: None,
-        on_diverged: None,
-        input_ack_timeout_ms: None,
-        metadata: std::collections::BTreeMap::new(),
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: None,
-        agent_options: std::collections::BTreeMap::new(),
-        skip_repo_hooks: false,
-        sandbox: false,
+        ..Default::default()
     };
     exchange(
         framed,
@@ -951,28 +934,13 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let params = protocol::SessionNewParams {
-        client_request_id: None,
         name: name.map(str::to_owned),
         agent: agent.to_owned(),
         cwd: Some(cwd.to_path_buf()),
         cols: 80,
         rows: 24,
         project: project.map(str::to_owned),
-        repo: None,
-        branch: None,
-        base_branch: None,
-        input: None,
-        extended_input_ready_wait: None,
-        branch_source: None,
-        on_diverged: None,
-        input_ack_timeout_ms: None,
-        metadata: std::collections::BTreeMap::new(),
-        secret_env: protocol::SessionSecretEnv::default(),
-        context_package_digest: None,
-        fetch_ref: None,
-        agent_options: std::collections::BTreeMap::new(),
-        skip_repo_hooks: false,
-        sandbox: false,
+        ..Default::default()
     };
     let created: protocol::SessionNewResult = call(
         framed,

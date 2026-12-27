@@ -48,11 +48,13 @@ mod recovery_note;
 mod repository;
 mod runtime_id;
 mod sandbox;
+pub mod sandbox_login;
 mod sandbox_setup;
 mod sandbox_take;
 mod secret_env;
 mod session;
 mod session_diff;
+mod session_new;
 mod session_retention_hold;
 mod session_tree;
 mod session_warning;
@@ -256,6 +258,15 @@ pub use sandbox::{
     MAX_SANDBOX_TEXT_BYTES,
 };
 #[doc(inline)]
+pub use sandbox_login::{
+    SandboxLoginAddParams, SandboxLoginAddResult, SandboxLoginAuth, SandboxLoginListResult,
+    SandboxLoginProposal, SandboxLoginProtocol, SandboxLoginRemoveParams, SandboxLoginRemoveResult,
+    SandboxLoginSource, SandboxLoginSummary, SandboxLoginUse, SandboxSecret,
+    MAX_SANDBOX_SECRET_BYTES, MIN_SANDBOX_SECRET_BYTES, SANDBOX_LOGIN_EXISTS_CODE,
+    SANDBOX_LOGIN_NEEDS_CONFIRMATION_CODE, SANDBOX_LOGIN_NOT_ENABLED_CODE,
+    SANDBOX_LOGIN_REFUSED_CODE,
+};
+#[doc(inline)]
 pub use sandbox_setup::{
     SandboxDownload, SandboxFile, SandboxLimits, SandboxPacking, SandboxSetupParams,
     SandboxSetupState, SandboxStatus,
@@ -274,21 +285,20 @@ pub use secret_env::{
 };
 #[doc(inline)]
 pub use session::{
-    is_valid_client_request_id, AgentActivity, AgentErrorClass, AgentErrorCondition,
-    AgentStateEvent, AttachEvent, AttachHeader, AttachOwnership, AttachResumePoint,
-    AttachStreamFormat, BackgroundItem, BackgroundKind, BackgroundStateEvent, BackgroundStatus,
-    BlockedKind, BranchSource, CwdSource, FetchRefRequest, FetchedRef, ObservationParamsError,
-    OnDiverged, RecoveryNoteState, RuntimeExit, RuntimeInventoryEntry, RuntimeInventoryEvent,
-    RuntimeInventoryStatus, RuntimeState, ScreenLink, ScreenLinkSource, ScreenModelId,
-    SessionAdoptParams, SessionAdoptResult, SessionAttachParams, SessionAttachResult,
-    SessionBackground, SessionCapabilities, SessionCapabilityRefusals, SessionDetachParams,
-    SessionDetachResult, SessionEvent, SessionId, SessionInfo, SessionInitialInput,
-    SessionInitialInputDrop, SessionInitialInputState, SessionInputParams, SessionInputResult,
-    SessionInputWait, SessionListFilter, SessionListParams, SessionNativeRecoveredEvent,
-    SessionNewHookQuestion, SessionNewParams, SessionNewResult, SessionOutputGap,
-    SessionOutputParams, SessionOutputResult, SessionPlacement, SessionPlacementProcess,
-    SessionReadFormat, SessionReadParams, SessionReadResult, SessionReadSource,
-    SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
+    AgentActivity, AgentErrorClass, AgentErrorCondition, AgentStateEvent, AttachEvent,
+    AttachHeader, AttachOwnership, AttachResumePoint, AttachStreamFormat, BackgroundItem,
+    BackgroundKind, BackgroundStateEvent, BackgroundStatus, BlockedKind, BranchSource, CwdSource,
+    FetchRefRequest, FetchedRef, ObservationParamsError, OnDiverged, RecoveryNoteState,
+    RuntimeExit, RuntimeInventoryEntry, RuntimeInventoryEvent, RuntimeInventoryStatus,
+    RuntimeState, ScreenLink, ScreenLinkSource, ScreenModelId, SessionAdoptParams,
+    SessionAdoptResult, SessionAttachParams, SessionAttachResult, SessionBackground,
+    SessionCapabilities, SessionCapabilityRefusals, SessionDetachParams, SessionDetachResult,
+    SessionEvent, SessionId, SessionInfo, SessionInitialInput, SessionInitialInputDrop,
+    SessionInitialInputState, SessionInputParams, SessionInputResult, SessionInputWait,
+    SessionListFilter, SessionListParams, SessionNativeRecoveredEvent, SessionNewResult,
+    SessionOutputGap, SessionOutputParams, SessionOutputResult, SessionPlacement,
+    SessionPlacementProcess, SessionReadFormat, SessionReadParams, SessionReadResult,
+    SessionReadSource, SessionReleaseAgentParams, SessionReleaseAgentResult, SessionRemoveResult,
     SessionRemoveTreeParams, SessionRemoveTreeResult, SessionRenameParams, SessionRenameResult,
     SessionReportAgentParams, SessionReportAgentResult, SessionReportNativeIdParams,
     SessionReportNativeIdResult, SessionResizeParams, SessionResizeResult, SessionResumeParams,
@@ -300,11 +310,15 @@ pub use session::{
     SessionTreeOutcome, SessionTreeRemoval, SessionWaitParams, SessionWaitReason,
     SessionWaitResult, SpawnedBy, SubagentInfo, SubagentLifecycle, SubagentStateEvent,
     TerminalCursor, TerminalDimensions, TerminalDimensionsError, UnconfirmedProcess,
-    WorktreeSource, ATTENTION_CHILDREN_ISOLATE, ATTENTION_CHILDREN_METADATA_KEY,
-    MAX_CLIENT_REQUEST_ID_BYTES, MAX_RETENTION_SELECTOR_IDS, MAX_SESSION_REMOVE_TREE_SESSIONS,
+    WorktreeSource, MAX_RETENTION_SELECTOR_IDS, MAX_SESSION_REMOVE_TREE_SESSIONS,
 };
 #[doc(inline)]
 pub use session_diff::{SandboxDiffState, SessionDiffParams, SessionDiffResult};
+#[doc(inline)]
+pub use session_new::{
+    is_valid_client_request_id, SessionNewHookQuestion, SessionNewParams,
+    ATTENTION_CHILDREN_ISOLATE, ATTENTION_CHILDREN_METADATA_KEY, MAX_CLIENT_REQUEST_ID_BYTES,
+};
 #[doc(inline)]
 pub use session_tree::{SessionTree, TreeNode};
 #[doc(inline)]
