@@ -9,6 +9,8 @@ description = "Sandbox provider contract, machine plan and host jail of sandboxe
 publish = false
 
 [dependencies]
+# Compact encoding of guest files inside the Start control message.
+base64.workspace = true
 # The sizes of a pack's objects, read before anything is unpacked.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Strict HTTP/1.1 framing of the jailed login proxy role.

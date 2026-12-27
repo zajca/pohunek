@@ -645,6 +645,30 @@ impl SandboxHost {
         }
     }
 
+    /// Writes rendered hook and recipe files into the instance directory as
+    /// `guest-files.json` (mode 0600). They never pass through
+    /// `pohunek-sandbox host` or enter any jail.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error if the instance id is invalid,
+    /// the files fail size/path/mode validation, or writing fails.
+    pub fn write_guest_files(
+        &self,
+        id: &str,
+        files: &[pohunek_sandbox::control::GuestFile],
+    ) -> Result<(), ProtocolError> {
+        let instance = InstanceId::new(id)
+            .map_err(|error| unavailable(&error.to_string(), "report this session"))?;
+        let directory = self.state_directory().join("instances").join(instance.as_str());
+        pohunek_sandbox::firecracker::write_guest_files(&directory, files).map_err(|error| {
+            unavailable(
+                &format!("cannot write guest files for `{id}`: {error}"),
+                "reduce recipe/hook file sizes and start the session again",
+            )
+        })
+    }
+
     /// The launch that runs session `id` again on its session disk.
     ///
     /// The session runs with `login`, as the daemon resolved it from the

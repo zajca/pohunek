@@ -129,10 +129,113 @@ fn a_program_is_checked_and_never_printed() {
     // What the guest could not be sent is refused like any other bad program.
     let large = Program {
         argv: vec!["/bin/true".into()],
-        env: vec![("LARGE".into(), "x".repeat(300 * 1024))],
+        env: vec![("LARGE".into(), "x".repeat(600 * 1024))],
         cwd: "/".into(),
     };
-    assert_eq!(large.validate(), Err(PlanError::ProgramSize(256 * 1024)));
+    assert_eq!(large.validate(), Err(PlanError::ProgramSize(512 * 1024)));
+}
+
+#[test]
+fn guest_files_round_trip_at_limit_and_refuse_one_byte_over_or_symlinks() {
+    use pohunek_sandbox::control::{
+        validate_guest_files, write_guest_files_under, GuestFile, HostMessage, Size,
+        MAX_GUEST_FILES_BYTES, MAX_HOST_MESSAGE_BYTES,
+    };
+    use pohunek_sandbox::firecracker::{read_guest_files, write_guest_files};
+
+    // A20: quotes, non-ASCII, and exact 192 KiB limit round-trip byte for byte.
+    let prefix = "echo \"ahoj světe — 日本語\" # ".as_bytes();
+    let mut payload = prefix.to_vec();
+    payload.resize(MAX_GUEST_FILES_BYTES, b'z');
+    let files = vec![GuestFile {
+        path: "/run/pohunek/launch/hook.sh".to_owned(),
+        bytes: payload.clone(),
+        mode: 0o500,
+    }];
+    validate_guest_files(&files).expect("exact limit passes");
+
+    let start = HostMessage::Start {
+        program: Program {
+            argv: vec!["/bin/sh".to_owned()],
+            env: Vec::new(),
+            cwd: "/".to_owned(),
+        },
+        size: Size { rows: 24, cols: 80 },
+        network: false,
+        login: false,
+        checkout: None,
+        user: None,
+        tools: Vec::new(),
+        files: files.clone(),
+    };
+    let encoded = serde_json::to_vec(&start).expect("serialize Start with guest files");
+    assert!(
+        encoded.len() <= MAX_HOST_MESSAGE_BYTES,
+        "encoded size {} exceeded {}",
+        encoded.len(),
+        MAX_HOST_MESSAGE_BYTES
+    );
+    let decoded: HostMessage = serde_json::from_slice(&encoded).expect("deserialize Start");
+    match decoded {
+        HostMessage::Start { files: got, .. } => assert_eq!(got, files),
+        other => panic!("unexpected message: {other:?}"),
+    }
+
+    // `guest-files.json` round-trips with mode 0600.
+    let dir = pohunek_test_support::tempdir().expect("tempdir");
+    write_guest_files(dir.path(), &files).expect("write guest-files.json");
+    let loaded = read_guest_files(dir.path()).expect("read guest-files.json");
+    assert_eq!(loaded, files);
+
+    // A20: one byte over is refused before launch.
+    let mut too_big = payload;
+    too_big.push(b'!');
+    let overflow = vec![GuestFile {
+        path: "/run/pohunek/launch/hook.sh".to_owned(),
+        bytes: too_big,
+        mode: 0o500,
+    }];
+    assert!(matches!(
+        validate_guest_files(&overflow),
+        Err(PlanError::GuestFiles(_))
+    ));
+    assert!(write_guest_files(dir.path(), &overflow).is_err());
+
+    // A15: a symlink at the target path is never followed.
+    let root = pohunek_test_support::tempdir().expect("guest root");
+    let victim = root.path().join("victim.txt");
+    std::fs::write(&victim, b"untouched").expect("write victim");
+    let home = root.path().join("home/user");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::os::unix::fs::symlink(&victim, home.join("config.toml")).expect("create symlink");
+    let err = write_guest_files_under(
+        root.path(),
+        &[GuestFile {
+            path: "/home/user/config.toml".to_owned(),
+            bytes: b"overwritten".to_vec(),
+            mode: 0o600,
+        }],
+        None,
+    )
+    .expect_err("A15: symlink must not be followed");
+    let _ = err;
+    assert_eq!(std::fs::read(&victim).expect("read victim"), b"untouched");
+
+    // A15: a symlink at a parent directory is never followed either.
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("create outside");
+    std::os::unix::fs::symlink(&outside, home.join(".linked")).expect("create dir symlink");
+    assert!(write_guest_files_under(
+        root.path(),
+        &[GuestFile {
+            path: "/home/user/.linked/config.toml".to_owned(),
+            bytes: b"evil".to_vec(),
+            mode: 0o600,
+        }],
+        None,
+    )
+    .is_err());
+    assert!(!outside.join("config.toml").exists());
 }
 
 #[test]

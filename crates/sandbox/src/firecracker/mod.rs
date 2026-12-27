@@ -53,6 +53,9 @@ const SETUP_RECORD: &str = "setup.json";
 const INSTANCES: &str = "instances";
 /// Description of one instance, in its directory.
 const INSTANCE_RECORD: &str = "instance.json";
+/// Rendered hook and recipe files for an instance, mode 0600, never visible
+/// inside any jail.
+pub const GUEST_FILES_RECORD: &str = "guest-files.json";
 /// Socket of the instance directory on which its running supervisor takes
 /// requests for an export.
 const REQUESTS: &str = "request.sock";
@@ -81,7 +84,13 @@ const CHECK_MEMORY_MIB: u32 = 512;
 /// record of what the guest reported at the gate is kept, and so is the lock
 /// file: another file under its name would be another lock.
 const RUN_DIRECTORIES: [&str; 2] = ["s", "resolver"];
-const RUN_FILES: [&str; 4] = ["config.json", "cpu.json", "monitor.json", INSTANCE_RECORD];
+const RUN_FILES: [&str; 5] = [
+    "config.json",
+    "cpu.json",
+    "monitor.json",
+    INSTANCE_RECORD,
+    GUEST_FILES_RECORD,
+];
 /// The host's file system root.
 pub(crate) const HOST_ROOT: &str = "/";
 
@@ -860,7 +869,7 @@ fn remove_run_files(directory: &Path) -> io::Result<()> {
         gone(fs::remove_dir_all(directory.join(name)))?;
     }
     for name in RUN_FILES {
-        if runs_again && name == INSTANCE_RECORD {
+        if runs_again && (name == INSTANCE_RECORD || name == GUEST_FILES_RECORD) {
             continue;
         }
         gone(fs::remove_file(directory.join(name)))?;
@@ -869,6 +878,100 @@ fn remove_run_files(directory: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
         other => gone(other),
     }
+}
+
+/// Reads and validates the instance's optional `guest-files.json` (mode 0600,
+/// regular, single link, no symlink).
+///
+/// # Errors
+///
+/// Returns an `io::Error` if the file is unsafe, malformed, oversized, or
+/// contains invalid guest files.
+pub fn read_guest_files(directory: &Path) -> io::Result<Vec<crate::control::GuestFile>> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let path = directory.join(GUEST_FILES_RECORD);
+    let no_follow = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
+    let mut file = match fs::File::options()
+        .read(true)
+        .custom_flags(no_follow)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "guest-files.json is not a regular file",
+        ));
+    }
+    if metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "guest-files.json must have exactly one link",
+        ));
+    }
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "guest-files.json is not owned by the current user",
+        ));
+    }
+    if metadata.mode() & 0o777 != FILE_MODE {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "guest-files.json must have mode 0600",
+        ));
+    }
+    let limit = u64::try_from(crate::control::MAX_HOST_MESSAGE_BYTES).unwrap_or(u64::MAX);
+    if metadata.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "guest-files.json exceeds the host control message limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let files: Vec<crate::control::GuestFile> = serde_json::from_slice(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    crate::control::validate_guest_files(&files)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(files)
+}
+
+/// Atomically writes `files` to `<directory>/guest-files.json` with mode 0600.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if validation fails or writing fails.
+pub fn write_guest_files(
+    directory: &Path,
+    files: &[crate::control::GuestFile],
+) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    crate::control::validate_guest_files(files)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let body = serde_json::to_vec(files)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let limit = crate::control::MAX_HOST_MESSAGE_BYTES;
+    if body.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("guest-files.json exceeds {limit} bytes"),
+        ));
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
+    temp.write_all(&body)?;
+    temp.as_file().sync_all()?;
+    let target = directory.join(GUEST_FILES_RECORD);
+    temp.persist(&target).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Why a jail could not be run to a successful end.

@@ -445,6 +445,9 @@ pub enum PlanError {
     /// The program could not be sent to the guest.
     #[error("the program and its environment encode to more than {0} bytes")]
     ProgramSize(usize),
+    /// The guest files break size, count, path or mode rules.
+    #[error("guest files are invalid: {0}")]
+    GuestFiles(String),
     /// The guest could not report or be stopped.
     #[error("the plan has no control port")]
     NoControlPort,

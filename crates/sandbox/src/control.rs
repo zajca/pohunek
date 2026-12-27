@@ -17,10 +17,184 @@ use crate::probe::{ToolProbeDisk, ToolProbeFailure};
 use crate::tools::ToolFolders;
 use crate::PlanError;
 
-/// Longest message of the host: a program's arguments and environment.
-pub const MAX_HOST_MESSAGE_BYTES: usize = 256 * 1024;
+/// Longest message of the host: a program's arguments, environment and guest
+/// files.
+pub const MAX_HOST_MESSAGE_BYTES: usize = 512 * 1024;
+/// Most total raw bytes carried by `HostMessage::Start::files`.
+pub const MAX_GUEST_FILES_BYTES: usize = 192 * 1024;
+/// Most files carried by `HostMessage::Start::files`.
+pub const MAX_GUEST_FILES: usize = 32;
 /// Longest message of the guest, which the host reads from untrusted code.
 pub const MAX_GUEST_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// A file written inside the guest before the program starts.
+///
+/// The bytes are base64-encoded on the wire so the full [`MAX_GUEST_FILES_BYTES`]
+/// fits inside [`MAX_HOST_MESSAGE_BYTES`] alongside the program and checkout.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestFile {
+    /// Direct absolute destination path inside the guest.
+    pub path: String,
+    /// Raw file bytes.
+    #[serde(with = "base64_bytes")]
+    pub bytes: Vec<u8>,
+    /// Owner-only file mode (`0o400`, `0o500`, or `0o600`).
+    pub mode: u32,
+}
+
+impl fmt::Debug for GuestFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestFile")
+            .field("path", &self.path)
+            .field("bytes", &self.bytes.len())
+            .field("mode", &format_args!("{:#o}", self.mode))
+            .finish()
+    }
+}
+
+mod base64_bytes {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        STANDARD.decode(encoded).map_err(D::Error::custom)
+    }
+}
+
+/// Validates guest files before they are persisted, sent, or written.
+///
+/// # Errors
+///
+/// Returns [`PlanError::GuestFiles`] for too many files, more than
+/// [`MAX_GUEST_FILES_BYTES`] total bytes, duplicate paths, unsafe modes, or
+/// non-direct absolute paths.
+pub fn validate_guest_files(files: &[GuestFile]) -> Result<(), PlanError> {
+    if files.len() > MAX_GUEST_FILES {
+        return Err(PlanError::GuestFiles(format!(
+            "at most {MAX_GUEST_FILES} files are allowed"
+        )));
+    }
+    let mut total: usize = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    for file in files {
+        let path = Path::new(&file.path);
+        let direct = !file.path.is_empty()
+            && !file.path.contains('\0')
+            && path.is_absolute()
+            && path.parent().is_some()
+            && path
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
+        if !direct {
+            return Err(PlanError::GuestFiles(format!(
+                "path `{}` is not a direct absolute path",
+                file.path
+            )));
+        }
+        if !seen.insert(file.path.as_str()) {
+            return Err(PlanError::GuestFiles(format!(
+                "path `{}` is listed twice",
+                file.path
+            )));
+        }
+        if !matches!(file.mode, 0o400 | 0o500 | 0o600) {
+            return Err(PlanError::GuestFiles(format!(
+                "mode {:#o} for `{}` is not an owner-only mode",
+                file.mode, file.path
+            )));
+        }
+        total = total.saturating_add(file.bytes.len());
+        if total > MAX_GUEST_FILES_BYTES {
+            return Err(PlanError::GuestFiles(format!(
+                "total guest files exceed {MAX_GUEST_FILES_BYTES} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Writes `files` beneath `root` without following symlinks at any directory
+/// component or target path.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if validation fails, any path component is a symlink,
+/// or writing/ownership/permissions fail.
+pub fn write_guest_files_under(
+    root: &Path,
+    files: &[GuestFile],
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    use rustix::fs::{fchmod, fchown, mkdirat, openat, Gid, Mode, OFlags, Uid};
+
+    validate_guest_files(files).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir_mode = Mode::from_raw_mode(0o700);
+    for file in files {
+        let rel = Path::new(&file.path)
+            .strip_prefix("/")
+            .map_err(|_err| io::Error::new(io::ErrorKind::InvalidInput, "path must be absolute"))?;
+        let Some(file_name) = rel.file_name() else {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing file name"));
+        };
+        let mut dir_fd = openat(rustix::fs::CWD, root, dir_flags, Mode::empty())
+            .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
+        if let Some(parent) = rel.parent() {
+            for component in parent.components() {
+                let Component::Normal(name) = component else {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "non-normal component"));
+                };
+                match mkdirat(&dir_fd, name, dir_mode) {
+                    Ok(()) => {
+                        if let Some((uid, gid)) = owner {
+                            let child = openat(&dir_fd, name, dir_flags, Mode::empty())
+                                .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
+                            let _ = fchown(
+                                &child,
+                                Some(Uid::from_raw(uid)),
+                                Some(Gid::from_raw(gid)),
+                            );
+                            dir_fd = child;
+                            continue;
+                        }
+                    }
+                    Err(errno) if errno == rustix::io::Errno::EXIST => {}
+                    Err(errno) => return Err(io::Error::from_raw_os_error(errno.raw_os_error())),
+                }
+                dir_fd = openat(&dir_fd, name, dir_flags, Mode::empty())
+                    .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
+            }
+        }
+        let file_flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file_mode = Mode::from_raw_mode(file.mode);
+        let fd = openat(&dir_fd, file_name, file_flags, file_mode)
+            .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
+        let mut out = std::fs::File::from(fd);
+        out.write_all(&file.bytes)?;
+        fchmod(&out, file_mode)
+            .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
+        if let Some((uid, gid)) = owner {
+            fchown(
+                &out,
+                Some(Uid::from_raw(uid)),
+                Some(Gid::from_raw(gid)),
+            )
+            .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
+        }
+    }
+    Ok(())
+}
 
 /// The program a sandbox runs, with its paths in the guest.
 ///
@@ -82,6 +256,7 @@ impl Program {
                 home: "a".repeat(MAX_HOME_BYTES),
             }),
             tools: Vec::new(),
+            files: Vec::new(),
         };
         serde_json::to_vec(&start).is_ok_and(|message| {
             message.len() <= MAX_HOST_MESSAGE_BYTES - MAX_CHECKOUT_MESSAGE_BYTES
@@ -189,6 +364,9 @@ pub enum HostMessage {
         user: Option<GuestUser>,
         /// What it mounts from each tool disk, in their order.
         tools: Vec<ToolFolders>,
+        /// Private hook and recipe files written before the program starts.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<GuestFile>,
     },
     /// The terminal changed size.
     Resize {
