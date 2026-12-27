@@ -312,8 +312,9 @@ SYSTEMD_SUITE_SELECTORS = word_list(
     f"`{suite_selector(package, file)}`" for package, file in SYSTEMD_SUITE_FILES
 )
 # The packages whose tests drive the real launchd `gui/<uid>` domain, with
-# those test files. The CI job `platform contracts (arm64)` runs them from its
-# nextest archive; a local run of each suite is `cargo test --locked -p <package>`.
+# those test files. The CI jobs `platform contracts (1/3..3/3, arm64)` run them
+# from the nextest archive built by `build macOS tests (arm64)`; a local run of
+# each suite is `cargo test --locked -p <package>`.
 LAUNCHD_SUITE_FILES = (
     ("pohunek-platform", ("crates/platform/tests/launchd.rs",)),
     ("pohunek-daemon", ("crates/daemon/tests/supervised_lifecycle.rs",)),
@@ -334,7 +335,7 @@ NATIVE_BUILD_COMMAND = (
 # CI jobs (their `name:` in .github/workflows/ci.yml) that run what a host
 # cannot run locally.
 CI_JOB_SYSTEMD = "real systemd supervision"
-CI_JOB_LAUNCHD = "platform contracts (arm64)"
+CI_JOB_LAUNCHD = "platform contracts (1/3..3/3, arm64)"
 CI_JOB_SDK_MACOS = "SDK workspace (macOS arm64)"
 VERIFICATION_DOC = ".agents/instructions/verification.md"
 GATES_SKILL = ".agents/skills/gates/SKILL.md"

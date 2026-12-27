@@ -62,11 +62,7 @@ the leg before the termination — the blocking `check_setup` child wait
 takes the same leg ceiling (`wait_for_child_within`); the `macos`
 case-table override sets `failure-output = "immediate-final"` so each
 attempt's captured output (its step marker and panic) is printed even
-when a terminated first attempt is retried and passes. The
-build job runs the lane packages' doctests natively (nextest runs none), runs the
-APFS foreign-owner test and the root admin-group lookup test as root from
-the extracted archive, and fails hard when
-the runner's `gui/<uid>` launchd domain is absent. Linux clippy never compiles the
+when a terminated first attempt is retried and passes. Linux clippy never compiles the
 launchd backend or any other `cfg(target_os = "macos")` code, so lint it from
 Linux with `scripts/darwin-check` before pushing (`scripts/darwin-check -p
 <crate>` narrows it; `bacon darwin-check` re-runs it on save). It runs
@@ -309,7 +305,7 @@ mapped `docs/knowledge/` and `docs/public-api.md`, `changelog.d/` fragments vali
 by the changelog guard's `scripts/changelog check`, root `*.md`, `.agents/`,
 `.claude/` or `assets/`) takes the docs-only path. It skips `fmt + clippy`,
 `darwin-check`, `doctests`, `build bins`, `SDK workspace checks`,
-`SDK workspace`, `cargo-audit` and `cargo-shear`; push, schedule and dispatch runs still run them. No such file
+`SDK workspace`, `cargo-audit`, `cargo-shear` and `terminal vt100 fallback`; push, schedule and dispatch runs still run them. No such file
 reaches a build: the `every_escaping_include_is_covered` test of `xtask`
 requires every `include_str!` or `include_bytes!` path outside its package
 to select that package. `build tests` and `real systemd supervision` do not
@@ -509,9 +505,9 @@ xtask` as `build -p xtask`) counts them per restore-only member:
 | `linux-bins` | `hermes-package` | ~60 of 375 (an upper bound: the model counts the `xtask` and default-feature binary builds, which the job takes as artifacts) |
 | `linux-bins` | `pi-package`, `codex-package`, `claude-package` | ~50 of 375 each |
 | `linux-bins` | `upgrade` (`upgrade.yml`) | ~10 of 320 |
+| `linux-bins` | `terminal-vt100-fallback` | not measured in #2774 model (builds `--no-default-features` vt100 fallback against the default-feature `linux-bins` saver) |
 | `macos-dev` | `hermes-compatibility-macos` | ~85 of 380 |
 | `macos-dev` | `sdk-macos` | ~15 of 285 |
-| `macos-dev` | `macos-tier` | 1 of 320 |
 | `macos-release` | `macos-package` | ~300 of 585 |
 
 The figures are magnitudes from one unit-graph model of this head, not exact

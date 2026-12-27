@@ -7,7 +7,8 @@
 #
 # This is `cargo clippy --target aarch64-apple-darwin --all-targets
 # --all-features -- -D warnings`. It only checks: nothing is linked and nothing
-# runs, so it replaces neither the native `platform contracts (arm64)` job nor
+# runs, so it replaces neither the native `build macOS tests (arm64)` /
+# `platform contracts (1/3..3/3, arm64)` jobs nor
 # the macOS acceptance jobs; it moves their compile and lint failures earlier.
 #
 # Needs the Rust target (`rustup target add aarch64-apple-darwin`) and, on a

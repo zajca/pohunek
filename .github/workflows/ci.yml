@@ -3268,14 +3268,12 @@ jobs:
             --bin-dir "$(realpath "$RUNNER_TEMP/pohunek-bins")" \
             --package "${{ steps.package.outputs.archive }}"
 
-      # Build the worker, daemon, reaper, CLI, and integration test binary in one
-      # unified graph so Step 22 does not recompile the workspace with dev-dependency
-      # features (#2514).
-      - name: Build the session worker, daemon, and test binary
-        run: |
-          set -euo pipefail
-          cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util,pohunek-daemon/test-util,pohunek-session-worker/test-util,pohunek-test-support/catalog,tokio/test-util
-          cargo nextest run --locked --profile package -p pohunek-cli-daemon-tests --test all --no-run
+      # The test daemon spawns the session worker beside the test profile; the release-install scenarios stage both as a sealed archive.
+      # Keep the binary build free of test-only dependency features (such as tokio/test-util)
+      # so it reuses the warm `linux-bins` cache; the nextest step below builds
+      # `pohunek-cli-daemon-tests` once with its dev-dependencies.
+      - name: Build the session worker and the daemon
+        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
       # The gate wrote into the stage it used; the session runs on a fresh restore.
       - name: Restore the pristine Hermes stage
@@ -4394,14 +4392,12 @@ jobs:
           "$sealed/packaging/smoke-hermes-plugin-release" --no-daemon "$sealed" \
             "${{ steps.hermes.outputs.bin }}"
 
-      # Build the worker, daemon, reaper, CLI, and integration test binary in one
-      # unified graph so Step 22 does not recompile the workspace with dev-dependency
-      # features (#2514).
-      - name: Build the session worker, daemon, and test binary
-        run: |
-          set -euo pipefail
-          cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util,pohunek-daemon/test-util,pohunek-session-worker/test-util,pohunek-test-support/catalog,tokio/test-util
-          cargo nextest run --locked --profile package -p pohunek-cli-daemon-tests --test all --no-run
+      # The test daemon spawns the session worker beside the test profile; the release-install scenarios stage both as a sealed archive.
+      # Keep the binary build free of test-only dependency features (such as tokio/test-util)
+      # so it reuses the warm `macos-dev` cache; the nextest step below builds
+      # `pohunek-cli-daemon-tests` once with its dev-dependencies.
+      - name: Build the session worker and the daemon
+        run: cargo build --locked -p pohunek-session-worker --bin pohunek-sessiond -p pohunek-daemon --bin pohunekd -p pohunek-test-support --bin pohunek-test-reaper -p pohunek-cli --bin pohunek --features pohunek-cli/test-util
 
       # The previous step wrote into the stage it used; the next runs on a fresh restore.
       - name: Restore the pristine Hermes stage
