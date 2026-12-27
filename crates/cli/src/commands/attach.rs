@@ -3574,6 +3574,7 @@ mod tests {
     }
 
     mod claim;
+    mod new_session;
     mod ownership_status;
     mod termination;
 
@@ -3582,39 +3583,6 @@ mod tests {
             worktrees_removed: 1,
             worktrees_failed: 2,
         }
-    }
-
-    #[test]
-    fn menu_new_session_request_reuses_source_worktree_and_agent() {
-        let target: Target = "host-a/s-42".parse().expect("target");
-        let source: SessionInfo = serde_json::from_value(json!({
-            "id": "s-42",
-            "external": false,
-            "agent": "claude",
-            "agent_base": "claude",
-            "cwd": "/work/tree",
-            "pid": 4242,
-            "cols": 120,
-            "rows": 39,
-            "state": "running",
-            "state_source": "process",
-            "created_at": "2026-07-07T00:00:00Z",
-            "updated_at": "2026-07-07T00:00:00Z"
-        }))
-        .expect("session info");
-
-        let request = build_menu_new_session_request(&target, &source, 100, 30).expect("request");
-
-        assert_request(
-            &request,
-            method::SESSION_NEW,
-            json!({
-                "agent": "claude",
-                "cwd": "/work/tree",
-                "cols": 100,
-                "rows": 30
-            }),
-        );
     }
 
     /// Daemon-side duration of a menu stop or remove, above the 5 s default

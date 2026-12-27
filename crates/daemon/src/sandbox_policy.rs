@@ -21,7 +21,7 @@ use protocol::{ErrorClass, ProtocolError, SANDBOX_REQUIRED_CODE};
 use rustix::fs::{Mode, OFlags};
 use serde::Deserialize;
 
-use crate::project::detect::{project_id, DetectedProject};
+use crate::project::detect::{detect_policy, project_id, DetectedProject};
 use crate::project::{detect_at, ProjectManager};
 use crate::runtime::SearchPath;
 use crate::store::{ProjectSandbox, Store};
@@ -107,7 +107,7 @@ pub(crate) fn requires(
             return Ok(Some(Requirer::Project(record.id())));
         }
     }
-    let Some(detected) = detect_at(subject.directory, search_path)? else {
+    let Some((detected, main_is_bare)) = detect_policy(subject.directory, search_path) else {
         return requires_without_git(projects, subject.directory);
     };
     let id = project_id(&detected.git_common_dir);
@@ -123,13 +123,16 @@ pub(crate) fn requires(
         .as_ref()
         .and_then(|record| record.default_base_branch.as_ref());
     let revisions: Vec<&String> = subject.revisions.iter().chain(default).collect();
-    let found = files_require(&detected, &revisions, search_path);
+    let found = files_require(&detected, main_is_bare, &revisions, search_path);
     if matches!(found, Ok(false)) {
         return Ok(None);
     }
     let recorded = match (projects, record) {
         (Some(projects), None) if subject.record => {
-            projects.register(&detected, false)?;
+            // Only the refusal path records the project, so only here do we
+            // pay for branch and origin URL detection.
+            let full = detect_at(subject.directory, search_path)?.unwrap_or(detected.clone());
+            projects.register(&full, false)?;
             true
         }
         (_, record) => record.is_some(),
@@ -180,6 +183,7 @@ fn or_way_out(mut error: ProtocolError, requirer: &Requirer) -> ProtocolError {
 /// sandbox.
 fn files_require(
     detected: &DetectedProject,
+    main_is_bare: Option<bool>,
     revisions: &[&String],
     search_path: &SearchPath,
 ) -> Result<bool, ProtocolError> {
@@ -195,43 +199,53 @@ fn files_require(
     } else {
         Missing::Refused
     };
-    if commits.require("HEAD", head)? {
-        return Ok(true);
+    let check_main = should_check_main_head(detected, main_is_bare, &commits);
+    if check_main {
+        let main_result = main_checkout_requires(detected);
+        if !matches!(main_result, Ok(false)) {
+            if commits.require_any(&[("HEAD".to_owned(), head)])? {
+                return Ok(true);
+            }
+            return main_result;
+        }
     }
-    if main_requires(detected, &commits)? {
-        return Ok(true);
+    let mut targets: Vec<(String, Missing)> = Vec::with_capacity(2 + revisions.len() * 2);
+    targets.push(("HEAD".to_owned(), head));
+    if check_main {
+        targets.push(("main-worktree/HEAD".to_owned(), Missing::RefusedWhereListed));
     }
     for revision in revisions {
         // A branch may be known only as the one `origin` has.
-        for name in [
-            (*revision).clone(),
-            format!("refs/remotes/origin/{revision}"),
-        ] {
-            if commits.require(&name, Missing::Passed)? {
-                return Ok(true);
-            }
-        }
+        targets.push(((*revision).clone(), Missing::Passed));
+        targets.push((format!("refs/remotes/origin/{revision}"), Missing::Passed));
+    }
+    commits.require_any(&targets)
+}
+
+/// Whether the uncommitted policy file in the main worktree of a linked
+/// worktree requires a sandbox.
+fn main_checkout_requires(detected: &DetectedProject) -> Result<bool, ProtocolError> {
+    let main = &detected.repo_root;
+    if let Ok(Some(content)) = read_in_checkout(main) {
+        let path = main.join(DIRECTORY).join(FILE);
+        return parse(&content, &path.display().to_string());
     }
     Ok(false)
 }
 
-/// Whether the main worktree of a linked worktree requires a sandbox. A bare
-/// repository has none. What cannot be read there refuses nothing, but for a
-/// policy file that the main `HEAD` is known to hold: `commits` reads that
-/// `HEAD` through the worktree, also where git names no folder of the main
-/// worktree, as for a separate git directory or a submodule.
-fn main_requires(detected: &DetectedProject, commits: &Commits) -> Result<bool, ProtocolError> {
-    let main = &detected.repo_root;
-    if *main == detected.checkout_path || commits.of_a_bare_repository(&detected.git_common_dir) {
-        return Ok(false);
+/// Whether `main-worktree/HEAD` must be inspected for `detected`.
+///
+/// Uses `main_is_bare` when `git worktree list --porcelain -z` already answered
+/// whether the main repository is bare; otherwise asks `git --git-dir=<common>`.
+fn should_check_main_head(
+    detected: &DetectedProject,
+    main_is_bare: Option<bool>,
+    commits: &Commits,
+) -> bool {
+    if detected.repo_root == detected.checkout_path {
+        return false;
     }
-    if let Ok(Some(content)) = read_in_checkout(main) {
-        let path = main.join(DIRECTORY).join(FILE);
-        if parse(&content, &path.display().to_string())? {
-            return Ok(true);
-        }
-    }
-    commits.require("main-worktree/HEAD", Missing::RefusedWhereListed)
+    !main_is_bare.unwrap_or_else(|| commits.of_a_bare_repository(&detected.git_common_dir))
 }
 
 /// [`requires`] where git names no repository, which it also does when it
@@ -433,7 +447,7 @@ pub(crate) fn refuse_required_commit(
     let deadline = Instant::now() + READ_TIMEOUT;
     let commits = Commits::new(repository, search_path, deadline, LazyFetch::Allow);
     let found = commits
-        .require(revision, Missing::Refused)
+        .require_any(&[(revision.to_owned(), Missing::Refused)])
         .map_err(|error| or_way_out(error, &requirer))?;
     if found {
         return Err(required(
@@ -477,17 +491,22 @@ pub(crate) fn required(message: &str, remedy: &str) -> ProtocolError {
 }
 
 /// What an object that is not in the repository means for the revision read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Ordered from least strict to most strict so merging duplicate revisions or
+/// commits keeps the stricter rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Missing {
-    /// The revision is being checked out, so whatever cannot be read of it
-    /// refuses.
-    Refused,
+    /// The revision has no policy known.
+    Passed,
     /// A policy file that the revision's tree lists is refused when its
     /// content is not here; anything else that is missing requires nothing.
     RefusedWhereListed,
-    /// The revision has no policy known.
-    Passed,
+    /// The revision is being checked out, so whatever cannot be read of it
+    /// refuses.
+    Refused,
 }
+
+/// The mode and object ID of a tree entry returned by `git ls-tree`.
+type TreeEntry = (String, String);
 
 /// The committed policy files of one repository.
 struct Commits {
@@ -528,68 +547,190 @@ impl Commits {
         answer.is_ok_and(|answer| answer.trim_ascii() == b"true")
     }
 
-    /// Whether the policy file of the commit `revision` names requires a
-    /// sandbox. A revision that names no commit requires nothing; `missing`
-    /// says what one that lacks an object requires.
+    /// Whether the policy file of any commit in `targets` requires a sandbox.
+    ///
+    /// Deduplicates revision names and resolved commit OIDs (keeping the
+    /// strictest [`Missing`] rule for each) and batches the `cat-file` queries
+    /// so checking multiple revisions takes a small, bounded number of `git`
+    /// spawns.
     ///
     /// # Errors
     ///
     /// Returns `sandbox_required` for a file that cannot be read as a policy,
     /// and `git_failed` when git cannot run or read a checked out commit, or
     /// the deadline passed.
-    fn require(&self, revision: &str, missing: Missing) -> Result<bool, ProtocolError> {
-        let checked_out = missing == Missing::Refused;
-        let named = [format!("{revision}^{{commit}}")];
-        let found = self.reader.objects(&named).map_err(git_failed)?;
-        let Some(RepositoryObject::Found { id: commit, .. }) = found.into_iter().next() else {
+    fn require_any(&self, targets: &[(String, Missing)]) -> Result<bool, ProtocolError> {
+        let commits = self.resolve_commits(targets)?;
+        if commits.is_empty() {
             return Ok(false);
-        };
+        }
         let path = format!("{DIRECTORY}/{FILE}");
-        let place = format!("{path} of {revision}");
-        let Some(Some((mode, _))) = self.read(self.entry(&commit, DIRECTORY), checked_out)? else {
-            return Ok(false);
-        };
-        // A link, a file or a submodule there holds no policy of this commit.
-        if mode != "040000" {
-            return Ok(false);
+        let mut entry_cache: std::collections::HashMap<&str, Result<Option<TreeEntry>, String>> =
+            std::collections::HashMap::new();
+        let mut blobs: Vec<(String, String, &str, Missing)> = Vec::new();
+        let mut trailing_error: Option<ProtocolError> = None;
+        for (commit, revision, missing) in &commits {
+            let checked_out = *missing == Missing::Refused;
+            let place = format!("{path} of {revision}");
+            let entry = entry_cache
+                .entry(commit.as_str())
+                .or_insert_with(|| self.entry(commit, &path))
+                .clone();
+            let entry = match self.read(entry, checked_out) {
+                Ok(Some(Some(entry))) => entry,
+                Ok(Some(None) | None) => continue,
+                Err(error) => {
+                    trailing_error = Some(error);
+                    break;
+                }
+            };
+            let (mode, object) = entry;
+            if mode != "100644" && mode != "100755" {
+                trailing_error = Some(unreadable(&place, "it is not a regular file"));
+                break;
+            }
+            blobs.push((object, place, revision, *missing));
         }
-        let Some(Some((mode, object))) = self.read(self.entry(&commit, &path), checked_out)? else {
-            return Ok(false);
-        };
-        if mode != "100644" && mode != "100755" {
-            return Err(unreadable(&place, "it is not a regular file"));
+        self.read_policy_blobs(&path, &blobs, trailing_error)
+    }
+
+    /// Deduplicates `targets` by revision name and resolves them to commit
+    /// entries in one batched `cat-file --batch-check` call, keeping exact
+    /// target order.
+    ///
+    /// A later target resolving to the same commit OID is skipped only when an
+    /// earlier target already checked that commit with an equal or stricter
+    /// [`Missing`] rule, preserving sequential short-circuit semantics.
+    fn resolve_commits<'a>(
+        &self,
+        targets: &'a [(String, Missing)],
+    ) -> Result<Vec<(String, &'a str, Missing)>, ProtocolError> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
         }
-        let size = self
+        let mut unique_names: Vec<&'a str> = Vec::with_capacity(targets.len());
+        let mut name_index: std::collections::HashMap<&'a str, usize> =
+            std::collections::HashMap::with_capacity(targets.len());
+        let mut ordered: Vec<(usize, &'a str, Missing)> = Vec::with_capacity(targets.len());
+        for (revision, missing) in targets {
+            let name = revision.as_str();
+            let idx = *name_index.entry(name).or_insert_with(|| {
+                let next = unique_names.len();
+                unique_names.push(name);
+                next
+            });
+            ordered.push((idx, name, *missing));
+        }
+        let named: Vec<String> = unique_names
+            .iter()
+            .map(|revision| format!("{revision}^{{commit}}"))
+            .collect();
+        let resolved = self.reader.objects_no_replace(&named).map_err(git_failed)?;
+        let mut commits: Vec<(String, &'a str, Missing)> = Vec::new();
+        let mut max_missing: std::collections::HashMap<String, Missing> =
+            std::collections::HashMap::new();
+        for (idx, revision, missing) in ordered {
+            let Some(RepositoryObject::Found { id: commit, .. }) = resolved.get(idx) else {
+                continue;
+            };
+            if let Some(&seen) = max_missing.get(commit) {
+                if missing <= seen {
+                    continue;
+                }
+            }
+            max_missing.insert(commit.clone(), missing);
+            commits.push((commit.clone(), revision, missing));
+        }
+        Ok(commits)
+    }
+
+    /// Checks presence/size and reads contents of unique policy blobs in two
+    /// batched `cat-file` calls, then evaluates results in exact target order
+    /// so an earlier `required = true` short-circuits before a later target's
+    /// unreadable or missing error.
+    fn read_policy_blobs(
+        &self,
+        path: &str,
+        blobs: &[(String, String, &str, Missing)],
+        trailing_error: Option<ProtocolError>,
+    ) -> Result<bool, ProtocolError> {
+        if blobs.is_empty() {
+            return trailing_error.map_or(Ok(false), Err);
+        }
+        let mut unique_ids: Vec<String> = Vec::with_capacity(blobs.len());
+        let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (object, _, _, _) in blobs {
+            if seen_ids.insert(object.as_str()) {
+                unique_ids.push(object.clone());
+            }
+        }
+        let checks = self
             .reader
-            .run(&["--no-replace-objects", "cat-file", "-s", &object], None);
-        // The entry is there and its content is not, as in a partial clone.
-        if size.is_err() && missing != Missing::Passed && Instant::now() < self.deadline {
-            let fetch = format!(
-                "run `git -C {} show {}` to fetch it",
-                shell_word(&self.repository.to_string_lossy()),
-                shell_word(&format!("{revision}:{path}"))
-            );
-            let mut error = unreadable(&place, "git has no copy of it here");
-            error.recover = Some(fetch);
-            return Err(error);
+            .objects_no_replace(&unique_ids)
+            .map_err(git_failed)?;
+        let info_by_id: std::collections::HashMap<&str, &RepositoryObject> = unique_ids
+            .iter()
+            .map(String::as_str)
+            .zip(checks.iter())
+            .collect();
+
+        let mut to_read: Vec<(&str, &str)> = Vec::new();
+        let mut read_ids: Vec<String> = Vec::new();
+        let mut read_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut blob_error: Option<ProtocolError> = None;
+        for (object, place, revision, missing) in blobs {
+            let checked_out = *missing == Missing::Refused;
+            let Some(info) = info_by_id.get(object.as_str()).copied() else {
+                blob_error = Some(git_failed("git did not answer for the policy object"));
+                break;
+            };
+            match info {
+                RepositoryObject::Found { size, .. } => {
+                    if u64::try_from(*size).unwrap_or(u64::MAX) > MAX_BYTES {
+                        blob_error = Some(unreadable(place, "it is too large"));
+                        break;
+                    }
+                    to_read.push((object.as_str(), place.as_str()));
+                    if read_seen.insert(object.as_str()) {
+                        read_ids.push(object.clone());
+                    }
+                }
+                RepositoryObject::Missing | RepositoryObject::BrokenLink => {
+                    // The entry is there and its content is not, as in a partial clone.
+                    if *missing != Missing::Passed && Instant::now() < self.deadline {
+                        let fetch = format!(
+                            "run `git -C {} show {}` to fetch it",
+                            shell_word(&self.repository.to_string_lossy()),
+                            shell_word(&format!("{revision}:{path}"))
+                        );
+                        let mut error = unreadable(place, "git has no copy of it here");
+                        error.recover = Some(fetch);
+                        blob_error = Some(error);
+                        break;
+                    }
+                    if checked_out {
+                        blob_error = Some(git_failed("git has no copy of the policy object"));
+                        break;
+                    }
+                }
+            }
         }
-        let Some(size) = self.read(size, checked_out)? else {
-            return Ok(false);
-        };
-        let size = String::from_utf8_lossy(&size)
-            .trim()
-            .parse::<u64>()
-            .map_err(|_unparsed| unreadable(&place, "git cannot tell its size"))?;
-        if size > MAX_BYTES {
-            return Err(unreadable(&place, "it is too large"));
+        let final_error = blob_error.or(trailing_error);
+        if !to_read.is_empty() {
+            let contents = self
+                .reader
+                .contents_no_replace(&read_ids)
+                .map_err(git_failed)?;
+            for (object, place) in to_read {
+                let Some(content) = contents.get(object) else {
+                    return Err(git_failed(format!("git did not print the object {object}")));
+                };
+                if parse(content, place)? {
+                    return Ok(true);
+                }
+            }
         }
-        let content = self
-            .reader
-            .run(&["--no-replace-objects", "cat-file", "blob", &object], None);
-        let Some(content) = self.read(content, checked_out)? else {
-            return Ok(false);
-        };
-        parse(&content, &place)
+        final_error.map_or(Ok(false), Err)
     }
 
     /// The mode and object of `path` in the tree of `commit`.
@@ -600,14 +741,27 @@ impl Commits {
                 "--no-replace-objects",
                 "ls-tree",
                 "--full-tree",
+                "-z",
                 commit,
                 "--",
                 path,
             ],
             None,
         )?;
-        let listed = String::from_utf8_lossy(&listed);
-        let mut fields = listed.split_whitespace();
+        let Some(first) = listed
+            .split(|byte| *byte == 0)
+            .find(|entry| !entry.is_empty())
+        else {
+            return Ok(None);
+        };
+        let first = String::from_utf8_lossy(first);
+        let Some((meta, entry_path)) = first.split_once('\t') else {
+            return Ok(None);
+        };
+        if entry_path != path {
+            return Ok(None);
+        }
+        let mut fields = meta.split(' ');
         let entry = fields.next().zip(fields.nth(1));
         Ok(entry.map(|(mode, object)| (mode.to_owned(), object.to_owned())))
     }
@@ -657,4 +811,187 @@ fn git_failed(message: impl Into<String>) -> ProtocolError {
         message.into()
     );
     ProtocolError::new(ErrorClass::Runtime, "git_failed", message, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{Commits, Missing, SearchPath, DIRECTORY, FILE, MAX_BYTES};
+    use crate::worktree::LazyFetch;
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = pohunek_test_support::git::command()
+            .current_dir(dir)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("git spawns");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn git_with_input(dir: &std::path::Path, args: &[&str], input: &[u8]) -> String {
+        use std::io::Write;
+        let mut child = pohunek_test_support::git::command()
+            .current_dir(dir)
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("git spawns");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin piped")
+            .write_all(input)
+            .expect("write stdin");
+        let out = child.wait_with_output().expect("git waits");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn commit_policy(repo: &std::path::Path, branch: &str, content: &str) {
+        git(repo, &["checkout", "-q", "-B", branch]);
+        let dir = repo.join(DIRECTORY);
+        std::fs::create_dir_all(&dir).expect("create .pohunek");
+        let _ = std::fs::remove_file(dir.join(FILE));
+        std::fs::write(dir.join(FILE), content).expect("write policy");
+        git(repo, &["add", "--all"]);
+        git(repo, &["commit", "-q", "-m", branch]);
+    }
+
+    #[test]
+    fn earlier_required_target_short_circuits_before_later_unreadable_entry() {
+        let dir = pohunek_test_support::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).expect("create repo");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "root"]);
+        commit_policy(&repo, "required", "required = true\n");
+        commit_policy(&repo, "optional", "required = false\n");
+
+        // Non-regular entry (symlink) on a later branch.
+        git(&repo, &["checkout", "-q", "-B", "symlink", "main"]);
+        std::fs::create_dir_all(repo.join(DIRECTORY)).expect("create .pohunek");
+        let _ = std::fs::remove_file(repo.join(DIRECTORY).join(FILE));
+        std::os::unix::fs::symlink("target", repo.join(DIRECTORY).join(FILE)).expect("symlink");
+        git(&repo, &["add", "--all"]);
+        git(&repo, &["commit", "-q", "-m", "symlink"]);
+
+        // Oversized policy blob on a later branch.
+        let oversized = format!(
+            "# {}\nrequired = false\n",
+            "x".repeat(usize::try_from(MAX_BYTES).expect("fits"))
+        );
+        commit_policy(&repo, "oversized", &oversized);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let search_path = SearchPath::process();
+        let repo_commits = Commits::new(&repo, &search_path, deadline, LazyFetch::Never);
+        for bad in ["symlink", "oversized"] {
+            let targets = [
+                ("required".to_owned(), Missing::Refused),
+                (bad.to_owned(), Missing::Refused),
+            ];
+            assert_eq!(
+                repo_commits.require_any(&targets),
+                Ok(true),
+                "earlier required=true must win over later {bad}"
+            );
+            let optional_targets = [
+                ("optional".to_owned(), Missing::Refused),
+                (bad.to_owned(), Missing::Refused),
+            ];
+            assert!(
+                repo_commits.require_any(&optional_targets).is_err(),
+                "earlier required=false must still surface later {bad} error"
+            );
+        }
+    }
+
+    #[test]
+    fn earlier_required_target_short_circuits_before_later_missing_blob() {
+        let dir = pohunek_test_support::tempdir().expect("tempdir");
+        let origin = dir.path().join("origin");
+        std::fs::create_dir(&origin).expect("create origin");
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        commit_policy(&origin, "main", "required = false\n");
+        let clone = dir.path().join("clone");
+        let url = format!("file://{}", origin.display());
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                "--no-checkout",
+                &url,
+                clone.to_str().expect("utf8 path"),
+            ],
+        );
+
+        // Add a local branch whose policy requires a sandbox without checking
+        // out `main` (which would lazily fetch `main`'s missing policy blob).
+        let req_file = dir.path().join("required.toml");
+        std::fs::write(&req_file, "required = true\n").expect("write required policy");
+        let blob = git(
+            &clone,
+            &["hash-object", "-w", req_file.to_str().expect("utf8 path")],
+        );
+        let pohunek_tree = git_with_input(
+            &clone,
+            &["mktree"],
+            format!("100644 blob {blob}\t{FILE}\n").as_bytes(),
+        );
+        let root_tree = git_with_input(
+            &clone,
+            &["mktree"],
+            format!("040000 tree {pohunek_tree}\t{DIRECTORY}\n").as_bytes(),
+        );
+        let commit = git(&clone, &["commit-tree", &root_tree, "-m", "required-local"]);
+        git(
+            &clone,
+            &["update-ref", "refs/heads/required-local", &commit],
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let search_path = SearchPath::process();
+        let clone_commits = Commits::new(&clone, &search_path, deadline, LazyFetch::Never);
+        assert_eq!(
+            clone_commits.require_any(&[
+                ("required-local".to_owned(), Missing::Refused),
+                ("main".to_owned(), Missing::RefusedWhereListed),
+            ]),
+            Ok(true),
+            "earlier required=true must win over later missing blob"
+        );
+        assert!(
+            clone_commits
+                .require_any(&[
+                    ("main".to_owned(), Missing::Passed),
+                    ("required-local".to_owned(), Missing::Refused),
+                    ("main".to_owned(), Missing::RefusedWhereListed),
+                ])
+                .expect("middle required=true must win when earlier same commit is Passed"),
+            "later stricter Missing on same commit must not retroactively fail before middle required=true"
+        );
+        assert!(
+            clone_commits
+                .require_any(&[("main".to_owned(), Missing::RefusedWhereListed)])
+                .is_err(),
+            "missing blob with RefusedWhereListed must still error when nothing earlier requires a sandbox"
+        );
+    }
 }

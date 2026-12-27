@@ -136,6 +136,37 @@ impl RepositoryReader {
         Ok(objects)
     }
 
+    /// Like [`Self::objects`], ignoring replacement refs and not following
+    /// symlinks.
+    pub(crate) fn objects_no_replace(&self, names: &[String]) -> Result<Vec<Object>, String> {
+        let mut objects = Vec::with_capacity(names.len());
+        for batch in names.chunks(BATCH_OBJECTS) {
+            let output = self.run(
+                &["--no-replace-objects", "cat-file", "--batch-check"],
+                Some(&lines(batch)),
+            )?;
+            objects.extend(parse_checks(&output, batch.len())?);
+        }
+        Ok(objects)
+    }
+
+    /// Reads the raw bytes of each object id in `ids` (at most
+    /// [`BATCH_OBJECTS`] per git call), ignoring replacement refs.
+    pub(crate) fn contents_no_replace(
+        &self,
+        ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
+        let mut contents = std::collections::HashMap::with_capacity(ids.len());
+        for batch in ids.chunks(BATCH_OBJECTS) {
+            let output = self.run(
+                &["--no-replace-objects", "cat-file", "--batch"],
+                Some(&lines(batch)),
+            )?;
+            contents.extend(parse_contents(&output, batch.len())?);
+        }
+        Ok(contents)
+    }
+
     /// The hook script of every event `revision` holds, each with the path it
     /// was read from. `post-create` is the legacy setup script when the hook
     /// directory has none.
