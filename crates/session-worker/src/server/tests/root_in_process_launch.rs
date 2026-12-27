@@ -489,3 +489,76 @@ async fn a_worker_that_does_not_know_a_schema_id_refuses_the_initialize_and_ever
     assert_eq!(state.phase, crate::server::WireRuntimePhase::Uninitialized);
     assert!(state.journal.launch_identity.is_none());
 }
+
+#[tokio::test]
+async fn a_sandboxed_launch_freezes_root_in_process_and_keeps_hook_launch_identity() {
+    let (server, pty, _directory) = launch_claim_fixture_running("read -r line").await;
+    let schema = hook_schema("identity-subagent-v1");
+    let mut initialize =
+        environment_initialize(base_environment(&[("PATH", "/usr/bin:/bin")]), &[]);
+    initialize.hook_schema = Some("identity-subagent-v1".to_owned());
+    initialize.sandbox = Some(pohunek_worker_protocol::SandboxLaunch {
+        instance: "sb-launch-id-test".to_owned(),
+        supervisor: std::path::PathBuf::from("/bin/true"),
+        arguments: Vec::new(),
+    });
+    let rule = crate::server::launch_rule(&server.shared, schema, &initialize);
+    assert!(
+        matches!(rule, LaunchRule::RootInProcess),
+        "sandboxed NamedForProvider schema must freeze RootInProcess, got {rule:?}"
+    );
+    let frozen_schema = hook_schema("identity-v1");
+    let frozen_rule = crate::server::launch_rule(&server.shared, frozen_schema, &initialize);
+    assert!(
+        matches!(frozen_rule, LaunchRule::RootInProcess),
+        "sandboxed FrozenRootEntrypoint schema must freeze RootInProcess, got {frozen_rule:?}"
+    );
+
+    server
+        .shared
+        .sandboxed
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut state = server.shared.state.lock().await;
+    state.hook_schema = schema;
+    state.launch_agent_base = Some("claude".to_owned());
+    drop(state);
+    server
+        .shared
+        .launch_rule
+        .set(rule)
+        .expect("the launch rule is frozen once");
+
+    let mut claim = serde_json::json!({
+        "type": "identity_report",
+        "runtime_id": "runtime-claim",
+        "provider": "claude",
+        "pid": 1,
+        "start_identity": 1,
+        "sequence": FIRST_SEQUENCE,
+        "expires_at": expiry(),
+        "reference_kind": "id",
+        "native_reference": "11111111-1111-4111-8111-111111111111",
+    });
+    crate::server::sandbox::attest_channel(&server.shared, &mut claim).await;
+    let response = send(&server, &subject_peer(&pty), claim).await;
+    assert_eq!(response["ok"], serde_json::json!(true), "{response}");
+    assert_eq!(
+        response["launch_identity_status"],
+        serde_json::json!("accepted"),
+        "{response}"
+    );
+    let snap = snapshot(&server).await;
+    assert_eq!(
+        snap.launch_identity
+            .as_ref()
+            .map(|id| id.native_reference.as_str()),
+        Some("11111111-1111-4111-8111-111111111111")
+    );
+    assert_eq!(
+        snap.native_reference
+            .as_ref()
+            .map(|id| id.native_reference.as_str()),
+        Some("11111111-1111-4111-8111-111111111111")
+    );
+    stop(&server, &pty).await;
+}

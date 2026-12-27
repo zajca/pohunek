@@ -4012,8 +4012,11 @@ impl SessionRegistry {
             .profile
             .as_ref()
             .map_or(&[][..], |profile| profile.env.as_slice());
-        let validated_program =
-            self.validated_create_program(&resolved, profile_env, &search_path)?;
+        let validated_program = if params.sandbox && resolved.definition.sandbox().is_some() {
+            None
+        } else {
+            self.validated_create_program(&resolved, profile_env, &search_path)?
+        };
         // Fallback launch dir for a no-project (plain shell) session: the CLI's
         // own cwd for a local session, else the daemon's. A resolved project
         // overrides this with its checkout (or worktree) path.
@@ -5003,6 +5006,7 @@ impl SessionRegistry {
             .target_of(
                 &id,
                 &params,
+                &resolved,
                 fallback_cwd,
                 search_path,
                 ask_repo_hooks,
@@ -5016,34 +5020,42 @@ impl SessionRegistry {
                 fetched_ref = target.fetched_ref.take();
                 #[cfg(test)]
                 self.hold_bound_create(&id).await;
-                if let Err(error) = self
-                    .check_store_relocation(&resolved, &target.launch_cwd, search_path)
-                    .await
-                {
+                let relocation = if params.sandbox {
+                    Ok(())
+                } else {
+                    self.check_store_relocation(&resolved, &target.launch_cwd, search_path)
+                        .await
+                };
+                if let Err(error) = relocation {
                     Err(error)
                 } else {
                     let profile = resolved.profile.as_ref().map(|_| resolved.name.clone());
-                    target.warnings.extend(
-                        self.outdated_integration_warning(
-                            RuntimeRef::from(resolved.base.clone()),
-                            profile,
-                            search_path,
-                        )
-                        .await,
-                    );
+                    if !params.sandbox {
+                        target.warnings.extend(
+                            self.outdated_integration_warning(
+                                RuntimeRef::from(resolved.base.clone()),
+                                profile,
+                                search_path,
+                            )
+                            .await,
+                        );
+                    }
                     // A forward-compatible untested release warns once at
                     // launch (#2917) and still launches.
                     if let Some(warning) = untested_version_warning(validated_program.as_ref()) {
                         target.warnings.push(warning);
                     }
-                    let trusted_args = self
-                        .trusted_checkout_args(
+                    let trusted_args = if params.sandbox {
+                        Vec::new()
+                    } else {
+                        self.trusted_checkout_args(
                             &resolved.definition,
                             &target.launch_cwd,
                             target.project_id.as_deref(),
                             search_path,
                         )
-                        .await;
+                        .await
+                    };
                     self.create_spec(
                         &id,
                         &params,
@@ -5436,76 +5448,6 @@ impl SessionRegistry {
         }
     }
 
-    /// Refuses a first launch whose agent would keep its conversations where
-    /// the existence check of its recovery cannot find them.
-    ///
-    /// Runs the relocation part of the check recovery will run (the assigned
-    /// reference's, else the hook runtime's) against the launch environment,
-    /// program arguments and working directory, off the async runtime because
-    /// it reads settings files. A runtime without native recovery launches
-    /// unchecked.
-    ///
-    /// # Errors
-    ///
-    /// Returns `agent_native_store_relocated` with the store variable to set.
-    async fn check_store_relocation(
-        &self,
-        resolved: &ResolvedAgent,
-        cwd: &std::path::Path,
-        search_path: &crate::runtime::SearchPath,
-    ) -> Result<(), ProtocolError> {
-        let Some(native) = resolved.native_launch() else {
-            return Ok(());
-        };
-        let existence = match native.assigned() {
-            Some(assigned) => assigned.existence().clone(),
-            None => match resolved.definition.hook_existence() {
-                Some(existence) => existence.clone(),
-                None => return Ok(()),
-            },
-        };
-        let base_environment = self.launch_base_environment(search_path)?;
-        let profile_env = resolved
-            .profile
-            .as_ref()
-            .map(|profile| profile.env.clone())
-            .unwrap_or_default();
-        let args = resolved.snapshot_args();
-        let cwd = cwd.to_path_buf();
-        let checked = existence.clone();
-        let verdict = tokio::task::spawn_blocking(move || {
-            let lookup = |name: &str| {
-                crate::runtime::environment::effective_variable(
-                    &base_environment,
-                    profile_env.as_slice(),
-                    name,
-                )
-            };
-            checked.check_relocation(&crate::agent::LaunchView {
-                env: &lookup,
-                args: &args,
-                cwd: &cwd,
-            })
-        })
-        .await
-        .map_err(|_join_error| {
-            ProtocolError::new(
-                ErrorClass::Daemon,
-                "native_store_check_task_panicked",
-                "the native session store check of the launch panicked; nothing was launched",
-                None,
-            )
-        })?;
-        verdict.map_err(|failure| {
-            warn!(
-                name: "session.create.store_relocated",
-                failure = %failure,
-                "the agent would keep its sessions outside its declared store; launch refused"
-            );
-            existence.refusal(failure, crate::agent::RefusalPhase::Launch)
-        })
-    }
-
     /// Builds the first-launch registration of a `session.new` in `target`,
     /// with the initial input its launch command does not carry.
     #[expect(
@@ -5567,7 +5509,10 @@ impl SessionRegistry {
             None => None,
         };
         let snapshot = ResumeSnapshot {
-            program: resolved.program().to_owned(),
+            program: sandbox
+                .as_deref()
+                .and_then(|start| start.guest_program.clone())
+                .unwrap_or_else(|| resolved.program().to_owned()),
             args: resolved.snapshot_args(),
             native,
             launch_binding: resolved.definition.launch_pin(),
@@ -5590,23 +5535,54 @@ impl SessionRegistry {
             .profile
             .as_ref()
             .and_then(|profile| profile.manifest.clone());
+        let mut sandbox = sandbox;
         let name = validate_session_name(params.name.as_deref())?;
-        let inputs = self.launch_inputs(
-            &resolved.definition,
-            resolved
-                .profile
+        let inputs = if let (Some(start), Some(recipe)) =
+            (sandbox.as_deref_mut(), resolved.definition.sandbox())
+        {
+            let host = self.sandbox_host().ok_or_else(sandbox::not_startable)?;
+            let assigned_argv = assigned
                 .as_ref()
-                .map_or(&[][..], |profile| profile.env.as_slice()),
-            base.clone(),
-            id,
-            LaunchSubject {
-                kind: LaunchKind::Create,
-                frozen_args: &snapshot.args,
-                name: name.as_deref(),
-                trusted_args,
-                search_path,
-            },
-        )?;
+                .map_or(&[][..], |(_, argv)| argv.as_slice());
+            sandbox_create::apply_guest_launch(
+                host.as_ref(),
+                id,
+                start,
+                &resolved.definition,
+                recipe,
+                &launch_cwd,
+                &snapshot.args,
+                assigned_argv,
+            )?;
+            launch_input::LaunchInputs {
+                env: LaunchEnv::default(),
+                root_args: Vec::new(),
+                worker_file: None,
+            }
+        } else if params.sandbox {
+            launch_input::LaunchInputs {
+                env: LaunchEnv::default(),
+                root_args: Vec::new(),
+                worker_file: None,
+            }
+        } else {
+            self.launch_inputs(
+                &resolved.definition,
+                resolved
+                    .profile
+                    .as_ref()
+                    .map_or(&[][..], |profile| profile.env.as_slice()),
+                base.clone(),
+                id,
+                LaunchSubject {
+                    kind: LaunchKind::Create,
+                    frozen_args: &snapshot.args,
+                    name: name.as_deref(),
+                    trusted_args,
+                    search_path,
+                },
+            )?
+        };
         // A slot never replaces a variable an earlier layer (descriptor,
         // `TMPDIR`, profile, contributor, handshake) already set.
         if let Some((slot, _)) = secret_env
@@ -5639,8 +5615,14 @@ impl SessionRegistry {
             assigned
                 .as_ref()
                 .map_or(&[][..], |(_, argv)| argv.as_slice()),
+            sandbox.as_deref().and_then(|s| s.guest_program.as_deref()),
             params.input.clone(),
         )?;
+        if let (Some(start), true) = (sandbox.as_deref_mut(), plan.prompt_in_argv) {
+            if let Some(prompt_arg) = plan.command.args.last() {
+                start.guest_args.push(prompt_arg.clone());
+            }
+        }
         let spec = PtySessionSpec {
             id: id.clone(),
             registration: target::PtyRegistration::Create,
@@ -6039,6 +6021,14 @@ impl SessionRegistry {
             let Some(entry) = sessions.get_mut(&session_id) else {
                 return not_recorded;
             };
+            if !sandbox_create::admit_guest_reference(
+                entry.info.sandbox.is_some(),
+                ref_kind,
+                session_ref.value(),
+                entry.info.native_session_id.is_some(),
+            ) {
+                return not_recorded;
+            }
             let current_runtime_matches = entry
                 .info
                 .runtime

@@ -118,6 +118,10 @@ fn tell(socket: &Path, confirmation: &SandboxConfirmation) -> io::Result<()> {
 }
 
 /// [`run`], which clears `confirm` once the worker was told the launch holds.
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequentially prepares, jails, gates and serves one sandbox instance"
+)]
 fn run_session(
     state: &Path,
     instance: &InstanceId,
@@ -138,6 +142,8 @@ fn run_session(
     let directory = state.join(INSTANCES).join(instance.as_str());
     let prepared: Instance = read_json(&directory.join(INSTANCE_RECORD))?;
     let record: SetupRecord = read_json(&state.join(SETUP_RECORD))?;
+    let guest_files =
+        super::read_guest_files(&directory).map_err(|source| io_error(&directory, source))?;
     let plan = &prepared.plan;
     plan.validate()?;
     // Held until this process and every jail it starts are gone.
@@ -233,6 +239,7 @@ fn run_session(
         &mut machine,
         program,
         work_of(plan),
+        guest_files,
         stop_grace,
     )
     .map_err(|source| io_error(&directory, source))

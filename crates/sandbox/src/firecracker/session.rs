@@ -191,6 +191,7 @@ pub(super) fn serve(
     machine: &mut Child,
     program: Program,
     work: (Option<Checkout>, Option<GuestUser>, Vec<ToolFolders>),
+    files: Vec<crate::control::GuestFile>,
     stop_grace: Duration,
 ) -> io::Result<u8> {
     let (checkout, user, tools) = work;
@@ -230,6 +231,7 @@ pub(super) fn serve(
             checkout,
             user,
             tools,
+            files,
         },
         MAX_HOST_MESSAGE_BYTES,
     )?;

@@ -946,6 +946,10 @@ impl SessionRegistry {
                 .await
                 .map_err(LaunchFailure::Cleaned)?;
         }
+        let sandbox_env = sandbox
+            .as_ref()
+            .map(|start| start.guest_env.clone())
+            .unwrap_or_default();
         let command = match &sandbox {
             Some(start) => sandboxed_command(command, start),
             None => command,
@@ -1212,10 +1216,11 @@ impl SessionRegistry {
         );
         let hook_schema = self.session_hook_schema(&agent_base, &snapshot.launch_binding);
         let answers_program_status_probe = default_detector_config.answers_program_status_probe();
-        let placement_check = pinned
-            .as_deref()
-            .is_some_and(|definition| definition.placement().is_some())
-            .then_some(self.inner.config.placement_check_interval);
+        let placement_check = (sandbox.is_none()
+            && pinned
+                .as_deref()
+                .is_some_and(|definition| definition.placement().is_some()))
+        .then_some(self.inner.config.placement_check_interval);
         // A runtime that declares owned helpers gets them on the worker's
         // placement check, which only runs when the check is armed.
         let owned_helpers = pinned
@@ -1247,6 +1252,7 @@ impl SessionRegistry {
                 owned_helpers,
                 snapshot.native_ref_kind(),
                 command,
+                sandbox_env,
                 &transaction_id,
                 runtime_generation,
                 &search_path,
@@ -1545,6 +1551,7 @@ impl SessionRegistry {
         owned_helpers: Vec<pohunek_worker_protocol::PlacementOwnedHelper>,
         reference_kind: Option<SessionRefKind>,
         command: LaunchCommand,
+        sandbox_env: Vec<(String, String)>,
         transaction_id: &str,
         runtime_generation: protocol::RuntimeGeneration,
         search_path: &crate::runtime::SearchPath,
@@ -1588,6 +1595,7 @@ impl SessionRegistry {
                 owned_helpers,
                 reference_kind,
                 command,
+                sandbox_env,
                 transaction_id,
                 runtime_generation,
                 search_path,
@@ -1667,6 +1675,7 @@ impl SessionRegistry {
         owned_helpers: Vec<pohunek_worker_protocol::PlacementOwnedHelper>,
         reference_kind: Option<SessionRefKind>,
         command: LaunchCommand,
+        sandbox_env: Vec<(String, String)>,
         transaction_id: &str,
         runtime_generation: protocol::RuntimeGeneration,
         search_path: &crate::runtime::SearchPath,
@@ -1710,10 +1719,15 @@ impl SessionRegistry {
             search_path.manager(),
         )
         .map_err(|error| runtime_error("worker_initialize_invalid", error.to_string()))?;
-        // A guest gets the allowed variables of both and nothing else.
+        // A guest gets the allowed variables of both, recipe/hook variables,
+        // and nothing else.
         let (environment, base_environment) = match command.sandbox {
             Some(_) => {
-                let guest = sandbox_create::guest_environment(&base_environment, &command.env);
+                let guest = sandbox_create::guest_environment(
+                    &base_environment,
+                    &command.env,
+                    &sandbox_env,
+                );
                 (
                     SecretEnv::new(BTreeMap::new()).map_err(|error| {
                         runtime_error("worker_initialize_invalid", error.to_string())
@@ -1760,7 +1774,11 @@ impl SessionRegistry {
                 public_protocol_version: protocol::PROTOCOL_VERSION.get(),
                 hook_schema: hook_schema.map(|schema| schema.id.to_owned()),
                 answers_program_status_probe,
-                probe_foreground_programs: self.probe_foreground_programs(&agent_base),
+                probe_foreground_programs: if command.sandbox.is_some() {
+                    Vec::new()
+                } else {
+                    self.probe_foreground_programs(&agent_base)
+                },
                 placement_check_interval_ms: placement_check
                     .map(|interval| u64::try_from(interval.as_millis()))
                     .transpose()
@@ -1832,11 +1850,16 @@ impl SessionRegistry {
     }
 }
 
-/// `command` as a sandboxed `shell` session runs it: the shell of the guest,
-/// with the launch of its instance.
+/// `command` as a sandboxed session runs it: the guest executable and recipe
+/// arguments for an agent, or `/bin/bash` without arguments for `shell`.
 fn sandboxed_command(mut command: LaunchCommand, start: &SandboxStart) -> LaunchCommand {
-    sandbox_create::GUEST_SHELL.clone_into(&mut command.program);
-    command.args = Vec::new();
+    if let Some(program) = &start.guest_program {
+        command.program.clone_from(program);
+        command.args.clone_from(&start.guest_args);
+    } else {
+        sandbox_create::GUEST_SHELL.clone_into(&mut command.program);
+        command.args = Vec::new();
+    }
     command.worker_file = None;
     command.sandbox = Some(Box::new(start.launch.clone()));
     command
@@ -1942,18 +1965,33 @@ pub(super) fn build_launch_command(
     opts: &LaunchOpts,
     root_args: &[String],
     native_args: &[String],
+    guest_program: Option<&str>,
     initial_input: Option<String>,
 ) -> Result<LaunchCommandPlan, ProtocolError> {
     // Shell carries no agent-hook handshake, but it does carry the universal
     // `POHUNEK_SESSION_ID` marker (see `session_pty_env`) so a `pohunek attach`
     // launched inside it is still caught as a self-feeding loop.
-    let mut command = match &resolved.profile {
-        // A host profile overrides the launch program/args; build via the shared
-        // PATH-resolving primitive (the same one a bare runtime launches with). When the
-        // options carry a validated program, that exact path bypasses resolution.
-        Some(profile) => build_pty_command(&profile.program, profile.args.clone(), opts)?,
-        // A bare base kind launches its definition's program and arguments.
-        None => host::launch_command(runtimes, &resolved.definition, opts)?,
+    let mut command = if let Some(program) = guest_program {
+        LaunchCommand {
+            program: program.to_owned(),
+            args: resolved.definition.default_args().to_vec(),
+            env: opts.env_extra.clone(),
+            cwd: opts.cwd.clone(),
+            cols: opts.cols,
+            rows: opts.rows,
+            runtime_version: None,
+            worker_file: None,
+            sandbox: None,
+        }
+    } else {
+        match &resolved.profile {
+            // A host profile overrides the launch program/args; build via the shared
+            // PATH-resolving primitive (the same one a bare runtime launches with). When the
+            // options carry a validated program, that exact path bypasses resolution.
+            Some(profile) => build_pty_command(&profile.program, profile.args.clone(), opts)?,
+            // A bare base kind launches its definition's program and arguments.
+            None => host::launch_command(runtimes, &resolved.definition, opts)?,
+        }
     };
     command.args = super::resume::without_trusted_args(&command.args, &resolved.definition);
     command.args.extend_from_slice(root_args);

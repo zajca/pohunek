@@ -634,3 +634,70 @@ pub(super) async fn pin_git_hooks_off(
     env.append(LaunchEnv::new(git_hooks_off_pairs(first, &hooks)?));
     Ok(())
 }
+
+impl SessionRegistry {
+    /// Refuses a first launch whose agent would keep its conversations where
+    /// the existence check of its recovery cannot find them.
+    ///
+    /// Runs the relocation part of the check recovery will run (the assigned
+    /// reference's, else the hook runtime's) against the launch environment,
+    /// program arguments and working directory, off the async runtime because
+    /// it reads settings files. A runtime without native recovery launches
+    /// unchecked.
+    ///
+    /// # Errors
+    ///
+    /// Returns `agent_native_store_relocated` with the store variable to set.
+    pub(super) async fn check_store_relocation(
+        &self,
+        resolved: &crate::agent::ResolvedAgent,
+        cwd: &Path,
+        search_path: &crate::runtime::SearchPath,
+    ) -> Result<(), ProtocolError> {
+        let Some(native) = resolved.native_launch() else {
+            return Ok(());
+        };
+        let existence = match native.assigned() {
+            Some(assigned) => assigned.existence().clone(),
+            None => match resolved.definition.hook_existence() {
+                Some(existence) => existence.clone(),
+                None => return Ok(()),
+            },
+        };
+        let base_environment = self.launch_base_environment(search_path)?;
+        let profile_env = resolved
+            .profile
+            .as_ref()
+            .map(|profile| profile.env.clone())
+            .unwrap_or_default();
+        let args = resolved.snapshot_args();
+        let cwd = cwd.to_path_buf();
+        let checked = existence.clone();
+        let verdict = tokio::task::spawn_blocking(move || {
+            let lookup =
+                |name: &str| effective_variable(&base_environment, profile_env.as_slice(), name);
+            checked.check_relocation(&crate::agent::LaunchView {
+                env: &lookup,
+                args: &args,
+                cwd: &cwd,
+            })
+        })
+        .await
+        .map_err(|_join_error| {
+            ProtocolError::new(
+                ErrorClass::Daemon,
+                "native_store_check_task_panicked",
+                "the native session store check of the launch panicked; nothing was launched",
+                None,
+            )
+        })?;
+        verdict.map_err(|failure| {
+            warn!(
+                name: "session.create.store_relocated",
+                failure = %failure,
+                "the agent would keep its sessions outside its declared store; launch refused"
+            );
+            existence.refusal(failure, crate::agent::RefusalPhase::Launch)
+        })
+    }
+}

@@ -8,8 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Most tool disks a machine takes, beside its root image, seed and session
-/// disk.
-pub const MAX_TOOL_DISKS: usize = 6;
+/// disk. Seven leaves the guest with exactly the ten virtio disk letters
+/// `a`..=`j` (root, seed, seven tool disks, session disk).
+pub const MAX_TOOL_DISKS: usize = 7;
 /// Most folders one disk carries.
 pub const MAX_TOOL_FOLDERS: usize = 32;
 

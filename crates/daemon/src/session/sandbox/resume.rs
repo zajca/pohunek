@@ -56,6 +56,10 @@ impl SessionRegistry {
     /// Returns `session_runtime_not_recoverable` unless the runtime is terminal
     /// or lost, `sandbox_unavailable` for a sandbox that cannot run again, and
     /// the errors of a launch.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reloads sandbox state, login, program path, resume args and registers recovery in one flow"
+    )]
     pub(in crate::session) async fn resume_sandboxed(
         &self,
         id: &SessionId,
@@ -88,19 +92,78 @@ impl SessionRegistry {
         }
         .resolve(&self.inner.profiles)?;
         sandbox_create::check_agent_of(&resolved, false)?;
+        let recipe = resolved.definition.sandbox();
         // The login is read again, so the session runs with the credential the
         // owner stored now. A login the owner removed stops the session.
-        let login = match sandbox.login.as_deref() {
-            Some(name) => Some(crate::sandbox_host::login::use_of(
+        let (login_name, login, login_context) = if let Some(recipe) = recipe {
+            let selected = crate::sandbox_host::login::select_for_recipe(
                 &sandbox_host.logins_dir(),
-                name,
-            )?),
-            None => None,
+                sandbox.login.as_deref(),
+                recipe,
+            )?;
+            let context = sandbox_create::SandboxLoginContext {
+                source: selected.login_use.source,
+                protocol: selected.login_use.protocol,
+                model: selected.model,
+            };
+            (Some(selected.name), Some(selected.login_use), Some(context))
+        } else {
+            let login = match sandbox.login.as_deref() {
+                Some(name) => Some(crate::sandbox_host::login::use_of(
+                    &sandbox_host.logins_dir(),
+                    name,
+                )?),
+                None => None,
+            };
+            (sandbox.login.clone(), login, None)
         };
         // Whatever a lost worker left must be gone before the disk is used.
         sandbox_host.reap(&id.0).await?;
         let launch = sandbox_host.resume(&id.0, login).await?;
-        let params = resume_params(&binding, &sandbox);
+        let recorded_native = info.native_session_id.clone();
+        let guest_program = match recipe {
+            Some(recipe) => {
+                if std::path::Path::new(&binding.program).is_absolute() {
+                    Some(binding.program.clone())
+                } else {
+                    Some(
+                        sandbox_host
+                            .resolve_program_path(
+                                resolved.definition.runtime_id().as_str(),
+                                recipe.programs(),
+                            )?
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                }
+            }
+            None => None,
+        };
+        let mut warnings = info.warnings;
+        let mut resume_args = Vec::new();
+        if let Some(native_spec) = resolved.native_launch() {
+            match recorded_native.as_deref() {
+                Some(reference) if sandbox_create::is_safe_guest_reference(reference) => {
+                    resume_args.extend(native_spec.resume_args().render(reference));
+                }
+                _ => {
+                    warnings.push(protocol::SessionWarning {
+                        kind: protocol::SessionWarningKind::SandboxToolLeftOut,
+                        message:
+                            "no native conversation reference was recorded; resuming without one"
+                                .to_owned(),
+                        detail: None,
+                    });
+                }
+            }
+        }
+        let params = resume_params(
+            &binding,
+            &SessionSandbox {
+                login: login_name,
+                ..*sandbox.clone()
+            },
+        );
         let target = TargetResolution {
             launch_cwd: binding.cwd.clone(),
             repo: info.repo,
@@ -108,7 +171,7 @@ impl SessionRegistry {
             worktree_path: None,
             project_id: binding.project_id.clone(),
             is_linked_worktree: binding.is_linked_worktree,
-            warnings: info.warnings,
+            warnings,
             reference_outside_repository: false,
             hook_stderr_tails: Vec::new(),
             worktree_source: None,
@@ -118,9 +181,15 @@ impl SessionRegistry {
                 info: SessionSandbox {
                     fully_exported: false,
                     only_memory_left: false,
+                    login: params.sandbox_login.clone(),
                     ..*sandbox
                 },
                 launch,
+                guest_program,
+                guest_args: Vec::new(),
+                guest_env: Vec::new(),
+                login_context,
+                launch_kind: crate::integration::launch_input::LaunchKind::Resume,
             })),
         };
         let revision = self.inner.profiles.revision_of(&resolved)?;
@@ -139,6 +208,10 @@ impl SessionRegistry {
                 &search_path,
             )
             .await?;
+        if let Some(start) = spec.sandbox.as_deref_mut() {
+            start.guest_args.extend(resume_args);
+        }
+        spec.native_session_id = recorded_native;
         spec.registration = seed.into_registration(format!(
             "recover-{}",
             self.inner.next_write_id.fetch_add(1, Ordering::Relaxed)

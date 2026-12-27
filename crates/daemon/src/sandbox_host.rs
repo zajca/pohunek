@@ -151,6 +151,8 @@ pub struct Prepared {
     pub launch: SandboxLaunch,
     /// SHA-256 of the root image it boots.
     pub image: String,
+    /// Guest path of the agent executable when prepared for a sandbox recipe.
+    pub guest_program: Option<PathBuf>,
 }
 
 /// The sandbox of one host.
@@ -456,6 +458,41 @@ impl SandboxHost {
         login: Option<LoginUse>,
         budget: Budget,
     ) -> Result<Prepared, ProtocolError> {
+        self.prepare_inner(id, work, login, None, budget).await
+    }
+
+    /// [`Self::prepare_with_budget`] for an agent runtime whose recipe names
+    /// candidate program install layouts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::prepare_with_budget`] plus
+    /// `sandbox_agent_unsupported` when no program layout matches or is allowed.
+    pub async fn prepare_agent_with_budget(
+        &self,
+        id: &str,
+        work: &Work,
+        login: Option<LoginUse>,
+        runtime_id: &str,
+        programs: &[crate::agent::host::SandboxProgram],
+        budget: Budget,
+    ) -> Result<Prepared, ProtocolError> {
+        self.prepare_inner(id, work, login, Some((runtime_id, programs)), budget)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "prepares seed, tool disks, optional program disk, plan and instance in one lock scope"
+    )]
+    async fn prepare_inner(
+        &self,
+        id: &str,
+        work: &Work,
+        login: Option<LoginUse>,
+        agent: Option<(&str, &[crate::agent::host::SandboxProgram])>,
+        budget: Budget,
+    ) -> Result<Prepared, ProtocolError> {
         if let Some(refusal) = self.refusal() {
             return Err(refusal);
         }
@@ -487,9 +524,33 @@ impl SandboxHost {
         let seed = self.seed(&files.images, work, budget).await?;
         let mut notes = Vec::new();
         let pinned = self.pinned_toolchain(work, Some(budget)).await;
-        let tool_disks = self
+        let mut tool_disks = self
             .tool_disks(&files.images, pinned, &mut notes, Some(budget))
             .await?;
+        let guest_program = match agent {
+            Some((runtime_id, programs)) => {
+                let program = self
+                    .program_disk(
+                        &files.images,
+                        runtime_id,
+                        programs,
+                        &mut notes,
+                        Some(budget),
+                    )
+                    .await?;
+                let max_regular = pohunek_sandbox::tools::MAX_TOOL_DISKS.saturating_sub(1);
+                if tool_disks.len() > max_regular {
+                    tool_disks.truncate(max_regular);
+                    notes.push(
+                        "a tool disk was left out to make room for the agent program disk"
+                            .to_owned(),
+                    );
+                }
+                tool_disks.push(program.disk);
+                Some(program.exec)
+            }
+            None => None,
+        };
         let image = files.images.root_disk.sha256.as_str().to_owned();
         let size = self.config.machine;
         let plan = Plan {
@@ -536,6 +597,7 @@ impl SandboxHost {
                 },
                 image,
                 notes,
+                guest_program,
             }),
             reply => Err(refused(reply)),
         }
@@ -591,6 +653,55 @@ impl SandboxHost {
             Reply::Done => self.hashed(disk).await,
             reply => Err(refused(reply)),
         }
+    }
+
+    /// Resolves the executable path of an agent recipe on this host without
+    /// rebuilding its program disk (used on resume).
+    ///
+    /// # Errors
+    ///
+    /// Returns `sandbox_agent_unsupported` when no allowed program layout
+    /// matches.
+    pub fn resolve_program_path(
+        &self,
+        runtime_id: &str,
+        programs: &[crate::agent::host::SandboxProgram],
+    ) -> Result<PathBuf, ProtocolError> {
+        let (_source, exec) = tools::resolve_program_layout(
+            &self.config.home,
+            std::slice::from_ref(&self.config.directory),
+            runtime_id,
+            programs,
+        )
+        .map_err(|reason| tools::agent_unsupported(format!("{runtime_id}: {reason}")))?;
+        Ok(exec)
+    }
+
+    /// Writes rendered hook and recipe files into the instance directory as
+    /// `guest-files.json` (mode 0600). They never pass through
+    /// `pohunek-sandbox host` or enter any jail.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `sandbox_unavailable` error if the instance id is invalid,
+    /// the files fail size/path/mode validation, or writing fails.
+    pub fn write_guest_files(
+        &self,
+        id: &str,
+        files: &[pohunek_sandbox::control::GuestFile],
+    ) -> Result<(), ProtocolError> {
+        let instance = InstanceId::new(id)
+            .map_err(|error| unavailable(&error.to_string(), "report this session"))?;
+        let directory = self
+            .state_directory()
+            .join("instances")
+            .join(instance.as_str());
+        pohunek_sandbox::firecracker::write_guest_files(&directory, files).map_err(|error| {
+            unavailable(
+                &format!("cannot write guest files for `{id}`: {error}"),
+                "reduce recipe/hook file sizes and start the session again",
+            )
+        })
     }
 
     /// The launch that runs session `id` again on its session disk.

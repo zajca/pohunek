@@ -137,6 +137,7 @@ The features this core implements:
 | `detect-skip-state-v1` | 0.47.0 | detection manifest rule key `skip_state_update` (no descriptor key; enforced against the manifest the descriptor names) |
 | `version-probe-deny-list-v1` | 0.48.0 | `version_probe` with `deny` (see [Version probe](#version-probe)) |
 | `transfer-v1` | 0.50.0 | `[transfer]` (see [Session transfer](#session-transfer)) |
+| `sandbox-recipe-v1` | 0.51.0 | `[sandbox]` (see [Sandbox recipe](#sandbox-recipe)) |
 
 The core owns an append-only table of its features. A row is never removed or
 renamed, because a published descriptor may require it; the table equals a
@@ -940,6 +941,63 @@ replaced. A package in another repository adds `transfer-v1` to `requires`,
 declares `[config_home]` and `[transfer]`, and needs no core change when its
 runtime keeps one JSON Lines file per conversation in one of the three folder
 layouts.
+
+## Sandbox recipe
+
+The optional `[sandbox]` table (feature `sandbox-recipe-v1`) declares how a
+runtime runs inside an isolated VM guest. It is pure data:
+
+```toml
+requires = ["sandbox-recipe-v1"]
+
+[sandbox]
+args = []
+
+[[sandbox.program]]
+root = "/opt/claude-code"
+exec = "bin/claude"
+
+[[sandbox.login]]
+source = "claude-subscription"
+env = { ANTHROPIC_BASE_URL = "{base_url}", EXAMPLE_LOGIN_VALUE = "{placeholder}" }
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "anthropic"
+base = "origin"
+env = { ANTHROPIC_BASE_URL = "{base_url}", EXAMPLE_LOGIN_VALUE = "{placeholder}" }
+
+[[sandbox.file]]
+path = ".example/config.toml"
+source = "sandbox/config.toml"
+
+[[sandbox.first_run]]
+file = ".claude.json"
+keys = ["hasCompletedOnboarding", "theme"]
+
+[[sandbox.proposal]]
+name = "example"
+origin = "https://api.example.com"
+protocol = "chat"
+paths = []
+
+[[sandbox.refused]]
+login = "Personal browser sign-in"
+reason = "Not available in this release."
+```
+
+Install-time validation rejects anything outside these closed sets: unknown
+keys (such as origins, paths, headers or queries on `[[sandbox.login]]`, or
+host commands, ports and network names), placeholders other than `{base_url}`,
+`{placeholder}`, `{model}` and `{workdir}`, environment names reserved by the
+host or guest (`POHUNEK_*`, `LD_*`, `PATH`, `HOME`, `SHELL`, `USER`, `LOGNAME`,
+`TMPDIR`), files outside the guest home, missing or oversized `[[sandbox.file]]`
+sources (limit 64 KiB), and `first_run` key names containing `token`, `key`,
+`secret`, `auth`, `account` or `mail`. `[[sandbox.program]]` roots must lie
+strictly below `/usr/lib`, `/usr/local/lib`, `/opt`, a known tool folder, or
+one of core's fixed home program roots (`.local/share/claude`,
+`.codex/packages/standalone`, `.hermes/hermes-agent`), and are checked again
+against symlink escapes and credential paths when the program disk is built.
 
 ## Hook schemas and integration handlers
 

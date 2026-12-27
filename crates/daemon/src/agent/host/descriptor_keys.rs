@@ -1973,7 +1973,10 @@ mod tests {
                 continue;
             }
             assert!(
-                has(kind, &path) || has(kind, &format!("{path}[]")) || below_recursive(&path),
+                has(kind, &path)
+                    || has(kind, &format!("{path}[]"))
+                    || (!prefix.is_empty() && has(kind, &format!("{prefix}.*")))
+                    || below_recursive(&path),
                 "{pkg}/{file}: `{path}` is not a derived {kind:?} row"
             );
             match value {

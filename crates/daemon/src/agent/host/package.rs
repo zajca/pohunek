@@ -979,6 +979,7 @@ fn parse_descriptor(
                 },
                 |name| detection_manifest(files, name),
             )?;
+            let definition = attach_sandbox_files(definition, files)?;
             let commands = commands_of(&document, executable)?;
             let setup = setup_of(&document, executable)?;
             let BindingProvenance::Package { package, .. } = &definition.binding().provenance
@@ -991,6 +992,49 @@ fn parse_descriptor(
             ))
         }
     }
+}
+
+/// Reads every `[[sandbox.file]]` source from the verified package and
+/// attaches its bytes to the definition's sandbox recipe.
+fn attach_sandbox_files(
+    definition: RuntimeDefinition,
+    files: &impl PackageFiles,
+) -> Result<RuntimeDefinition, DefinitionError> {
+    let Some(recipe) = definition.sandbox() else {
+        return Ok(definition);
+    };
+    if recipe.files().is_empty() {
+        return Ok(definition);
+    }
+    let mut contents = BTreeMap::new();
+    for entry in recipe.files() {
+        if contents.contains_key(entry.source()) {
+            continue;
+        }
+        let size = files.size(entry.source()).ok_or(DefinitionError::Field {
+            field: "sandbox.file.source",
+            reason: "does not name a file in the package",
+        })?;
+        if size > u64::try_from(super::sandbox::MAX_SANDBOX_FILE_BYTES).unwrap_or(u64::MAX) {
+            return Err(DefinitionError::Field {
+                field: "sandbox.file.source",
+                reason: "exceeds 64 KiB",
+            });
+        }
+        let bytes = files
+            .read(entry.source())
+            .map_err(|_error| DefinitionError::Field {
+                field: "sandbox.file.source",
+                reason: "could not be read from the verified package",
+            })?;
+        let text = std::str::from_utf8(&bytes).map_err(|_error| DefinitionError::Field {
+            field: "sandbox.file.source",
+            reason: "must be valid UTF-8",
+        })?;
+        super::sandbox::validate_placeholders(text, "sandbox.file.source")?;
+        contents.insert(entry.source().to_owned(), bytes);
+    }
+    Ok(definition.with_sandbox_files(contents))
 }
 
 /// Resolves the `detect_manifest` a package descriptor names: a package file,

@@ -963,6 +963,13 @@ pub(super) fn verify_active_identity_reference(
                 .filter(|kind| schema.admits_reference_kind(kind))
                 .and_then(parse_reference_kind)
                 .ok_or("active_identity_reference_kind_invalid")?;
+            // A12 & A13: sandboxed sessions accept only safe id references.
+            if record.info.sandbox.is_some()
+                && (kind != SessionRefKind::Id
+                    || !super::super::sandbox_create::is_safe_guest_reference(reference))
+            {
+                return Ok(None);
+            }
             let native = validate_native_reference(kind, reference)
                 .ok_or("active_identity_reference_invalid")?;
             Ok(Some((kind, native)))
@@ -1074,6 +1081,16 @@ pub(super) fn apply_launch_identity(
         .recovery
         .as_mut()
         .ok_or("launch_identity_recovery_missing")?;
+    // A12 & A13: for sandboxed sessions, accept only safe id references and
+    // preserve the first recorded launch identity. Run before kind/value
+    // validation so a guest path or unsafe claim never fails adoption.
+    if record.info.sandbox.is_some()
+        && (kind != SessionRefKind::Id
+            || !super::super::sandbox_create::is_safe_guest_reference(native_reference)
+            || record.info.native_session_id.is_some())
+    {
+        return Ok(false);
+    }
     // A binding whose launch spec the migration could not restore has no kind
     // to compare; only a reference stored under the other kind contradicts the
     // report.
@@ -1344,6 +1361,15 @@ pub(super) fn adopt_worker_reference(
     ) {
         return;
     }
+    // A12 & A13: for sandboxed sessions, accept only safe id references and
+    // preserve the first recorded launch identity.
+    if record.info.sandbox.is_some()
+        && (kind != SessionRefKind::Id
+            || !super::super::sandbox_create::is_safe_guest_reference(native)
+            || record.info.native_session_id.is_some())
+    {
+        return;
+    }
     match kind {
         SessionRefKind::Id => {
             record.info.native_session_id = Some(native.to_owned());
@@ -1381,4 +1407,361 @@ pub(super) const RESUME_BINDING_CONFLICT_PREFIX: &str = "resume_binding_";
 /// the merge quarantined.
 pub(in crate::session) fn is_resume_binding_conflict(reason: &str) -> bool {
     reason.starts_with(RESUME_BINDING_CONFLICT_PREFIX)
+}
+
+#[cfg(test)]
+mod sandbox_tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use pohunek_worker_protocol::{
+        hook_schema, ActiveIdentityClaim, Dimensions, ProcessIdentity, ReportedLaunchIdentity,
+        ReportedNativeReference, RuntimePhase as WorkerRuntimePhase, SessionId as WorkerSessionId,
+        WorkerId, WorkerInstanceId,
+    };
+    use protocol::{
+        CwdSource, SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider, SessionInfo,
+        SessionRuntime, SessionSandbox,
+    };
+    use time::format_description::well_known::Rfc3339;
+    use time::OffsetDateTime;
+
+    use super::*;
+    use crate::agent::NativeSessionLaunch;
+    use crate::store::{RuntimeRecord, StoredInputRules};
+
+    const PRIMARY_REF: &str = "11111111-1111-4111-8111-111111111111";
+    const NESTED_REF: &str = "22222222-2222-4222-8222-222222222222";
+    const INSTANCE_1: &str = "runtime-sandbox-1";
+    const INSTANCE_2: &str = "runtime-sandbox-2";
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one full literal of the sandboxed persisted record"
+    )]
+    fn sandboxed_claude_record(instance: &str) -> SessionRecord {
+        let now = "2026-12-27T09:00:00Z".to_owned();
+        let launch =
+            NativeSessionLaunch::from_templates(SessionRefKind::Id, &["--resume", "{reference}"])
+                .expect("valid test templates");
+        SessionRecord {
+            create_request: None,
+            launch_rights: None,
+            worker_process: None,
+            custody: None,
+            schema_version: 1,
+            session_id: "s-sandbox-identity".to_owned(),
+            desired_state: DesiredState::Running,
+            transaction: None,
+            active_agent_origin: None,
+            native_identity_ordering: None,
+            info: SessionInfo {
+                blocked_kind: None,
+                agent_error: None,
+                activity_epoch: None,
+                activity_revision: None,
+                spawned_by: None,
+                attention_isolated_by: None,
+                initial_input: None,
+                recovery_note: None,
+                id: SessionId("s-sandbox-identity".to_owned()),
+                external: Some(false),
+                name: None,
+                agent: "claude".to_owned(),
+                agent_base: RuntimeRef::claude(),
+                agent_display_name: None,
+                cwd: PathBuf::from("/work"),
+                cwd_source: Some(CwdSource::Launch),
+                pid: 50,
+                runtime: Some(SessionRuntime {
+                    state: RuntimeState::Live,
+                    runtime_generation: protocol::RuntimeGeneration::new(1),
+                    worker_id: Some("worker-sandbox".to_owned()),
+                    worker_instance_id: Some(instance.to_owned()),
+                    started_at: Some(now.clone()),
+                    last_connected_at: Some(now.clone()),
+                    loss_reason: None,
+                    exit: None,
+                    loss_cause: None,
+                    loss_detected_at: None,
+                    loss_group: None,
+                    generation_recorded: None,
+                }),
+                cols: 120,
+                rows: 30,
+                state: SessionState::Running,
+                state_source: StateSource::Process,
+                activity: None,
+                subagents: Vec::new(),
+                background: None,
+                active_agent: None,
+                active_agent_base: None,
+                active_agent_pid: None,
+                active_agent_session_id: None,
+                active_agent_session_path: None,
+                native_session_id: None,
+                native_session_path: None,
+                native_last_activity_at: None,
+                project_id: None,
+                project_label: None,
+                is_linked_worktree: None,
+                repo: None,
+                branch: None,
+                worktree_path: None,
+                warnings: Vec::new(),
+                capability_refusals: None,
+                children: None,
+                placement: None,
+                output_force_closed: false,
+                preparation: None,
+                custody: None,
+                metadata: BTreeMap::new(),
+                created_at: now.clone(),
+                updated_at: now,
+                ended_at: None,
+                exit_code: None,
+                capabilities: protocol::SessionCapabilities {
+                    resume: true,
+                    fork: false,
+                    ..Default::default()
+                },
+                agent_options: BTreeMap::new(),
+                skip_repo_hooks: false,
+                attach_ownership: None,
+                sandbox: Some(Box::new(SessionSandbox {
+                    provider: SandboxProvider::Firecracker,
+                    kind: SandboxKind::Vm,
+                    network: SandboxNetwork::Public,
+                    attestation: SandboxAttestation::Channel,
+                    login: None,
+                    login_use: None,
+                    image: "0".repeat(64),
+                    base_commit: "0".repeat(40),
+                    branch: "sandbox/test".to_owned(),
+                    result: None,
+                    fully_exported: false,
+                    only_memory_left: false,
+                    taken: None,
+                    refused: Vec::new(),
+                })),
+            },
+            recovery: Some(ResumeBinding {
+                spawned_by: None,
+                session_id: "s-sandbox-identity".to_owned(),
+                name: None,
+                agent: "claude".to_owned(),
+                agent_base: RuntimeRef::claude(),
+                cwd: PathBuf::from("/work"),
+                cols: 120,
+                rows: 30,
+                native_session_id: None,
+                native_session_path: None,
+                project_id: None,
+                is_linked_worktree: None,
+                metadata: BTreeMap::new(),
+                program: "claude".to_owned(),
+                args: Vec::new(),
+                input_rules: StoredInputRules::default(),
+                native_launch: Some(launch),
+                launch_binding: crate::agent::host::LaunchPin::Unpinned,
+                native_reference_provenance: NativeReferenceProvenance::default(),
+                profile_revision: None,
+                native_launch_unresolved: false,
+                launch_checkout: None,
+                context_pin: None,
+                agent_options: BTreeMap::new(),
+                skip_repo_hooks: false,
+            }),
+            runtime: RuntimeRecord {
+                state: RuntimeState::Live,
+                worker_id: Some("worker-sandbox".to_owned()),
+                worker_instance_id: Some(instance.to_owned()),
+                service_id: None,
+                generation: None,
+                executable: None,
+                reason: None,
+            },
+        }
+    }
+
+    fn claim_expiry() -> String {
+        (OffsetDateTime::now_utc() + time::Duration::seconds(30))
+            .format(&Rfc3339)
+            .expect("format expiry")
+    }
+
+    fn snapshot_with_claim(
+        instance: &str,
+        kind: &str,
+        reference: &str,
+        sequence: u64,
+    ) -> InspectSnapshot {
+        let process = ProcessIdentity {
+            pid: 50,
+            start_identity: 500,
+        };
+        InspectSnapshot {
+            session_id: WorkerSessionId::new("s-sandbox-identity").expect("session id"),
+            worker_id: WorkerId::new("worker-sandbox").expect("worker id"),
+            worker_instance_id: Some(WorkerInstanceId::new(instance).expect("instance id")),
+            phase: WorkerRuntimePhase::Running,
+            worker_process: ProcessIdentity {
+                pid: 40,
+                start_identity: 400,
+            },
+            child_process: Some(process),
+            dimensions: Some(Dimensions::new(120, 30).expect("dimensions")),
+            history_start_offset: 0,
+            next_offset: 0,
+            exit: None,
+            launch_identity: Some(ReportedLaunchIdentity {
+                provider: "claude".to_owned(),
+                process,
+                reference_kind: kind.to_owned(),
+                native_reference: reference.to_owned(),
+            }),
+            active_identity: Some(ActiveIdentityClaim {
+                provider: "claude".to_owned(),
+                process,
+                sequence,
+                expires_at: claim_expiry(),
+                reference_kind: Some(kind.to_owned()),
+                native_reference: Some(reference.to_owned()),
+                agent: None,
+                origin: None,
+                reported_session: None,
+            }),
+            active_identity_release: None,
+            native_reference: Some(ReportedNativeReference {
+                provider: "claude".to_owned(),
+                process,
+                sequence,
+                reference_kind: kind.to_owned(),
+                native_reference: reference.to_owned(),
+            }),
+            subagents: Vec::new(),
+            hook_schema: Some("identity-subagent-v1".to_owned()),
+            background: None,
+            active_identity_revision: None,
+            prompt_accepted_sequence: None,
+            drains_streams_on_terminal_ack: false,
+            placement: None,
+        }
+    }
+
+    #[test]
+    fn sandbox_hook_claims_keep_first_id_and_ignore_nested_unsafe_and_path_claims() {
+        let schema = Ok(hook_schema("identity-subagent-v1"));
+        let mut record = sandboxed_claude_record(INSTANCE_1);
+
+        // Before the first safe id is stored, unsafe id and path claims are
+        // ignored without failing adoption or populating active_agent_session_path.
+        for (kind, reference) in [
+            ("id", "../escape"),
+            ("id", "/etc/passwd"),
+            ("id", "a/b"),
+            ("id", ".hidden"),
+            ("id", ""),
+            ("path", "/work/transcript.jsonl"),
+        ] {
+            let snapshot = snapshot_with_claim(INSTANCE_1, kind, reference, 1);
+            let outcome = apply_worker_identities_with(&mut record, &snapshot, schema);
+            assert!(
+                outcome.is_ok(),
+                "sandboxed claim ({kind}, {reference:?}) must not fail adoption: {outcome:?}"
+            );
+            assert_eq!(record.info.native_session_id, None);
+            assert_eq!(record.info.native_session_path, None);
+            assert_eq!(record.info.active_agent_session_path, None);
+            assert_eq!(record.info.active_agent_session_id, None);
+        }
+
+        // First safe id claim on generation 1 is accepted and survives stop.
+        let primary = snapshot_with_claim(INSTANCE_1, "id", PRIMARY_REF, 2);
+        apply_worker_identities_with(&mut record, &primary, schema)
+            .expect("first safe sandboxed id claim must succeed");
+        import_terminal_native_reference(&mut record, &primary, schema);
+        assert_eq!(record.info.native_session_id.as_deref(), Some(PRIMARY_REF));
+        assert_eq!(
+            record
+                .recovery
+                .as_ref()
+                .and_then(|binding| binding.native_session_id.as_deref()),
+            Some(PRIMARY_REF)
+        );
+
+        // Simulate resume on generation 2 where nested, unsafe, or path claims
+        // arrive first: none may error or overwrite PRIMARY_REF.
+        record.runtime.worker_instance_id = Some(INSTANCE_2.to_owned());
+        if let Some(rt) = record.info.runtime.as_mut() {
+            rt.worker_instance_id = Some(INSTANCE_2.to_owned());
+        }
+        record.info.active_agent_session_id = None;
+        record.info.active_agent_session_path = None;
+        for (idx, (kind, reference)) in [
+            ("id", NESTED_REF),
+            ("id", "../escape"),
+            ("id", "/etc/passwd"),
+            ("id", "a/b"),
+            ("id", ".hidden"),
+            ("id", ""),
+            ("path", "/work/transcript.jsonl"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seq = u64::try_from(idx + 1).expect("small index");
+            let snapshot = snapshot_with_claim(INSTANCE_2, kind, reference, seq);
+            let outcome = apply_worker_identities_with(&mut record, &snapshot, schema);
+            assert!(
+                outcome.is_ok(),
+                "resume claim ({kind}, {reference:?}) must not fail adoption: {outcome:?}"
+            );
+            import_terminal_native_reference(&mut record, &snapshot, schema);
+            assert_eq!(record.info.native_session_id.as_deref(), Some(PRIMARY_REF));
+            assert_eq!(record.info.native_session_path, None);
+            assert_eq!(record.info.active_agent_session_path, None);
+            assert_eq!(
+                record
+                    .recovery
+                    .as_ref()
+                    .and_then(|binding| binding.native_session_id.as_deref()),
+                Some(PRIMARY_REF)
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_verify_active_identity_reference_drops_unsafe_and_path_claims() {
+        let schema = Ok(hook_schema("identity-subagent-v1"));
+        let record = sandboxed_claude_record(INSTANCE_1);
+        for (kind, reference) in [
+            ("id", "../escape"),
+            ("id", "/etc/passwd"),
+            ("id", "a/b"),
+            ("id", ".hidden"),
+            ("id", ""),
+            ("path", "/work/transcript.jsonl"),
+        ] {
+            let claim = ActiveIdentityClaim {
+                provider: "claude".to_owned(),
+                process: ProcessIdentity {
+                    pid: 50,
+                    start_identity: 500,
+                },
+                sequence: 1,
+                expires_at: claim_expiry(),
+                reference_kind: Some(kind.to_owned()),
+                native_reference: Some(reference.to_owned()),
+                agent: None,
+                origin: None,
+                reported_session: None,
+            };
+            assert_eq!(
+                verify_active_identity_reference(&record, schema, &claim),
+                Ok(None),
+                "claim ({kind}, {reference:?}) must be dropped for sandboxed sessions"
+            );
+        }
+    }
 }

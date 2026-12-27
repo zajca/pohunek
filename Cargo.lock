@@ -1822,6 +1822,7 @@ dependencies = [
 name = "pohunek-sandbox"
 version = "0.50.0"
 dependencies = [
+ "base64 0.22.1",
  "flate2",
  "httparse",
  "nix 0.29.0",

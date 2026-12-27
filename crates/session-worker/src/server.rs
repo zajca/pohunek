@@ -5652,16 +5652,16 @@ fn frozen_entrypoint(initialize: &Initialize) -> Result<FrozenEntrypoint, Freeze
     })
 }
 
-/// The launch rule `schema` declares, with the evidence it needs frozen from
-/// `initialize`.
-///
-/// A frozen-root rule whose entrypoint cannot be frozen accepts no claim, and
-/// the reason is logged once here.
+/// The launch rule `schema` declares, or `RootInProcess` for sandboxed sessions.
+/// A sandbox attests the supervisor channel; an unfreezable entrypoint refuses claims.
 fn launch_rule(
     shared: &Shared,
     schema: Option<&HookSchema>,
     initialize: &Initialize,
 ) -> LaunchRule {
+    if initialize.sandbox.is_some() {
+        return LaunchRule::RootInProcess;
+    }
     match schema.map_or(LaunchProcess::CORE, |schema| schema.launch_process) {
         LaunchProcess::NamedForProvider => LaunchRule::NamedForProvider,
         LaunchProcess::RootInProcess => LaunchRule::RootInProcess,

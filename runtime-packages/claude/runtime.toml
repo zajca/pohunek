@@ -6,9 +6,9 @@
 
 schema = 1
 id = "pohunek.runtime.claude"
-version = "2.5.0"
+version = "2.6.0"
 runtime_api = 1
-requires = ["naming-launch-args-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "program-status-staleness-v1", "package-setup-v1", "integration-claude-launch-hook-v1", "transfer-v1"]
+requires = ["naming-launch-args-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "program-status-staleness-v1", "package-setup-v1", "integration-claude-launch-hook-v1", "transfer-v1", "sandbox-recipe-v1"]
 
 [runtime]
 id = "claude"
@@ -115,3 +115,43 @@ file = ".claude.json"
 default_file = ".claude.json"
 path = ["projects", "{folder}", "hasTrustDialogAccepted"]
 trusted = true
+
+# How Claude Code runs inside an isolated VM sandbox (feature
+# `sandbox-recipe-v1`). The program disk copies the owner's installed binary;
+# credentials stay in the host login proxy and only the placeholder enters the
+# guest.
+[sandbox]
+args = []
+
+[[sandbox.program]]
+root = "/opt/claude-code"
+exec = "bin/claude"
+
+[[sandbox.program]]
+root = "~/.local/share/claude"
+exec = "versions"
+
+[[sandbox.login]]
+source = "claude-subscription"
+base = "origin"
+env = { ANTHROPIC_BASE_URL = "{base_url}", CLAUDE_CODE_OAUTH_TOKEN = "{placeholder}", DISABLE_UPDATES = "1", DISABLE_INSTALLATION_CHECKS = "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1" }
+
+[[sandbox.login]]
+source = "api-key"
+protocol = "anthropic"
+base = "origin"
+env = { ANTHROPIC_BASE_URL = "{base_url}", ANTHROPIC_API_KEY = "{placeholder}", DISABLE_UPDATES = "1", DISABLE_INSTALLATION_CHECKS = "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1" }
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "anthropic"
+base = "origin"
+env = { ANTHROPIC_BASE_URL = "{base_url}", ANTHROPIC_AUTH_TOKEN = "{placeholder}", DISABLE_UPDATES = "1", DISABLE_INSTALLATION_CHECKS = "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1" }
+
+[[sandbox.first_run]]
+file = ".claude.json"
+keys = ["hasCompletedOnboarding", "theme"]
+
+[[sandbox.refused]]
+login = "Cloud provider credentials (Bedrock, Vertex, Foundry)"
+reason = "Only claude-subscription, anthropic api-key and anthropic gateway logins are routed through the sandbox login proxy."

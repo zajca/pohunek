@@ -137,6 +137,7 @@ fn run() -> io::Result<()> {
             checkout,
             user,
             tools,
+            files,
         } => {
             let outcome = serve(
                 &mut control,
@@ -146,6 +147,7 @@ fn run() -> io::Result<()> {
                 checkout.as_ref(),
                 user.as_ref(),
                 &tools,
+                &files,
             );
             if let (Ok(_), Some(checkout)) = (&outcome, &checkout) {
                 // What the program left running would write on past the export, and
@@ -501,6 +503,10 @@ struct Ports {
 
 /// Runs `program` on a new terminal and returns its exit status and the bytes
 /// of terminal output sent to the host.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "unpacks the single Start control message for one guest session"
+)]
 fn serve(
     control: &mut File,
     program: &Program,
@@ -509,6 +515,7 @@ fn serve(
     checkout: Option<&Checkout>,
     user: Option<&GuestUser>,
     tools: &[ToolFolders],
+    files: &[pohunek_sandbox::control::GuestFile],
 ) -> io::Result<(u8, u64)> {
     // Connected first: the host waits for it before it reads why a later step
     // failed. The socket stays usable in the new root.
@@ -528,6 +535,10 @@ fn serve(
     crate::tools::mount_tools(tools, first, user)?;
     if let Some(checkout) = checkout {
         check_out(checkout, user)?;
+    }
+    if !files.is_empty() {
+        let owner = user.map(|user| (user.uid, user.gid));
+        pohunek_sandbox::control::write_guest_files_under(Path::new("/"), files, owner)?;
     }
     if ports.network {
         crate::network::start(dial)?;

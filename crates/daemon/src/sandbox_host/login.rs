@@ -85,6 +85,82 @@ const CLAUDE_SUBSCRIPTION_PATHS: &[(&str, &str)] = &[
 /// Prefix of the digest domain separator.
 const DIGEST_DOMAIN: &[u8] = b"pohunek-sandbox-login-v1\0";
 
+/// Applies a matching `[[sandbox.proposal]]` entry from `definition` to a
+/// `sandbox.login.add` request without storing anything until the owner
+/// confirms the returned proposal digest (rows E7, E8).
+///
+/// # Errors
+///
+/// Returns `bad_request` when conflicting flags are combined with
+/// `from_package`, or `sandbox_login_refused` when the runtime has no matching
+/// proposal.
+pub(crate) fn apply_package_proposal(
+    mut params: SandboxLoginAddParams,
+    definition: &crate::agent::host::RuntimeDefinition,
+) -> Result<SandboxLoginAddParams, ProtocolError> {
+    if params.origin.is_some()
+        || params.protocol.is_some()
+        || params.no_key
+        || !matches!(params.source, SandboxLoginSource::ApiKey)
+    {
+        return Err(ProtocolError::bad_request(
+            "--from-package cannot be combined with --origin, --protocol, --no-key or another login source",
+        ));
+    }
+    let Some(recipe) = definition.sandbox() else {
+        return Err(refused_error(
+            &format!(
+                "runtime `{}` declares no [sandbox] recipe",
+                definition.runtime_id().as_str()
+            ),
+            "pass --api-key or --gateway directly",
+        ));
+    };
+    let proposals = recipe.proposals();
+    let proposal = match proposals.iter().find(|p| p.name() == params.name) {
+        Some(found) => found,
+        None if proposals.len() == 1 => &proposals[0],
+        None if proposals.is_empty() => {
+            return Err(refused_error(
+                &format!(
+                    "runtime `{}` declares no [[sandbox.proposal]] entry",
+                    definition.runtime_id().as_str()
+                ),
+                "pass --api-key or --gateway directly",
+            ));
+        }
+        None => {
+            let names = proposals
+                .iter()
+                .map(crate::agent::host::SandboxProposal::name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(refused_error(
+                &format!(
+                    "runtime `{}` has no login proposal named `{}` (available: {names})",
+                    definition.runtime_id().as_str(),
+                    params.name
+                ),
+                "pass one of the listed proposal names",
+            ));
+        }
+    };
+    params.source = SandboxLoginSource::ApiKey;
+    params.origin = Some(proposal.origin().to_owned());
+    params.protocol = Some(wire_protocol(proposal.protocol()));
+    if !proposal.paths().is_empty() {
+        let mut merged = proposal.paths().to_vec();
+        for path in params.extra_paths {
+            if !merged.contains(&path) {
+                merged.push(path);
+            }
+        }
+        params.extra_paths = merged;
+    }
+    params.from_package = None;
+    Ok(params)
+}
+
 /// Adds one sandbox login, asking the owner to confirm the resolved origin
 /// before anything is written.
 ///
@@ -223,6 +299,120 @@ pub(crate) fn use_of(dir: &Path, name: &str) -> Result<LoginUse, ProtocolError> 
         }
         Err(error) => return Err(store_error(&error)),
     };
+    login_use_from_file(dir, name, &file)
+}
+
+/// A login selected for a sandboxed agent session, with its optional first
+/// configured model for `{model}` template substitution.
+#[derive(Debug, Clone)]
+pub(crate) struct SelectedLogin {
+    pub(crate) name: String,
+    pub(crate) login_use: LoginUse,
+    pub(crate) model: Option<String>,
+}
+
+/// Chooses the login an agent with `recipe` uses.
+///
+/// - With `explicit`: reads that login and verifies the recipe accepts its
+///   `(source, protocol)`; otherwise returns `sandbox_login_refused`.
+/// - Without `explicit`: selects the single stored login matching `recipe`;
+///   none returns `sandbox_login_not_enabled` with the setup command, and more
+///   than one returns `sandbox_login_refused` naming the candidates and
+///   `--login`.
+///
+/// # Errors
+///
+/// Returns `bad_request`, `sandbox_login_not_enabled`, or
+/// `sandbox_login_refused`.
+pub(crate) fn select_for_recipe(
+    dir: &Path,
+    explicit: Option<&str>,
+    recipe: &crate::agent::host::SandboxRecipe,
+) -> Result<SelectedLogin, ProtocolError> {
+    if let Some(name) = explicit {
+        if !valid_name(name) {
+            return Err(ProtocolError::bad_request(
+                "a sandbox login name is 1 to 128 ASCII letters, digits, dots, underscores or dashes \
+                 without a leading dot",
+            ));
+        }
+        let file = match store::read(dir, name) {
+            Ok(file) => file,
+            Err(LoginError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(not_enabled_error(name));
+            }
+            Err(error) => return Err(store_error(&error)),
+        };
+        if !recipe.accepts_login(file.source, file.protocol) {
+            let refused_hint = if recipe.refused().is_empty() {
+                "choose a login matching this agent's sandbox recipe with --login".to_owned()
+            } else {
+                let notes = recipe
+                    .refused()
+                    .iter()
+                    .map(|entry| format!("{}: {}", entry.login(), entry.reason()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                format!("choose a supported login with --login ({notes})")
+            };
+            return Err(refused_error(
+                &format!(
+                    "sandbox login `{name}` ({:?}/{:?}) is not accepted by this agent's recipe",
+                    file.source, file.protocol
+                ),
+                &refused_hint,
+            ));
+        }
+        let login_use = login_use_from_file(dir, name, &file)?;
+        return Ok(SelectedLogin {
+            name: name.to_owned(),
+            login_use,
+            model: file.models.first().cloned(),
+        });
+    }
+    let files = match store::list(dir) {
+        Ok(files) => files,
+        Err(LoginError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(store_error(&error)),
+    };
+    let matches: Vec<LoginFile> = files
+        .into_iter()
+        .filter(|file| recipe.accepts_login(file.source, file.protocol))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(ProtocolError::new(
+            ErrorClass::Daemon,
+            SANDBOX_LOGIN_NOT_ENABLED_CODE,
+            "no enabled sandbox login matches this agent's recipe",
+            Some("add one with `pohunek sandbox login add <name> ...`".to_owned()),
+        )),
+        [file] => {
+            let login_use = login_use_from_file(dir, &file.name, file)?;
+            Ok(SelectedLogin {
+                name: file.name.clone(),
+                login_use,
+                model: file.models.first().cloned(),
+            })
+        }
+        many => {
+            let names = many
+                .iter()
+                .map(|file| file.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(refused_error(
+                &format!("multiple sandbox logins match this agent's recipe: {names}"),
+                "select one with `--login <name>`",
+            ))
+        }
+    }
+}
+
+fn login_use_from_file(
+    dir: &Path,
+    name: &str,
+    file: &LoginFile,
+) -> Result<LoginUse, ProtocolError> {
     let expected_acknowledgement = format!("{CLAUDE_ACKNOWLEDGEMENT_PREFIX}{CLAUDE_TERMS_VERSION}");
     if file.source == Source::ClaudeSubscription
         && file.acknowledgement.as_deref() != Some(expected_acknowledgement.as_str())
@@ -235,16 +425,16 @@ pub(crate) fn use_of(dir: &Path, name: &str) -> Result<LoginUse, ProtocolError> 
     };
     let (origin, base_path) = match file.source {
         Source::ClaudeSubscription => (CLAUDE_ORIGIN.to_owned(), String::new()),
-        Source::ApiKey | Source::Gateway => (file.origin, file.base_path),
+        Source::ApiKey | Source::Gateway => (file.origin.clone(), file.base_path.clone()),
     };
     Ok(LoginUse {
         path: login_path(dir, name),
-        id: file.id,
+        id: file.id.clone(),
         source: file.source,
         protocol: file.protocol,
         origin,
         base_path,
-        addresses: file.addresses,
+        addresses: file.addresses.clone(),
         handover,
     })
 }
@@ -1148,6 +1338,7 @@ mod tests {
             secret: None,
             expect: None,
             accept_claude_terms_risk: false,
+            from_package: None,
         }
     }
 
