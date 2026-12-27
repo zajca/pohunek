@@ -1301,7 +1301,7 @@ const HOST_MUTATING_METHODS: &[&str] = &[
 ];
 
 /// Methods only the owner calls, from a terminal outside every session.
-const OWNER_TERMINAL_METHODS: &[&str] = &["project.answer_hooks"];
+const OWNER_TERMINAL_METHODS: &[&str] = &["project.answer_hooks", "sandbox.login.add"];
 /// Methods a session calls for itself alone, limited or not: a request that
 /// names no session, or another one, is refused.
 const OWN_SESSION_METHODS: &[&str] = &["session.move", "session.move_cancel"];
@@ -1322,6 +1322,8 @@ const OWNER_ONLY_METHODS: &[&str] = &[
     "project.set_sandbox",
     "sandbox.setup",
     "sandbox.take",
+    "sandbox.login.list",
+    "sandbox.login.remove",
     "session.remove_discarding_work",
 ];
 
@@ -1644,6 +1646,13 @@ fn only_the_owner_outside_every_session_changes_the_hook_permission() {
         let refused = scenario.inside(session, &format!("project hooks {project} --yes --json"));
         assert_denied(&refused, reason);
         assert_eq!(shown(), before);
+    }
+    for (method, code, message) in call_from_inside(&scenario, &shell, OWNER_TERMINAL_METHODS) {
+        assert_eq!(code, "session_right_denied", "{method}: {message}");
+        assert!(
+            message.contains("reason=owner_terminal_only"),
+            "{method}: {message}"
+        );
     }
     let audit = scenario.refusals();
     for method in OWNER_TERMINAL_METHODS {
