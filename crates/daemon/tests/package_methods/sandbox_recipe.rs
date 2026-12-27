@@ -822,7 +822,7 @@ exec = "{exec}"
     assert_eq!(err.code, protocol::SANDBOX_AGENT_UNSUPPORTED_CODE);
 }
 
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn init_recipe_git_repo(root: &Path) -> PathBuf {
     let repo = root.join("repo");
     std::fs::create_dir_all(&repo).expect("mkdir repo");
@@ -852,7 +852,7 @@ fn init_recipe_git_repo(root: &Path) -> PathBuf {
     repo
 }
 
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn ready_fake_sandbox_host(
     home: PathBuf,
     sandbox_dir: &Path,
@@ -927,7 +927,7 @@ fn ready_fake_sandbox_host(
     Arc::new(host)
 }
 
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 async fn add_loopback_gateway_login<S>(
     framed: &mut Framed<S, LinesCodec>,
     name: &str,
@@ -975,7 +975,7 @@ async fn add_loopback_gateway_login<S>(
 ///
 /// (A11, A12, A13, and E6 are verified end-to-end inside the Firecracker guest
 /// by `sandbox_tools::a_sandboxed_recipe_agent_runs_on_program_disk_and_rewrites_guest_files`.)
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
