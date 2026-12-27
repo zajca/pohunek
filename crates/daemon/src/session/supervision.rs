@@ -1873,7 +1873,7 @@ impl SessionRegistry {
     fn fill_supervision_retry_slots(
         &self,
         wave: &mut VecDeque<(SessionId, super::settle::Applying)>,
-        in_flight: &mut tokio::task::JoinSet<(SessionId, bool, super::settle::Applying)>,
+        in_flight: &mut tokio::task::JoinSet<RetryOutcome>,
         shutdown: &tokio_util::sync::CancellationToken,
     ) {
         while in_flight.len() < SUPERVISION_RETRY_CONCURRENCY {
@@ -1903,12 +1903,17 @@ impl SessionRegistry {
             if !started {
                 continue;
             }
+            let serving = ServingGuard {
+                inner: Arc::downgrade(&self.inner),
+                id: id.clone(),
+                armed: true,
+            };
             let registry = self.clone();
             in_flight.spawn(async move {
                 let settled = registry.retry_supervised_session_isolated(&id).await;
                 #[cfg(test)]
                 registry.supervision_pass_finished(&id).await;
-                (id, settled, applying)
+                (id, settled, applying, serving)
             });
         }
     }
@@ -1917,13 +1922,13 @@ impl SessionRegistry {
     /// should exit).
     fn complete_supervision_retry(
         &self,
-        id: SessionId,
-        settled: bool,
+        outcome: RetryOutcome,
         queued: &mut VecDeque<(SessionId, super::settle::Applying)>,
-        in_flight: &mut tokio::task::JoinSet<(SessionId, bool, super::settle::Applying)>,
+        in_flight: &mut tokio::task::JoinSet<RetryOutcome>,
         shutdown: &tokio_util::sync::CancellationToken,
         running: &mut RunningGuard,
     ) -> Option<bool> {
+        let (id, settled, _applying, mut serving) = outcome;
         let empty = {
             let mut state = self
                 .inner
@@ -1931,6 +1936,7 @@ impl SessionRegistry {
                 .state
                 .lock()
                 .expect("supervision retry state is never poisoned");
+            serving.disarm();
             state.serving.remove(&id.0);
             if !settled {
                 state.pending.insert(id.0);
@@ -1958,6 +1964,34 @@ impl SessionRegistry {
         Some(has_idle)
     }
 
+    /// Handles an aborted or panicked retry wrapper task after its
+    /// [`ServingGuard`] restored the session to `pending`.
+    fn recover_supervision_retry(
+        &self,
+        error: &tokio::task::JoinError,
+        queued: &mut VecDeque<(SessionId, super::settle::Applying)>,
+        in_flight: &mut tokio::task::JoinSet<RetryOutcome>,
+        shutdown: &tokio_util::sync::CancellationToken,
+        running: &mut RunningGuard,
+    ) -> Option<bool> {
+        tracing::warn!(
+            task.panicked = error.is_panic(),
+            error = %error,
+            "supervision retry task wrapper ended abnormally"
+        );
+        self.fill_supervision_retry_slots(queued, in_flight, shutdown);
+        if self.finish_if_retry_idle(in_flight.is_empty(), running) {
+            return None;
+        }
+        let state = self
+            .inner
+            .supervision_retries
+            .state
+            .lock()
+            .expect("supervision retry state is never poisoned");
+        Some(state.pending.iter().any(|s| !state.serving.contains(s)))
+    }
+
     /// Marks the retry task stopped when no sessions are pending or in flight.
     fn finish_if_retry_idle(&self, in_flight_empty: bool, running: &mut RunningGuard) -> bool {
         let mut state = self
@@ -1974,6 +2008,44 @@ impl SessionRegistry {
             running.armed = false;
         }
         empty
+    }
+}
+
+/// Output of one spawned supervision retry wrapper task.
+type RetryOutcome = (SessionId, bool, super::settle::Applying, ServingGuard);
+
+/// Restores a session from `serving` back to `pending` when its retry wrapper
+/// task unwinds or is cancelled before [`SessionRegistry::complete_supervision_retry`].
+#[derive(Debug)]
+struct ServingGuard {
+    inner: Weak<SessionRegistryInner>,
+    id: SessionId,
+    armed: bool,
+}
+
+impl ServingGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ServingGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(inner) = self.inner.upgrade() {
+            // Recovering a poisoned state is required here: panicking inside
+            // `drop` during an unwind aborts the daemon.
+            let mut state = inner
+                .supervision_retries
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.serving.remove(&self.id.0) {
+                state.pending.insert(self.id.0.clone());
+            }
+        }
     }
 }
 
@@ -2009,8 +2081,7 @@ async fn run_supervision_retries(
     let mut delay = initial;
     let mut next_dispatch = Some(tokio::time::Instant::now() + delay);
     let mut queued = VecDeque::new();
-    let mut in_flight: tokio::task::JoinSet<(SessionId, bool, super::settle::Applying)> =
-        tokio::task::JoinSet::new();
+    let mut in_flight: tokio::task::JoinSet<RetryOutcome> = tokio::task::JoinSet::new();
     loop {
         if shutdown.is_cancelled() {
             return;
@@ -2029,26 +2100,23 @@ async fn run_supervision_retries(
                     }
                     continue;
                 };
-                let (id, settled, _applying) = match result {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        tracing::warn!(
-                            task.panicked = error.is_panic(),
-                            error = %error,
-                            "supervision retry task wrapper ended abnormally"
-                        );
-                        continue;
-                    }
-                };
                 let registry = SessionRegistry { inner };
-                let Some(has_idle) = registry.complete_supervision_retry(
-                    id,
-                    settled,
-                    &mut queued,
-                    &mut in_flight,
-                    &shutdown,
-                    &mut running,
-                ) else {
+                let Some(has_idle) = (match result {
+                    Ok(outcome) => registry.complete_supervision_retry(
+                        outcome,
+                        &mut queued,
+                        &mut in_flight,
+                        &shutdown,
+                        &mut running,
+                    ),
+                    Err(error) => registry.recover_supervision_retry(
+                        &error,
+                        &mut queued,
+                        &mut in_flight,
+                        &shutdown,
+                        &mut running,
+                    ),
+                }) else {
                     return;
                 };
                 if queued.is_empty() && next_dispatch.is_none() && has_idle {
@@ -2574,5 +2642,54 @@ mod tests {
             armed: true,
         });
         assert!(!retry_state(&registry).0, "an armed guard clears the flag");
+    }
+
+    #[test]
+    fn serving_guard_restores_pending_only_while_armed() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let _entered = runtime.enter();
+        let registry = SessionRegistry::new(SessionRegistryConfig::default());
+        let id = SessionId("s-serving-guard".to_owned());
+        registry
+            .inner
+            .supervision_retries
+            .state
+            .lock()
+            .expect("supervision retry state is never poisoned")
+            .serving
+            .insert(id.0.clone());
+
+        let mut disarmed = ServingGuard {
+            inner: Arc::downgrade(&registry.inner),
+            id: id.clone(),
+            armed: true,
+        };
+        disarmed.disarm();
+        drop(disarmed);
+        let state = registry
+            .inner
+            .supervision_retries
+            .state
+            .lock()
+            .expect("supervision retry state is never poisoned");
+        assert!(state.serving.contains(&id.0));
+        assert!(!state.pending.contains(&id.0));
+        drop(state);
+
+        drop(ServingGuard {
+            inner: Arc::downgrade(&registry.inner),
+            id: id.clone(),
+            armed: true,
+        });
+        let state = registry
+            .inner
+            .supervision_retries
+            .state
+            .lock()
+            .expect("supervision retry state is never poisoned");
+        assert!(!state.serving.contains(&id.0));
+        assert!(state.pending.contains(&id.0));
     }
 }

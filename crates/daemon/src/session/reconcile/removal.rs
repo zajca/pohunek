@@ -1062,6 +1062,72 @@ impl SessionRegistry {
         self.insert_unavailable_record(record, RuntimeState::Terminal, "worker_journal_terminal")
             .await
     }
+
+    /// Checks whether the marked processes of every runtime of `generation`
+    /// are proven gone, the cleanup a stop requires before it can end.
+    ///
+    /// The sweep covers only runtimes the journals of the generation prove
+    /// and never accepts unreadable-marker processes. Without a generation
+    /// there is nothing to sweep.
+    pub(super) async fn stop_cleanup(
+        &self,
+        session_id: &str,
+        generation: Option<&super::super::Generation>,
+    ) -> StopCleanup {
+        if generation.is_none() {
+            return StopCleanup::Confirmed;
+        }
+        match self
+            .sweep_removed_runtimes(
+                &SessionId(session_id.to_owned()),
+                generation,
+                None,
+                UnconfirmedCleanup::Refuse,
+                false,
+            )
+            .await
+        {
+            Ok(_accepted) => StopCleanup::Confirmed,
+            Err(error) if error.code == SUPERVISION_UNAVAILABLE => {
+                tracing::info!(
+                    session_id,
+                    error = %error,
+                    "the stop cleanup sweep was deferred by the startup budget"
+                );
+                StopCleanup::Deferred
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session_id,
+                    error = %error,
+                    "the stop waits for its cleanup to be confirmed"
+                );
+                StopCleanup::Unconfirmed
+            }
+        }
+    }
+}
+
+/// Outcome of checking a stop's runtime cleanup before ending the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StopCleanup {
+    /// Every runtime of the generation is proven gone.
+    Confirmed,
+    /// The startup budget ran out before the sweep finished.
+    Deferred,
+    /// Cleanup could not be confirmed for another reason.
+    Unconfirmed,
+}
+
+impl StopCleanup {
+    /// Pending runtime state and reason when the stop must wait for cleanup.
+    pub(super) fn pending(self) -> Option<(RuntimeState, &'static str)> {
+        match self {
+            Self::Confirmed => None,
+            Self::Deferred => Some((RuntimeState::Reconnecting, SUPERVISION_UNAVAILABLE)),
+            Self::Unconfirmed => Some((RuntimeState::Conflict, SUPERVISION_AMBIGUOUS)),
+        }
+    }
 }
 
 /// Error returned when a removal sweep is deferred by the startup budget.

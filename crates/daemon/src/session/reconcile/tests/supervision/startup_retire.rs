@@ -650,15 +650,34 @@ async fn many_unkillable_sweeps_share_the_startup_budget_and_defer_to_retry() {
         );
     }
 
+    // Switch to real time before releasing the host so the retry's
+    // `await_exits` does not race paused-clock auto-advance against real
+    // kernel `SIGKILL` reaping.
+    tokio::time::resume();
     host.release();
     for session_id in SESSIONS {
         until_state(&fixture, session_id, RuntimeState::Lost).await;
     }
-    for child in &marked {
-        assert!(
-            !child.alive(),
-            "the background retry reaped every marked process"
+    assert_eq!(
+        runtime_of(&fixture.registry, SESSIONS[0])
+            .await
+            .loss_reason
+            .as_deref(),
+        Some(RUNTIME_LOST_CLEANUP_UNCONFIRMED),
+        "startup sweep completed while unkillable"
+    );
+    for session_id in &SESSIONS[1..] {
+        assert_eq!(
+            runtime_of(&fixture.registry, session_id)
+                .await
+                .loss_reason
+                .as_deref(),
+            Some(RUNTIME_LOST),
+            "deferred session {session_id} settles cleanly on retry"
         );
+    }
+    for child in &marked {
+        child.wait_gone().await;
     }
 }
 
@@ -675,7 +694,19 @@ async fn removal_with_deferred_sweep_stays_pending_until_retry() {
             &crate::agent::host::BuiltinSource::from_host_environment(),
         ),
     );
-    let stuck = stuck_generation(&fixture, "s-631");
+    // `s-631` spends two 5 s graces (10 s) sweeping its unkillable process,
+    // leaving 5 s of the 15 s startup budget so `s-632` retires its job and
+    // then exhausts the remaining budget inside `sweep_removed_runtimes`.
+    let first_runtime = "runtime-s-631";
+    let first_child = spawn_term_ignoring_marked(&fixture.root, first_runtime);
+    host.arm(first_child.1);
+    persist_record(&fixture.root, "s-631", Some(first_runtime));
+    write_live_journal(&fixture.root, "s-631", dead_worker(), Some(first_runtime));
+    let first_job = service_id("s-631", TEST_GENERATION);
+    fixture
+        .supervisor
+        .script_job(first_job.clone(), present(ServiceState::Failed, None));
+
     let runtime = "runtime-s-632";
     let child = spawn_term_ignoring_marked(&fixture.root, runtime);
     host.arm(child.1);
@@ -690,14 +721,17 @@ async fn removal_with_deferred_sweep_stays_pending_until_retry() {
 
     assert!(waited <= READY_CEILING, "startup waited {waited:?}");
     assert_held(&fixture, "s-632").await;
-    assert_eq!(fixture.supervisor.retired(), vec![stuck.clone()]);
-    assert!(
-        child.alive(),
-        "the deferred removal kept its marked process"
+    assert_eq!(
+        fixture.supervisor.retired(),
+        vec![first_job, removed_job],
+        "s-632 retired its job while budget remained and deferred inside sweep_removed_runtimes"
     );
     assert_eq!(stored(&fixture).len(), 2, "both records remain guarded");
 
-    fixture.supervisor.release_stuck(&stuck);
+    // Switch to real time before releasing the host so the retry's
+    // `await_exits` does not race paused-clock auto-advance against real
+    // kernel `SIGKILL` reaping.
+    tokio::time::resume();
     host.release();
     until("s-632 is removed by retry", || async {
         stored(&fixture)
@@ -705,6 +739,69 @@ async fn removal_with_deferred_sweep_stays_pending_until_retry() {
             .all(|record| record.session_id != "s-632")
     })
     .await;
-    assert!(!child.alive());
+    first_child.wait_gone().await;
+    child.wait_gone().await;
     until_state(&fixture, "s-631", RuntimeState::Lost).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_stop_with_deferred_sweep_stays_reconnecting_until_retry() {
+    let host = Arc::new(UnkillableInspector::default());
+    let fixture = fixture_graced(
+        Arc::clone(&host) as Arc<dyn ProcessInspector>,
+        None,
+        ScriptedSupervisor::scripted(),
+        crate::session::supervision::SUPERVISION_RETRY_INITIAL,
+        crate::runtime::lifecycle::DEV_SWEEP_GRACE,
+        crate::agent::host::fixture::official_host_over(
+            &crate::agent::host::BuiltinSource::from_host_environment(),
+        ),
+    );
+    let stuck = stuck_generation(&fixture, "s-641");
+    let runtime = "runtime-s-642";
+    let child = spawn_term_ignoring_marked(&fixture.root, runtime);
+    host.arm(child.1);
+    persist_stop_intent(&fixture.root, "s-642", Some(runtime));
+    write_terminal_journal(&fixture.root, "s-642", runtime);
+    let stop_job = service_id("s-642", TEST_GENERATION);
+    fixture
+        .supervisor
+        .script_job(stop_job, present(ServiceState::Failed, None));
+    let mut events = fixture.registry.subscribe();
+
+    let waited = reconcile(&fixture).await;
+
+    assert!(waited <= READY_CEILING, "startup waited {waited:?}");
+    assert_held(&fixture, "s-642").await;
+    assert!(
+        child.alive(),
+        "the deferred pending stop did not signal its marked process during startup"
+    );
+    while let Ok(event) = events.try_recv() {
+        assert_ne!(
+            event.event(),
+            protocol::event::SESSION_RUNTIME_CONFLICT,
+            "deferred pending stop must not emit session.runtime.conflict"
+        );
+    }
+
+    tokio::time::resume();
+    fixture.supervisor.release_stuck(&stuck);
+    host.release();
+    until("s-642 is stopped by retry", || async {
+        fixture
+            .registry
+            .inspect(&SessionId("s-642".to_owned()))
+            .await
+            .expect("session stays visible")
+            .state
+            == SessionState::Stopped
+    })
+    .await;
+    assert_eq!(
+        runtime_of(&fixture.registry, "s-642").await.state,
+        RuntimeState::Terminal
+    );
+    child.wait_gone().await;
+    until_state(&fixture, "s-641", RuntimeState::Lost).await;
 }

@@ -1735,15 +1735,15 @@ impl SessionRegistry {
                 let session_id = record.session_id.clone();
                 // A pending stop ends only with confirmed cleanup, whichever
                 // way the worker's end is proven.
-                if is_pending_stop(&record)
-                    && matches!(socket, SocketEvidence::Absent)
-                    && !self
-                        .stop_cleanup_confirmed(&record.session_id, generation.as_ref())
+                if is_pending_stop(&record) && matches!(socket, SocketEvidence::Absent) {
+                    if let Some((state, reason)) = self
+                        .stop_cleanup(&record.session_id, generation.as_ref())
                         .await
-                {
-                    self.mark_pending(record, RuntimeState::Conflict, SUPERVISION_AMBIGUOUS, retry)
-                        .await;
-                    return true;
+                        .pending()
+                    {
+                        self.mark_pending(record, state, reason, retry).await;
+                        return true;
+                    }
                 }
                 let worker = evidence.worker().identity();
                 if !self.import_terminal_journal(record, *evidence).await {
@@ -1975,38 +1975,6 @@ impl SessionRegistry {
         true
     }
 
-    /// Whether the marked processes of every runtime of `generation` are
-    /// proven gone, the cleanup a stop requires before it can end.
-    ///
-    /// The sweep covers only runtimes the journals of the generation prove
-    /// and never accepts unreadable-marker processes. Without a generation
-    /// there is nothing to sweep.
-    async fn stop_cleanup_confirmed(
-        &self,
-        session_id: &str,
-        generation: Option<&super::Generation>,
-    ) -> bool {
-        if generation.is_none() {
-            return true;
-        }
-        match self
-            .sweep_removed_runtimes(
-                &SessionId(session_id.to_owned()),
-                generation,
-                None,
-                UnconfirmedCleanup::Refuse,
-                false,
-            )
-            .await
-        {
-            Ok(_accepted) => true,
-            Err(error) => {
-                tracing::warn!(session_id, error = %error, "the stop waits for its cleanup to be confirmed");
-                false
-            }
-        }
-    }
-
     /// Settles the stop of a runtime proven ended: its worker gone and its
     /// job retired by the caller.
     ///
@@ -2015,9 +1983,9 @@ impl SessionRegistry {
     /// journal can prove the stop. The record's own stop evidence does: a
     /// stop intent that was not committed yet is finished as `stopped`, and a
     /// stop that was committed is kept as it is. Cleanup that is not confirmed
-    /// ([`Self::stop_cleanup_confirmed`]) decides nothing; the session stays
-    /// pending and the re-check sweeps again. Returns whether the session
-    /// needs that re-check.
+    /// ([`Self::stop_cleanup`]) decides nothing; the session stays pending
+    /// (deferred sweeps as `reconnecting`) and the re-check sweeps again.
+    /// Returns whether the session needs that re-check.
     ///
     /// The caller imported the generation journal's native reference into
     /// `record` before classifying the unreachable worker, so the stop keeps
@@ -2028,12 +1996,12 @@ impl SessionRegistry {
         generation: Option<&super::Generation>,
         retry: bool,
     ) -> bool {
-        if !self
-            .stop_cleanup_confirmed(&record.session_id, generation)
+        if let Some((state, reason)) = self
+            .stop_cleanup(&record.session_id, generation)
             .await
+            .pending()
         {
-            self.mark_pending(record, RuntimeState::Conflict, SUPERVISION_AMBIGUOUS, retry)
-                .await;
+            self.mark_pending(record, state, reason, retry).await;
             return true;
         }
         let id = SessionId(record.session_id.clone());
