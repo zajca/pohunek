@@ -1230,7 +1230,7 @@ paid plan. Use --api-key or --gateway",
 
     #[tokio::test]
     async fn a_remote_host_is_refused_before_anything_is_read() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = pohunek_test_support::tempdir().expect("tempdir");
         let root = dir.path();
         let paths = Paths {
             runtime_dir: root.to_path_buf(),

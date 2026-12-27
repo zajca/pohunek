@@ -1375,21 +1375,70 @@ async fn verify_gateway_login_round_trip(
     .await;
     assert!(removed.removed, "{removed:?}");
 
-    let after_command = "tries=0; while [ $tries -lt 50 ]; do code=$(curl -sS -m 5 -o after-body -w '%{http_code}' -X POST http://127.0.0.1:15002/v1/responses -H 'Content-Type: application/json' -d '{\"input\":\"after\"}' 2>/dev/null || echo err); if [ \"$code\" = \"403\" ]; then printf '\\nAFTER:%s\\n' \"$code\"; break; fi; tries=$((tries + 1)); sleep 0.2; done";
+    // `LoginWatcher` polls the removed login file on a 100 ms interval before
+    // delivering `DropToken`, so wait with a bounded poll loop until the proxy
+    // answers 403, then verify a subsequent request is refused without reaching
+    // the upstream.
+    let revoke_poll = "tries=0; last=none; while [ $tries -lt 50 ]; do code=$(curl -sS -m 5 -o after-body -w '%{http_code}' -X POST http://127.0.0.1:15002/v1/responses -H 'Content-Type: application/json' -d '{\"input\":\"poll\"}' 2>/dev/null || echo err); last=\"$code\"; if [ \"$code\" = \"403\" ]; then printf '\\nREVOKED:%s\\n' \"$code\"; break; fi; tries=$((tries + 1)); sleep 0.2; done; if [ \"$last\" != \"403\" ]; then printf '\\nREVOKED_TIMEOUT:%s\\n' \"$last\"; fi";
+    let _: serde_json::Value = call(
+        local,
+        method::SESSION_INPUT,
+        json!({"session_id": session_id, "text": revoke_poll}),
+    )
+    .await;
+    let revoked_screen =
+        pohunek_test_support::wait::wait_until("the login proxy to revoke", || async {
+            let mut client = connect_unix(socket).await;
+            let read: protocol::SessionReadResult = call(
+                &mut client,
+                method::SESSION_READ,
+                json!({"session_id": session_id, "source": "recent_unwrapped"}),
+            )
+            .await;
+            (read.text.contains("\nREVOKED:403") || read.text.contains("\nREVOKED_TIMEOUT:"))
+                .then_some(read.text)
+        })
+        .await;
+    assert!(
+        revoked_screen.contains("\nREVOKED:403"),
+        "login proxy did not revoke with HTTP 403 within the bounded poll: {revoked_screen}"
+    );
+    let count_when_revoked = upstream.requests().len();
+
+    let after_command = "code=$(curl -sS -m 5 -o after-body -w '%{http_code}' -X POST http://127.0.0.1:15002/v1/responses -H 'Content-Type: application/json' -d '{\"input\":\"after-revoked\"}' 2>/dev/null || echo err); printf '\\nAFTER:%s\\n' \"$code\"";
     let _: serde_json::Value = call(
         local,
         method::SESSION_INPUT,
         json!({"session_id": session_id, "text": after_command}),
     )
     .await;
-    let _after_screen = pohunek_test_support::wait::wait_until("the refused response", || {
-        read_screen(socket, session_id, &["\nAFTER:403"])
+    let after_screen = pohunek_test_support::wait::wait_until("the refused response", || async {
+        let mut client = connect_unix(socket).await;
+        let read: protocol::SessionReadResult = call(
+            &mut client,
+            method::SESSION_READ,
+            json!({"session_id": session_id, "source": "recent_unwrapped"}),
+        )
+        .await;
+        read.text.contains("\nAFTER:").then_some(read.text)
     })
     .await;
+    assert!(
+        after_screen.contains("\nAFTER:403"),
+        "expected HTTP 403 after revocation, got: {after_screen}"
+    );
+    let after_requests = upstream.requests();
+    assert!(
+        after_requests
+            .iter()
+            .skip(1)
+            .all(|req| req.body == br#"{"input":"poll"}"#),
+        "only poll requests sent before DropToken may reach the upstream: {after_requests:?}"
+    );
     assert_eq!(
-        upstream.requests().len(),
-        1,
-        "a refused request after login removal must not reach the upstream"
+        after_requests.len(),
+        count_when_revoked,
+        "a refused request after login removal must not reach the upstream: {after_requests:?}"
     );
 }
 

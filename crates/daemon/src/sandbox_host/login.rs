@@ -1570,8 +1570,21 @@ mod tests {
 
     #[test]
     fn claude_subscription_terms_are_enforced_and_origin_is_fixed() {
+        if !pohunek_test_support::process_env::in_own_process() {
+            return;
+        }
         let temp = pohunek_test_support::tempdir().expect("temp dir");
         let dir = login_dir(&temp);
+        let home = temp.path().join("home");
+        let bin = temp.path().join("bin");
+        fs::create_dir_all(&home).expect("home dir");
+        fs::create_dir_all(&bin).expect("bin dir");
+        pohunek_test_support::fs::write_executable(bin.join("claude"), "#!/bin/sh\nexit 0\n")
+            .expect("stub claude");
+        let mut env = pohunek_test_support::process_env::ProcessEnv::lock();
+        env.set("HOME", &home);
+        env.set("PATH", &bin);
+        env.remove("CLAUDE_CONFIG_DIR");
         let mut request = params("claude", SandboxLoginSource::ClaudeSubscription);
         let SandboxLoginAddResult::Proposed(proposal) =
             add_with_resolver(&dir, request.clone(), offline).expect("proposal")
