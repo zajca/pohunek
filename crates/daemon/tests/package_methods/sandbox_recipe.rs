@@ -783,6 +783,43 @@ exec = "{exec}"
         hermes_left_out.iter().any(|note| note.contains(".env")),
         "A10a: excluded .env must be recorded in left_out: {hermes_left_out:?}"
     );
+
+    // Generic versioned-directory exec resolves ~/.local/bin/<runtime_id> into
+    // `root/exec` and copies only that single version file.
+    std::fs::remove_file(local_share.join("claude")).expect("remove claude ssh symlink");
+    let versions_dir = local_share.join("claude/versions");
+    let local_bin = home.join(".local/bin");
+    std::fs::create_dir_all(&versions_dir).expect("mkdir claude versions");
+    std::fs::create_dir_all(&local_bin).expect("mkdir .local/bin");
+    std::fs::write(versions_dir.join("2.1.308"), "#!/bin/sh\n").expect("write old version");
+    std::fs::write(versions_dir.join("2.1.309"), "#!/bin/sh\n").expect("write active version");
+    let bin_link = local_bin.join("claude");
+    std::os::unix::fs::symlink(versions_dir.join("2.1.309"), &bin_link)
+        .expect("symlink active version");
+    let (claude_exec, claude_included, _claude_left_out) = host
+        .inspect_program_disk_entries("claude", std::slice::from_ref(&claude_prog))
+        .await
+        .expect("versioned layout must walk active target");
+    assert!(claude_exec.ends_with(".local/share/claude/versions/2.1.309"));
+    assert!(
+        claude_included
+            .iter()
+            .any(|p| p.ends_with("versions/2.1.309")),
+        "active version must be included: {claude_included:?}"
+    );
+    assert!(
+        !claude_included
+            .iter()
+            .any(|p| p.ends_with("versions/2.1.308")),
+        "inactive sibling version must not be included: {claude_included:?}"
+    );
+    std::fs::remove_file(&bin_link).expect("remove active symlink");
+    std::os::unix::fs::symlink(home.join(".ssh/id_ed25519"), &bin_link)
+        .expect("symlink escaping versions dir");
+    let err = host
+        .resolve_program_path("claude", &[claude_prog])
+        .expect_err("symlink outside versions dir must not match");
+    assert_eq!(err.code, protocol::SANDBOX_AGENT_UNSUPPORTED_CODE);
 }
 
 #[cfg(unix)]

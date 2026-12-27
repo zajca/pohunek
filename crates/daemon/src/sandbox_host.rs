@@ -670,6 +670,7 @@ impl SandboxHost {
         let (_source, exec) = tools::resolve_program_layout(
             &self.config.home,
             std::slice::from_ref(&self.config.directory),
+            runtime_id,
             programs,
         )
         .map_err(|reason| tools::agent_unsupported(format!("{runtime_id}: {reason}")))?;

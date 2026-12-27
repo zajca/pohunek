@@ -1535,12 +1535,13 @@ impl SandboxHost {
         let home = self.config.home.clone();
         let private = self.config.directory.clone();
         let candidates = programs.to_vec();
+        let runtime = runtime_id.to_owned();
         let allowed = self.part_limit(budget);
         let backstop = backstop_limit(budget, allowed);
         let resolved = tokio::time::timeout(
             backstop,
             tokio::task::spawn_blocking(move || {
-                resolve_program_layout(&home, &[private], &candidates)
+                resolve_program_layout(&home, &[private], &runtime, &candidates)
             }),
         )
         .await
@@ -2077,6 +2078,7 @@ pub(super) fn agent_unsupported(message: String) -> ProtocolError {
 pub(super) fn resolve_program_layout(
     home: &Path,
     private: &[PathBuf],
+    runtime_id: &str,
     programs: &[SandboxProgram],
 ) -> Result<(Source, PathBuf), String> {
     if programs.is_empty() {
@@ -2118,7 +2120,7 @@ pub(super) fn resolve_program_layout(
         }
         check_resolved_program_root(&canonical_home, private, declared_root, &resolved_root)?;
         let Some((entries, exec_guest)) =
-            resolve_program_exec(home, &resolved_root, declared_root, candidate.exec())?
+            resolve_program_exec(home, &resolved_root, runtime_id, candidate.exec())?
         else {
             continue;
         };
@@ -2218,24 +2220,15 @@ fn check_resolved_program_root(
 /// Resolves the executable inside `resolved_root` and decides which entries to
 /// copy onto the program disk.
 ///
-/// For Claude's `~/.local/share/claude` layout with `exec = "versions"`, only
-/// the version targeted by `~/.local/bin/claude` is copied.
+/// When `exec` names a directory inside `resolved_root` (a versioned install
+/// layout such as `versions/`), only the single target of
+/// `~/.local/bin/<runtime_id>` that resolves into that directory is copied.
 fn resolve_program_exec(
     home: &Path,
     resolved_root: &Path,
-    declared_root: &str,
+    runtime_id: &str,
     exec: &str,
 ) -> Result<Option<(Vec<PathBuf>, PathBuf)>, String> {
-    if declared_root == "~/.local/share/claude" && exec == "versions" {
-        let link = home.join(".local/bin/claude");
-        let Ok(target) = fs::canonicalize(&link) else {
-            return Ok(None);
-        };
-        let Ok(relative) = target.strip_prefix(resolved_root) else {
-            return Ok(None);
-        };
-        return Ok(Some((vec![relative.to_path_buf()], target)));
-    }
     let candidate = resolved_root.join(exec);
     let resolved_exec = match fs::canonicalize(&candidate) {
         Ok(path) => path,
@@ -2254,7 +2247,31 @@ fn resolve_program_exec(
             resolved_root.display()
         ));
     }
-    if !fs::metadata(&resolved_exec).is_ok_and(|meta| meta.is_file()) {
+    let Ok(meta) = fs::metadata(&resolved_exec) else {
+        return Ok(None);
+    };
+    if meta.is_dir() {
+        let mut components = Path::new(runtime_id).components();
+        let is_single_name = matches!(components.next(), Some(std::path::Component::Normal(_)))
+            && components.next().is_none();
+        if !is_single_name {
+            return Ok(None);
+        }
+        let link = home.join(".local/bin").join(runtime_id);
+        let Ok(target) = fs::canonicalize(&link) else {
+            return Ok(None);
+        };
+        if !target.starts_with(&resolved_exec)
+            || !fs::metadata(&target).is_ok_and(|target_meta| target_meta.is_file())
+        {
+            return Ok(None);
+        }
+        let Ok(relative) = target.strip_prefix(resolved_root) else {
+            return Ok(None);
+        };
+        return Ok(Some((vec![relative.to_path_buf()], target)));
+    }
+    if !meta.is_file() {
         return Ok(None);
     }
     // Keep the whole root directory so sibling helpers (e.g. codex-code-mode-host

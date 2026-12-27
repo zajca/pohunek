@@ -384,10 +384,7 @@ pub(crate) fn select_for_recipe(
             ErrorClass::Daemon,
             SANDBOX_LOGIN_NOT_ENABLED_CODE,
             "no enabled sandbox login matches this agent's recipe",
-            Some(
-                "add one with `pohunek sandbox login add <name> ...` (for Claude: `pohunek sandbox login add claude --claude-subscription`)"
-                    .to_owned(),
-            ),
+            Some("add one with `pohunek sandbox login add <name> ...`".to_owned()),
         )),
         [file] => {
             let login_use = login_use_from_file(dir, &file.name, file)?;
@@ -404,9 +401,7 @@ pub(crate) fn select_for_recipe(
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(refused_error(
-                &format!(
-                    "multiple sandbox logins match this agent's recipe: {names}"
-                ),
+                &format!("multiple sandbox logins match this agent's recipe: {names}"),
                 "select one with `--login <name>`",
             ))
         }

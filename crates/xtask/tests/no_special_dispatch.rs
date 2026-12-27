@@ -127,6 +127,22 @@ const ALLOW_LIST: &[Entry] = &[
         "the runtime feature that gates the Claude launch-hook handler id in a descriptor, and that id as the gate's value",
     ),
     (
+        "crates/daemon/src/agent/host/sandbox.rs",
+        Approved::Lines(&[
+    "\"claude-subscription\" => Ok(Source::ClaudeSubscription),",
+    "\"must be claude-subscription, api-key or gateway\",",
+    "\"must be omitted for claude-subscription\",",
+    "\".codex/packages/standalone\",",
+    "\".hermes/hermes-agent\",",
+    "\".local/share/claude\",",
+    "(Source::ClaudeSubscription, None) => None,",
+    "(Source::ClaudeSubscription, Some(_)) => {",
+    "Source::ClaudeSubscription => true,",
+]),
+        Owner::Data,
+        "compiled program-root allow-list and wire spelling of the `claude-subscription` login source; no agent dispatch",
+    ),
+    (
         "crates/daemon/src/agent/host/transfer.rs",
         Approved::Lines(&[
     "Self::CwdSlugV1 => \"claude-cwd-v1\",",
