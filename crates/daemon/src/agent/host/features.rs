@@ -249,6 +249,10 @@ pub(super) const RUNTIME_FEATURES: &[RuntimeFeature] = &[
         id: "transfer-v1",
         since: "0.50.0",
     },
+    RuntimeFeature {
+        id: "sandbox-recipe-v1",
+        since: "0.50.0",
+    },
 ];
 
 /// The ids of [`RUNTIME_FEATURES`], in registry order: what `host.inspect`
@@ -391,6 +395,10 @@ pub(super) const FEATURE_GATES: &[FeatureGate] = &[
     FeatureGate {
         feature: "transfer-v1",
         rule: GateRule::Key("transfer"),
+    },
+    FeatureGate {
+        feature: "sandbox-recipe-v1",
+        rule: GateRule::Key("sandbox"),
     },
 ];
 

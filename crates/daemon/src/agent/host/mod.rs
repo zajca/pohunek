@@ -27,6 +27,7 @@ mod naming;
 mod package;
 mod placement;
 mod registry;
+mod sandbox;
 mod setup;
 mod source;
 mod transcripts;
@@ -77,6 +78,11 @@ pub use pohunek_daemon_store::ProfileRevision;
 pub use registry::{
     InventoryEntry, RegistryError, RuntimeRegistry, RuntimeSource, SourceTrust,
     RESERVED_RUNTIME_IDS,
+};
+pub use sandbox::{
+    is_allowed_program_root, SandboxBase, SandboxFile, SandboxFirstRun, SandboxLoginRule,
+    SandboxProgram, SandboxProposal, SandboxRecipe, SandboxRefused, ALLOWED_PLACEHOLDERS,
+    MAX_FIRST_RUN_VALUE_BYTES, MAX_SANDBOX_FILE_BYTES, PROGRAM_ROOTS, SANDBOX_RECIPE_FEATURE,
 };
 pub use source::LaunchSource;
 pub(crate) use source::{ProfileInputs, RevisionKeys};

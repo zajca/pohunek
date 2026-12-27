@@ -22,6 +22,8 @@ mod launch_env;
 mod naming_and_index;
 #[path = "package_methods/placement.rs"]
 mod placement;
+#[path = "package_methods/sandbox_recipe.rs"]
+mod sandbox_recipe;
 #[path = "package_methods/version_probe.rs"]
 mod version_probe;
 

@@ -31,6 +31,7 @@ use super::features::{
 use super::launch_env::DescriptorLaunchEnv;
 use super::naming::{NamingLaunchArgs, SESSION_NAME_PLACEHOLDER};
 use super::placement::{Placement, RawPlacement};
+use super::sandbox::{RawSandbox, SandboxRecipe};
 use super::transcripts::Transcripts;
 use super::transfer::{RawTransfer, Transfer};
 use crate::agent::{
@@ -468,6 +469,9 @@ pub struct RuntimeDefinition {
     /// What a session move carries of one conversation; `None` for a runtime
     /// whose sessions cannot move.
     transfer: Option<Transfer>,
+    /// How this runtime runs inside an isolated VM sandbox; `None` for a
+    /// runtime that declares no `[sandbox]` recipe.
+    sandbox: Option<SandboxRecipe>,
     /// The existence check recovery runs on a hook runtime's id-kind
     /// reference, as declared by `[native_reference.existence]`; `None` for a
     /// hook runtime that leaves the check undeclared.
@@ -625,6 +629,7 @@ impl RuntimeDefinition {
             agent_skill: None,
             transcripts: None,
             transfer: None,
+            sandbox: None,
             hook_existence: None,
             assigned_prefix,
             startup_grace: None,
@@ -733,6 +738,26 @@ impl RuntimeDefinition {
         }
         self.transfer = Some(transfer);
         Ok(self)
+    }
+
+    /// This definition declaring `sandbox` as its isolated VM recipe.
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: SandboxRecipe) -> Self {
+        self.sandbox = Some(sandbox);
+        self
+    }
+
+    /// This definition with verified static file bytes attached to its
+    /// [`SandboxRecipe`].
+    #[must_use]
+    pub(super) fn with_sandbox_files(
+        mut self,
+        contents: BTreeMap<String, Vec<u8>>,
+    ) -> Self {
+        if let Some(recipe) = self.sandbox.take() {
+            self.sandbox = Some(recipe.with_file_contents(contents));
+        }
+        self
     }
 
     /// Parses a `runtime.toml` document.
@@ -863,6 +888,7 @@ impl RuntimeDefinition {
             transcripts,
             raw.transfer.as_ref(),
             raw.agent_skill,
+            raw.sandbox.as_ref(),
         )
     }
 
@@ -1052,6 +1078,13 @@ impl RuntimeDefinition {
         self.transfer.as_ref()
     }
 
+    /// How this runtime runs inside an isolated VM sandbox, when the
+    /// descriptor declares `[sandbox]`.
+    #[must_use]
+    pub fn sandbox(&self) -> Option<&SandboxRecipe> {
+        self.sandbox.as_ref()
+    }
+
     /// The existence check recovery runs on a hook runtime's id-kind
     /// reference, when the descriptor declares one under
     /// `[native_reference.existence]`.
@@ -1081,6 +1114,7 @@ fn with_declared_files(
     transcripts: Option<Transcripts>,
     transfer: Option<&RawTransfer>,
     agent_skill: Option<RawAgentSkill>,
+    sandbox: Option<&RawSandbox>,
 ) -> Result<RuntimeDefinition, DefinitionError> {
     let definition = match config_home {
         Some(config_home) => definition.with_config_home(config_home),
@@ -1092,6 +1126,10 @@ fn with_declared_files(
     };
     let definition = match transfer {
         Some(transfer) => definition.with_transfer(transfer.validated()?)?,
+        None => definition,
+    };
+    let definition = match sandbox {
+        Some(sandbox) => definition.with_sandbox(sandbox.validated()?),
         None => definition,
     };
     match agent_skill {
@@ -1525,6 +1563,8 @@ pub(super) struct RawDefinition {
     agent_skill: Option<RawAgentSkill>,
     #[serde(default)]
     transfer: Option<RawTransfer>,
+    #[serde(default)]
+    sandbox: Option<RawSandbox>,
 }
 
 #[derive(Debug, Deserialize)]
