@@ -526,7 +526,13 @@ impl SandboxHost {
         let guest_program = match agent {
             Some((runtime_id, programs)) => {
                 let program = self
-                    .program_disk(&files.images, runtime_id, programs, &mut notes, Some(budget))
+                    .program_disk(
+                        &files.images,
+                        runtime_id,
+                        programs,
+                        &mut notes,
+                        Some(budget),
+                    )
                     .await?;
                 let max_regular = pohunek_sandbox::tools::MAX_TOOL_DISKS.saturating_sub(1);
                 if tool_disks.len() > max_regular {
@@ -681,7 +687,10 @@ impl SandboxHost {
     ) -> Result<(), ProtocolError> {
         let instance = InstanceId::new(id)
             .map_err(|error| unavailable(&error.to_string(), "report this session"))?;
-        let directory = self.state_directory().join("instances").join(instance.as_str());
+        let directory = self
+            .state_directory()
+            .join("instances")
+            .join(instance.as_str());
         pohunek_sandbox::firecracker::write_guest_files(&directory, files).map_err(|error| {
             unavailable(
                 &format!("cannot write guest files for `{id}`: {error}"),

@@ -1011,22 +1011,22 @@ fn attach_sandbox_files(
         if contents.contains_key(entry.source()) {
             continue;
         }
-        let size = files
-            .size(entry.source())
-            .ok_or(DefinitionError::Field {
-                field: "sandbox.file.source",
-                reason: "does not name a file in the package",
-            })?;
+        let size = files.size(entry.source()).ok_or(DefinitionError::Field {
+            field: "sandbox.file.source",
+            reason: "does not name a file in the package",
+        })?;
         if size > u64::try_from(super::sandbox::MAX_SANDBOX_FILE_BYTES).unwrap_or(u64::MAX) {
             return Err(DefinitionError::Field {
                 field: "sandbox.file.source",
                 reason: "exceeds 64 KiB",
             });
         }
-        let bytes = files.read(entry.source()).map_err(|_error| DefinitionError::Field {
-            field: "sandbox.file.source",
-            reason: "could not be read from the verified package",
-        })?;
+        let bytes = files
+            .read(entry.source())
+            .map_err(|_error| DefinitionError::Field {
+                field: "sandbox.file.source",
+                reason: "could not be read from the verified package",
+            })?;
         contents.insert(entry.source().to_owned(), bytes);
     }
     Ok(definition.with_sandbox_files(contents))

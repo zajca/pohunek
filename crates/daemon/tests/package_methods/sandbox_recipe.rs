@@ -272,3 +272,55 @@ reason = "Not available in this release."
     drop(local);
     servers.stop().await;
 }
+
+#[test]
+fn shipped_claude_package_descriptor_installs_with_sandbox_recipe() {
+    let package_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .parent()
+        .expect("repo root")
+        .join("runtime-packages/claude");
+    let archive_entries = vec![
+        ArchiveEntry {
+            path: "runtime.toml".to_owned(),
+            executable: false,
+            contents: std::fs::read(package_dir.join("runtime.toml"))
+                .expect("read claude runtime.toml"),
+        },
+        ArchiveEntry {
+            path: "detect.toml".to_owned(),
+            executable: false,
+            contents: std::fs::read(package_dir.join("detect.toml"))
+                .expect("read claude detect.toml"),
+        },
+        ArchiveEntry {
+            path: "bin/claude-accounts".to_owned(),
+            executable: true,
+            contents: std::fs::read(package_dir.join("bin/claude-accounts"))
+                .expect("read claude-accounts"),
+        },
+    ];
+    let (_bytes, digest) = archive_of(&archive_entries);
+    let descriptor =
+        pohunek_daemon::agent::host::descriptor_from_archive(&archive_entries, &digest)
+            .expect("shipped claude package with [sandbox] recipe must validate");
+    let runtime = descriptor.runtime().expect("claude serves a runtime");
+    let recipe = runtime.sandbox().expect("claude declares [sandbox]");
+    assert!(recipe.accepts_login(
+        pohunek_sandbox::login::Source::ClaudeSubscription,
+        pohunek_sandbox::login::Protocol::Anthropic,
+    ));
+    assert!(recipe.accepts_login(
+        pohunek_sandbox::login::Source::ApiKey,
+        pohunek_sandbox::login::Protocol::Anthropic,
+    ));
+    assert!(recipe.accepts_login(
+        pohunek_sandbox::login::Source::Gateway,
+        pohunek_sandbox::login::Protocol::Anthropic,
+    ));
+    assert!(!recipe.accepts_login(
+        pohunek_sandbox::login::Source::ApiKey,
+        pohunek_sandbox::login::Protocol::Responses,
+    ));
+}

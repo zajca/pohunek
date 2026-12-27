@@ -947,10 +947,7 @@ pub fn read_guest_files(directory: &Path) -> io::Result<Vec<crate::control::Gues
 /// # Errors
 ///
 /// Returns an `io::Error` if validation fails or writing fails.
-pub fn write_guest_files(
-    directory: &Path,
-    files: &[crate::control::GuestFile],
-) -> io::Result<()> {
+pub fn write_guest_files(directory: &Path, files: &[crate::control::GuestFile]) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
     crate::control::validate_guest_files(files)

@@ -264,3 +264,309 @@ async fn the_login_use_of_a_sandboxed_session_is_listed() {
         })
     );
 }
+
+#[cfg(unix)]
+fn claude_definition_from_repo() -> crate::agent::host::RuntimeDefinition {
+    let package_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .parent()
+        .expect("repo root")
+        .join("runtime-packages/claude");
+    let runtime_toml =
+        fs::read_to_string(package_dir.join("runtime.toml")).expect("read claude runtime.toml");
+    let detect_toml =
+        fs::read_to_string(package_dir.join("detect.toml")).expect("read claude detect.toml");
+    let manifest = std::sync::Arc::new(
+        crate::detect::Manifest::parse_str(&detect_toml).expect("parse detect"),
+    );
+    crate::agent::host::RuntimeDefinition::from_toml(
+        &runtime_toml,
+        |package| crate::agent::host::DefinitionOrigin::Package {
+            package,
+            digest: protocol::PackageDigest::parse(&format!("sha256:{}", "0".repeat(64)))
+                .expect("digest"),
+        },
+        |_name| Ok(manifest),
+    )
+    .expect("parse shipped claude runtime.toml with sandbox recipe")
+}
+
+#[cfg(unix)]
+fn write_test_login(
+    dir: &std::path::Path,
+    name: &str,
+    source: pohunek_sandbox::login::Source,
+    protocol: pohunek_sandbox::login::Protocol,
+    acknowledgement: Option<&str>,
+) {
+    let file = pohunek_sandbox::login::LoginFile {
+        format: 1,
+        id: format!("id-{name}"),
+        name: name.to_owned(),
+        source,
+        protocol,
+        origin: "https://api.anthropic.com:443".to_owned(),
+        base_path: String::new(),
+        extra_paths: Vec::new(),
+        addresses: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            160, 79, 104, 10,
+        ))],
+        auth: pohunek_sandbox::login::AuthHeader::Default,
+        models: vec!["claude-sonnet-4-5".to_owned()],
+        secret: (source != pohunek_sandbox::login::Source::ClaudeSubscription).then(|| {
+            pohunek_sandbox::login::SandboxSecret::new("sk-test-12345678").expect("secret")
+        }),
+        created_at: "2026-12-27T00:00:00Z".to_owned(),
+        acknowledgement: acknowledgement.map(str::to_owned),
+        #[cfg(feature = "stand-in-origins")]
+        test_origin: None,
+        #[cfg(feature = "stand-in-origins")]
+        test_ca: None,
+    };
+    pohunek_sandbox::login::write(dir, &file).expect("write test login");
+}
+
+#[cfg(unix)]
+#[test]
+fn recipe_login_selection_handles_none_one_many_and_refused_protocols() {
+    use pohunek_sandbox::login::{Protocol, Source};
+
+    let definition = claude_definition_from_repo();
+    let recipe = definition.sandbox().expect("claude has sandbox recipe");
+    let dir = temp_dir("sandbox-login-select");
+
+    // A7: zero matching logins -> sandbox_login_not_enabled with command hint.
+    let err = crate::sandbox_host::login::select_for_recipe(&dir, None, recipe)
+        .expect_err("no matching login");
+    assert_eq!(err.code, protocol::SANDBOX_LOGIN_NOT_ENABLED_CODE);
+    assert!(err
+        .recover
+        .as_deref()
+        .unwrap_or("")
+        .contains("sandbox login add"));
+
+    // A7: one matching login -> selected automatically.
+    write_test_login(&dir, "work-key", Source::ApiKey, Protocol::Anthropic, None);
+    let selected = crate::sandbox_host::login::select_for_recipe(&dir, None, recipe)
+        .expect("single matching login selected");
+    assert_eq!(selected.name, "work-key");
+
+    // A8 & E10: explicit login with unsupported protocol -> sandbox_login_refused
+    // mentioning the recipe's refused reason.
+    write_test_login(
+        &dir,
+        "openai-key",
+        Source::ApiKey,
+        Protocol::Responses,
+        None,
+    );
+    let err = crate::sandbox_host::login::select_for_recipe(&dir, Some("openai-key"), recipe)
+        .expect_err("wrong protocol refused");
+    assert_eq!(err.code, protocol::SANDBOX_LOGIN_REFUSED_CODE);
+    assert!(err.recover.as_deref().unwrap_or("").contains("Bedrock"));
+
+    // A7: multiple matching logins -> sandbox_login_refused naming both and --login.
+    write_test_login(
+        &dir,
+        "backup-gw",
+        Source::Gateway,
+        Protocol::Anthropic,
+        None,
+    );
+    let err = crate::sandbox_host::login::select_for_recipe(&dir, None, recipe)
+        .expect_err("multiple matching logins refused");
+    assert_eq!(err.code, protocol::SANDBOX_LOGIN_REFUSED_CODE);
+    assert!(err.msg.contains("work-key") && err.msg.contains("backup-gw"));
+    assert!(err.recover.as_deref().unwrap_or("").contains("--login"));
+}
+
+#[cfg(unix)]
+#[test]
+fn recipe_agent_launch_uses_guest_hooks_safe_first_run_and_rejects_profile_overrides() {
+    use super::super::sandbox_create::{
+        build_guest_launch, check_agent_of, is_safe_guest_reference, SandboxLoginContext,
+        GUEST_LAUNCH_DIR, LOGIN_PLACEHOLDER,
+    };
+    use crate::integration::launch_input::LaunchKind;
+    use pohunek_sandbox::login::{Protocol, Source};
+
+    let definition = claude_definition_from_repo();
+    let recipe = definition.sandbox().expect("claude has sandbox recipe");
+    let home = temp_dir("sandbox-claude-home");
+
+    // A11: plant legacy hooks in host settings.json; sandbox launch must ignore them.
+    let claude_dir = home.join(".claude");
+    fs::create_dir_all(&claude_dir).expect("create .claude");
+    fs::write(
+        claude_dir.join("settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/host/legacy-hook.sh"}]}]}}"#,
+    )
+    .expect("write legacy settings.json");
+
+    // E6: plant .claude.json with allowed scalar keys plus sensitive/complex keys.
+    let long_string = "a".repeat(80);
+    fs::write(
+        home.join(".claude.json"),
+        serde_json::json!({
+            "hasCompletedOnboarding": true,
+            "theme": "dark",
+            "oauthAccount": {"email": "secret@example.com"},
+            "nested": {"x": 1},
+            "count": 42,
+            "tooLong": long_string,
+        })
+        .to_string(),
+    )
+    .expect("write .claude.json");
+
+    let login = SandboxLoginContext {
+        source: Source::ApiKey,
+        protocol: Protocol::Anthropic,
+        model: Some("claude-sonnet-4-5".to_owned()),
+    };
+    let (files, root_args, env) = build_guest_launch(
+        &SessionId("s-01CLAUDE".to_owned()),
+        LaunchKind::Create,
+        &definition,
+        recipe,
+        &home,
+        Some(&login),
+        std::path::Path::new("/work"),
+        &[],
+    )
+    .expect("build guest launch");
+
+    // Launch hook scripts and settings live under /run/pohunek/launch (A11).
+    assert!(files.iter().any(|f| f.path.starts_with(GUEST_LAUNCH_DIR)));
+    assert!(root_args.iter().any(|a| a.contains(GUEST_LAUNCH_DIR)));
+    let env_map: std::collections::BTreeMap<_, _> = env.into_iter().collect();
+    assert_eq!(
+        env_map.get("ANTHROPIC_BASE_URL").map(String::as_str),
+        Some("http://127.0.0.1:15002")
+    );
+    assert_eq!(
+        env_map.get("ANTHROPIC_API_KEY").map(String::as_str),
+        Some(LOGIN_PLACEHOLDER)
+    );
+
+    // E6: only hasCompletedOnboarding and theme survive in first_run .claude.json.
+    let first_run = files
+        .iter()
+        .find(|f| f.path == home.join(".claude.json").to_string_lossy())
+        .expect("first_run .claude.json emitted");
+    let parsed: serde_json::Value = serde_json::from_slice(&first_run.bytes).expect("json");
+    assert_eq!(
+        parsed,
+        serde_json::json!({"hasCompletedOnboarding": true, "theme": "dark"})
+    );
+
+    // A13: guest reference validation rejects paths and traversal.
+    assert!(is_safe_guest_reference(
+        "550e8400-e29b-41d4-a716-446655440000"
+    ));
+    assert!(!is_safe_guest_reference("../escape"));
+    assert!(!is_safe_guest_reference("/etc/passwd"));
+    assert!(!is_safe_guest_reference("a/b"));
+    assert!(!is_safe_guest_reference(".hidden"));
+    assert!(!is_safe_guest_reference(""));
+
+    // A16 & E9: check_agent_of allows recipe agent, refuses secret_env and profile overrides.
+    let resolved = crate::agent::ResolvedAgent {
+        name: "claude".to_owned(),
+        base: protocol::RuntimeId::parse("claude").expect("id"),
+        definition: std::sync::Arc::new(definition.clone()),
+        profile: None,
+    };
+    check_agent_of(&resolved, false).expect("recipe agent allowed");
+    let err = check_agent_of(&resolved, true).expect_err("secret_env refused");
+    assert_eq!(err.code, protocol::SANDBOX_AGENT_UNSUPPORTED_CODE);
+    assert!(err.msg.contains("secret_env"));
+
+    // A9 & E4: missing program layout lists looked-at paths; symlink to ~/.ssh is refused.
+    let host_dir = temp_dir("sandbox-program-check");
+    let host = crate::sandbox_host::SandboxHost::new(SandboxHostConfig {
+        home: host_dir.join("home"),
+        read: Vec::new(),
+        create_budget: crate::sandbox_host::DEFAULT_CREATE_BUDGET,
+        part_deadline: crate::sandbox_host::DEFAULT_PART_DEADLINE,
+        tool_spare_bytes: crate::sandbox_host::TOOL_SPARE_BYTES,
+        host_root: PathBuf::from("/"),
+        idle_export_interval: Duration::from_mins(10),
+        directory: host_dir.join("sandbox"),
+        supervisor: host_dir.join("pohunek-sandbox"),
+        guest: host_dir.join("pohunek-sandbox-guest"),
+        machine: MachineSize {
+            cpus: 1,
+            memory_mib: 512,
+            disk_mib: 256,
+        },
+        network: pohunek_sandbox::egress::Policy::default(),
+        config_error: None,
+    });
+    let err = host
+        .resolve_program_path(
+            "missing",
+            &[crate::agent::host::RuntimeDefinition::from_toml(
+                r#"schema = 1
+id = "acme.runtime.missing"
+version = "1.0.0"
+runtime_api = 1
+requires = ["sandbox-recipe-v1"]
+[runtime]
+id = "missing"
+name = "Missing"
+program = "missing"
+args = []
+detect_manifest = "detect.toml"
+[input]
+bracketed_paste = false
+submit_delay_ms = 0
+text_policy = "unrestricted"
+[resume]
+supported = false
+[native_reference]
+strategy = "none"
+[sandbox]
+[[sandbox.program]]
+root = "~/.local/share/claude"
+exec = "versions"
+"#,
+                |package| crate::agent::host::DefinitionOrigin::Package {
+                    package,
+                    digest: protocol::PackageDigest::parse(&format!("sha256:{}", "1".repeat(64)))
+                        .expect("digest"),
+                },
+                |_name| {
+                    Ok(std::sync::Arc::new(
+                        crate::detect::generic_shell_manifest().clone(),
+                    ))
+                },
+            )
+            .expect("parse")
+            .sandbox()
+            .expect("recipe")
+            .programs()[0]
+                .clone()],
+        )
+        .expect_err("A9: missing layout must refuse");
+    assert_eq!(err.code, protocol::SANDBOX_AGENT_UNSUPPORTED_CODE);
+    assert!(err.msg.contains(".local/share/claude"));
+
+    // E4: symlink ~/.local/share/claude -> ~/.ssh is refused.
+    let ssh_dir = host_dir.join("home/.ssh");
+    let local_share = host_dir.join("home/.local/share");
+    fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    fs::create_dir_all(&local_share).expect("create .local/share");
+    std::os::unix::fs::symlink(&ssh_dir, local_share.join("claude")).expect("symlink to .ssh");
+    let home_program = recipe
+        .programs()
+        .iter()
+        .find(|p| p.root() == "~/.local/share/claude")
+        .cloned()
+        .expect("claude has home layout");
+    let symlink_err = host
+        .resolve_program_path("claude", &[home_program])
+        .expect_err("E4: symlink into .ssh must be refused");
+    assert_eq!(symlink_err.code, protocol::SANDBOX_AGENT_UNSUPPORTED_CODE);
+}

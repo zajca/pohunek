@@ -750,10 +750,7 @@ impl RuntimeDefinition {
     /// This definition with verified static file bytes attached to its
     /// [`SandboxRecipe`].
     #[must_use]
-    pub(super) fn with_sandbox_files(
-        mut self,
-        contents: BTreeMap<String, Vec<u8>>,
-    ) -> Self {
+    pub(super) fn with_sandbox_files(mut self, contents: BTreeMap<String, Vec<u8>>) -> Self {
         if let Some(recipe) = self.sandbox.take() {
             self.sandbox = Some(recipe.with_file_contents(contents));
         }

@@ -569,18 +569,12 @@ fn validate_logins(raw: &[RawSandboxLogin]) -> Result<Vec<SandboxLoginRule>, Def
             None | Some("api") => SandboxBase::Api,
             Some("origin") => SandboxBase::Origin,
             Some(_) => {
-                return Err(field(
-                    "sandbox.login.base",
-                    "must be \"api\" or \"origin\"",
-                ));
+                return Err(field("sandbox.login.base", "must be \"api\" or \"origin\""));
             }
         };
-        if logins
-            .iter()
-            .any(|existing: &SandboxLoginRule| {
-                existing.source == source && existing.protocol == protocol
-            })
-        {
+        if logins.iter().any(|existing: &SandboxLoginRule| {
+            existing.source == source && existing.protocol == protocol
+        }) {
             return Err(field(
                 "sandbox.login",
                 "lists the same source and protocol twice",
@@ -770,10 +764,7 @@ fn parse_protocol(raw: &str, name: &'static str) -> Result<Protocol, DefinitionE
         "chat" => Ok(Protocol::Chat),
         "anthropic" => Ok(Protocol::Anthropic),
         "gemini" => Ok(Protocol::Gemini),
-        _ => Err(field(
-            name,
-            "must be responses, chat, anthropic or gemini",
-        )),
+        _ => Err(field(name, "must be responses, chat, anthropic or gemini")),
     }
 }
 

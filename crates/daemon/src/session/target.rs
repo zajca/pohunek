@@ -1220,7 +1220,7 @@ impl SessionRegistry {
             && pinned
                 .as_deref()
                 .is_some_and(|definition| definition.placement().is_some()))
-            .then_some(self.inner.config.placement_check_interval);
+        .then_some(self.inner.config.placement_check_interval);
         // A runtime that declares owned helpers gets them on the worker's
         // placement check, which only runs when the check is armed.
         let owned_helpers = pinned

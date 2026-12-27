@@ -142,8 +142,9 @@ impl SessionRegistry {
                 _ => {
                     warnings.push(protocol::SessionWarning {
                         kind: protocol::SessionWarningKind::SandboxToolLeftOut,
-                        message: "no native conversation reference was recorded; resuming without one"
-                            .to_owned(),
+                        message:
+                            "no native conversation reference was recorded; resuming without one"
+                                .to_owned(),
                         detail: None,
                     });
                 }

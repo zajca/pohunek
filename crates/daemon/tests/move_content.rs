@@ -1411,7 +1411,7 @@ fn manifest_parts(code: CodeSection, conversation: ConversationSection) -> Manif
         runtime: RuntimeSection {
             runtime_id: "claude".to_owned(),
             package_id: "pohunek.runtime.claude".to_owned(),
-            package_version: "2.5.0".to_owned(),
+            package_version: "2.6.0".to_owned(),
             package_digest: "0".repeat(64),
             program_version: None,
             args_digest: "1".repeat(64),

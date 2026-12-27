@@ -600,7 +600,7 @@ fn check_params(requested_by: &str, size_bytes: u64) -> Value {
         "agent": "no-such-profile",
         "binding": {"runtime_id": "claude", "provenance": {
             "kind": "package",
-            "package": {"id": "pohunek.runtime.claude", "version": "2.5.0"},
+            "package": {"id": "pohunek.runtime.claude", "version": "2.6.0"},
             "package_digest": format!("sha256:{}", "0".repeat(64)),
         }},
         "size_bytes": size_bytes,

@@ -137,7 +137,8 @@ pub fn write_guest_files_under(
 ) -> io::Result<()> {
     use rustix::fs::{fchmod, fchown, mkdirat, openat, Gid, Mode, OFlags, Uid};
 
-    validate_guest_files(files).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    validate_guest_files(files)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let dir_mode = Mode::from_raw_mode(0o700);
     for file in files {
@@ -145,25 +146,29 @@ pub fn write_guest_files_under(
             .strip_prefix("/")
             .map_err(|_err| io::Error::new(io::ErrorKind::InvalidInput, "path must be absolute"))?;
         let Some(file_name) = rel.file_name() else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing file name"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing file name",
+            ));
         };
         let mut dir_fd = openat(rustix::fs::CWD, root, dir_flags, Mode::empty())
             .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
         if let Some(parent) = rel.parent() {
             for component in parent.components() {
                 let Component::Normal(name) = component else {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "non-normal component"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "non-normal component",
+                    ));
                 };
                 match mkdirat(&dir_fd, name, dir_mode) {
                     Ok(()) => {
                         if let Some((uid, gid)) = owner {
-                            let child = openat(&dir_fd, name, dir_flags, Mode::empty())
-                                .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
-                            let _ = fchown(
-                                &child,
-                                Some(Uid::from_raw(uid)),
-                                Some(Gid::from_raw(gid)),
-                            );
+                            let child = openat(&dir_fd, name, dir_flags, Mode::empty()).map_err(
+                                |errno| io::Error::from_raw_os_error(errno.raw_os_error()),
+                            )?;
+                            let _ =
+                                fchown(&child, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)));
                             dir_fd = child;
                             continue;
                         }
@@ -185,12 +190,8 @@ pub fn write_guest_files_under(
         fchmod(&out, file_mode)
             .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
         if let Some((uid, gid)) = owner {
-            fchown(
-                &out,
-                Some(Uid::from_raw(uid)),
-                Some(Gid::from_raw(gid)),
-            )
-            .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
+            fchown(&out, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+                .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
         }
     }
     Ok(())

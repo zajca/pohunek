@@ -1581,7 +1581,14 @@ impl SandboxHost {
             .parts(&source, &excluded, &[], &mut program_notes, budget)
             .await;
         let Some(disk) = self
-            .tool_disk(images, &directory, &source, parts, &mut program_notes, budget)
+            .tool_disk(
+                images,
+                &directory,
+                &source,
+                parts,
+                &mut program_notes,
+                budget,
+            )
             .await
         else {
             let detail = if program_notes.is_empty() {
@@ -1980,7 +1987,10 @@ pub(super) fn agent_unsupported(message: String) -> ProtocolError {
         ErrorClass::Daemon,
         SANDBOX_AGENT_UNSUPPORTED_CODE,
         message,
-        Some("install the agent in a supported location or start a shell session in the sandbox".to_owned()),
+        Some(
+            "install the agent in a supported location or start a shell session in the sandbox"
+                .to_owned(),
+        ),
     )
 }
 
@@ -2077,16 +2087,13 @@ fn check_resolved_program_root(
             .copied()
             .find(|allowed| rest_path.starts_with(allowed))
     });
-    let in_allowed_system = ["/usr/lib", "/usr/local/lib", "/opt"]
-        .iter()
-        .any(|parent| {
-            let parent = Path::new(parent);
-            let canonical_parent =
-                fs::canonicalize(parent).unwrap_or_else(|_missing| parent.to_path_buf());
-            (resolved_root.starts_with(parent) && resolved_root != parent)
-                || (resolved_root.starts_with(&canonical_parent)
-                    && resolved_root != canonical_parent)
-        });
+    let in_allowed_system = ["/usr/lib", "/usr/local/lib", "/opt"].iter().any(|parent| {
+        let parent = Path::new(parent);
+        let canonical_parent =
+            fs::canonicalize(parent).unwrap_or_else(|_missing| parent.to_path_buf());
+        (resolved_root.starts_with(parent) && resolved_root != parent)
+            || (resolved_root.starts_with(&canonical_parent) && resolved_root != canonical_parent)
+    });
     let in_allowed_home = declared_root.strip_prefix("~/").is_some_and(|rest| {
         let expected = canonical_home.join(rest);
         resolved_root.starts_with(&expected)
