@@ -224,17 +224,24 @@ fn base_url_for(rule: &SandboxLoginRule, protocol: Protocol) -> String {
     }
 }
 
-/// Renders the environment pairs of a recipe's matching login rule.
+struct RenderedLogin {
+    env: Vec<(String, String)>,
+    args: Vec<String>,
+    base_url: String,
+}
+
+/// Renders the environment pairs and extra arguments of a recipe's matching
+/// login rule.
 ///
 /// # Errors
 ///
 /// Returns `sandbox_login_refused` when no rule matches or when the rule needs
 /// `{model}` and the login has none.
-fn render_recipe_env(
+fn render_recipe_login(
     recipe: &SandboxRecipe,
     login: &SandboxLoginContext,
     workdir: &Path,
-) -> Result<(Vec<(String, String)>, String), ProtocolError> {
+) -> Result<RenderedLogin, ProtocolError> {
     let rule = recipe
         .login_rule(login.source, login.protocol)
         .ok_or_else(|| {
@@ -264,7 +271,16 @@ fn render_recipe_env(
             )
         })
         .collect();
-    Ok((env, base_url))
+    let args = rule
+        .args()
+        .iter()
+        .map(|arg| render_placeholders(arg, &base_url, login.model.as_deref(), workdir))
+        .collect();
+    Ok(RenderedLogin {
+        env,
+        args,
+        base_url,
+    })
 }
 
 /// Reads safe top-level scalar values (`bool` or plain printable ASCII string
@@ -367,9 +383,17 @@ pub(super) fn build_guest_launch(
     workdir: &Path,
     frozen_args: &[String],
 ) -> Result<GuestLaunch, ProtocolError> {
-    let (mut env, base_url) = match login {
-        Some(login) => render_recipe_env(recipe, login, workdir)?,
-        None => (Vec::new(), format!("http://127.0.0.1:{GUEST_LOGIN_PORT}")),
+    let RenderedLogin {
+        mut env,
+        args: login_args,
+        base_url,
+    } = match login {
+        Some(login) => render_recipe_login(recipe, login, workdir)?,
+        None => RenderedLogin {
+            env: Vec::new(),
+            args: Vec::new(),
+            base_url: format!("http://127.0.0.1:{GUEST_LOGIN_PORT}"),
+        },
     };
     let model = login.and_then(|login| login.model.as_deref());
     let mut files = Vec::new();
@@ -411,6 +435,11 @@ pub(super) fn build_guest_launch(
     }
 
     for entry in recipe.files() {
+        if let Some(expected_protocol) = entry.protocol() {
+            if login.map(|selected| selected.protocol) != Some(expected_protocol) {
+                continue;
+            }
+        }
         let raw = recipe.file_bytes(entry.source()).ok_or_else(|| {
             unavailable(
                 format!(
@@ -442,11 +471,12 @@ pub(super) fn build_guest_launch(
         }
     }
 
-    let recipe_args = recipe
+    let mut recipe_args: Vec<String> = recipe
         .args()
         .iter()
         .map(|arg| render_placeholders(arg, &base_url, model, workdir))
         .collect();
+    recipe_args.extend(login_args);
 
     Ok(GuestLaunch {
         files,

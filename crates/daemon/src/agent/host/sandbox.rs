@@ -66,6 +66,8 @@ const FORBIDDEN_ENV_PREFIXES: &[&str] = &["POHUNEK_", "LD_"];
 const MAX_SANDBOX_ARGS: usize = 32;
 /// Most candidate program layouts a recipe may declare.
 const MAX_SANDBOX_PROGRAMS: usize = 8;
+/// Most required sibling files one program layout may declare.
+const MAX_SANDBOX_PROGRAM_SIBLINGS: usize = 8;
 /// Most login rules a recipe may declare.
 const MAX_SANDBOX_LOGINS: usize = 8;
 /// Most environment variables one login rule may set.
@@ -112,6 +114,8 @@ pub struct SandboxProgram {
     root: String,
     /// Relative path to the executable inside `root`.
     exec: String,
+    /// Relative paths required beside `exec`'s parent directory inside `root`.
+    siblings: Vec<String>,
 }
 
 impl SandboxProgram {
@@ -126,6 +130,12 @@ impl SandboxProgram {
     pub fn exec(&self) -> &str {
         &self.exec
     }
+
+    /// Required sibling files relative to [`Self::exec`]'s parent directory.
+    #[must_use]
+    pub fn siblings(&self) -> &[String] {
+        &self.siblings
+    }
 }
 
 /// One login source/protocol combination a recipe supports.
@@ -134,6 +144,7 @@ pub struct SandboxLoginRule {
     source: Source,
     protocol: Option<Protocol>,
     base: SandboxBase,
+    args: Vec<String>,
     env: BTreeMap<String, String>,
 }
 
@@ -143,6 +154,7 @@ impl std::fmt::Debug for SandboxLoginRule {
             .field("source", &self.source)
             .field("protocol", &self.protocol)
             .field("base", &self.base)
+            .field("args_len", &self.args.len())
             .field("env_entries", &self.env.len())
             .finish()
     }
@@ -168,6 +180,12 @@ impl SandboxLoginRule {
         self.base
     }
 
+    /// Launch argument templates applied when this login rule is selected.
+    #[must_use]
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+
     /// Environment variable templates applied for this login rule.
     #[must_use]
     pub fn env(&self) -> &BTreeMap<String, String> {
@@ -186,10 +204,11 @@ impl SandboxLoginRule {
         }
     }
 
-    /// Whether any environment template references `{model}`.
+    /// Whether any argument or environment template references `{model}`.
     #[must_use]
     pub fn needs_model(&self) -> bool {
-        self.env.values().any(|value| value.contains("{model}"))
+        self.args.iter().any(|arg| arg.contains("{model}"))
+            || self.env.values().any(|value| value.contains("{model}"))
     }
 }
 
@@ -200,6 +219,9 @@ pub struct SandboxFile {
     path: String,
     /// Source path relative to the package root.
     source: String,
+    /// When set, emit this file only when the selected login uses this
+    /// protocol.
+    protocol: Option<Protocol>,
 }
 
 impl SandboxFile {
@@ -213,6 +235,12 @@ impl SandboxFile {
     #[must_use]
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    /// Optional login protocol this file applies to.
+    #[must_use]
+    pub fn protocol(&self) -> Option<Protocol> {
+        self.protocol
     }
 }
 
@@ -419,6 +447,8 @@ pub(super) struct RawSandbox {
 pub(super) struct RawSandboxProgram {
     root: String,
     exec: String,
+    #[serde(default)]
+    siblings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -430,6 +460,8 @@ pub(super) struct RawSandboxLogin {
     #[serde(default)]
     base: Option<String>,
     #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
     env: BTreeMap<String, String>,
 }
 
@@ -438,6 +470,8 @@ pub(super) struct RawSandboxLogin {
 pub(super) struct RawSandboxFile {
     path: String,
     source: String,
+    #[serde(default)]
+    protocol: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -519,9 +553,21 @@ fn validate_programs(raw: &[RawSandboxProgram]) -> Result<Vec<SandboxProgram>, D
                 "must be a plain relative path without traversal",
             ));
         }
+        if entry.siblings.len() > MAX_SANDBOX_PROGRAM_SIBLINGS {
+            return Err(field("sandbox.program.siblings", "has too many entries"));
+        }
+        for sibling in &entry.siblings {
+            if !is_plain_relative_path(sibling) {
+                return Err(field(
+                    "sandbox.program.siblings",
+                    "must be a plain relative path without traversal",
+                ));
+            }
+        }
         programs.push(SandboxProgram {
             root: entry.root.clone(),
             exec: entry.exec.clone(),
+            siblings: entry.siblings.clone(),
         });
     }
     Ok(programs)
@@ -603,6 +649,13 @@ fn validate_logins(raw: &[RawSandboxLogin]) -> Result<Vec<SandboxLoginRule>, Def
                 "lists the same source and protocol twice",
             ));
         }
+        if entry.args.len() > MAX_SANDBOX_ARGS {
+            return Err(field("sandbox.login.args", "has too many arguments"));
+        }
+        for arg in &entry.args {
+            validate_token(arg, "sandbox.login.args")?;
+            validate_placeholders(arg, "sandbox.login.args")?;
+        }
         if entry.env.len() > MAX_SANDBOX_ENV_ENTRIES {
             return Err(field("sandbox.login.env", "has too many entries"));
         }
@@ -615,6 +668,7 @@ fn validate_logins(raw: &[RawSandboxLogin]) -> Result<Vec<SandboxLoginRule>, Def
             source,
             protocol,
             base,
+            args: entry.args.clone(),
             env: entry.env.clone(),
         });
     }
@@ -639,15 +693,19 @@ fn validate_files(raw: &[RawSandboxFile]) -> Result<Vec<SandboxFile>, Definition
                 "must be a plain relative path inside the package",
             ));
         }
-        if files
-            .iter()
-            .any(|existing: &SandboxFile| existing.path == entry.path)
-        {
+        let protocol = match entry.protocol.as_deref() {
+            Some(raw_protocol) => Some(parse_protocol(raw_protocol, "sandbox.file.protocol")?),
+            None => None,
+        };
+        if files.iter().any(|existing: &SandboxFile| {
+            existing.path == entry.path && existing.protocol == protocol
+        }) {
             return Err(field("sandbox.file.path", "is listed twice"));
         }
         files.push(SandboxFile {
             path: entry.path.clone(),
             source: entry.source.clone(),
+            protocol,
         });
     }
     Ok(files)
@@ -812,6 +870,53 @@ fn validate_env_name(name: &str) -> Result<(), DefinitionError> {
             "sandbox.login.env",
             "environment variable name is reserved by the host or guest",
         ));
+    }
+    Ok(())
+}
+
+/// Rejects any bare `{<ident>}` placeholder outside [`ALLOWED_PLACEHOLDERS`]
+/// in a static guest file while allowing structural braces used by JSON, YAML,
+/// and source files (e.g. `{ "key": "value" }` or `{}`).
+pub(super) fn validate_file_placeholders(
+    value: &str,
+    name: &'static str,
+) -> Result<(), DefinitionError> {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let mut cursor = i + 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let ident_start = cursor;
+        if cursor < bytes.len() && (bytes[cursor].is_ascii_alphabetic() || bytes[cursor] == b'_') {
+            cursor += 1;
+            while cursor < bytes.len()
+                && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
+            {
+                cursor += 1;
+            }
+            let ident_end = cursor;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && bytes[cursor] == b'}' {
+                let candidate = format!("{{{}}}", &value[ident_start..ident_end]);
+                if !ALLOWED_PLACEHOLDERS.contains(&candidate.as_str()) {
+                    return Err(field(
+                        name,
+                        "placeholder must be {base_url}, {placeholder}, {model} or {workdir}",
+                    ));
+                }
+                i = cursor + 1;
+                continue;
+            }
+        }
+        i += 1;
     }
     Ok(())
 }
