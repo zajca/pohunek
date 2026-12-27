@@ -1523,22 +1523,14 @@ impl SandboxHost {
         Ok(disks)
     }
 
-    /// Finds the first existing, policy-compliant program layout of `programs`
-    /// and builds (or reuses) its cached tool disk.
-    ///
-    /// # Errors
-    ///
-    /// Returns `sandbox_agent_unsupported` listing every candidate path looked
-    /// at when no layout matches or when a layout resolves outside the allowed
-    /// roots or into a credential directory.
-    pub(super) async fn program_disk(
+    /// Resolves and walks the agent program layout using the exact same link
+    /// scan and credential/secret exclusion rules as [`Self::program_disk`].
+    async fn prepare_program_parts(
         &self,
-        images: &Images,
         runtime_id: &str,
         programs: &[SandboxProgram],
-        notes: &mut Vec<String>,
         budget: Option<Budget>,
-    ) -> Result<ProgramDisk, ProtocolError> {
+    ) -> Result<(Arc<Source>, PathBuf, Vec<Part>), ProtocolError> {
         let home = self.config.home.clone();
         let private = self.config.directory.clone();
         let candidates = programs.to_vec();
@@ -1565,9 +1557,6 @@ impl SandboxHost {
             Ok(found) => found,
             Err(reason) => return Err(agent_unsupported(format!("{runtime_id}: {reason}"))),
         };
-        let directory = self.config.directory.join(TOOLS);
-        create_private_directory(&directory)
-            .map_err(|error| unavailable(&error.to_string(), "run `pohunek doctor`"))?;
         let linked_root = source.folders[0].0.clone();
         let linked_allowed = self.part_limit(budget);
         let linked_backstop = backstop_limit(budget, linked_allowed);
@@ -1612,6 +1601,62 @@ impl SandboxHost {
         let parts = self
             .parts(&source, &excluded, &[], &mut program_notes, budget)
             .await;
+        Ok((source, exec, parts))
+    }
+
+    /// Walks the program disk for `runtime_id` without invoking the supervisor
+    /// image builder, returning `(exec_guest, included_paths, left_out)`. Only
+    /// available with `test-util` so contract tests can assert credential and
+    /// `.env` exclusions without KVM.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same `sandbox_agent_unsupported` errors as
+    /// [`Self::program_disk`].
+    #[cfg(feature = "test-util")]
+    pub async fn inspect_program_disk_entries(
+        &self,
+        runtime_id: &str,
+        programs: &[SandboxProgram],
+    ) -> Result<(PathBuf, Vec<PathBuf>, Vec<String>), ProtocolError> {
+        let (source, exec, parts) = self
+            .prepare_program_parts(runtime_id, programs, None)
+            .await?;
+        let mut included = Vec::new();
+        let mut left_out = Vec::new();
+        for part in parts {
+            let top = &source.folders[0].0;
+            for entry in part.entries {
+                included.push(top.join(entry.path));
+            }
+            left_out.extend(part.left_out);
+        }
+        Ok((exec, included, left_out))
+    }
+
+    /// Finds the first existing, policy-compliant program layout of `programs`
+    /// and builds (or reuses) its cached tool disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns `sandbox_agent_unsupported` listing every candidate path looked
+    /// at when no layout matches or when a layout resolves outside the allowed
+    /// roots or into a credential directory.
+    pub(super) async fn program_disk(
+        &self,
+        images: &Images,
+        runtime_id: &str,
+        programs: &[SandboxProgram],
+        notes: &mut Vec<String>,
+        budget: Option<Budget>,
+    ) -> Result<ProgramDisk, ProtocolError> {
+        let (source, exec, parts) = self
+            .prepare_program_parts(runtime_id, programs, budget)
+            .await?;
+        let directory = self.config.directory.join(TOOLS);
+        create_private_directory(&directory)
+            .map_err(|error| unavailable(&error.to_string(), "run `pohunek doctor`"))?;
+        let mut program_notes = Vec::new();
         let Some(disk) = self
             .tool_disk(
                 images,

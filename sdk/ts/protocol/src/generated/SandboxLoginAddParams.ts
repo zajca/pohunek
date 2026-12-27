@@ -56,4 +56,9 @@ export type SandboxLoginAddParams = {
    * Accept the Claude subscription terms risk.
    */
   accept_claude_terms_risk?: boolean;
+  /**
+   * Resolve origin, protocol and extra paths from a runtime package's
+   * `[[sandbox.proposal]]` entry instead of explicit flags.
+   */
+  from_package?: string;
 };

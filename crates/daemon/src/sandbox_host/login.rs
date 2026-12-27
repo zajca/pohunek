@@ -148,8 +148,14 @@ pub(crate) fn apply_package_proposal(
     params.source = SandboxLoginSource::ApiKey;
     params.origin = Some(proposal.origin().to_owned());
     params.protocol = Some(wire_protocol(proposal.protocol()));
-    if params.extra_paths.is_empty() {
-        params.extra_paths = proposal.paths().to_vec();
+    if !proposal.paths().is_empty() {
+        let mut merged = proposal.paths().to_vec();
+        for path in params.extra_paths {
+            if !merged.contains(&path) {
+                merged.push(path);
+            }
+        }
+        params.extra_paths = merged;
     }
     params.from_package = None;
     Ok(params)

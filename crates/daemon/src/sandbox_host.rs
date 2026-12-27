@@ -250,6 +250,23 @@ impl SandboxHost {
         self.downloads = downloads;
     }
 
+    /// Resolves the login a sandboxed recipe session would pick from `dir`
+    /// without starting a machine. Only a build with the `test-util` feature
+    /// has this.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same `bad_request`, `sandbox_login_not_enabled`, or
+    /// `sandbox_login_refused` errors as session creation.
+    #[cfg(feature = "test-util")]
+    pub fn select_login_for_recipe(
+        dir: &Path,
+        explicit: Option<&str>,
+        recipe: &crate::agent::host::SandboxRecipe,
+    ) -> Result<String, ProtocolError> {
+        login::select_for_recipe(dir, explicit, recipe).map(|selected| selected.name)
+    }
+
     /// The sandbox that keeps its files as `config` says.
     #[must_use]
     pub fn new(config: SandboxHostConfig) -> Self {

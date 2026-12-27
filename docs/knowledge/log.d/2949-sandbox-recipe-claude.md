@@ -14,4 +14,4 @@ command, environment, launch hook contribution (`private_dir =
 reference validation (preserving the first launch identity against nested
 reports). Added the `[sandbox]` recipe to `runtime-packages/claude` (bumped to
 `2.6.0`). `session_new_sandbox_supported` remains `false` and the store schema
-stays at `26`.
+stays at `27` (unchanged from `main`).

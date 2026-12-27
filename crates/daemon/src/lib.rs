@@ -71,6 +71,8 @@ pub mod worktree;
 pub use checkout_trust::{CheckoutReadStep, TOTAL_DEADLINE as CHECKOUT_TRUST_DEADLINE};
 pub use error::DaemonError;
 pub use paths::Paths;
+#[cfg(feature = "test-util")]
+pub use session::sandbox_create::test_util as sandbox_recipe_test_util;
 
 /// Daemon build version (from Cargo). Reported by `daemon.health`.
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");

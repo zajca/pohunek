@@ -182,7 +182,17 @@ pub fn write_guest_files_under(
         }
         let file_flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let file_mode = Mode::from_raw_mode(file.mode);
+        let file_mode = match file.mode {
+            0o400 => Mode::RUSR,
+            0o500 => Mode::RUSR | Mode::XUSR,
+            0o600 => Mode::RUSR | Mode::WUSR,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsupported guest file mode {other:#o}"),
+                ));
+            }
+        };
         let fd = openat(&dir_fd, file_name, file_flags, file_mode)
             .map_err(|errno| io::Error::from_raw_os_error(errno.raw_os_error()))?;
         let mut out = std::fs::File::from(fd);

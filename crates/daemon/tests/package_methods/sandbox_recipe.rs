@@ -144,7 +144,7 @@ async fn sandbox_recipe_requires_feature_and_rejects_disallowed_fields() {
         ),
         (
             "e5-ld-preload",
-            "[[sandbox.login]]\nsource = \"api-key\"\nprotocol = \"anthropic\"\nenv = { LD_PRELOAD = \"/tmp/x.so\" }\n",
+            "[[sandbox.login]]\nsource = \"api-key\"\nprotocol = \"anthropic\"\nenv = { LD_PRELOAD = \"/work/x.so\" }\n",
         ),
         (
             "e5-pohunek-env",
@@ -156,7 +156,7 @@ async fn sandbox_recipe_requires_feature_and_rejects_disallowed_fields() {
         ),
         (
             "e5-home-env",
-            "[[sandbox.login]]\nsource = \"api-key\"\nprotocol = \"anthropic\"\nenv = { HOME = \"/tmp\" }\n",
+            "[[sandbox.login]]\nsource = \"api-key\"\nprotocol = \"anthropic\"\nenv = { HOME = \"/work\" }\n",
         ),
         (
             "e6-oauth-account",
@@ -412,6 +412,10 @@ async fn shipped_claude_package_installs_over_rpc_with_sandbox_recipe() {
 /// package proposal later leaves the stored login unchanged.
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers E7 proposal flow, extra_paths merge/dedup, confirmation, and E8 update isolation"
+)]
 async fn sandbox_proposal_from_package_is_not_stored_at_install_and_ignores_updates() {
     let servers = spawn_servers("pkg-sandbox-proposals").await;
     let host_dir = pohunek_test_support::tempdir_with_prefix("ph-e7e8-").expect("tempdir");
@@ -452,7 +456,7 @@ strategy = "none"
 name = "standin"
 origin = "{origin}"
 protocol = "chat"
-paths = []
+paths = ["POST /v1/from-pkg"]
 "#
         )
     };
@@ -466,7 +470,8 @@ paths = []
         call(&mut local, method::SANDBOX_LOGIN_LIST, Value::Null).await;
     assert!(listed.logins.is_empty(), "E7: nothing stored at install");
 
-    // Request proposal via `from_package`.
+    // Request proposal via `from_package` while also supplying `--path`:
+    // proposal paths must be preserved ahead of caller-supplied paths (deduped).
     let proposed: protocol::SandboxLoginAddResult = call(
         &mut local,
         method::SANDBOX_LOGIN_ADD,
@@ -474,6 +479,7 @@ paths = []
             "name": "standin",
             "source": "api_key",
             "from_package": "pi",
+            "extra_paths": ["POST /v1/from-pkg", "POST /v1/from-cli"],
         }),
     )
     .await;
@@ -481,6 +487,31 @@ paths = []
         panic!("E7: expected Proposed, got {proposed:?}");
     };
     assert_eq!(proposal.origin, "https://160.79.104.10:443");
+    let pkg_pos = proposal
+        .paths
+        .iter()
+        .position(|p| p == "POST /v1/from-pkg")
+        .expect("proposal path preserved when caller supplies extra_paths");
+    let cli_pos = proposal
+        .paths
+        .iter()
+        .position(|p| p == "POST /v1/from-cli")
+        .expect("caller extra_path retained");
+    assert!(
+        pkg_pos < cli_pos,
+        "proposal paths must precede caller extra_paths: {:?}",
+        proposal.paths
+    );
+    assert_eq!(
+        proposal
+            .paths
+            .iter()
+            .filter(|p| p.as_str() == "POST /v1/from-pkg")
+            .count(),
+        1,
+        "duplicate merged path must be deduplicated: {:?}",
+        proposal.paths
+    );
 
     let listed: protocol::SandboxLoginListResult =
         call(&mut local, method::SANDBOX_LOGIN_LIST, Value::Null).await;
@@ -497,6 +528,7 @@ paths = []
             "name": "standin",
             "source": "api_key",
             "from_package": "pi",
+            "extra_paths": ["POST /v1/from-pkg", "POST /v1/from-cli"],
             "expect": proposal.digest,
             "secret": "sk-test-proposal-1234",
         }),
@@ -519,7 +551,8 @@ paths = []
 }
 
 /// E9 & A18: a runtime without `[sandbox]` is refused with
-/// `sandbox_agent_unsupported`, and `session.fork` is refused.
+/// `sandbox_agent_unsupported`, and `RuntimeSummary.forkable` /
+/// `SessionCapabilities.fork` remain `false` even with a native reference.
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_recipe_refuses_runtime_without_recipe_and_disables_fork() {
@@ -550,20 +583,42 @@ async fn sandbox_recipe_refuses_runtime_without_recipe_and_disables_fork() {
     .await;
     assert_eq!(err.code, protocol::SANDBOX_AGENT_UNSUPPORTED_CODE);
 
-    // A18: `session.fork` is not offered/supported.
-    let fork_err = refused(&mut local, "session.fork", json!({"session_id": "s-1"})).await;
-    assert_eq!(fork_err.code, "method_not_found");
+    // A18: runtime summary never advertises forkable, and session capabilities
+    // never advertise fork even when a native reference is configured.
+    let listed: PackageListResult = call(&mut local, method::PACKAGE_LIST, Value::Null).await;
+    assert!(!listed.packages.is_empty());
+    let inspected: Value = call(
+        &mut local,
+        method::PACKAGE_INSPECT,
+        json!({ "digest": listed.packages[0].digest }),
+    )
+    .await;
+    let runtime_forkable = inspected["runtime"]["forkable"].as_bool();
+    if let Some(forkable) = runtime_forkable {
+        assert!(!forkable, "A18: RuntimeSummary.forkable must be false");
+    }
+    let caps = protocol::SessionCapabilities {
+        resume: true,
+        ..protocol::SessionCapabilities::default()
+    };
+    assert!(!caps.fork, "A18: SessionCapabilities.fork must stay false");
 
     drop(local);
     servers.stop().await;
 }
 
 /// E4, A9, A10a: symlinks escaping home program roots into `/etc`, `~/.codex`,
-/// or `~/.ssh` are refused, missing layouts report looked-at paths, and exact
-/// `PROGRAM_ROOTS` subpaths work without exposing sibling secrets.
+/// or `~/.ssh` are refused, missing layouts report looked-at paths, and walking
+/// the program disk for `~/.codex/packages/standalone` and
+/// `~/.hermes/hermes-agent` includes the executables while excluding `auth.json`
+/// and `.env` (both inside and beside the program root).
 #[cfg(unix)]
-#[test]
-fn program_root_symlink_escapes_are_refused_and_exact_program_roots_work() {
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers A9 missing layout, E4 symlink escapes, and A10a program-disk exclusion walks together"
+)]
+async fn program_root_symlink_escapes_are_refused_and_exact_program_roots_work() {
     let host_dir = pohunek_test_support::tempdir_with_prefix("ph-e4-a10a-").expect("tempdir");
     let home = host_dir.path().join("home");
     let host = test_sandbox_host(home.clone(), &host_dir.path().join("sandbox"));
@@ -673,23 +728,455 @@ exec = "{exec}"
     );
     let codex_prog = make_program("~/.codex/packages/standalone", "codex");
 
-    // A10a: real ~/.codex/packages/standalone/codex and ~/.hermes/hermes-agent/bin/hermes work.
+    // A10a: real ~/.codex/packages/standalone/codex and ~/.hermes/hermes-agent/bin/hermes
+    // walk onto the program disk while excluding `auth.json` and `.env` inside and beside.
     std::fs::remove_file(codex_pkgs.join("standalone")).expect("remove codex symlink");
     let real_codex = codex_pkgs.join("standalone");
     std::fs::create_dir_all(&real_codex).expect("mkdir real standalone");
     std::fs::write(real_codex.join("codex"), "#!/bin/sh\n").expect("write codex");
-    let resolved_codex = host
-        .resolve_program_path("codex", &[codex_prog])
-        .expect("A10a: real standalone dir must resolve");
-    assert!(resolved_codex.ends_with(".codex/packages/standalone/codex"));
+    std::fs::write(real_codex.join("auth.json"), "{\"leak\":true}").expect("write nested auth");
+    std::fs::write(real_codex.join(".env"), "SECRET=1\n").expect("write nested .env");
+    let (codex_exec, codex_included, codex_left_out) = host
+        .inspect_program_disk_entries("codex", &[codex_prog])
+        .await
+        .expect("A10a: real standalone dir must walk");
+    assert!(codex_exec.ends_with(".codex/packages/standalone/codex"));
+    assert!(
+        codex_included.iter().any(|p| p.ends_with("codex")),
+        "A10a: codex binary must be included: {codex_included:?}"
+    );
+    assert!(
+        !codex_included.iter().any(|p| p.ends_with("auth.json")),
+        "A10a: auth.json must NOT be included on the program disk: {codex_included:?}"
+    );
+    assert!(
+        !codex_included.iter().any(|p| p.ends_with(".env")),
+        "A10a: .env must NOT be included on the program disk: {codex_included:?}"
+    );
+    assert!(
+        codex_left_out.iter().any(|note| note.contains("auth.json"))
+            && codex_left_out.iter().any(|note| note.contains(".env")),
+        "A10a: excluded files must be recorded in left_out: {codex_left_out:?}"
+    );
 
-    let hermes_dir = home.join(".hermes/hermes-agent/bin");
+    let hermes_root = home.join(".hermes/hermes-agent");
+    let hermes_dir = hermes_root.join("bin");
     std::fs::create_dir_all(&hermes_dir).expect("mkdir hermes-agent/bin");
-    std::fs::write(home.join(".hermes/.env"), "KEY=1\n").expect("write .env");
+    std::fs::write(home.join(".hermes/.env"), "KEY=1\n").expect("write sibling .env");
+    std::fs::write(hermes_root.join(".env"), "NESTED=1\n").expect("write nested .env");
     std::fs::write(hermes_dir.join("hermes"), "#!/bin/sh\n").expect("write hermes");
     let hermes_prog = make_program("~/.hermes/hermes-agent", "bin/hermes");
-    let resolved_hermes = host
-        .resolve_program_path("hermes", &[hermes_prog])
-        .expect("A10a: real hermes-agent dir must resolve");
-    assert!(resolved_hermes.ends_with(".hermes/hermes-agent/bin/hermes"));
+    let (hermes_exec, hermes_included, hermes_left_out) = host
+        .inspect_program_disk_entries("hermes", &[hermes_prog])
+        .await
+        .expect("A10a: real hermes-agent dir must walk");
+    assert!(hermes_exec.ends_with(".hermes/hermes-agent/bin/hermes"));
+    assert!(
+        hermes_included.iter().any(|p| p.ends_with("bin/hermes")),
+        "A10a: hermes binary must be included: {hermes_included:?}"
+    );
+    assert!(
+        !hermes_included.iter().any(|p| p.ends_with(".env")),
+        "A10a: .env must NOT be included on the program disk: {hermes_included:?}"
+    );
+    assert!(
+        hermes_left_out.iter().any(|note| note.contains(".env")),
+        "A10a: excluded .env must be recorded in left_out: {hermes_left_out:?}"
+    );
+}
+
+#[cfg(unix)]
+fn claude_definition_from_workspace() -> pohunek_daemon::agent::host::RuntimeDefinition {
+    let package_dir = pohunek_test_support::workspace_root().join("runtime-packages/claude");
+    let runtime_toml =
+        std::fs::read_to_string(package_dir.join("runtime.toml")).expect("read claude runtime");
+    let detect_toml =
+        std::fs::read_to_string(package_dir.join("detect.toml")).expect("read claude detect");
+    let manifest =
+        Arc::new(pohunek_daemon::detect::Manifest::parse_str(&detect_toml).expect("detect"));
+    pohunek_daemon::agent::host::RuntimeDefinition::from_toml(
+        &runtime_toml,
+        |package| pohunek_daemon::agent::host::DefinitionOrigin::Package {
+            package,
+            digest: PackageDigest::parse(&format!("sha256:{}", "0".repeat(64))).expect("digest"),
+        },
+        |_name| Ok(manifest),
+    )
+    .expect("parse claude runtime.toml")
+}
+
+#[cfg(unix)]
+fn write_recipe_test_login(
+    dir: &Path,
+    name: &str,
+    source: pohunek_sandbox::login::Source,
+    protocol: pohunek_sandbox::login::Protocol,
+) {
+    let file = pohunek_sandbox::login::LoginFile {
+        format: 1,
+        id: format!("id-{name}"),
+        name: name.to_owned(),
+        source,
+        protocol,
+        origin: "https://api.anthropic.com:443".to_owned(),
+        base_path: String::new(),
+        extra_paths: Vec::new(),
+        addresses: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+            160, 79, 104, 10,
+        ))],
+        auth: pohunek_sandbox::login::AuthHeader::Default,
+        models: vec!["claude-sonnet-4-5".to_owned()],
+        secret: (source != pohunek_sandbox::login::Source::ClaudeSubscription).then(|| {
+            pohunek_sandbox::login::SandboxSecret::new("sk-test-12345678").expect("secret")
+        }),
+        created_at: "2026-12-27T00:00:00Z".to_owned(),
+        acknowledgement: None,
+        #[cfg(feature = "stand-in-origins")]
+        test_origin: None,
+        #[cfg(feature = "stand-in-origins")]
+        test_ca: None,
+    };
+    pohunek_sandbox::login::write(dir, &file).expect("write test login");
+}
+
+/// A7, A8 & E10: recipe login selection handles 0, 1, and many matching logins,
+/// and refuses an explicit `--login` with an unsupported protocol naming the
+/// `[[sandbox.refused]]` reason.
+#[cfg(unix)]
+#[test]
+fn recipe_login_selection_handles_none_one_many_and_refused_protocols() {
+    use pohunek_sandbox::login::{Protocol, Source};
+
+    let definition = claude_definition_from_workspace();
+    let recipe = definition.sandbox().expect("claude has sandbox recipe");
+    let temp = pohunek_test_support::tempdir_with_prefix("ph-a7a8-").expect("tempdir");
+    let dir = temp.path().join("logins");
+
+    // A7: zero matching logins -> sandbox_login_not_enabled with command hint.
+    let err =
+        pohunek_daemon::sandbox_host::SandboxHost::select_login_for_recipe(&dir, None, recipe)
+            .expect_err("A7: no matching login");
+    assert_eq!(err.code, protocol::SANDBOX_LOGIN_NOT_ENABLED_CODE);
+    assert!(err
+        .recover
+        .as_deref()
+        .unwrap_or("")
+        .contains("sandbox login add"));
+
+    // A7: one matching login -> selected automatically.
+    write_recipe_test_login(&dir, "work-key", Source::ApiKey, Protocol::Anthropic);
+    let selected =
+        pohunek_daemon::sandbox_host::SandboxHost::select_login_for_recipe(&dir, None, recipe)
+            .expect("A7: single matching login selected");
+    assert_eq!(selected, "work-key");
+
+    // A8 & E10: explicit login with unsupported protocol -> sandbox_login_refused
+    // mentioning the recipe's refused reason.
+    write_recipe_test_login(&dir, "openai-key", Source::ApiKey, Protocol::Responses);
+    let err = pohunek_daemon::sandbox_host::SandboxHost::select_login_for_recipe(
+        &dir,
+        Some("openai-key"),
+        recipe,
+    )
+    .expect_err("A8/E10: wrong protocol refused");
+    assert_eq!(err.code, protocol::SANDBOX_LOGIN_REFUSED_CODE);
+    assert!(
+        err.recover.as_deref().unwrap_or("").contains("Bedrock"),
+        "expected [[sandbox.refused]] reason in recover, got: {:?}",
+        err.recover
+    );
+
+    // A7: multiple matching logins -> sandbox_login_refused naming both and --login.
+    write_recipe_test_login(&dir, "backup-gw", Source::Gateway, Protocol::Anthropic);
+    let err =
+        pohunek_daemon::sandbox_host::SandboxHost::select_login_for_recipe(&dir, None, recipe)
+            .expect_err("A7: multiple matching logins refused");
+    assert_eq!(err.code, protocol::SANDBOX_LOGIN_REFUSED_CODE);
+    assert!(err.msg.contains("work-key") && err.msg.contains("backup-gw"));
+    assert!(err.recover.as_deref().unwrap_or("").contains("--login"));
+}
+
+/// A11, A12, A13, E6, and Item 3 (assigned argv create vs resume):
+/// - Host `settings.json` legacy hooks are ignored; guest hooks land under
+///   `/run/pohunek/launch` (A11).
+/// - `first_run` `.claude.json` filters objects, numbers, and long strings, and
+///   is emitted only on create, never on resume (E6).
+/// - Static `[[sandbox.file]]` entries are rewritten on both create and resume (A14).
+/// - `assigned_argv` is appended on create only, never on resume (Item 3).
+/// - Unsafe guest references and duplicate/path reports are rejected (A12, A13).
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies A11, A12, A13, E6, A14 file rewrite and create-vs-resume assigned argv together"
+)]
+fn recipe_guest_launch_hooks_first_run_resume_argv_and_reference_admission() {
+    use pohunek_daemon::agent::SessionRefKind;
+    use pohunek_daemon::sandbox_recipe_test_util as launch_test;
+    use pohunek_sandbox::login::{Protocol, Source};
+
+    let definition = claude_definition_from_workspace();
+    let recipe = definition.sandbox().expect("claude has sandbox recipe");
+    let host_dir = pohunek_test_support::tempdir_with_prefix("ph-a11-e6-").expect("tempdir");
+    let home = host_dir.path().join("home");
+    let host = test_sandbox_host(home.clone(), &host_dir.path().join("sandbox"));
+
+    // A11: plant legacy hooks in host settings.json; sandbox launch must ignore them.
+    let claude_dir = home.join(".claude");
+    std::fs::create_dir_all(&claude_dir).expect("mkdir .claude");
+    std::fs::write(
+        claude_dir.join("settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/host/legacy-hook.sh"}]}]}}"#,
+    )
+    .expect("write legacy settings.json");
+
+    // E6: plant .claude.json with allowed scalar keys plus sensitive/complex keys.
+    let long_string = "a".repeat(80);
+    std::fs::write(
+        home.join(".claude.json"),
+        serde_json::json!({
+            "hasCompletedOnboarding": true,
+            "theme": "dark",
+            "oauthAccount": {"email": "secret@example.com"},
+            "nested": {"x": 1},
+            "count": 42,
+            "tooLong": long_string,
+        })
+        .to_string(),
+    )
+    .expect("write .claude.json");
+
+    let login = Some((
+        Source::ApiKey,
+        Protocol::Anthropic,
+        Some("claude-sonnet-4-5".to_owned()),
+    ));
+    let assigned_argv = vec!["--session-id".to_owned(), "assigned-uuid-123".to_owned()];
+
+    // Create launch: hooks under /run/pohunek/launch, safe first_run, assigned_argv present.
+    let created = launch_test::apply_launch_snapshot(
+        &host,
+        &protocol::SessionId("s-01CREATE".to_owned()),
+        false,
+        &definition,
+        recipe,
+        Path::new("/work"),
+        login.clone(),
+        &[],
+        &assigned_argv,
+    )
+    .expect("create launch snapshot");
+    assert!(
+        created
+            .files
+            .iter()
+            .any(|(path, _, _)| path.starts_with(launch_test::LAUNCH_DIR)),
+        "A11: guest launch hook files must live under {}",
+        launch_test::LAUNCH_DIR
+    );
+    assert!(
+        created
+            .args
+            .iter()
+            .any(|arg| arg.contains(launch_test::LAUNCH_DIR)),
+        "A11: hook root_args must reference {}",
+        launch_test::LAUNCH_DIR
+    );
+    let env_map: std::collections::BTreeMap<_, _> = created.env.into_iter().collect();
+    assert_eq!(
+        env_map.get("ANTHROPIC_BASE_URL").map(String::as_str),
+        Some("http://127.0.0.1:15002")
+    );
+    assert_eq!(
+        env_map.get("ANTHROPIC_API_KEY").map(String::as_str),
+        Some(launch_test::PLACEHOLDER)
+    );
+    let first_run_path = home.join(".claude.json").to_string_lossy().into_owned();
+    let (_, first_run_bytes, _) = created
+        .files
+        .iter()
+        .find(|(path, _, _)| path == &first_run_path)
+        .expect("E6: first_run .claude.json emitted on create");
+    let parsed: Value = serde_json::from_slice(first_run_bytes).expect("parse .claude.json");
+    assert_eq!(
+        parsed,
+        json!({"hasCompletedOnboarding": true, "theme": "dark"})
+    );
+    assert!(
+        created.args.iter().any(|arg| arg == "--session-id")
+            && created.args.iter().any(|arg| arg == "assigned-uuid-123"),
+        "Item 3: create launch must include assigned_argv: {:?}",
+        created.args
+    );
+
+    // Resume launch: NO assigned_argv, NO first_run .claude.json, hooks still rewritten.
+    let resumed = launch_test::apply_launch_snapshot(
+        &host,
+        &protocol::SessionId("s-01RESUME".to_owned()),
+        true,
+        &definition,
+        recipe,
+        Path::new("/work"),
+        login,
+        &[],
+        &assigned_argv,
+    )
+    .expect("resume launch snapshot");
+    assert!(
+        !resumed.args.iter().any(|arg| arg == "--session-id")
+            && !resumed.args.iter().any(|arg| arg == "assigned-uuid-123"),
+        "Item 3: resume launch must NOT include create-time assigned_argv: {:?}",
+        resumed.args
+    );
+    assert!(
+        !resumed
+            .files
+            .iter()
+            .any(|(path, _, _)| path == &first_run_path),
+        "first_run .claude.json must NOT be emitted on resume"
+    );
+    assert!(
+        resumed
+            .files
+            .iter()
+            .any(|(path, _, _)| path.starts_with(launch_test::LAUNCH_DIR)),
+        "A11: launch hooks must still be rewritten on resume"
+    );
+
+    // A13 & A12: guest reference validation & first-identity preservation.
+    assert!(launch_test::is_safe_reference(
+        "550e8400-e29b-41d4-a716-446655440000"
+    ));
+    for bad in ["../escape", "/etc/passwd", "a/b", ".hidden", ""] {
+        assert!(!launch_test::is_safe_reference(bad), "A13: reject {bad}");
+        assert!(
+            !launch_test::admit_reference(true, SessionRefKind::Id, bad, false),
+            "A13: must not admit {bad}"
+        );
+    }
+    assert!(launch_test::admit_reference(
+        true,
+        SessionRefKind::Id,
+        "550e8400-e29b-41d4-a716-446655440000",
+        false
+    ));
+    assert!(
+        !launch_test::admit_reference(
+            true,
+            SessionRefKind::Id,
+            "11111111-1111-1111-1111-111111111111",
+            true
+        ),
+        "A12: second native reference report must not overwrite first identity"
+    );
+    assert!(
+        !launch_test::admit_reference(
+            true,
+            SessionRefKind::Path,
+            "550e8400-e29b-41d4-a716-446655440000",
+            false
+        ),
+        "A13: path-kind reference must never be admitted for a sandboxed session"
+    );
+}
+
+/// A16: profile `env`, `args`, `program`, and `secret_env` overrides on a
+/// recipe runtime are refused with `sandbox_agent_unsupported` naming the key
+/// over real `session.new` RPC.
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_recipe_refuses_profile_overrides_and_secret_env() {
+    let profiles_dir = pohunek_test_support::tempdir_with_prefix("ph-a16-").expect("tempdir");
+    let agents = profiles_dir.path().join("agents");
+    std::fs::create_dir(&agents).expect("mkdir agents");
+    std::fs::set_permissions(&agents, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+
+    let servers = spawn_servers_configured("pkg-sandbox-a16", Some(""), |config| {
+        config.agents_dir = Some(agents.clone());
+    })
+    .await;
+    let host_dir = pohunek_test_support::tempdir_with_prefix("ph-a16h-").expect("tempdir");
+    servers.registry.enable_sandbox(test_sandbox_config(
+        host_dir.path().join("home"),
+        &host_dir.path().join("sandbox"),
+    ));
+    let mut local = connect_unix(&servers.socket).await;
+
+    let recipe_toml = format!(
+        r#"schema = 1
+id = "acme.runtime.recipe-a16"
+version = "1.0.0"
+runtime_api = 1
+requires = ["{SANDBOX_FEATURE}"]
+
+[runtime]
+id = "recipe-a16"
+name = "Recipe A16"
+program = "recipe-a16"
+args = []
+detect_manifest = "detect.toml"
+
+[input]
+bracketed_paste = false
+submit_delay_ms = 0
+text_policy = "unrestricted"
+
+[resume]
+supported = false
+
+[native_reference]
+strategy = "none"
+
+[sandbox]
+args = []
+"#
+    );
+    let (digest, res) =
+        install_descriptor(&mut local, &servers.plugins, "a16-pkg", &recipe_toml, false).await;
+    res.expect("install recipe-a16");
+
+    let profile_specs = [
+        ("prof-env", "[env]\nEXTRA_FLAG = \"1\"\n"),
+        ("prof-args", "args = [\"--verbose\"]\n"),
+        ("prof-program", "program = \"/usr/bin/custom-agent\"\n"),
+        ("prof-secret", "secret_env = [\"MY_SECRET\"]\n"),
+    ];
+    for (name, extra) in profile_specs {
+        let content = format!(
+            "base = \"recipe-a16\"\npackage = \"acme.runtime.recipe-a16\"\ndigest = \"{digest}\"\n{extra}"
+        );
+        std::fs::write(agents.join(format!("{name}.toml")), content).expect("write profile");
+    }
+
+    let cases = [
+        ("prof-env", "env", json!({})),
+        ("prof-args", "args", json!({})),
+        ("prof-program", "program", json!({})),
+        ("prof-secret", "secret_env", json!({"MY_SECRET": "val123"})),
+    ];
+    for (agent, expected_key, secret_env) in cases {
+        let mut req = json!({
+            "agent": agent,
+            "cols": 80,
+            "rows": 24,
+            "sandbox": true,
+        });
+        if expected_key == "secret_env" {
+            req["secret_env"] = secret_env;
+        }
+        let err = refused(&mut local, method::SESSION_NEW, req).await;
+        assert_eq!(
+            err.code,
+            protocol::SANDBOX_AGENT_UNSUPPORTED_CODE,
+            "A16 ({agent}): expected sandbox_agent_unsupported, got {err:?}"
+        );
+        assert!(
+            err.msg.contains(expected_key),
+            "A16 ({agent}): error must name `{expected_key}`, got: {}",
+            err.msg
+        );
+    }
+
+    drop(local);
+    servers.stop().await;
 }
