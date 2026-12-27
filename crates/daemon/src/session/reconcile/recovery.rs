@@ -1121,6 +1121,15 @@ pub(super) fn apply_launch_identity(
             return Err("launch_identity_reference_mismatch");
         }
     }
+    // A12 & A13: for sandboxed sessions, accept only safe id references and
+    // preserve the first recorded launch identity.
+    if record.info.sandbox.is_some()
+        && (kind != SessionRefKind::Id
+            || !super::super::sandbox_create::is_safe_guest_reference(&native)
+            || record.info.native_session_id.is_some())
+    {
+        return Ok(false);
+    }
     binding.native_reference_provenance = NativeReferenceProvenance::Reported;
     match kind {
         SessionRefKind::Id => {
@@ -1342,6 +1351,15 @@ pub(super) fn adopt_worker_reference(
         sequence,
         crate::store::ReportTransport::Worker,
     ) {
+        return;
+    }
+    // A12 & A13: for sandboxed sessions, accept only safe id references and
+    // preserve the first recorded launch identity.
+    if record.info.sandbox.is_some()
+        && (kind != SessionRefKind::Id
+            || !super::super::sandbox_create::is_safe_guest_reference(native)
+            || record.info.native_session_id.is_some())
+    {
         return;
     }
     match kind {

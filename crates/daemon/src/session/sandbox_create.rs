@@ -8,29 +8,50 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
+use pohunek_sandbox::control::GuestFile;
 use pohunek_sandbox::egress::Policy;
+use pohunek_sandbox::login::Protocol;
 use pohunek_sandbox::{Checkout, ExtraRef};
 use pohunek_worker_protocol::{BaseEnv, SandboxLaunch};
 use protocol::{
     ErrorClass, ProtocolError, SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider,
     SessionId, SessionNewParams, SessionSandbox, SessionWarning, SessionWarningKind,
-    SANDBOX_AGENT_UNSUPPORTED_CODE, SANDBOX_UNAVAILABLE_CODE,
+    SANDBOX_AGENT_UNSUPPORTED_CODE, SANDBOX_LOGIN_REFUSED_CODE, SANDBOX_UNAVAILABLE_CODE,
 };
 
 use super::sandbox::refuse_head_as_branch;
 use super::target::TargetResolution;
 use super::{runtime_error, SessionRegistry};
+use crate::agent::host::{
+    RuntimeDefinition, SandboxBase, SandboxFirstRun, SandboxLoginRule, SandboxRecipe,
+    MAX_FIRST_RUN_VALUE_BYTES,
+};
 use crate::agent::ResolvedAgent;
+use crate::integration::launch_input::{FileKind, LaunchInputContext, LaunchKind};
 use crate::sandbox_host::{Budget, Work};
 use crate::store::ProjectRecord;
 use crate::worktree::{StartPoint, WorktreeRequest};
 
-/// The one runtime a sandboxed session runs.
+/// The built-in runtime that runs without a recipe.
 const SHELL_RUNTIME: &str = "shell";
 /// The shell of the root image, which a sandboxed `shell` session runs.
 pub(super) const GUEST_SHELL: &str = "/bin/bash";
 /// Where the root image keeps its programs.
 const GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Private guest directory where launch hook scripts and settings live.
+pub(super) const GUEST_LAUNCH_DIR: &str = "/run/pohunek/launch";
+/// Loopback port inside the guest forwarded to the host login proxy.
+pub(super) const GUEST_LOGIN_PORT: u16 = 15_002;
+/// Fixed non-secret placeholder handed to agents in place of a real credential.
+pub(super) const LOGIN_PLACEHOLDER: &str = "pohunek-proxy-placeholder";
+/// Longest host `first_run` JSON file read to extract safe scalar keys.
+const MAX_FIRST_RUN_FILE_BYTES: u64 = 1024 * 1024;
+/// Longest native conversation reference accepted from a guest hook report.
+const MAX_GUEST_REFERENCE_BYTES: usize = 128;
+/// Mode of rendered recipe and first-run files inside the guest home.
+const GUEST_DATA_MODE: u32 = 0o600;
+/// Mode of executable launch-hook scripts inside the guest.
+const GUEST_EXEC_MODE: u32 = 0o500;
 /// Most ignored entries of a checkout that a warning names.
 const MAX_NAMED_IGNORED: usize = 8;
 /// Host variables the guest gets, beside those whose name starts with
@@ -46,6 +67,22 @@ pub(super) struct SandboxStart {
     pub(super) info: SessionSandbox,
     /// What the worker starts.
     pub(super) launch: SandboxLaunch,
+    /// Guest executable path for a recipe agent; `None` runs [`GUEST_SHELL`].
+    pub(super) guest_program: Option<String>,
+    /// Launch arguments for a recipe agent; empty for `shell`.
+    pub(super) guest_args: Vec<String>,
+    /// Extra environment pairs for a recipe agent (recipe + launch hooks).
+    pub(super) guest_env: Vec<(String, String)>,
+    /// Login metadata selected for recipe rendering (never holds a secret).
+    pub(super) login_context: Option<SandboxLoginContext>,
+}
+
+/// Non-secret facts about the login chosen for a recipe launch.
+#[derive(Debug, Clone)]
+pub(super) struct SandboxLoginContext {
+    pub(super) source: pohunek_sandbox::login::Source,
+    pub(super) protocol: Protocol,
+    pub(super) model: Option<String>,
 }
 
 /// What a session's machine reaches, as `policy` allows it.
@@ -103,10 +140,12 @@ pub(super) fn guest_variables<'a>(
 }
 
 /// The environment of a sandboxed program: the allowed host variables of
-/// `base` and `launch`, and the guest's own paths.
+/// `base` and `launch`, the recipe and launch-hook pairs in `extra`, and the
+/// guest's own `PATH` and `SHELL`.
 pub(super) fn guest_environment(
     base: &BaseEnv,
     launch: &[(String, String)],
+    extra: &[(String, String)],
 ) -> BTreeMap<String, String> {
     let mut environment: BTreeMap<String, String> = guest_variables(base.iter())
         .into_iter()
@@ -116,9 +155,264 @@ pub(super) fn guest_environment(
                 .map(|(name, value)| (name.as_str(), value.as_str())),
         ))
         .collect();
+    for (name, value) in extra {
+        environment.insert(name.clone(), value.clone());
+    }
     environment.insert("PATH".to_owned(), GUEST_PATH.to_owned());
     environment.insert("SHELL".to_owned(), GUEST_SHELL.to_owned());
     environment
+}
+
+/// Whether `reference` reported by a guest hook matches a safe id format:
+/// never a path, never `..`, never used to open anything on the host.
+#[must_use]
+pub(super) fn is_safe_guest_reference(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_GUEST_REFERENCE_BYTES
+        && !value.starts_with('.')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// Expands the four recipe placeholders (`{base_url}`, `{placeholder}`,
+/// `{model}`, `{workdir}`) and leaves all other braces untouched.
+fn render_placeholders(
+    template: &str,
+    base_url: &str,
+    model: Option<&str>,
+    workdir: &Path,
+) -> String {
+    let mut rendered = template
+        .replace("{base_url}", base_url)
+        .replace("{placeholder}", LOGIN_PLACEHOLDER)
+        .replace("{workdir}", &workdir.to_string_lossy());
+    if let Some(model) = model {
+        rendered = rendered.replace("{model}", model);
+    }
+    rendered
+}
+
+/// The guest loopback base URL for `rule`.
+fn base_url_for(rule: &SandboxLoginRule, protocol: Protocol) -> String {
+    match rule.base() {
+        SandboxBase::Origin => format!("http://127.0.0.1:{GUEST_LOGIN_PORT}"),
+        SandboxBase::Api => format!(
+            "http://127.0.0.1:{GUEST_LOGIN_PORT}{}",
+            protocol.guest_prefix()
+        ),
+    }
+}
+
+/// Renders the environment pairs of a recipe's matching login rule.
+///
+/// # Errors
+///
+/// Returns `sandbox_login_refused` when no rule matches or when the rule needs
+/// `{model}` and the login has none.
+fn render_recipe_env(
+    recipe: &SandboxRecipe,
+    login: &SandboxLoginContext,
+    workdir: &Path,
+) -> Result<(Vec<(String, String)>, String), ProtocolError> {
+    let rule = recipe
+        .login_rule(login.source, login.protocol)
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ErrorClass::Daemon,
+                SANDBOX_LOGIN_REFUSED_CODE,
+                "the selected login does not match any [[sandbox.login]] rule",
+                Some("choose a login matching this agent's recipe with --login".to_owned()),
+            )
+        })?;
+    if rule.needs_model() && login.model.is_none() {
+        return Err(ProtocolError::new(
+            ErrorClass::Daemon,
+            SANDBOX_LOGIN_REFUSED_CODE,
+            "this agent's sandbox recipe requires {model}, but the login lists no model",
+            Some("re-add the login with --model <name>".to_owned()),
+        ));
+    }
+    let base_url = base_url_for(rule, login.protocol);
+    let env = rule
+        .env()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.clone(),
+                render_placeholders(value, &base_url, login.model.as_deref(), workdir),
+            )
+        })
+        .collect();
+    Ok((env, base_url))
+}
+
+/// Reads safe top-level scalar values (`bool` or plain printable ASCII string
+/// of at most [`MAX_FIRST_RUN_VALUE_BYTES`]) from a host JSON file without
+/// following symlinks.
+fn read_first_run_file(home: &Path, entry: &SandboxFirstRun) -> Option<GuestFile> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let host_path = home.join(entry.file());
+    let no_follow = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
+    let mut file = std::fs::File::options()
+        .read(true)
+        .custom_flags(no_follow)
+        .open(&host_path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_FIRST_RUN_FILE_BYTES {
+        return None;
+    }
+    let mut body = Vec::new();
+    file.read_to_end(&mut body).ok()?;
+    let serde_json::Value::Object(map) = serde_json::from_slice(&body).ok()? else {
+        return None;
+    };
+    let mut kept = serde_json::Map::new();
+    for key in entry.keys() {
+        let Some(value) = map.get(key) else { continue };
+        let allowed = match value {
+            serde_json::Value::Bool(_) => true,
+            serde_json::Value::String(text) => {
+                text.len() <= MAX_FIRST_RUN_VALUE_BYTES
+                    && text.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+            }
+            _ => false,
+        };
+        if allowed {
+            kept.insert(key.clone(), value.clone());
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&serde_json::Value::Object(kept)).ok()?;
+    Some(GuestFile {
+        path: host_path.to_string_lossy().into_owned(),
+        bytes,
+        mode: GUEST_DATA_MODE,
+    })
+}
+
+/// Resolves `{file:<name>}` placeholders inside `value` to the guest launch
+/// directory path.
+fn resolve_guest_file_placeholders(value: &str) -> String {
+    let mut out = value.to_owned();
+    while let Some(start) = out.find("{file:") {
+        let rest = &out[start + "{file:".len()..];
+        let Some(end) = rest.find('}') else { break };
+        let name = &rest[..end];
+        let replacement = Path::new(GUEST_LAUNCH_DIR)
+            .join(pohunek_platform::paths::launch_input_file_name(name))
+            .to_string_lossy()
+            .into_owned();
+        out.replace_range(start..start + "{file:".len() + end + 1, &replacement);
+    }
+    out
+}
+
+/// Builds the guest files, root launch arguments and environment pairs for one
+/// sandboxed agent launch (create or resume).
+///
+/// The launch hook contributor runs with `config_home = None` and
+/// `private_dir = /run/pohunek/launch`, so it never reads the owner's host
+/// settings or writes host launch-input files.
+///
+/// # Errors
+///
+/// Returns an error if the recipe login rule fails, a hook contributor refuses
+/// the launch, or a declared static guest file is missing or not UTF-8.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders hook contributor, static files, first_run keys and login env in one step"
+)]
+pub(super) fn build_guest_launch(
+    session_id: &SessionId,
+    kind: LaunchKind,
+    definition: &RuntimeDefinition,
+    recipe: &SandboxRecipe,
+    home: &Path,
+    login: Option<&SandboxLoginContext>,
+    workdir: &Path,
+    frozen_args: &[String],
+) -> Result<(Vec<GuestFile>, Vec<String>, Vec<(String, String)>), ProtocolError> {
+    let (mut env, base_url) = match login {
+        Some(login) => render_recipe_env(recipe, login, workdir)?,
+        None => (Vec::new(), format!("http://127.0.0.1:{GUEST_LOGIN_PORT}")),
+    };
+    let model = login.and_then(|login| login.model.as_deref());
+    let mut files = Vec::new();
+    let mut root_args = Vec::new();
+
+    if let Some(contributor) = crate::integration::launch_contributor(definition) {
+        let context = LaunchInputContext {
+            session_id,
+            kind,
+            // Never inspect the owner's host config home for a sandbox launch (A11).
+            config_home: None,
+            env: &env,
+            args: frozen_args,
+            private_dir: Path::new(GUEST_LAUNCH_DIR),
+            hook_trace_path: None,
+        };
+        let input = contributor.contribute(&context)?;
+        for file in input.files {
+            let mode = match file.kind {
+                FileKind::Executable => GUEST_EXEC_MODE,
+                FileKind::Data => GUEST_DATA_MODE,
+            };
+            let path = Path::new(GUEST_LAUNCH_DIR)
+                .join(pohunek_platform::paths::launch_input_file_name(&file.name))
+                .to_string_lossy()
+                .into_owned();
+            files.push(GuestFile {
+                path,
+                bytes: file.bytes,
+                mode,
+            });
+        }
+        for arg in input.root_args {
+            root_args.push(resolve_guest_file_placeholders(&arg));
+        }
+        for (name, value) in input.env {
+            env.push((name, resolve_guest_file_placeholders(&value)));
+        }
+    }
+
+    for entry in recipe.files() {
+        let raw = recipe.file_bytes(entry.source()).ok_or_else(|| {
+            unavailable(
+                &format!(
+                    "sandbox recipe file `{}` is missing from the loaded package",
+                    entry.source()
+                ),
+                "reinstall the runtime package",
+            )
+        })?;
+        let text = std::str::from_utf8(raw).map_err(|_err| {
+            unavailable(
+                &format!("sandbox recipe file `{}` is not UTF-8", entry.source()),
+                "fix the runtime package",
+            )
+        })?;
+        let rendered = render_placeholders(text, &base_url, model, workdir);
+        files.push(GuestFile {
+            path: home.join(entry.path()).to_string_lossy().into_owned(),
+            bytes: rendered.into_bytes(),
+            mode: GUEST_DATA_MODE,
+        });
+    }
+
+    for entry in recipe.first_run() {
+        if let Some(guest_file) = read_first_run_file(home, entry) {
+            files.push(guest_file);
+        }
+    }
+
+    Ok((files, root_args, env))
 }
 
 fn unavailable(message: impl Into<String>, remedy: &str) -> ProtocolError {
@@ -136,12 +430,12 @@ fn unavailable(message: impl Into<String>, remedy: &str) -> ProtocolError {
 ///
 /// Returns `sandbox_agent_unsupported`, naming what is not supported.
 pub(super) fn check_agent(
-    shell: bool,
+    supported: bool,
     secret_env: bool,
     profile_key: Option<&str>,
 ) -> Result<(), ProtocolError> {
-    let what = if !shell {
-        "an agent runtime".to_owned()
+    let what = if !supported {
+        "an agent runtime without a [sandbox] recipe".to_owned()
     } else if secret_env {
         "secret_env".to_owned()
     } else if let Some(key) = profile_key {
@@ -153,18 +447,19 @@ pub(super) fn check_agent(
         ErrorClass::Daemon,
         SANDBOX_AGENT_UNSUPPORTED_CODE,
         format!("a sandboxed session does not support {what}"),
-        Some("start a shell session in the sandbox".to_owned()),
+        Some("start a shell session or an agent with a [sandbox] recipe".to_owned()),
     ))
 }
 
-/// [`check_agent`] for a resolved agent.
+/// [`check_agent`] for a resolved agent: allows `shell` or any runtime with a
+/// `[sandbox]` recipe, while refusing `secret_env` and profile `env`,
+/// `program`, or `args` overrides (A16, E9).
 pub(super) fn check_agent_of(
     resolved: &ResolvedAgent,
     secret_env: bool,
 ) -> Result<(), ProtocolError> {
     let profile = resolved.profile.as_ref();
     let key = profile.and_then(|profile| {
-        // The guest runs its own shell, so none of these would take effect.
         if !profile.env.is_empty() {
             Some("env")
         } else if profile.program != resolved.definition.program().as_str() {
@@ -173,7 +468,9 @@ pub(super) fn check_agent_of(
             (!profile.args.is_empty()).then_some("args")
         }
     });
-    check_agent(resolved.base.as_str() == SHELL_RUNTIME, secret_env, key)
+    let supported =
+        resolved.base.as_str() == SHELL_RUNTIME || resolved.definition.sandbox().is_some();
+    check_agent(supported, secret_env, key)
 }
 
 /// Refuses a login for a session that does not run in a sandbox.
@@ -198,13 +495,14 @@ impl SessionRegistry {
         &self,
         id: &SessionId,
         params: &SessionNewParams,
+        resolved: &ResolvedAgent,
         fallback_cwd: PathBuf,
         search_path: &crate::runtime::SearchPath,
         ask_repo_hooks: bool,
         sandbox_budget: Option<Budget>,
     ) -> Result<TargetResolution, ProtocolError> {
         if params.sandbox {
-            self.sandbox_target(id, params, search_path, sandbox_budget)
+            self.sandbox_target(id, params, resolved, search_path, sandbox_budget)
                 .await
         } else {
             self.resolve_target(id, params, fallback_cwd, search_path, ask_repo_hooks)
@@ -279,6 +577,7 @@ impl SessionRegistry {
         &self,
         id: &SessionId,
         params: &SessionNewParams,
+        resolved: &ResolvedAgent,
         search_path: &crate::runtime::SearchPath,
         budget: Option<Budget>,
     ) -> Result<TargetResolution, ProtocolError> {
@@ -323,19 +622,57 @@ impl SessionRegistry {
         let path_of = self.worktree_manager()?;
         let path = path_of.worktree_path(&id.0, &repo, &branch)?;
         let checkout = guest_checkout(&git, &repo, &path, &branch, &start).await?;
-        let login = Self::sandbox_login_of(host.as_ref(), params.sandbox_login.as_deref())?;
-        let prepared = host
-            .prepare_with_budget(
-                &id.0,
-                &Work {
-                    git: git.clone(),
-                    repository: repo.clone(),
-                    checkout,
-                },
-                login.clone(),
-                budget.unwrap_or_else(|| host.start_budget()),
-            )
-            .await?;
+        let recipe = resolved.definition.sandbox();
+        let (login_name, login_use, login_context) = match recipe {
+            Some(recipe) => {
+                let selected = crate::sandbox_host::login::select_for_recipe(
+                    &host.logins_dir(),
+                    params.sandbox_login.as_deref(),
+                    recipe,
+                )?;
+                let context = SandboxLoginContext {
+                    source: selected.login_use.source,
+                    protocol: selected.login_use.protocol,
+                    model: selected.model,
+                };
+                (Some(selected.name), Some(selected.login_use), Some(context))
+            }
+            None => {
+                let login = Self::sandbox_login_of(host.as_ref(), params.sandbox_login.as_deref())?;
+                (params.sandbox_login.clone(), login, None)
+            }
+        };
+        let budget = budget.unwrap_or_else(|| host.start_budget());
+        let prepared = match recipe {
+            Some(recipe) => {
+                host.prepare_agent_with_budget(
+                    &id.0,
+                    &Work {
+                        git: git.clone(),
+                        repository: repo.clone(),
+                        checkout,
+                    },
+                    login_use,
+                    resolved.definition.runtime_id().as_str(),
+                    recipe.programs(),
+                    budget,
+                )
+                .await?
+            }
+            None => {
+                host.prepare_with_budget(
+                    &id.0,
+                    &Work {
+                        git: git.clone(),
+                        repository: repo.clone(),
+                        checkout,
+                    },
+                    login_use,
+                    budget,
+                )
+                .await?
+            }
+        };
         let mut warnings = start.warnings.clone();
         warnings.extend(outside.map(|message| SessionWarning {
             kind: SessionWarningKind::UncommittedOutside,
@@ -356,6 +693,9 @@ impl SessionRegistry {
             .map_err(|_join_error| {
                 runtime_error("git_failed", "releasing the fetched refs panicked")
             })?;
+        let guest_program = prepared
+            .guest_program
+            .map(|program| program.to_string_lossy().into_owned());
         Ok(TargetResolution {
             launch_cwd: path,
             repo: Some(repo),
@@ -373,12 +713,16 @@ impl SessionRegistry {
                     image: prepared.image,
                     base_commit: commit,
                     branch,
-                    login: params.sandbox_login.clone(),
+                    login: login_name,
                     // The record says what the machine the plan describes
                     // reaches, not what the host's default is.
                     ..pending(network_of(host.policy()))
                 },
                 launch: prepared.launch,
+                guest_program,
+                guest_args: Vec::new(),
+                guest_env: Vec::new(),
+                login_context,
             })),
         })
     }

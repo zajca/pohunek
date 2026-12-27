@@ -4012,8 +4012,11 @@ impl SessionRegistry {
             .profile
             .as_ref()
             .map_or(&[][..], |profile| profile.env.as_slice());
-        let validated_program =
-            self.validated_create_program(&resolved, profile_env, &search_path)?;
+        let validated_program = if params.sandbox && resolved.definition.sandbox().is_some() {
+            None
+        } else {
+            self.validated_create_program(&resolved, profile_env, &search_path)?
+        };
         // Fallback launch dir for a no-project (plain shell) session: the CLI's
         // own cwd for a local session, else the daemon's. A resolved project
         // overrides this with its checkout (or worktree) path.
@@ -5003,6 +5006,7 @@ impl SessionRegistry {
             .target_of(
                 &id,
                 &params,
+                &resolved,
                 fallback_cwd,
                 search_path,
                 ask_repo_hooks,
@@ -5016,34 +5020,42 @@ impl SessionRegistry {
                 fetched_ref = target.fetched_ref.take();
                 #[cfg(test)]
                 self.hold_bound_create(&id).await;
-                if let Err(error) = self
-                    .check_store_relocation(&resolved, &target.launch_cwd, search_path)
-                    .await
-                {
+                let relocation = if params.sandbox {
+                    Ok(())
+                } else {
+                    self.check_store_relocation(&resolved, &target.launch_cwd, search_path)
+                        .await
+                };
+                if let Err(error) = relocation {
                     Err(error)
                 } else {
                     let profile = resolved.profile.as_ref().map(|_| resolved.name.clone());
-                    target.warnings.extend(
-                        self.outdated_integration_warning(
-                            RuntimeRef::from(resolved.base.clone()),
-                            profile,
-                            search_path,
-                        )
-                        .await,
-                    );
+                    if !params.sandbox {
+                        target.warnings.extend(
+                            self.outdated_integration_warning(
+                                RuntimeRef::from(resolved.base.clone()),
+                                profile,
+                                search_path,
+                            )
+                            .await,
+                        );
+                    }
                     // A forward-compatible untested release warns once at
                     // launch (#2917) and still launches.
                     if let Some(warning) = untested_version_warning(validated_program.as_ref()) {
                         target.warnings.push(warning);
                     }
-                    let trusted_args = self
-                        .trusted_checkout_args(
+                    let trusted_args = if params.sandbox {
+                        Vec::new()
+                    } else {
+                        self.trusted_checkout_args(
                             &resolved.definition,
                             &target.launch_cwd,
                             target.project_id.as_deref(),
                             search_path,
                         )
-                        .await;
+                        .await
+                    };
                     self.create_spec(
                         &id,
                         &params,
@@ -5590,23 +5602,61 @@ impl SessionRegistry {
             .profile
             .as_ref()
             .and_then(|profile| profile.manifest.clone());
+        let mut sandbox = sandbox;
         let name = validate_session_name(params.name.as_deref())?;
-        let inputs = self.launch_inputs(
-            &resolved.definition,
-            resolved
-                .profile
-                .as_ref()
-                .map_or(&[][..], |profile| profile.env.as_slice()),
-            base.clone(),
-            id,
-            LaunchSubject {
-                kind: LaunchKind::Create,
-                frozen_args: &snapshot.args,
-                name: name.as_deref(),
-                trusted_args,
-                search_path,
-            },
-        )?;
+        let inputs = if let (Some(start), Some(recipe)) =
+            (sandbox.as_deref_mut(), resolved.definition.sandbox())
+        {
+            let host = self.sandbox_host().ok_or_else(sandbox::not_startable)?;
+            let kind = match &create_request {
+                Some(_) => LaunchKind::Create,
+                None => LaunchKind::Resume,
+            };
+            let (guest_files, hook_root_args, guest_env) = sandbox_create::build_guest_launch(
+                id,
+                kind,
+                &resolved.definition,
+                recipe,
+                host.home(),
+                start.login_context.as_ref(),
+                &launch_cwd,
+                &snapshot.args,
+            )?;
+            host.write_guest_files(&id.0, &guest_files)?;
+            let mut guest_args = resolved.definition.default_args().to_vec();
+            guest_args.extend(recipe.args().iter().cloned());
+            guest_args.extend(hook_root_args);
+            start.guest_args = guest_args;
+            start.guest_env = guest_env;
+            launch_input::LaunchInputs {
+                env: LaunchEnv::default(),
+                root_args: Vec::new(),
+                worker_file: None,
+            }
+        } else if params.sandbox {
+            launch_input::LaunchInputs {
+                env: LaunchEnv::default(),
+                root_args: Vec::new(),
+                worker_file: None,
+            }
+        } else {
+            self.launch_inputs(
+                &resolved.definition,
+                resolved
+                    .profile
+                    .as_ref()
+                    .map_or(&[][..], |profile| profile.env.as_slice()),
+                base.clone(),
+                id,
+                LaunchSubject {
+                    kind: LaunchKind::Create,
+                    frozen_args: &snapshot.args,
+                    name: name.as_deref(),
+                    trusted_args,
+                    search_path,
+                },
+            )?
+        };
         // A slot never replaces a variable an earlier layer (descriptor,
         // `TMPDIR`, profile, contributor, handshake) already set.
         if let Some((slot, _)) = secret_env
@@ -5641,6 +5691,11 @@ impl SessionRegistry {
                 .map_or(&[][..], |(_, argv)| argv.as_slice()),
             params.input.clone(),
         )?;
+        if let (Some(start), true) = (sandbox.as_deref_mut(), plan.prompt_in_argv) {
+            if let Some(prompt_arg) = plan.command.args.last() {
+                start.guest_args.push(prompt_arg.clone());
+            }
+        }
         let spec = PtySessionSpec {
             id: id.clone(),
             registration: target::PtyRegistration::Create,
@@ -6039,6 +6094,27 @@ impl SessionRegistry {
             let Some(entry) = sessions.get_mut(&session_id) else {
                 return not_recorded;
             };
+            // A12 & A13: for sandboxed sessions, validate that the reported
+            // reference is a safe id (never a path or `..`) and preserve the
+            // first recorded launch identity when a nested process reports.
+            if entry.info.sandbox.is_some() {
+                if ref_kind != SessionRefKind::Id
+                    || !sandbox_create::is_safe_guest_reference(session_ref.value())
+                {
+                    debug!(
+                        session_id = %session_id.0,
+                        "guest native-id report failed safe id validation; ignoring"
+                    );
+                    return not_recorded;
+                }
+                if entry.info.native_session_id.is_some() {
+                    debug!(
+                        session_id = %session_id.0,
+                        "sandboxed session already recorded its launch identity; ignoring nested report"
+                    );
+                    return not_recorded;
+                }
+            }
             let current_runtime_matches = entry
                 .info
                 .runtime

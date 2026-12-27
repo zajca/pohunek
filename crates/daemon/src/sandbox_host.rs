@@ -645,6 +645,27 @@ impl SandboxHost {
         }
     }
 
+    /// Resolves the executable path of an agent recipe on this host without
+    /// rebuilding its program disk (used on resume).
+    ///
+    /// # Errors
+    ///
+    /// Returns `sandbox_agent_unsupported` when no allowed program layout
+    /// matches.
+    pub fn resolve_program_path(
+        &self,
+        runtime_id: &str,
+        programs: &[crate::agent::host::SandboxProgram],
+    ) -> Result<PathBuf, ProtocolError> {
+        let (_source, exec) = tools::resolve_program_layout(
+            &self.config.home,
+            std::slice::from_ref(&self.config.directory),
+            programs,
+        )
+        .map_err(|reason| tools::agent_unsupported(format!("{runtime_id}: {reason}")))?;
+        Ok(exec)
+    }
+
     /// Writes rendered hook and recipe files into the instance directory as
     /// `guest-files.json` (mode 0600). They never pass through
     /// `pohunek-sandbox host` or enter any jail.

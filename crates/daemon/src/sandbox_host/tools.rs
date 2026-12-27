@@ -1975,7 +1975,7 @@ fn refused_read(refusal: &str) -> ProtocolError {
     unavailable(refusal, "change `[sandbox] read` in the host configuration")
 }
 
-fn agent_unsupported(message: String) -> ProtocolError {
+pub(super) fn agent_unsupported(message: String) -> ProtocolError {
     ProtocolError::new(
         ErrorClass::Daemon,
         SANDBOX_AGENT_UNSUPPORTED_CODE,
@@ -1986,7 +1986,7 @@ fn agent_unsupported(message: String) -> ProtocolError {
 
 /// Resolves the first existing, policy-compliant program layout from
 /// `programs` under `home`.
-fn resolve_program_layout(
+pub(super) fn resolve_program_layout(
     home: &Path,
     private: &[PathBuf],
     programs: &[SandboxProgram],
