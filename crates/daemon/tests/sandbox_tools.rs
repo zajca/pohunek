@@ -2162,24 +2162,14 @@ done
         let id = session.id.clone();
         pohunek_test_support::wait::wait_until(&format!("activity {cmd}"), || async {
             let mut client = connect_unix(&socket).await;
-            let info: SessionInfo = call(
-                &mut client,
-                method::SESSION_INSPECT,
-                json!({"session_id": id}),
-            )
-            .await;
+            let info: SessionInfo = call(&mut client, method::SESSION_INSPECT, json!(id)).await;
             (info.activity == Some(expected_activity)).then_some(info)
         })
         .await;
     }
 
     // A5 & A18: inspect session, verify fork disabled and secret absent.
-    let inspected: SessionInfo = call(
-        &mut local,
-        method::SESSION_INSPECT,
-        json!({"session_id": session.id}),
-    )
-    .await;
+    let inspected: SessionInfo = call(&mut local, method::SESSION_INSPECT, json!(session.id)).await;
     assert!(!inspected.capabilities.fork, "A18: fork must stay false");
     assert_eq!(
         inspected
@@ -2201,18 +2191,8 @@ done
     );
 
     // Stop so the daemon imports the primary guest identity_report (A12).
-    let _: serde_json::Value = call(
-        &mut local,
-        method::SESSION_STOP,
-        json!({"session_id": session.id}),
-    )
-    .await;
-    let stopped: SessionInfo = call(
-        &mut local,
-        method::SESSION_INSPECT,
-        json!({"session_id": session.id}),
-    )
-    .await;
+    let _: serde_json::Value = call(&mut local, method::SESSION_STOP, json!(session.id)).await;
+    let stopped: SessionInfo = call(&mut local, method::SESSION_INSPECT, json!(session.id)).await;
     assert_eq!(
         stopped.native_session_id.as_deref(),
         Some(PRIMARY_REF),
@@ -2221,12 +2201,7 @@ done
 
     // A4, A11, A14 & E6: resume; recipe config and hooks must be rewritten,
     // first_run must NOT be rewritten, and args must carry --resume <ref>.
-    let _: serde_json::Value = call(
-        &mut local,
-        method::SESSION_RESUME,
-        json!({"session_id": session.id}),
-    )
-    .await;
+    let _: serde_json::Value = call(&mut local, method::SESSION_RESUME, json!(session.id)).await;
     let expected_resume_arg = format!("--resume {PRIMARY_REF}");
     let resume_needles = [
         expected_resume_arg.as_str(),
@@ -2260,18 +2235,9 @@ done
     .await;
 
     // Stop so guest exports uncommitted changes and daemon re-checks identity.
-    let _: serde_json::Value = call(
-        &mut local,
-        method::SESSION_STOP,
-        json!({"session_id": session.id}),
-    )
-    .await;
-    let after_nested: SessionInfo = call(
-        &mut local,
-        method::SESSION_INSPECT,
-        json!({"session_id": session.id}),
-    )
-    .await;
+    let _: serde_json::Value = call(&mut local, method::SESSION_STOP, json!(session.id)).await;
+    let after_nested: SessionInfo =
+        call(&mut local, method::SESSION_INSPECT, json!(session.id)).await;
     assert_eq!(
         after_nested.native_session_id.as_deref(),
         Some(PRIMARY_REF),
