@@ -40,3 +40,10 @@ pub use plan::{
     Artifact, ClaudeHandover, Digest, InstanceId, LoginUse, Plan, PlanError, VsockPort, MAX_CPUS,
     MAX_MEMORY_MIB, MIN_MEMORY_MIB,
 };
+
+/// Keeps build-time feature markers linked into the final binary so release
+/// checks can inspect shipped executables under link-time dead stripping.
+pub fn retain_build_markers() {
+    #[cfg(feature = "stand-in-origins")]
+    let _ = std::hint::black_box(login::STAND_IN_ORIGINS_MARKER);
+}

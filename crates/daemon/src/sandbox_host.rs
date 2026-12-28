@@ -237,7 +237,6 @@ impl SandboxHost {
     }
 
     /// [`SandboxHostConfig::idle_export_interval`].
-    #[cfg(feature = "test-util")]
     pub(crate) fn idle_export_interval(&self) -> std::time::Duration {
         self.config.idle_export_interval
     }

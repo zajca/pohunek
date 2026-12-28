@@ -295,10 +295,13 @@ fn completion_scripts_cover_active_commands_for_each_shell() {
             !script.contains("workflow"),
             "{shell} offers the removed workflow group"
         );
-        // Hidden while no release runs sandboxed sessions.
         assert!(
-            !script.contains("sandbox take") && !script.contains("sandbox__"),
-            "{shell} offers the hidden sandbox group"
+            script.contains("sandbox"),
+            "{shell} lacks the sandbox group"
+        );
+        assert!(
+            script.contains("discard-work"),
+            "{shell} lacks --discard-work"
         );
     }
 }
@@ -383,6 +386,7 @@ fn dynamic_completion_without_a_daemon_prints_nothing_and_starts_nothing() {
         ["pohunek", "attach", "local/"].as_slice(),
         // A later `session wait` target uses the same session completer.
         ["pohunek", "session", "wait", "s-1", "local/"].as_slice(),
+        ["pohunek", "sandbox", "take", "local/"].as_slice(),
         ["pohunek", "plugin", "inspect", "acme"].as_slice(),
     ] {
         let env = TestEnv::new().expect("create the hermetic test environment");

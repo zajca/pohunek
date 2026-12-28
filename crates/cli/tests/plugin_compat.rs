@@ -315,6 +315,8 @@ fn host_inspect_adds_only_the_two_optional_keys() {
             "session_claim_ownership_supported",
             "session_loss_groups_supported",
             "session_move_supported",
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            "session_new_sandbox_supported",
             "session_screen_links_supported",
             "session_search_supported",
             "subscribe_heartbeat",

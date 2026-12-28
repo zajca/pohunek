@@ -22,7 +22,7 @@ pub(super) async fn handle_status(request: &Request, sessions: &SessionRegistry)
             request,
             &SandboxStatus {
                 state: SandboxSetupState::Off,
-                what: Some("this release does not run sandboxed sessions".to_owned()),
+                what: Some("this host does not run sandboxed sessions".to_owned()),
                 remedy: None,
                 version: None,
                 downloads: Vec::new(),
@@ -63,7 +63,7 @@ pub(super) async fn handle_setup(request: &Request, state: &DaemonState) -> Resp
         return error_value(
             request,
             unavailable(
-                "this release does not run sandboxed sessions",
+                "this host does not run sandboxed sessions",
                 "start sessions without a sandbox",
             ),
         );
@@ -180,7 +180,7 @@ fn login_local_only(request: &Request, state: &DaemonState, command: &str) -> Op
 /// sandboxed session at all.
 fn sandbox_unavailable_for_login() -> ProtocolError {
     unavailable(
-        "this release does not run sandboxed sessions",
+        "this host does not run sandboxed sessions",
         "start sessions without a sandbox",
     )
 }

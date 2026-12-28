@@ -63,6 +63,9 @@ Current CLI and command surface:
 - `crates/cli/src/commands/host.rs`
 - `crates/cli/src/commands/integration.rs`
 - `crates/cli/src/commands/prompt.rs`
+- `crates/cli/src/commands/sandbox.rs`
+- `crates/cli/src/commands/sandbox_take.rs`
+- `crates/cli/src/commands/sandbox_login.rs`
 - `crates/cli/src/client.rs`
 - `crates/cli/src/target.rs`
 - `crates/cli/src/paths.rs`
@@ -676,6 +679,7 @@ Agent runtime and profile resolution:
 - `crates/session-worker/`
 - `crates/worker-protocol/`
 - `crates/sandbox/` — the provider contract, machine plan and bubblewrap jail of sandboxed sessions.
+- `crates/daemon/src/sandbox_host/` — the daemon-side sandbox host: configuration, setup, tool/image checks, login storage, and result import/export.
 - `crates/daemon/src/agent/mod.rs`
 - `crates/daemon/src/agent/launch_env.rs` — the redacting launch environment carrier.
 - `crates/native-session/src/native_launch.rs`

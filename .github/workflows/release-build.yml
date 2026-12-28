@@ -415,10 +415,18 @@ jobs:
                     echo "::error::$program is not statically linked"
                     exit 1
                   fi
+                  if grep -aFq 'pohunek-stand-in-origins' "$built"; then
+                    echo "::error::$program contains the stand-in-origins marker"
+                    exit 1
+                  fi
                   if [ "$TARGET" != x86_64-unknown-linux-musl ]; then
                     install -m 0755 "$built" "target/$TARGET/release/$program"
                   fi
                 done
+                if grep -aFq 'pohunek-stand-in-origins' "target/$TARGET/release/pohunekd"; then
+                  echo "::error::pohunekd contains the stand-in-origins marker"
+                  exit 1
+                fi
                 ;;
               *)
                 echo "::error::unsupported release component: $component"

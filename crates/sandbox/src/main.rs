@@ -25,6 +25,7 @@ const USAGE: &str =
      [--hook-socket <path>] [--confirm <path>] --cwd <directory> -- <program>...";
 
 fn main() -> ExitCode {
+    pohunek_sandbox::retain_build_markers();
     let mut arguments = std::env::args_os().skip(1);
     let parsed = match arguments.next() {
         Some(role) if role == "run" => parse_run(arguments),

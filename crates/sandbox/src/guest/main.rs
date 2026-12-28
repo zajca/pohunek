@@ -25,6 +25,7 @@ mod tools;
 mod user;
 
 fn main() -> std::process::ExitCode {
+    pohunek_sandbox::retain_build_markers();
     // The installer checks each program it copies by this answer, and a
     // workspace build has this program on every platform.
     if std::env::args_os()

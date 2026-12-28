@@ -298,12 +298,8 @@ impl fmt::Debug for Upstream {
 /// Placeholder rendered instead of a credential in `Debug` output.
 const REDACTED: &str = "<redacted>";
 
-/// Marker string compiled only into builds that allow stand-in origins.
-///
-/// The release build check looks for this marker to prove the shipped program
-/// carries no test-only origin override.
 #[cfg(feature = "stand-in-origins")]
-pub const STAND_IN_ORIGINS_MARKER: &str = "pohunek-stand-in-origins";
+pub use super::STAND_IN_ORIGINS_MARKER;
 
 impl Upstream {
     /// Builds an upstream target from one proxy configuration.

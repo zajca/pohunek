@@ -231,8 +231,6 @@ enum Commands {
     },
 
     /// Check and set up sandboxed sessions on this computer.
-    // Hidden while no release runs sandboxed sessions.
-    #[command(hide = true)]
     Sandbox {
         #[command(subcommand)]
         action: commands::sandbox::Action,
@@ -1055,12 +1053,11 @@ enum SessionAction {
         #[arg(long)]
         no_repo_hooks: bool,
         /// Run the session in a sandbox on this computer.
-        // Hidden while no release runs sandboxed sessions.
-        #[arg(long, hide = true)]
+        #[arg(long)]
         sandbox: bool,
         /// Sandbox login (registered with `pohunek sandbox login add`) the
         /// sandboxed session may use to reach its model provider.
-        #[arg(long, value_name = "NAME", requires = "sandbox", hide = true)]
+        #[arg(long, value_name = "NAME", requires = "sandbox")]
         login: Option<String>,
         /// Initial text to inject into the session after the PTY is spawned.
         #[arg(long, group = "initial_input")]
@@ -1203,8 +1200,7 @@ enum SessionAction {
         #[arg(long)]
         with_children: bool,
         /// Delete work of the session's sandbox that was not taken out.
-        // Hidden while no release runs sandboxed sessions.
-        #[arg(long, hide = true, conflicts_with = "with_children")]
+        #[arg(long, conflicts_with = "with_children")]
         discard_work: bool,
         /// Accept without a question the loss of newer work that only this
         /// copy of a moved session holds.

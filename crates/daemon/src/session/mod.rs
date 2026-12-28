@@ -992,7 +992,7 @@ struct SessionRegistryInner {
     /// classification is not committed yet. Retiring the job destroys the
     /// service manager's copy, so a repeated classification takes it from here.
     unrecorded_exits: loss_group::UnrecordedExits,
-    /// Filled only by a test build: no release runs sandboxed sessions.
+    /// Filled on `x86_64` Linux daemons and by tests; empty on other targets.
     sandbox: sandbox::Slot,
     pending_attaches: Mutex<HashMap<String, PendingAttach>>,
     active_attaches: Mutex<HashMap<String, ActiveAttach>>,
