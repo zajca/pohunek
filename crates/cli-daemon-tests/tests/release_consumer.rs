@@ -193,17 +193,15 @@ fn check_sandbox(host: &Host, inputs: &Inputs) {
         // R5: shipped daemon and sandbox helpers carry no `stand-in-origins` marker.
         for binary in ["pohunekd", "pohunek-sandbox", "pohunek-sandbox-guest"] {
             let path = inputs.bin_dir.join(binary);
-            if path.is_file() {
-                let bytes = std::fs::read(&path)
-                    .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-                assert!(
-                    !bytes
-                        .windows(b"pohunek-stand-in-origins".len())
-                        .any(|window| window == b"pohunek-stand-in-origins"),
-                    "{} contains the stand-in-origins marker",
-                    path.display()
-                );
-            }
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            assert!(
+                !bytes
+                    .windows(b"pohunek-stand-in-origins".len())
+                    .any(|window| window == b"pohunek-stand-in-origins"),
+                "{} contains the stand-in-origins marker",
+                path.display()
+            );
         }
     } else {
         // R4: other targets keep answering `off` and refuse `setup` and `--sandbox`.

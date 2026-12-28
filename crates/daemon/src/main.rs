@@ -197,6 +197,7 @@ fn main() -> ExitCode {
     // Before the runtime or any other thread exists, so every thread shares the bounded arenas.
     // SAFETY: first statement of `main`; no other thread exists.
     let _ = unsafe { pohunek_daemon::malloc::bound_arenas() };
+    pohunek_sandbox::retain_build_markers();
     // Declared before the runtime so it drops after it, on a return and while
     // a panic unwinds out of `block_on`: the log writer flushes last.
     let _flush_logs = FlushLogs;
