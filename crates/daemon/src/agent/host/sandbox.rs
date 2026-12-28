@@ -416,7 +416,8 @@ impl SandboxRecipe {
         rule.needs_model()
             || self.args.iter().any(|arg| arg.contains("{model}"))
             || self.files.iter().any(|entry| {
-                (entry.protocol().is_none() || entry.protocol() == rule.protocol())
+                (entry.protocol().is_none()
+                    || entry.protocol() == rule.protocol().or(Some(Protocol::Anthropic)))
                     && self.file_bytes(entry.source()).is_some_and(|bytes| {
                         std::str::from_utf8(bytes).is_ok_and(|text| text.contains("{model}"))
                     })

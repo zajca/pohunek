@@ -1570,6 +1570,9 @@ protocol = "chat"
 source = "api-key"
 protocol = "responses"
 
+[[sandbox.login]]
+source = "claude-subscription"
+
 [[sandbox.file]]
 path = ".a/cfg.yaml"
 source = "sandbox/chat.yaml"
@@ -1579,6 +1582,11 @@ protocol = "chat"
 path = ".a/cfg.yaml"
 source = "sandbox/responses.yaml"
 protocol = "responses"
+
+[[sandbox.file]]
+path = ".a/cfg.yaml"
+source = "sandbox/anthropic.yaml"
+protocol = "anthropic"
 "#,
     );
     let scoped_entries = [
@@ -1602,6 +1610,11 @@ protocol = "responses"
             executable: false,
             contents: b"base_url: \"{base_url}\"\n".to_vec(),
         },
+        ArchiveEntry {
+            path: "sandbox/anthropic.yaml".to_owned(),
+            executable: false,
+            contents: b"model: \"{model}\"\n".to_vec(),
+        },
     ];
     let scoped_digest =
         PackageDigest::parse(&format!("sha256:{}", "3".repeat(64))).expect("digest");
@@ -1621,6 +1634,12 @@ protocol = "responses"
             pohunek_sandbox::login::Protocol::Responses,
         )
         .expect("responses rule");
+    let sub_rule = scoped_recipe
+        .login_rule(
+            pohunek_sandbox::login::Source::ClaudeSubscription,
+            pohunek_sandbox::login::Protocol::Anthropic,
+        )
+        .expect("claude-subscription rule");
     assert!(
         scoped_recipe.needs_model(chat_rule),
         "chat file contains {{model}}"
@@ -1628,6 +1647,10 @@ protocol = "responses"
     assert!(
         !scoped_recipe.needs_model(responses_rule),
         "responses file does not contain {{model}}"
+    );
+    assert!(
+        scoped_recipe.needs_model(sub_rule),
+        "claude-subscription rule matches anthropic-scoped file containing {{model}}"
     );
 
     drop(local);
