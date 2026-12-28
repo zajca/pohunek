@@ -1042,6 +1042,25 @@ fn the_hooks_review_and_resume_directory_dialogs_are_blocked_from_the_screen() {
         Some(AgentActivity::Blocked)
     );
 
+    // At 30 columns Codex 0.180.0 wraps the plural hook count across two lines.
+    let plural_hooks_30 = dialog(&[
+        "  Hooks need review",
+        "  2 hooks are new or",
+        "  changed.",
+        "  Hooks can run outside the",
+        "  sandbox after you trust",
+        "  them.",
+        "› 1. Review hooks",
+        "  2. Trust all and continue",
+        "  3. Continue without trusting",
+        "     (hooks won't run)",
+        "  enter confirm · esc skip",
+    ]);
+    assert_eq!(
+        screen_activity(&definition, &plural_hooks_30, 30),
+        Some(AgentActivity::Blocked)
+    );
+
     // Moved cursor on the resume directory prompt stays blocked.
     let resume_moved = dialog(&[
         "  Working directory · resume",
