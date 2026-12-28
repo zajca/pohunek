@@ -1325,6 +1325,11 @@ async fn the_signed_hermes_package_is_selected_and_failed_installs_preserve_it()
             .is_some_and(|grace| grace > 0),
         "Hermes declares the grace a first start after install needs"
     );
+    // The `[sandbox]` recipe table exists only in the package, not v0.34.2.
+    assert!(
+        package.remove("sandbox").is_some_and(|v| v.is_table()),
+        "[sandbox] is declared"
+    );
     assert_eq!(package, strip_package_specific_fields(golden_descriptor));
 
     let package_manifest =
