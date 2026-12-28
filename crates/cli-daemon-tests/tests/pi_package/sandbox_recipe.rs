@@ -20,13 +20,18 @@ fn a_real_pi_loads_the_rendered_sandbox_files_and_login_args() {
     let root = pohunek_test_support::tempdir().expect("tempdir");
     let agent_dir = root.path().join(".pi/agent");
     fs::create_dir_all(&agent_dir).expect("mkdir agent dir");
+    let model_id = "pohunek-test-model";
     for entry in recipe.files() {
-        let bytes = recipe
+        let raw = recipe
             .file_bytes(entry.source())
             .expect("declared sandbox file bytes");
+        let text = std::str::from_utf8(raw).expect("UTF-8 sandbox file");
+        let rendered = text
+            .replace("{placeholder}", "pohunek-proxy-placeholder")
+            .replace("{model}", model_id);
         let dest = root.path().join(entry.path());
         fs::create_dir_all(dest.parent().expect("parent")).expect("mkdir parent");
-        fs::write(&dest, bytes).expect("write sandbox file");
+        fs::write(&dest, rendered).expect("write sandbox file");
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))
             .expect("chmod 0600 sandbox file");
     }
@@ -66,8 +71,8 @@ fn a_real_pi_loads_the_rendered_sandbox_files_and_login_args() {
             output.status
         );
         assert!(
-            stdout.contains(provider) || stderr.contains(provider),
-            "expected provider `{provider}` in pi --list-models output:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            stdout.contains(provider) && stdout.contains(model_id),
+            "expected provider `{provider}` and model `{model_id}` in pi --list-models output:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
     assert_eq!(
