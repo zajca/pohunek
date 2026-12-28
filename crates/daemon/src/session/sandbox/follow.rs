@@ -6,6 +6,7 @@
 // Rust guideline compliant 2026-12-23
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use protocol::{AgentActivity, AgentStateEvent, RuntimeState, SessionId, SessionInfo};
@@ -17,33 +18,41 @@ impl SessionRegistry {
     /// is on the session before anybody asks. What is missed is taken in when
     /// it is needed.
     pub(super) fn follow_sandboxed_sessions(&self) {
+        let Some(interval) = self.sandbox_host().map(|host| host.idle_export_interval()) else {
+            return;
+        };
         let mut events = self.subscribe();
-        let sessions = self.clone();
-        tokio::spawn(async move {
-            let Some(interval) = sessions
-                .sandbox_host()
-                .map(|host| host.idle_export_interval())
-            else {
-                return;
-            };
+        let cancel = self.background_token();
+        let weak = Arc::downgrade(&self.inner);
+        self.spawn_cooperative("sandbox_follow", async move {
             let mut asked: HashMap<SessionId, Instant> = HashMap::new();
             loop {
-                match events.recv().await {
+                let received = tokio::select! {
+                    () = cancel.cancelled() => return,
+                    received = events.recv() => received,
+                };
+                match received {
                     Ok(event) => {
+                        let Some(inner) = weak.upgrade() else {
+                            return;
+                        };
+                        let sessions = Self { inner };
                         if let Some(id) = ended_sandbox(&event) {
                             asked.remove(&id);
                             // An import can take minutes; other sessions'
                             // events do not wait for it.
-                            let sessions = sessions.clone();
-                            tokio::spawn(async move { sessions.take_in(&id).await });
+                            let importer = sessions.clone();
+                            sessions.spawn_transaction("sandbox_take_in", async move {
+                                importer.take_in(&id).await;
+                            });
                         } else if let Some(id) = gone_idle(&event) {
                             let due = asked.get(&id).is_none_or(|at| at.elapsed() >= interval);
                             if due && sessions.registered_with_sandbox(&id).await == Some(true) {
                                 asked.insert(id.clone(), Instant::now());
-                                let sessions = sessions.clone();
+                                let requester = sessions.clone();
                                 // Imported when someone looks, or at the end.
-                                tokio::spawn(async move {
-                                    sessions.request_sandbox_export(&id).await;
+                                sessions.spawn_background("sandbox_export_request", async move {
+                                    requester.request_sandbox_export(&id).await;
                                 });
                             }
                         }
