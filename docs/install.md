@@ -19,8 +19,8 @@ Daemon archives contain `pohunekd`, `pohunek-sessiond`, `pohunek`, and the
 `runtime-catalog-anchor.json`, the runtime-catalog trust anchor that the daemon
 reads from the directory of its executable. The CLI archive does not
 contain it. x86_64 Linux daemon archives also contain `pohunek-sandbox` and
-`pohunek-sandbox-guest`, statically linked programs of sandboxed sessions, which
-no release starts yet. A release daemon archive also carries a `runtime/` directory with
+`pohunek-sandbox-guest`, statically linked programs used by sandboxed sessions
+on `x86_64` Linux. A release daemon archive also carries a `runtime/` directory with
 the signed `runtime-catalog.json` and, for every Linux target and the
 Apple Silicon target, `runtime/packages/<runtime>.tar.zst` and
 `runtime/attestations/<runtime>-<target>.json`. The `MANIFEST` covers these files.

@@ -30,6 +30,7 @@ Start here:
   pinned upstream runtime releases are installed and verified from the
   compatibility locks and committed npm lockfiles.
 - [Setup](guides/setup.md), [project setup](guides/project-setup.md),
+  [sandboxed sessions](guides/sandboxed-sessions.md),
   [remote hosts](guides/remote-hosts.md), and the
   [Tailscale overlay](guides/tailscale.md)
   cover common configuration paths. The [onboarding guide](guides/onboarding.md)

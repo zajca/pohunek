@@ -110,8 +110,8 @@ The following invariants span both domains:
   active `HostShare` ceilings.
 - Treating direct-host execution under the daemon owner's Unix account as a
   hostile-workload sandbox. Isolating a hostile workload is the VM sandbox of
-  [#2920](https://github.com/zajca/pohunek/issues/2920), which no release runs
-  yet; see [Sandboxed sessions](#sandboxed-sessions).
+  [#2920](https://github.com/zajca/pohunek/issues/2920), enabled on `x86_64`
+  Linux; see [Sandboxed sessions](#sandboxed-sessions).
 - SSH bridging as the remote transport (direct overlay transport replaces it).
 - A cryptographic owner mesh: signed manifests and replicated mesh state.
 - In-tree provider adapters in the core path (shell-out instead).
@@ -2781,8 +2781,8 @@ a program that is given the hook directory cannot reach the control socket.
 A sandboxed generation runs `pohunek-sandbox run` as the worker's child. It
 starts a Firecracker microVM in a bubblewrap jail with no network card and no
 shared folder, a jailed `relay` that alone reads the guest, and, for a session
-with a network, a jailed `egress`. A sandboxed session runs such a generation;
-no release starts one.
+with a network, a jailed `egress`. A sandboxed session runs such a generation
+on `x86_64` Linux.
 
 The resolver validates the complete encoded daemon and worker socket paths,
 including the native terminator, before mutating the filesystem. It rejects an
@@ -3092,9 +3092,11 @@ A [sandboxed session](#sandboxed-sessions) is the isolated alternative.
 
 ### Sandboxed sessions
 
-A sandboxed session is built to run code its owner does not trust. It relies on
-an up-to-date host kernel and processor firmware. No release runs one: the
-daemon has no sandbox configuration and advertises no capability.
+A sandboxed session is built to run code you do not trust. It relies on an
+up-to-date host kernel and processor firmware. `x86_64` Linux daemons wire the
+sandbox host from `[sandbox]` in `service.toml` (with helper binaries resolved
+beside `pohunekd`) and advertise `session_new_sandbox_supported`; daemons on
+other targets (`aarch64` Linux, macOS) leave the slot empty and report `off`.
 
 Everything inside the guest is untrusted, the guest kernel included. The host
 holds these rules, each decided by the session's sandbox record and never by

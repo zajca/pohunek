@@ -621,8 +621,9 @@ in a sandbox, and otherwise what is missing and the one step that fixes it.
 `sandbox setup` downloads the released files the daemon names (about 232 MB),
 checks each against its SHA-256, hands them to the daemon and removes the
 downloads. It runs only on that computer: with a remote `--host` it refuses and
-names the command to run there. Both exit 0 only for a ready sandbox. No
-released daemon runs sandboxed sessions: it reports `off`.
+names the command to run there. Both exit 0 only for a ready sandbox. On `x86_64` Linux, the daemon enables
+sandbox support and reports `unavailable`, `not_set_up`, or `ready`; on other
+targets (`aarch64` Linux, macOS), the daemon reports `off`.
 
 Inside a sandbox `/tmp`, `/run` and `/dev/shm` are memory and empty after a
 stop. The checkout and the home stay on the session's disk, also where their
@@ -726,9 +727,9 @@ whichever client sends it; one started in a subdirectory starts at the root of
 the checkout and says so. A program that would start on the computer itself, a
 resume of an earlier session included, is refused with `sandbox_required`. A
 requirement that cannot be met refuses the start too and never falls back to the
-computer itself: on a daemon that runs no sandbox, which every released daemon
-is, or on a host that cannot run one, such a repository starts no session until
-the owner turns the requirement off. The refusal names that command.
+computer itself: on a daemon that runs no sandbox (such as `aarch64` Linux or
+macOS), or on a host that cannot run one, such a repository starts no session
+until the owner turns the requirement off. The refusal names that command.
 
 The repository's own hooks would run on the computer itself, so they do not run
 for such a project, also for a session that started earlier, and a warning says
