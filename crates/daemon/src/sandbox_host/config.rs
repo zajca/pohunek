@@ -18,7 +18,44 @@ use super::{MachineSize, SandboxHostConfig};
 /// Prefix that marks a read path as relative to the owner's home.
 const HOME_PREFIX: &str = "~/";
 
+/// Subdirectory under the daemon's data directory holding sandbox state, images,
+/// seeds, and logins.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SANDBOX_DIRECTORY: &str = "sandbox";
+
+/// Static helper binary names resolved beside the daemon executable.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SUPERVISOR_BINARY: &str = "pohunek-sandbox";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const GUEST_BINARY: &str = "pohunek-sandbox-guest";
+
+/// Shortest interval between idle export requests for a sandboxed session.
+///
+/// Balances how much uncommitted work a lost machine can lose against the cost
+/// of exporting the whole tree on each idle transition.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const DEFAULT_IDLE_EXPORT_INTERVAL: std::time::Duration = std::time::Duration::from_mins(5);
+
 impl SandboxHostConfig {
+    /// Builds the daemon's sandbox configuration from `service` (when running
+    /// natively) and resolves helper binaries beside the running daemon
+    /// executable.
+    ///
+    /// Returns `Some` only on `x86_64` Linux; every other target returns `None`
+    /// so the daemon leaves its sandbox slot empty and reports `off`.
+    #[must_use]
+    pub fn for_daemon(data_dir: &Path, service: Option<&ServiceConfig>) -> Option<Self> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            Some(daemon_config(data_dir, service))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = (data_dir, service);
+            None
+        }
+    }
+
     /// The configuration of a host, as the `[sandbox]` section of the service
     /// file says.
     ///
@@ -109,6 +146,58 @@ fn network_policy(settings: &SandboxSettings) -> Policy {
             ports: settings.ports.clone(),
             names: Some(settings.names.clone()),
         },
+    }
+}
+
+/// Builds the daemon's `x86_64` Linux sandbox host configuration from
+/// `service` (when present) and the helper binaries beside the running daemon.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn daemon_config(data_dir: &Path, service: Option<&ServiceConfig>) -> SandboxHostConfig {
+    use pohunek_service_config::{
+        DEFAULT_SANDBOX_CPUS, DEFAULT_SANDBOX_DISK_MIB, DEFAULT_SANDBOX_MEMORY_MIB,
+    };
+
+    let (supervisor, guest, mut config_error) = match std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        Some(dir) => (dir.join(SUPERVISOR_BINARY), dir.join(GUEST_BINARY), None),
+        None => (
+            PathBuf::new(),
+            PathBuf::new(),
+            Some("the daemon executable location is unknown".to_owned()),
+        ),
+    };
+    let home = if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
+        PathBuf::from(home)
+    } else {
+        if config_error.is_none() {
+            config_error = Some("HOME is not set".to_owned());
+        }
+        PathBuf::new()
+    };
+    let base = SandboxHostConfig {
+        directory: data_dir.join(SANDBOX_DIRECTORY),
+        supervisor,
+        guest,
+        machine: MachineSize {
+            cpus: u8::try_from(DEFAULT_SANDBOX_CPUS).expect("default sandbox CPUs fit in u8"),
+            memory_mib: DEFAULT_SANDBOX_MEMORY_MIB,
+            disk_mib: DEFAULT_SANDBOX_DISK_MIB,
+        },
+        idle_export_interval: DEFAULT_IDLE_EXPORT_INTERVAL,
+        home,
+        read: Vec::new(),
+        create_budget: super::DEFAULT_CREATE_BUDGET,
+        part_deadline: super::DEFAULT_PART_DEADLINE,
+        tool_spare_bytes: super::TOOL_SPARE_BYTES,
+        host_root: PathBuf::from("/"),
+        network: Policy::default(),
+        config_error,
+    };
+    match (service, base.config_error.is_some()) {
+        (Some(service), false) => SandboxHostConfig::from_service(base, service),
+        _ => base,
     }
 }
 

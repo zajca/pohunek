@@ -1,8 +1,7 @@
 //! What a daemon does on its own as a sandboxed session changes: it takes in
 //! what an ended program brought out and asks an idle one for an export.
 //!
-//! Compiled with the switch that turns sandboxed sessions on, which is all that
-//! starts it.
+//! Started when the daemon enables its sandbox host.
 
 // Rust guideline compliant 2026-12-23
 

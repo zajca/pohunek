@@ -1142,7 +1142,7 @@ async fn build_session_registry(
         ),
         live: None,
     };
-    let (supervision, supervisor): (SupervisionConfig, Arc<dyn WorkerLauncher>) = match mode {
+    let (supervision, supervisor, sandbox) = match mode {
         SupervisionMode::Native(path) => {
             let service = ServiceConfig::load(&path)?;
             warn_unknown_service_keys(&service, &path);
@@ -1179,6 +1179,10 @@ async fn build_session_registry(
                 service.version = service.active_version(),
                 "supervising workers as native jobs"
             );
+            let sandbox = pohunek_daemon::sandbox_host::SandboxHostConfig::for_daemon(
+                &paths.data_dir,
+                Some(&service),
+            );
             (
                 SupervisionConfig {
                     namespace: service.namespace(),
@@ -1199,6 +1203,7 @@ async fn build_session_registry(
                     memory_diagnostics: Some(memory_diagnostics),
                 },
                 supervisor,
+                sandbox,
             )
         }
         SupervisionMode::Subprocess => {
@@ -1219,6 +1224,9 @@ async fn build_session_registry(
                 service.namespace = %namespace,
                 "supervising workers as direct children (dev/test subprocess mode)"
             );
+            let launcher: Arc<dyn WorkerLauncher> = Arc::new(SubprocessWorkerLauncher::new());
+            let sandbox =
+                pohunek_daemon::sandbox_host::SandboxHostConfig::for_daemon(&paths.data_dir, None);
             (
                 SupervisionConfig {
                     namespace,
@@ -1241,12 +1249,16 @@ async fn build_session_registry(
                     memory: MemoryLimits::NONE,
                     memory_diagnostics: None,
                 },
-                Arc::new(SubprocessWorkerLauncher::new()),
+                launcher,
+                sandbox,
             )
         }
     };
     config.supervision = Some(supervision);
     let sessions = production_registry(config, supervisor)?;
+    if let Some(sandbox) = sandbox {
+        sessions.enable_sandbox(sandbox);
+    }
     Ok((sessions, plan, memory_runtime))
 }
 

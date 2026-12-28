@@ -22,7 +22,6 @@ use crate::sandbox_host::SandboxHost;
 use crate::sandbox_policy::Requirer;
 
 mod diff;
-#[cfg(feature = "test-util")]
 mod follow;
 mod remove;
 mod repository;
@@ -105,17 +104,12 @@ impl SessionRegistry {
     }
 
     /// Lets this registry set up and report the sandbox of `config`.
-    ///
-    /// Only a test build has this: neither a setting nor the environment turns
-    /// sandboxed sessions on in a release.
-    #[cfg(feature = "test-util")]
     pub fn enable_sandbox(&self, config: crate::sandbox_host::SandboxHostConfig) {
         self.enable_sandbox_host(Arc::new(SandboxHost::new(config)));
     }
 
     /// Lets this registry set up and report the given pre-configured sandbox
     /// host (for example one whose downloads are pinned to fixture files).
-    #[cfg(feature = "test-util")]
     pub fn enable_sandbox_host(&self, host: Arc<SandboxHost>) {
         // The first configuration stays.
         if self.inner.sandbox.set(host).is_ok() {
@@ -163,7 +157,7 @@ pub(super) fn admit(params: &SessionNewParams, sandboxes: bool) -> Result<(), Pr
         return Err(ProtocolError::new(
             ErrorClass::Daemon,
             SESSION_NEW_SANDBOX_UNSUPPORTED_CODE,
-            "sandboxed sessions are not available in this release",
+            "sandboxed sessions are not available on this host",
             Some("start the session without a sandbox".to_owned()),
         ));
     }
