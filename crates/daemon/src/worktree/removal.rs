@@ -51,6 +51,32 @@ impl<'a> From<&'a String> for PruneRequest<'a> {
     }
 }
 
+/// Outcome of [`WorktreeManager::cleanup_project_guarded`].
+#[derive(Debug, Default)]
+pub(crate) struct GuardedProjectPrune {
+    /// Removed count, skipped canonical paths, or the outside session that
+    /// refused the whole prune.
+    pub(crate) prune: ProjectPrune,
+    /// Sessions whose live use or arriving move skipped a worktree.
+    pub(crate) skipped_live: Vec<String>,
+    /// Sessions whose newer-work copy skipped a worktree.
+    pub(crate) skipped_newer: Vec<String>,
+}
+
+/// Decision returned right before [`WorktreeManager::cleanup_project_guarded`]
+/// starts removing one worktree.
+#[derive(Debug)]
+pub(crate) enum PruneClaim<G> {
+    /// Removal may proceed while holding the returned guard.
+    Remove(G),
+    /// A live session or arriving move keeps the worktree; carries that
+    /// session's id.
+    SkipLive(String),
+    /// A copy that may hold newer work keeps the worktree; carries that
+    /// session's id.
+    SkipNewerWork(String),
+}
+
 /// What [`WorktreeManager::remove_one`] did with a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RemoveOne {
@@ -98,6 +124,13 @@ impl WorktreeManager {
     ///
     /// Only the binding-store read/write can fail with a [`ProtocolError`]; git
     /// failures are non-fatal.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept for worktree unit tests; production callers use cleanup_project_guarded"
+        )
+    )]
     pub(crate) fn cleanup_project<'a>(
         &self,
         request: impl Into<PruneRequest<'a>>,
@@ -105,6 +138,31 @@ impl WorktreeManager {
         search_path: &crate::runtime::SearchPath,
         warnings: &mut Vec<SessionWarning>,
     ) -> Result<ProjectPrune, ProtocolError> {
+        self.cleanup_project_guarded(request, search_path, warnings, |_bindings, canonical| {
+            if skip.contains(canonical) {
+                PruneClaim::SkipLive(String::new())
+            } else {
+                PruneClaim::Remove(())
+            }
+        })
+        .map(|outcome| outcome.prune)
+    }
+
+    /// Variant of [`Self::cleanup_project`] that decides whether to remove or
+    /// skip each owned worktree immediately before removal starts, holding the
+    /// returned guard until the checkout and its binding are gone.
+    ///
+    /// # Errors
+    ///
+    /// Only the binding-store read/write can fail with a [`ProtocolError`]; git
+    /// failures are non-fatal.
+    pub(crate) fn cleanup_project_guarded<'a, G>(
+        &self,
+        request: impl Into<PruneRequest<'a>>,
+        search_path: &crate::runtime::SearchPath,
+        warnings: &mut Vec<SessionWarning>,
+        mut claim: impl FnMut(&[WorktreeBinding], &Path) -> PruneClaim<G>,
+    ) -> Result<GuardedProjectPrune, ProtocolError> {
         let PruneRequest { project_id, within } = request.into();
         let bindings: Vec<WorktreeBinding> = self
             .store
@@ -113,28 +171,53 @@ impl WorktreeManager {
             .into_iter()
             .filter(|binding| binding.project_id.as_deref() == Some(project_id))
             .collect();
-        let mut prune = ProjectPrune {
-            outside: outside(&bindings, within),
-            ..ProjectPrune::default()
+        let mut outcome = GuardedProjectPrune {
+            prune: ProjectPrune {
+                outside: outside(&bindings, within),
+                ..ProjectPrune::default()
+            },
+            ..GuardedProjectPrune::default()
         };
-        if prune.outside.is_some() {
-            return Ok(prune);
+        if outcome.prune.outside.is_some() {
+            return Ok(outcome);
         }
+        let canonicals: Vec<PathBuf> = bindings
+            .iter()
+            .map(|binding| canonical_or_original(&binding.path))
+            .collect();
         let mut removed = Vec::new();
-        for binding in bindings {
-            let canonical = canonical_or_original(&binding.path);
-            if skip.contains(&canonical) {
-                // A live session is using this worktree; leave it and its binding —
-                // and fire NO remove hook for it (the `continue` is before the seams).
-                prune.skipped.push(canonical);
-                continue;
-            }
+        let mut guards = Vec::new();
+        for (binding, canonical) in bindings.iter().zip(canonicals.iter()) {
+            // Check every binding pointing at the same canonical worktree path
+            // so a second binding for the same checkout is not missed.
+            let same_path: Vec<WorktreeBinding> = bindings
+                .iter()
+                .zip(canonicals.iter())
+                .filter(|(_, other)| *other == canonical)
+                .map(|(other, _)| other.clone())
+                .collect();
+            let guard = match claim(&same_path, canonical) {
+                PruneClaim::Remove(guard) => guard,
+                PruneClaim::SkipLive(session_id) => {
+                    // A live session is using this worktree; leave it and its binding —
+                    // and fire NO remove hook for it (the `continue` is before the seams).
+                    outcome.prune.skipped.push(canonical.clone());
+                    outcome.skipped_live.push(session_id);
+                    continue;
+                }
+                PruneClaim::SkipNewerWork(session_id) => {
+                    outcome.prune.skipped.push(canonical.clone());
+                    outcome.skipped_newer.push(session_id);
+                    continue;
+                }
+            };
+            guards.push(guard);
             // See `cleanup_session`: the differing `warn!` (project_id field + its
             // own message) stays verbatim at this call site; the shared hook
             // bracketing + `worktree_remove` live in `cleanup_one_worktree`.
             // `project rm` reports the bindings it pruned, and a remove failure is
             // already logged by the closure below.
-            let _removed = self.cleanup_one_worktree(&binding, search_path, warnings, |message| {
+            let _removed = self.cleanup_one_worktree(binding, search_path, warnings, |message| {
                 warn!(
                     project_id = %project_id,
                     path = %binding.path.display(),
@@ -144,8 +227,8 @@ impl WorktreeManager {
             });
             // A session that moved back can bind a second worktree, so exactly
             // this binding is dropped.
-            removed.push(binding);
-            prune.removed += 1;
+            removed.push(binding.clone());
+            outcome.prune.removed += 1;
         }
         for binding in &removed {
             self.store
@@ -153,7 +236,8 @@ impl WorktreeManager {
                 .map(StoreMutation::into_value)
                 .map_err(|err| store_error("drop worktree bindings", &err))?;
         }
-        Ok(prune)
+        drop(guards);
+        Ok(outcome)
     }
 
     /// Remove a single pohunek-owned worktree identified by its path, dropping
@@ -171,12 +255,40 @@ impl WorktreeManager {
     /// Only the binding-store read/write can fail with a [`ProtocolError`]; git
     /// failures are non-fatal (the binding is dropped regardless, matching
     /// [`Self::cleanup_project`]).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "kept for worktree unit tests; production callers use remove_one_guarded"
+        )
+    )]
     pub(crate) fn remove_one(
         &self,
         path: &Path,
         within: Option<&RemovalLimit>,
         search_path: &crate::runtime::SearchPath,
         warnings: &mut Vec<SessionWarning>,
+    ) -> Result<RemoveOne, ProtocolError> {
+        self.remove_one_guarded(path, within, search_path, warnings, |_bindings, _target| {
+            Ok(())
+        })
+    }
+
+    /// Variant of [`Self::remove_one`] that runs `claim` against all bindings
+    /// for the target canonical path immediately before removal starts, holding
+    /// the returned guard until the checkout and its binding are gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by `claim` or by reading/writing the binding
+    /// store; git failures are non-fatal (the binding is dropped regardless).
+    pub(crate) fn remove_one_guarded<G>(
+        &self,
+        path: &Path,
+        within: Option<&RemovalLimit>,
+        search_path: &crate::runtime::SearchPath,
+        warnings: &mut Vec<SessionWarning>,
+        claim: impl FnOnce(&[WorktreeBinding], &Path) -> Result<G, ProtocolError>,
     ) -> Result<RemoveOne, ProtocolError> {
         let target = canonical_or_original(path);
         let bindings: Vec<WorktreeBinding> = self
@@ -189,12 +301,14 @@ impl WorktreeManager {
         if let Some(session_id) = outside(&bindings, within) {
             return Ok(RemoveOne::Outside(session_id));
         }
-        let Some(binding) = bindings.into_iter().next() else {
+        if bindings.is_empty() {
             return Ok(RemoveOne::NotOwned);
-        };
+        }
+        let guard = claim(&bindings, &target)?;
+        let binding = &bindings[0];
         // A remove failure is logged by the closure and the binding is dropped
         // regardless, so `Removed` means "this path was owned".
-        let _removed = self.cleanup_one_worktree(&binding, search_path, warnings, |message| {
+        let _removed = self.cleanup_one_worktree(binding, search_path, warnings, |message| {
             warn!(
                 path = %binding.path.display(),
                 error = %message,
@@ -202,9 +316,10 @@ impl WorktreeManager {
             );
         });
         self.store
-            .remove_worktree_binding(&binding)
+            .remove_worktree_binding(binding)
             .map(StoreMutation::into_value)
             .map_err(|err| store_error("drop worktree binding", &err))?;
+        drop(guard);
         Ok(RemoveOne::Removed)
     }
 }

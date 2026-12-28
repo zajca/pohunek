@@ -223,3 +223,5 @@ mod waits_at_shutdown;
 mod worker_environment;
 #[path = "worker_single_thread.rs"]
 mod worker_single_thread;
+#[path = "worktree_in_use.rs"]
+mod worktree_in_use;

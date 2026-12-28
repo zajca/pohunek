@@ -376,8 +376,14 @@ longer exists to hold it.
 
 Removing a worktree that a live session still uses is refused with the typed
 `worktree_in_use` error; the same code is reserved for `session.remove` when
-other active delegated tasks use the session's worktree. Stop the sessions or
-tasks that use the worktree, then retry the removal.
+other active delegated tasks use the session's worktree. A live session (or a
+session stopped only because a move is running) counts as a user of a worktree
+when it owns the worktree's binding, when its launch directory or current
+directory lies inside the worktree (canonical paths compared by component), or
+when its recorded `worktree_path` matches; the check holds until removal starts,
+and `project rm --prune-worktrees` skips any such worktree and keeps the project
+record. Stop the sessions or tasks that use the worktree, then retry the
+removal.
 
 Assistant guidance should preserve this boundary: verify which checkout or
 worktree is active before editing, avoid deleting user-managed worktrees, and

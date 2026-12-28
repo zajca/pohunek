@@ -1238,7 +1238,18 @@ impl SessionRegistry {
             });
         // Held until this function returns: the entry is installed by then,
         // or the launch failed.
-        let _launch_reservation = self.reserve_launch(&id, agent_base.clone(), hook_schema);
+        let _launch_reservation = self
+            .reserve_launch(
+                &id,
+                agent_base.clone(),
+                hook_schema,
+                super::LaunchPaths {
+                    cwd: cwd.clone(),
+                    launch_dir: snapshot.launch_checkout.as_ref().map(|lc| lc.cwd.clone()),
+                    worktree_path: worktree_path.clone(),
+                },
+            )
+            .await;
         let started = match self
             .start_runtime(
                 &lifecycle,

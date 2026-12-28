@@ -11,9 +11,9 @@ use tracing::warn;
 
 use super::custody::unnamed_host;
 use super::rights::descends_from;
-use super::{custody, runtime_error, SessionRegistry};
-use crate::store::MoveRole;
-use crate::worktree::{canonical_or_original, PruneRequest, RemovalLimit, RemoveOne};
+use super::{custody, runtime_error, SessionEntry, SessionRegistry};
+use crate::store::{MoveRole, WorktreeBinding};
+use crate::worktree::{canonical_or_original, PruneClaim, PruneRequest, RemovalLimit, RemoveOne};
 
 /// Why a removal did not happen.
 #[derive(Debug)]
@@ -148,30 +148,149 @@ impl SessionRegistry {
             .collect())
     }
 
-    /// What a prune leaves in place, canonical so that it matches the binder's
-    /// paths.
-    async fn prune_holds(&self) -> Result<Holds, ProtocolError> {
-        // A live session, also one still starting up, holds its worktree; one
-        // that runs in place has none.
-        let mut live: Vec<(PathBuf, String)> = self
-            .list_raw()
+    /// What a prune leaves in place that is tracked outside the session map and
+    /// launching table (arriving moves, newer-work copies, external sessions).
+    async fn external_and_move_holds(&self) -> Result<MoveAndExternalHolds, ProtocolError> {
+        let external = self
+            .inner
+            .external
+            .list()
             .await
             .into_iter()
             .filter(custody::holds_worktree)
-            .filter_map(|session| {
-                session
-                    .worktree_path
-                    .map(|path| (canonical_or_original(&path), session.id.0))
+            .map(|info| {
+                let cwd = canonical_or_original(&info.cwd);
+                let worktree_path = info.worktree_path.as_deref().map(canonical_or_original);
+                LiveUser {
+                    id: info.id.0,
+                    launch_dir: None,
+                    cwd,
+                    worktree_path,
+                }
             })
             .collect();
-        live.extend(self.arriving_worktrees().await?);
-        let newer = self
-            .newer_work_worktrees()
-            .await
-            .into_iter()
-            .map(|(path, session)| (path, session.id.0))
+        let arriving = self.arriving_worktrees().await?;
+        let newer = self.newer_work_worktrees().await;
+        Ok(MoveAndExternalHolds {
+            external,
+            arriving,
+            newer,
+        })
+    }
+
+    /// Snapshots all live managed sessions and in-flight launches as raw
+    /// (uncanonicalized) path tuples, without performing filesystem I/O under
+    /// the locks.
+    fn snapshot_live_raw(&self) -> Vec<RawLiveUser> {
+        let mut users = Vec::new();
+        {
+            let sessions = self.inner.sessions.blocking_read();
+            for entry in sessions.values() {
+                if !custody::holds_worktree(&entry.info) {
+                    continue;
+                }
+                users.push(RawLiveUser::from_entry(entry));
+            }
+        }
+        {
+            let launching = self
+                .inner
+                .launching
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (id, reservation) in launching.iter() {
+                users.push(RawLiveUser::from_launch(id, reservation));
+            }
+        }
+        users
+    }
+
+    /// Atomically checks that no live session, in-flight launch, external
+    /// session, arriving move, or newer-work copy holds `target` (given all
+    /// bindings pointing at `target`), and marks `target` as being removed
+    /// until the returned [`RemovingWorktree`] guard drops.
+    ///
+    /// Runs on a blocking thread: canonicalization happens outside every lock,
+    /// and the claim retries if the raw live/launching snapshot changed while
+    /// canonicalizing.
+    fn claim_worktree_removal<'a>(
+        &'a self,
+        bindings: &[WorktreeBinding],
+        target: &Path,
+        holds: &MoveAndExternalHolds,
+    ) -> ClaimResult<'a> {
+        let owners: HashSet<&str> = bindings
+            .iter()
+            .map(|binding| binding.session_id.as_str())
             .collect();
-        Ok(Holds { live, newer })
+        loop {
+            let raw = self.snapshot_live_raw();
+            let canonical: Vec<LiveUser> = raw.iter().map(RawLiveUser::canonicalize).collect();
+
+            let sessions = self.inner.sessions.blocking_read();
+            let launching = self
+                .inner
+                .launching
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut removing = self
+                .inner
+                .removing_worktrees
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            // Re-verify the raw live/launching set did not change while we
+            // canonicalized paths outside the locks.
+            let mut current_count = 0usize;
+            let mut changed = false;
+            for entry in sessions.values() {
+                if !custody::holds_worktree(&entry.info) {
+                    continue;
+                }
+                if !raw.iter().any(|candidate| candidate.matches_entry(entry)) {
+                    changed = true;
+                    break;
+                }
+                current_count += 1;
+            }
+            if !changed {
+                for (id, reservation) in launching.iter() {
+                    if !raw
+                        .iter()
+                        .any(|candidate| candidate.matches_launch(id, reservation))
+                    {
+                        changed = true;
+                        break;
+                    }
+                    current_count += 1;
+                }
+            }
+            if changed || current_count != raw.len() {
+                drop(removing);
+                drop(launching);
+                drop(sessions);
+                continue;
+            }
+
+            if let Some(user) = canonical
+                .iter()
+                .chain(holds.external.iter())
+                .find(|user| user.uses(&owners, target))
+            {
+                return ClaimResult::InUse(user.id.clone());
+            }
+            if let Some((_, session_id)) = holds.arriving.iter().find(|(held, _)| held == target) {
+                return ClaimResult::Moving(session_id.clone());
+            }
+            if let Some((_, info)) = holds.newer.iter().find(|(held, _)| held == target) {
+                return ClaimResult::NewerWork(Box::new(info.clone()));
+            }
+            *removing.entry(target.to_path_buf()).or_default() += 1;
+            return ClaimResult::Claimed(RemovingWorktree {
+                registry: self,
+                path: target.to_path_buf(),
+            });
+        }
     }
 
     /// [`Self::remove_project`] for the process tree of `caller`; `None` is the
@@ -207,16 +326,18 @@ impl SessionRegistry {
             Some(caller) => Some(self.removal_limit(caller).await),
             None => None,
         };
-        // Gathered up front: the session map is an async lock that cannot be
-        // taken inside `spawn_blocking`.
+        // Gathered up front: external sessions and move records are read async,
+        // while live managed sessions and launches are re-checked atomically
+        // right before each worktree's removal starts.
         let holds = if prune_worktrees {
-            self.prune_holds().await?
+            self.external_and_move_holds().await?
         } else {
-            Holds::default()
+            MoveAndExternalHolds::default()
         };
         let reference = reference.to_owned();
         let search_path = self.search_path_snapshot();
         self.store_for_write()?;
+        let registry = self.clone();
         self.inner
             .background
             .spawn_blocking(
@@ -229,21 +350,31 @@ impl SessionRegistry {
                     let (pruned_count, skipped_worktrees) = if prune_worktrees {
                         match &worktree {
                             Some(manager) => {
-                                let skip = holds.paths();
                                 // Remove-hook warnings have no field on the prune response, so
                                 // log them: the prune is a fire-and-forget admin action.
                                 let mut hook_warnings = Vec::new();
                                 let id = record.id();
-                                let prune = manager.cleanup_project(
+                                let outcome = manager.cleanup_project_guarded(
                                     PruneRequest {
                                         project_id: &id,
                                         within: within.as_ref(),
                                     },
-                                    &skip,
                                     &search_path,
                                     &mut hook_warnings,
+                                    |bindings, canonical| match registry
+                                        .claim_worktree_removal(bindings, canonical, &holds)
+                                    {
+                                        ClaimResult::Claimed(guard) => PruneClaim::Remove(guard),
+                                        ClaimResult::InUse(session_id)
+                                        | ClaimResult::Moving(session_id) => {
+                                            PruneClaim::SkipLive(session_id)
+                                        }
+                                        ClaimResult::NewerWork(info) => {
+                                            PruneClaim::SkipNewerWork(info.id.0)
+                                        }
+                                    },
                                 )?;
-                                if let Some(owner) = prune.outside {
+                                if let Some(owner) = outcome.prune.outside {
                                     return Err(RemovalError::Outside(owner));
                                 }
                                 for warning in &hook_warnings {
@@ -254,10 +385,8 @@ impl SessionRegistry {
                                         "remove hook warning during project prune"
                                     );
                                 }
-                                kept_for_newer_work = holders(&prune.skipped, &holds.newer);
-                                // Map each skipped worktree path back to its live session id.
-                                let skipped = holders(&prune.skipped, &holds.live);
-                                (prune.removed, skipped)
+                                kept_for_newer_work = outcome.skipped_newer;
+                                (outcome.prune.removed, outcome.skipped_live)
                             }
                             // No worktree manager ⇒ no worktrees were ever created.
                             None => (0, Vec::new()),
@@ -320,54 +449,43 @@ impl SessionRegistry {
         if let Some(owner) = within.as_ref().and_then(|limit| limit.held.get(&target)) {
             return Err(RemovalError::Outside(owner.clone()));
         }
-        // Refuse to remove a worktree a live (non-terminal) session still uses —
-        // matching the prune's live-session skip, but surfaced as a hard error
-        // for a targeted single-worktree removal instead of a silent skip.
-        let in_use = self
-            .list_raw()
-            .await
-            .into_iter()
-            .filter(custody::holds_worktree)
-            .filter_map(|session| session.worktree_path)
-            .any(|worktree_path| canonical_or_original(&worktree_path) == target);
-        if in_use {
-            return Err(ProtocolError::worktree_in_use().into());
-        }
-        if self
-            .arriving_worktrees()
-            .await?
-            .iter()
-            .any(|(held, _)| *held == target)
-        {
-            return Err(ProtocolError::session_moving().into());
-        }
-        // Work only this copy of a moved session holds goes with the session,
-        // when a person says so, and no other way.
-        let newer = self.newer_work_worktrees().await;
-        if let Some((_, session)) = newer.iter().find(|(held, _)| *held == target) {
-            let peer = session
-                .custody
-                .as_ref()
-                .and_then(|custody| custody.peer.clone())
-                .unwrap_or_else(unnamed_host);
-            return Err(ProtocolError::session_remove_newer_work(
-                session.name.as_deref().unwrap_or(&session.id.0),
-                &session.id,
-                &peer,
-                None,
-            )
-            .into());
-        }
+        let holds = self.external_and_move_holds().await?;
         let path = path.to_owned();
         let search_path = self.search_path_snapshot();
         self.store_for_write()?;
+        let registry = self.clone();
         self.inner
             .background
             .spawn_blocking(
                 "remove_worktree",
                 move || -> Result<WorktreeRemoveResult, RemovalError> {
                     let mut warnings = Vec::new();
-                    match manager.remove_one(&path, within.as_ref(), &search_path, &mut warnings)? {
+                    match manager.remove_one_guarded(
+                        &path,
+                        within.as_ref(),
+                        &search_path,
+                        &mut warnings,
+                        |bindings, canonical| match registry
+                            .claim_worktree_removal(bindings, canonical, &holds)
+                        {
+                            ClaimResult::Claimed(guard) => Ok(guard),
+                            ClaimResult::InUse(_) => Err(ProtocolError::worktree_in_use()),
+                            ClaimResult::Moving(_) => Err(ProtocolError::session_moving()),
+                            ClaimResult::NewerWork(session) => {
+                                let peer = session
+                                    .custody
+                                    .as_ref()
+                                    .and_then(|custody| custody.peer.clone())
+                                    .unwrap_or_else(unnamed_host);
+                                Err(ProtocolError::session_remove_newer_work(
+                                    session.name.as_deref().unwrap_or(&session.id.0),
+                                    &session.id,
+                                    &peer,
+                                    None,
+                                ))
+                            }
+                        },
+                    )? {
                         RemoveOne::Removed => {}
                         RemoveOne::Outside(owner) => return Err(RemovalError::Outside(owner)),
                         RemoveOne::NotOwned => {
@@ -398,30 +516,138 @@ impl SessionRegistry {
     }
 }
 
-/// Worktrees a prune skips, each with its session.
+/// Holds checked outside the live session map and launching table.
 #[derive(Debug, Default)]
-struct Holds {
-    /// Of live sessions.
-    live: Vec<(PathBuf, String)>,
-    /// Of copies that may hold newer work.
-    newer: Vec<(PathBuf, String)>,
+struct MoveAndExternalHolds {
+    /// Live external sessions (canonical paths).
+    external: Vec<LiveUser>,
+    /// Sessions with an arriving move into a worktree.
+    arriving: Vec<(PathBuf, String)>,
+    /// Sessions whose copy may hold newer work.
+    newer: Vec<(PathBuf, SessionInfo)>,
 }
 
-impl Holds {
-    fn paths(&self) -> HashSet<PathBuf> {
-        let held = self.live.iter().chain(&self.newer);
-        held.map(|(path, _)| path.clone()).collect()
+/// Raw paths captured from a live session or in-flight launch under locks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawLiveUser {
+    id: String,
+    launch_dir: Option<PathBuf>,
+    cwd: PathBuf,
+    worktree_path: Option<PathBuf>,
+}
+
+impl RawLiveUser {
+    fn from_entry(entry: &SessionEntry) -> Self {
+        Self {
+            id: entry.info.id.0.clone(),
+            launch_dir: entry
+                .snapshot
+                .launch_checkout
+                .as_ref()
+                .map(|checkout| checkout.cwd.clone()),
+            cwd: entry.info.cwd.clone(),
+            worktree_path: entry.info.worktree_path.clone(),
+        }
+    }
+
+    fn from_launch(id: &SessionId, reservation: &super::LaunchReservation) -> Self {
+        Self {
+            id: id.0.clone(),
+            launch_dir: reservation.paths.launch_dir.clone(),
+            cwd: reservation.paths.cwd.clone(),
+            worktree_path: reservation.paths.worktree_path.clone(),
+        }
+    }
+
+    fn matches_entry(&self, entry: &SessionEntry) -> bool {
+        self.id == entry.info.id.0
+            && self.launch_dir.as_deref()
+                == entry
+                    .snapshot
+                    .launch_checkout
+                    .as_ref()
+                    .map(|checkout| checkout.cwd.as_path())
+            && self.cwd == entry.info.cwd
+            && self.worktree_path == entry.info.worktree_path
+    }
+
+    fn matches_launch(&self, id: &SessionId, reservation: &super::LaunchReservation) -> bool {
+        self.id == id.0
+            && self.launch_dir == reservation.paths.launch_dir
+            && self.cwd == reservation.paths.cwd
+            && self.worktree_path == reservation.paths.worktree_path
+    }
+
+    fn canonicalize(&self) -> LiveUser {
+        LiveUser {
+            id: self.id.clone(),
+            launch_dir: self.launch_dir.as_deref().map(canonical_or_original),
+            cwd: canonical_or_original(&self.cwd),
+            worktree_path: self.worktree_path.as_deref().map(canonical_or_original),
+        }
     }
 }
 
-/// The sessions `held` names for the worktrees a prune `skipped`.
-fn holders(skipped: &[PathBuf], held: &[(PathBuf, String)]) -> Vec<String> {
-    skipped
-        .iter()
-        .filter_map(|path| {
-            held.iter()
-                .find(|(held, _)| held == path)
-                .map(|(_, id)| id.clone())
-        })
-        .collect()
+/// Canonical paths identifying a live session's worktree usage.
+#[derive(Debug)]
+struct LiveUser {
+    id: String,
+    launch_dir: Option<PathBuf>,
+    cwd: PathBuf,
+    worktree_path: Option<PathBuf>,
+}
+
+impl LiveUser {
+    /// Whether this live session uses `canonical_path` owned by any session in
+    /// `owners`. Paths are canonical and compared by component via
+    /// [`Path::starts_with`].
+    fn uses(&self, owners: &HashSet<&str>, canonical_path: &Path) -> bool {
+        owners.contains(self.id.as_str())
+            || self
+                .launch_dir
+                .as_deref()
+                .is_some_and(|dir| dir.starts_with(canonical_path))
+            || self.cwd.starts_with(canonical_path)
+            || self
+                .worktree_path
+                .as_deref()
+                .is_some_and(|path| path == canonical_path)
+    }
+}
+
+/// Result of attempting to claim a worktree for removal.
+#[derive(Debug)]
+enum ClaimResult<'a> {
+    Claimed(RemovingWorktree<'a>),
+    InUse(String),
+    Moving(String),
+    NewerWork(Box<SessionInfo>),
+}
+
+/// RAII guard marking a canonical worktree path as being removed until the
+/// checkout and its binding are gone.
+#[derive(Debug)]
+struct RemovingWorktree<'a> {
+    registry: &'a SessionRegistry,
+    path: PathBuf,
+}
+
+impl Drop for RemovingWorktree<'_> {
+    fn drop(&mut self) {
+        {
+            let mut removing = self
+                .registry
+                .inner
+                .removing_worktrees
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(count) = removing.get_mut(&self.path) {
+                *count -= 1;
+                if *count == 0 {
+                    removing.remove(&self.path);
+                }
+            }
+        }
+        self.registry.inner.worktree_removal_done.notify_waiters();
+    }
 }
