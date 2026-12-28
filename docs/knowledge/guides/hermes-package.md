@@ -18,11 +18,23 @@ directory holds exactly what the archive holds:
 
 ```text
 runtime-packages/hermes/
-  runtime.toml    runtime descriptor (package pohunek.runtime.hermes 1.3.1)
+  runtime.toml    runtime descriptor (package pohunek.runtime.hermes 1.4.0)
   detect.toml     detection manifest named by `detect_manifest`
   operator.toml   closed sidecar: every operator payload file and its SHA-256
   operator/       the operator plugin payload the sidecar lists
+  sandbox/        static guest files for `sandbox-recipe-v1` (config-chat.yaml,
+                  config-responses.yaml, models_dev_cache.json,
+                  model_catalog.json, auth.json)
 ```
+
+The `sandbox-recipe-v1` recipe routes `model` and all six `auxiliary.*` tasks
+through `provider: custom:pohunek` with `context_length: 64000`, uses
+`codex_responses` for Responses logins, and seeds offline catalog and
+Copilot-suppression files (`models_dev_cache.json`, `cache/model_catalog.json`,
+`auth.json`). Because Hermes `0.20.0` leaves materialized user plugins `"not
+enabled"` until `hermes plugins enable` runs and no static-file enablement
+mechanism is verified for `0.20.0`, sandbox native resume is not enabled in
+this package version.
 
 Its compatibility lock, the PTY goldens captured from a real Hermes and the
 evidence notes stay outside the archive, in `compat/hermes/`
