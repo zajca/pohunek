@@ -386,6 +386,7 @@ fn dynamic_completion_without_a_daemon_prints_nothing_and_starts_nothing() {
         ["pohunek", "attach", "local/"].as_slice(),
         // A later `session wait` target uses the same session completer.
         ["pohunek", "session", "wait", "s-1", "local/"].as_slice(),
+        ["pohunek", "sandbox", "take", "local/"].as_slice(),
         ["pohunek", "plugin", "inspect", "acme"].as_slice(),
     ] {
         let env = TestEnv::new().expect("create the hermetic test environment");

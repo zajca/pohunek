@@ -448,6 +448,7 @@ fn plugin_package_from_words(words: &[OsString]) -> Option<String> {
 fn dynamic_command(context: CompletionContext) -> Command {
     let host_context = context.clone();
     let plugin_context = context.clone();
+    let sandbox_context = context.clone();
     let target_context = context;
     Cli::command()
         .mut_arg("host", |arg| arg.add(ArgValueCompleter::new(HostCompleter)))
@@ -457,6 +458,11 @@ fn dynamic_command(context: CompletionContext) -> Command {
         .mut_subcommand("plugin", move |command| {
             command.mut_subcommands(move |subcommand| {
                 with_plugin_completers(subcommand, &plugin_context)
+            })
+        })
+        .mut_subcommand("sandbox", move |command| {
+            command.mut_subcommand("take", move |subcommand| {
+                with_target_completer(subcommand, &sandbox_context)
             })
         })
         .mut_subcommand("integration", |command| {
