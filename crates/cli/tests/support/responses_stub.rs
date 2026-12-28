@@ -7,7 +7,9 @@
 //! gate, so a test can hold the agent in its working state and release it
 //! deterministically. A request carrying [`APPROVAL_MARKER`] is answered with a
 //! shell tool call that needs approval, until the conversation holds a tool
-//! result. Every other request gets a complete text reply.
+//! result. A request carrying [`SANDBOX_COMMAND_MARKER`] is answered with a
+//! non-escalated shell tool call that runs inside Codex's own sandbox even
+//! under `-a never`. Every other request gets a complete text reply.
 //!
 //! A prompt carrying `[flow:NAME]` (see [`FLOWS`]) scripts a multi-agent
 //! conversation: the root agent answers each of its requests with the next tool
@@ -53,6 +55,14 @@ pub(crate) const APPROVAL_MARKER: &str = "[approval]";
 
 /// Shell command the approval reply asks to run.
 pub(crate) const APPROVAL_COMMAND: &str = "touch approved.txt";
+
+/// Prompt text that makes the stub answer with a shell command without
+/// requesting escalated sandbox permissions, so Codex runs it inside its own
+/// sandbox even under `-a never`.
+pub(crate) const SANDBOX_COMMAND_MARKER: &str = "[sandbox-command]";
+
+/// Shell command the sandbox command reply asks to run.
+pub(crate) const SANDBOX_COMMAND: &str = "touch sandboxed.txt";
 
 /// Prompt text that makes the stub answer with a command that keeps running
 /// after Codex stops waiting for it: a background terminal.
@@ -391,6 +401,8 @@ fn respond(stream: TcpStream, state: &State) -> io::Result<()> {
         send_text(&mut writer, state, false)?;
     } else if request.body.contains(APPROVAL_MARKER) && no_tool_result {
         send_approval_command(&mut writer)?;
+    } else if request.body.contains(SANDBOX_COMMAND_MARKER) && no_tool_result {
+        send_sandbox_command(&mut writer)?;
     } else if request.body.contains(BACKGROUND_MARKER) && no_tool_result {
         send_background_command(&mut writer)?;
     } else {
@@ -623,6 +635,29 @@ fn send_approval_command(writer: &mut TcpStream) -> io::Result<()> {
             "cmd": APPROVAL_COMMAND,
             "sandbox_permissions": "require_escalated",
             "justification": "Create the marker file",
+        })
+        .to_string(),
+    });
+    for name in ["response.output_item.added", "response.output_item.done"] {
+        send_event(
+            writer,
+            name,
+            &serde_json::json!({ "type": name, "output_index": 0, "item": call }),
+        )?;
+    }
+    Ok(())
+}
+
+/// Streams a shell tool call that runs inside Codex's configured sandbox
+/// without requesting escalation.
+fn send_sandbox_command(writer: &mut TcpStream) -> io::Result<()> {
+    let call = serde_json::json!({
+        "type": "function_call",
+        "id": "fc_stub",
+        "call_id": "call_stub",
+        "name": "exec_command",
+        "arguments": serde_json::json!({
+            "cmd": SANDBOX_COMMAND,
         })
         .to_string(),
     });

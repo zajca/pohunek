@@ -1,0 +1,20 @@
+model_provider = "pohunek"
+check_for_update_on_startup = false
+
+[analytics]
+enabled = false
+
+[features]
+plugins = false
+remote_plugin = false
+plugin_sharing = false
+apps = false
+in_app_updates = false
+
+[model_providers.pohunek]
+name = "pohunek"
+base_url = "{base_url}"
+env_key = "CODEX_PROXY_API_KEY"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = false

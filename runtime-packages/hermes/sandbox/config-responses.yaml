@@ -1,0 +1,43 @@
+model:
+  default: "{model}"
+  provider: custom:pohunek
+  api_mode: codex_responses
+  context_length: 64000
+model_catalog:
+  enabled: false
+providers:
+  pohunek:
+    name: pohunek
+    api: "{base_url}"
+    api_key: "{placeholder}"
+    transport: codex_responses
+    default_model: "{model}"
+    discover_models: false
+    models:
+      "{model}":
+        context_length: 64000
+fallback_providers: []
+auxiliary:
+  title_generation:
+    enabled: false
+  vision:
+    provider: custom:pohunek
+    model: "{model}"
+  web_extract:
+    provider: custom:pohunek
+    model: "{model}"
+  compression:
+    provider: custom:pohunek
+    model: "{model}"
+  session_search:
+    provider: custom:pohunek
+    model: "{model}"
+  skills_hub:
+    provider: custom:pohunek
+    model: "{model}"
+  approval:
+    provider: custom:pohunek
+    model: "{model}"
+telemetry:
+  shared_metrics:
+    enabled: false

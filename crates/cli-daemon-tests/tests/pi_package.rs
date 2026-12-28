@@ -45,13 +45,11 @@ mod plugin_harness;
 
 use model_stub::ModelStub;
 use plugin_harness::{path_str, Harness};
-
-/// Directory of the package source, relative to the workspace root.
+#[path = "pi_package/sandbox_recipe.rs"]
+mod sandbox_recipe;
 const PACKAGE_DIR: &str = "runtime-packages/pi";
-
 /// Compatibility lock of the package, relative to the workspace root.
 const LOCK_PATH: &str = "compat/pi/compatibility-lock.json";
-
 /// Package id the descriptor declares.
 const PACKAGE_ID: &str = "pohunek.runtime.pi";
 
@@ -93,21 +91,21 @@ fn read_lock() -> Value {
 }
 
 #[test]
-fn the_package_directory_builds_reproducibly_with_only_its_two_files() {
+fn the_package_directory_builds_reproducibly_with_its_declared_files() {
     let (first, digest) = built_archive();
     let (second, again) = built_archive();
     assert_eq!(first, second, "two builds produce the same bytes");
     assert_eq!(digest, again);
     let archive = read_archive(&first, &Limits::DEFAULT).expect("the archive reads");
-    let paths: Vec<&str> = archive
-        .entries()
-        .iter()
-        .map(|entry| entry.path.as_str())
-        .collect();
+    let paths: Vec<&str> = archive.entries().iter().map(|e| e.path.as_str()).collect();
     assert_eq!(
         paths,
-        ["detect.toml", "runtime.toml"],
-        "the archive holds only descriptor and manifest; evidence lives in compat/pi"
+        [
+            "detect.toml",
+            "runtime.toml",
+            "sandbox/models.json",
+            "sandbox/settings.json"
+        ]
     );
 }
 
@@ -125,7 +123,7 @@ fn the_descriptor_declares_the_verified_pi_launch_contract() {
     match &definition.binding().provenance {
         BindingProvenance::Package { package, .. } => {
             assert_eq!(package.id.as_str(), PACKAGE_ID);
-            assert_eq!(package.version.as_str(), "1.6.0");
+            assert_eq!(package.version.as_str(), "1.7.0");
             assert_eq!(
                 definition
                     .integration_handler()

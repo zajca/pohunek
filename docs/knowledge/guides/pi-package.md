@@ -10,9 +10,9 @@ intents: [setup, update, debug, help]
 # Pi runtime package
 
 Pi (`pi`, the Pi coding agent) runs under pohunek through a runtime package, not
-through compiled daemon code. The package source is `runtime-packages/pi`
-(`runtime.toml` descriptor and `detect.toml` manifest, nothing else); its
-compatibility lock and captured screens are in `compat/pi/`. See
+through compiled daemon code. The package source is `runtime-packages/pi` (`runtime.toml` descriptor,
+`detect.toml` manifest, `sandbox/models.json`, and `sandbox/settings.json`);
+its compatibility lock and captured screens are in `compat/pi/`. See
 [runtime packages](runtime-packages.md) for the generic install, trust, and
 selection commands.
 

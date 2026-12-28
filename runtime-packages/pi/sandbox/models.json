@@ -1,0 +1,28 @@
+{
+  "providers": {
+    "pohunek-responses": {
+      "baseUrl": "http://127.0.0.1:15002/v1",
+      "api": "openai-responses",
+      "apiKey": "{placeholder}",
+      "models": [{ "id": "{model}" }]
+    },
+    "pohunek-chat": {
+      "baseUrl": "http://127.0.0.1:15002/v1",
+      "api": "openai-completions",
+      "apiKey": "{placeholder}",
+      "models": [{ "id": "{model}" }]
+    },
+    "pohunek-anthropic": {
+      "baseUrl": "http://127.0.0.1:15002",
+      "api": "anthropic-messages",
+      "apiKey": "{placeholder}",
+      "models": [{ "id": "{model}" }]
+    },
+    "pohunek-gemini": {
+      "baseUrl": "http://127.0.0.1:15002/v1beta",
+      "api": "google-generative-ai",
+      "apiKey": "{placeholder}",
+      "models": [{ "id": "{model}" }]
+    }
+  }
+}

@@ -2271,3 +2271,316 @@ done
     )
     .await;
 }
+
+/// End-to-end Firecracker microVM scenario covering the P3b recipe extensions:
+/// - `[[sandbox.login]].args` renders `{model}` and delivers the per-login
+///   launch arguments to the guest process.
+/// - `[[sandbox.file]].protocol` emits only the matching protocol's static
+///   guest file (the other protocol's file stays absent).
+/// - Guest `identity_report` using monotonic `time.monotonic_ns()` sequences
+///   and newline-bounded 4 KiB socket reads (matching `_pohunek_reporter.py`)
+///   is accepted by the worker and survives stop/resume.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "runs the P3b login.args, protocol-scoped file, and monotonic identity report VM scenario in one boot"
+)]
+async fn a_sandboxed_recipe_supports_login_args_protocol_files_and_monotonic_hook_report() {
+    const LOGIN_NAME: &str = "p3b-chat-gw";
+    const TEST_SECRET: &str = "sk-p3b-vm-e2e-0123456789abcdef";
+    const MODEL_NAME: &str = "p3b-test-model";
+    const PRIMARY_REF: &str = "33333333-3333-4333-8333-333333333333";
+
+    let Some(files) = machine_files() else {
+        return;
+    };
+    let [kernel, rootfs, monitor, helper, guest, supervisor] = files;
+    let upstream = RecipeUpstream::start();
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let worktrees = directory.path().join("worktrees");
+
+    let home = directory.path().join("home");
+    let standalone = home.join(".codex/packages/standalone");
+    let standin_script = r#"#!/bin/bash
+set -u
+echo "ARGS:$*"
+if [ -f "$HOME/.p3b-vm/chat.yaml" ]; then
+  echo "CHAT_CFG:$(tr -d '\n' < "$HOME/.p3b-vm/chat.yaml")"
+else
+  echo "CHAT_CFG:MISSING"
+fi
+if [ -e "$HOME/.p3b-vm/responses.yaml" ]; then
+  echo "RESP_CFG:LEAK"
+else
+  echo "RESP_CFG:ABSENT"
+fi
+echo "READY"
+while IFS= read -r line; do
+  case "$line" in
+    report_ref)
+      ok=$(python3 -I -c '
+import datetime, json, os, socket, time
+until = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30)
+seq = 0
+def send(payload):
+    global seq
+    seq = max(seq + 1, time.monotonic_ns())
+    payload["sequence"] = seq
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(1.0)
+    s.connect(os.environ["POHUNEK_WORKER_SOCKET_PATH"])
+    s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+    buf = bytearray()
+    while len(buf) < 4096:
+        chunk = s.recv(4096 - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if b"\n" in chunk:
+            break
+    s.close()
+    return json.loads(bytes(buf).split(b"\n", 1)[0]).get("ok")
+ok = send({
+    "type": "identity_report",
+    "runtime_id": os.environ["POHUNEK_WORKER_INSTANCE_ID"],
+    "provider": "p3b-vm",
+    "pid": 1,
+    "start_identity": 1,
+    "expires_at": until.isoformat().replace("+00:00", "Z"),
+    "reference_kind": "id",
+    "native_reference": "33333333-3333-4333-8333-333333333333",
+})
+print(ok)
+')
+      echo "REF_OK:$ok"
+      ;;
+    exit)
+      exit 0
+      ;;
+  esac
+done
+"#;
+    executable(&standalone.join("codex"), standin_script.as_bytes());
+
+    let servers = spawn_servers_configured("p3b-recipe-vm", Some(""), |cfg| {
+        cfg.worktree_root = Some(worktrees);
+    })
+    .await;
+    let mut local = connect_unix(&servers.socket).await;
+    servers
+        .registry
+        .enable_sandbox(config(directory.path(), supervisor, guest));
+    set_up(
+        &mut local,
+        directory.path(),
+        [&monitor, &helper, &rootfs, &kernel],
+    )
+    .await;
+
+    let runtime_toml = r#"schema = 1
+id = "acme.runtime.p3b-vm"
+version = "1.0.0"
+runtime_api = 1
+requires = ["sandbox-recipe-v1"]
+
+[runtime]
+id = "p3b-vm"
+name = "P3b VM Stand-In"
+program = "p3b-vm"
+args = []
+detect_manifest = "detect.toml"
+
+[input]
+bracketed_paste = false
+submit_delay_ms = 0
+text_policy = "unrestricted"
+
+[resume]
+supported = true
+reference_kind = "id"
+args = ["--resume", "{reference}"]
+
+[native_reference]
+strategy = "hook"
+
+[integration]
+handler = "hermes-hook-v1"
+hook_schema = "identity-v1"
+
+[sandbox]
+args = []
+
+[[sandbox.program]]
+root = "~/.codex/packages/standalone"
+exec = "codex"
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "chat"
+base = "api"
+args = ["--provider", "pohunek-chat", "--model", "{model}"]
+env = { OPENAI_API_KEY = "{placeholder}", OPENAI_BASE_URL = "{base_url}" }
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "responses"
+base = "api"
+args = ["--provider", "pohunek-responses", "--model", "{model}"]
+env = { OPENAI_API_KEY = "{placeholder}", OPENAI_BASE_URL = "{base_url}" }
+
+[[sandbox.file]]
+path = ".p3b-vm/chat.yaml"
+source = "sandbox/chat.yaml"
+protocol = "chat"
+
+[[sandbox.file]]
+path = ".p3b-vm/responses.yaml"
+source = "sandbox/responses.yaml"
+protocol = "responses"
+"#;
+    let detect_toml = r#"[[rules]]
+id = "idle_prompt"
+state = "idle"
+priority = 100
+region = "whole_recent"
+any = [{ contains = "READY" }]
+"#;
+    let archive_entries = vec![
+        package::ArchiveEntry {
+            path: "runtime.toml".to_owned(),
+            executable: false,
+            contents: runtime_toml.as_bytes().to_vec(),
+        },
+        package::ArchiveEntry {
+            path: "detect.toml".to_owned(),
+            executable: false,
+            contents: detect_toml.as_bytes().to_vec(),
+        },
+        package::ArchiveEntry {
+            path: "sandbox/chat.yaml".to_owned(),
+            executable: false,
+            contents: b"model: \"{model}\"\n".to_vec(),
+        },
+        package::ArchiveEntry {
+            path: "sandbox/responses.yaml".to_owned(),
+            executable: false,
+            contents: b"mode: responses\n".to_vec(),
+        },
+    ];
+    let bytes =
+        package::build_archive(&archive_entries, &package::Limits::DEFAULT).expect("archive");
+    let digest = package::read_archive(&bytes, &package::Limits::DEFAULT)
+        .expect("read archive")
+        .digest()
+        .clone();
+    let archive_path = directory.path().join("p3b-vm.tar.zst");
+    std::fs::write(&archive_path, &bytes).expect("write p3b-vm archive");
+    let installed: serde_json::Value = call(
+        &mut local,
+        method::PACKAGE_INSTALL,
+        json!({
+            "archive_path": archive_path,
+            "trust": { "kind": "explicit_digest", "digest": digest },
+            "enable": true,
+            "select": true,
+            "dry_run": false,
+            "accept_commands": true
+        }),
+    )
+    .await;
+    assert_eq!(installed["status"], "installed", "{installed:?}");
+
+    let bare_origin = format!("http://127.0.0.1:{}", upstream.addr.port());
+    let propose_params = protocol::SandboxLoginAddParams {
+        name: LOGIN_NAME.to_owned(),
+        source: protocol::SandboxLoginSource::Gateway,
+        protocol: Some(protocol::SandboxLoginProtocol::OpenaiChat),
+        origin: Some(bare_origin),
+        extra_paths: Vec::new(),
+        auth: Some(protocol::SandboxLoginAuth::Bearer),
+        models: vec![MODEL_NAME.to_owned()],
+        no_key: false,
+        replace: false,
+        secret: None,
+        expect: None,
+        accept_claude_terms_risk: false,
+        from_package: None,
+    };
+    let proposed: protocol::SandboxLoginAddResult =
+        call(&mut local, method::SANDBOX_LOGIN_ADD, json!(propose_params)).await;
+    let protocol::SandboxLoginAddResult::Proposed(proposal) = proposed else {
+        panic!("expected proposal, got {proposed:?}");
+    };
+    let saved: protocol::SandboxLoginAddResult = call(
+        &mut local,
+        method::SANDBOX_LOGIN_ADD,
+        json!(protocol::SandboxLoginAddParams {
+            secret: Some(protocol::SandboxSecret::new(TEST_SECRET).expect("test secret")),
+            expect: Some(proposal.digest),
+            ..propose_params
+        }),
+    )
+    .await;
+    assert!(matches!(saved, protocol::SandboxLoginAddResult::Saved(_)));
+
+    let repository = host_repository(directory.path());
+    let created: SessionNewResult = call(
+        &mut local,
+        method::SESSION_NEW,
+        json!({
+            "agent": "p3b-vm",
+            "cols": 120,
+            "rows": 30,
+            "sandbox": true,
+            "sandbox_login": LOGIN_NAME,
+            "repo": repository,
+            "name": "p3b-vm-e2e",
+            "skip_repo_hooks": true
+        }),
+    )
+    .await;
+    let session = created.session;
+
+    let boot_screen = pohunek_test_support::wait::wait_until("p3b agent ready", || {
+        read_screen(&servers.socket, &session.id, &["RESP_CFG:", "READY"])
+    })
+    .await;
+    assert!(
+        boot_screen.contains(&format!("--provider pohunek-chat --model {MODEL_NAME}")),
+        "login.args must render and pass --provider and --model: {boot_screen}"
+    );
+    assert!(
+        boot_screen.contains(&format!("CHAT_CFG:model: \"{MODEL_NAME}\"")),
+        "chat-scoped file must be rendered and emitted: {boot_screen}"
+    );
+    assert!(
+        boot_screen.contains("RESP_CFG:ABSENT"),
+        "responses-scoped file must NOT be emitted for chat login: {boot_screen}"
+    );
+
+    let _: serde_json::Value = call(
+        &mut local,
+        method::SESSION_INPUT,
+        json!({"session_id": session.id, "text": "report_ref"}),
+    )
+    .await;
+    let _ref_screen = pohunek_test_support::wait::wait_until("monotonic ref accepted", || {
+        read_screen(&servers.socket, &session.id, &["REF_OK:True"])
+    })
+    .await;
+
+    let _: serde_json::Value = call(&mut local, method::SESSION_STOP, json!(session.id)).await;
+    let stopped: SessionInfo = call(&mut local, method::SESSION_INSPECT, json!(session.id)).await;
+    assert_eq!(
+        stopped.native_session_id.as_deref(),
+        Some(PRIMARY_REF),
+        "monotonic identity_report must survive stop"
+    );
+
+    let _: serde_json::Value = call(
+        &mut local,
+        method::SESSION_REMOVE_DISCARDING_WORK,
+        json!({"session_id": session.id}),
+    )
+    .await;
+}

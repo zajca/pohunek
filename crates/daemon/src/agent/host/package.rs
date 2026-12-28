@@ -1031,7 +1031,7 @@ fn attach_sandbox_files(
             field: "sandbox.file.source",
             reason: "must be valid UTF-8",
         })?;
-        super::sandbox::validate_placeholders(text, "sandbox.file.source")?;
+        super::sandbox::validate_file_placeholders(text, "sandbox.file.source")?;
         contents.insert(entry.source().to_owned(), bytes);
     }
     Ok(definition.with_sandbox_files(contents))

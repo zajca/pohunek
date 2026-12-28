@@ -5,15 +5,15 @@
 # `# raised: <workspace-relative path> <count> #<issue> <reason>`.
 # Regenerate with the ignored `regenerate_file_size_baseline` test.
 # raised: crates/cli-daemon-tests/tests/claude_package.rs 6311 #2762 moved unchanged from crates/cli/tests/claude_package.rs, which the merge base's baseline already carried at this size; #2917 the boundary test names 3.x as a different major than min and refuses it; #1563 the parity check sets the package-only [transfer] table aside
-# raised: crates/cli-daemon-tests/tests/pi_package.rs 3682 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
+# raised: crates/cli-daemon-tests/tests/pi_package.rs 3680 #2762 moved unchanged from crates/cli/tests/pi_package.rs, which the merge base's baseline already carried at this size
 # raised: crates/cli/src/service/engine_tests.rs 13442 #424 a resume fixture literal carries the note decision, over the #2823 rebase base of 13439; #1563 a session literal of a fixture carries custody; #1563 the session view fixture names the preparation
 # raised: crates/daemon/src/session/package_scenarios/official_alias_tests.rs 6252 #424 the scenario drives a note for a packaged agent
 # raised: crates/daemon/src/session/reconcile.rs 3444 #2929 the connect error classification covers the refused sandbox launch; #1563 the startup pass settles moves, stops the runtime of a copy that keeps no agent and keeps a moved session terminal
 # raised: crates/daemon/src/worktree/tests.rs 3369 #2937 the request fixture names the hook question; #1563 a session that moved back binds two checkouts and removing one keeps the other
 # raised: crates/service-config/tests/service_config.rs 3539 #1563 one required ConfigSpec field
 crates/cli-daemon-tests/tests/claude_package.rs 6311
-crates/cli-daemon-tests/tests/hermes_package.rs 3947
-crates/cli-daemon-tests/tests/pi_package.rs 3682
+crates/cli-daemon-tests/tests/hermes_package.rs 3944
+crates/cli-daemon-tests/tests/pi_package.rs 3680
 crates/cli/src/commands/attach.rs 3792
 crates/cli/src/commands/session.rs 4817
 crates/cli/src/service/engine.rs 4799

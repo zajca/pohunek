@@ -3079,10 +3079,10 @@ const PI_PACKAGE: &str = "pohunek.runtime.pi";
 
 /// The version of the Pi package `runtime-packages/pi` builds, which
 /// [`Host::with_installed_pi`] installs.
-const PI_INSTALLED_VERSION: &str = "1.6.0";
+const PI_INSTALLED_VERSION: &str = "1.7.0";
 
 /// A version newer than [`PI_INSTALLED_VERSION`], published as a later release.
-const PI_NEWER_VERSION: &str = "1.6.1";
+const PI_NEWER_VERSION: &str = "1.7.1";
 
 /// A version older than [`PI_INSTALLED_VERSION`], published as an earlier release.
 const PI_OLDER_VERSION: &str = "1.0.2";
@@ -7502,7 +7502,7 @@ fn a_requested_runtime_with_the_same_version_under_another_digest_keeps_the_sele
     host.publish(&[REQUESTED]);
     host.request(false, &[REQUESTED]);
     let (bytes, digest) =
-        official_runtimes::variant_archive_with_program(REQUESTED, "1.3.1", "hermes-alt");
+        official_runtimes::variant_archive_with_program(REQUESTED, "1.4.0", "hermes-alt");
     host.publish_archives(2, &[(REQUESTED, &bytes, &digest)]);
 
     let report = host.request(false, &[REQUESTED]);
@@ -7616,7 +7616,7 @@ fn a_newer_release_installs_beside_the_old_package_and_selects_it() {
     host.publish(&[REQUESTED]);
     let first = host.request(false, &[REQUESTED]);
     let old_digest = first.packages[0].digest.clone();
-    let (bytes, digest) = official_runtimes::variant_archive(REQUESTED, "1.4.0");
+    let (bytes, digest) = official_runtimes::variant_archive(REQUESTED, "1.4.1");
     host.publish_archives(2, &[(REQUESTED, &bytes, &digest)]);
 
     let upgraded = host.request(false, &[REQUESTED]);

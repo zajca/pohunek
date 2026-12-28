@@ -368,24 +368,47 @@ fn official_entries(official: &OfficialPackage) -> Vec<package::ArchiveEntry> {
 /// exist as an executable the descriptor can name.
 const STAND_IN_PROGRAM: &[u8] = b"#!/bin/sh\n";
 
-/// One executable stand-in for each `[setup.<name>]` program `descriptor`
-/// names, so the synthesized archive holds every file the descriptor lists.
+/// One stand-in archive entry for each `[setup.<name>]` program and each
+/// `[[sandbox.file]]` source `descriptor` names, so the synthesized archive
+/// holds every file the descriptor lists.
 pub(crate) fn setup_stand_ins(descriptor: &str) -> Vec<package::ArchiveEntry> {
     let Ok(table) = toml::from_str::<toml::Table>(descriptor) else {
         return Vec::new();
     };
-    let Some(setup) = table.get("setup").and_then(toml::Value::as_table) else {
-        return Vec::new();
-    };
-    setup
-        .values()
-        .filter_map(|entry| entry.get("program").and_then(toml::Value::as_str))
-        .map(|program| package::ArchiveEntry {
-            path: program.to_owned(),
-            contents: STAND_IN_PROGRAM.to_vec(),
-            executable: true,
-        })
-        .collect()
+    let mut entries = Vec::new();
+    if let Some(setup) = table.get("setup").and_then(toml::Value::as_table) {
+        entries.extend(
+            setup
+                .values()
+                .filter_map(|entry| entry.get("program").and_then(toml::Value::as_str))
+                .map(|program| package::ArchiveEntry {
+                    path: program.to_owned(),
+                    contents: STAND_IN_PROGRAM.to_vec(),
+                    executable: true,
+                }),
+        );
+    }
+    if let Some(files) = table
+        .get("sandbox")
+        .and_then(toml::Value::as_table)
+        .and_then(|sandbox| sandbox.get("file"))
+        .and_then(toml::Value::as_array)
+    {
+        let mut seen = std::collections::BTreeSet::new();
+        for file in files {
+            let Some(source) = file.get("source").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            if seen.insert(source) {
+                entries.push(package::ArchiveEntry {
+                    path: source.to_owned(),
+                    contents: b"\n".to_vec(),
+                    executable: false,
+                });
+            }
+        }
+    }
+    entries
 }
 
 /// The archive entries of the official package of `runtime` as

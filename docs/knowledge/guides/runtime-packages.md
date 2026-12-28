@@ -998,6 +998,16 @@ strictly below `/usr/lib`, `/usr/local/lib`, `/opt`, a known tool folder, or
 one of core's fixed home program roots (`.local/share/claude`,
 `.codex/packages/standalone`, `.hermes/hermes-agent`), and are checked again
 against symlink escapes and credential paths when the program disk is built.
+`[[sandbox.program]]` may declare `siblings` (plain relative files required
+beside `exec`'s parent directory, such as `codex-code-mode-host`), and a
+Python virtualenv executable (`<root>/.../venv/bin/...` beside `pyvenv.cfg`)
+must resolve both its interpreter and `pyvenv.cfg` `home` inside the program
+root. `[[sandbox.login]]` may declare per-login `args` (rendered with the same
+placeholders as `env`), and `[[sandbox.file]]` may declare an optional
+`protocol` so a runtime supporting multiple wire protocols ships one guest
+config file per protocol. Bare `{<ident>}` placeholders inside static guest
+files are checked against the allowed four while structural braces in JSON,
+YAML and source files are accepted.
 
 ## Hook schemas and integration handlers
 

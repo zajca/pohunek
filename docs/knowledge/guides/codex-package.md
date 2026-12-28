@@ -9,12 +9,19 @@ intents: [setup, update, debug, help]
 
 # Codex runtime package
 
-The Codex package (`runtime-packages/codex`: `runtime.toml` and `detect.toml`,
-nothing else) is the only source of the Codex runtime: the daemon compiles no
-Codex in. It is the package form of the built-in Codex runtime that releases up
+The Codex package (`runtime-packages/codex`: `runtime.toml`, `detect.toml`,
+and `sandbox/config.toml`) is the only source of the Codex runtime: the daemon
+compiles no Codex in. It is the package form of the built-in Codex runtime that releases up
 to 0.34.x compiled in. Its compatibility lock and the screens captured from a real Codex
 are in `compat/codex/`. See [runtime packages](runtime-packages.md) for the
 generic commands and [Pi](pi-package.md) for the package this one mirrors.
+
+Its `sandbox-recipe-v1` recipe (package `1.14.0`) requires
+`codex-code-mode-host` beside `codex` and writes `sandbox/config.toml` with
+`requires_openai_auth = false` and `supports_websockets = false`. Global npm
+install roots are not listed until the locked `0.164.0` npm layout is verified
+on disk, and `{model}` is not forced unconditionally so model-free `api-key`
+logins continue to work.
 
 ## Status: official package in the release catalog; no built-in
 

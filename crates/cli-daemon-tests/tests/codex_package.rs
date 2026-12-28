@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -136,7 +136,7 @@ const GOLDEN_MANIFEST_NAME: &str = "codex";
 pub(super) const PACKAGE_ID: &str = "pohunek.runtime.codex";
 
 /// Version of the package the descriptor declares.
-const PACKAGE_VERSION: &str = "1.13.0";
+const PACKAGE_VERSION: &str = "1.14.0";
 
 /// Package version the golden built-in descriptor declares.
 const GOLDEN_PACKAGE_VERSION: &str = "1.0.0";
@@ -219,7 +219,7 @@ fn read_toml(relative: &str) -> toml::Table {
 }
 
 #[test]
-fn the_package_directory_builds_reproducibly_with_only_its_two_files() {
+fn the_package_directory_builds_reproducibly_with_its_declared_files() {
     let (first, digest) = built_archive();
     let (second, again) = built_archive();
     assert_eq!(first, second, "two builds produce the same bytes");
@@ -232,8 +232,8 @@ fn the_package_directory_builds_reproducibly_with_only_its_two_files() {
         .collect();
     assert_eq!(
         paths,
-        ["detect.toml", "runtime.toml"],
-        "the archive holds only descriptor and manifest; the hook reporter stays core-owned and evidence lives in compat/codex"
+        ["detect.toml", "runtime.toml", "sandbox/config.toml"],
+        "the archive holds descriptor, manifest and sandbox config; the hook reporter stays core-owned and evidence lives in compat/codex"
     );
 }
 
@@ -385,6 +385,11 @@ fn the_package_descriptor_file_equals_the_builtin_descriptor_file() {
     assert!(
         package.remove("transfer").is_some(),
         "[transfer] is declared"
+    );
+    // The `[sandbox]` recipe table exists only in the package, not v0.34.2.
+    assert!(
+        package.remove("sandbox").is_some_and(|v| v.is_table()),
+        "[sandbox] is declared"
     );
     // The `--no-daemon` launch input comes from the Codex handler, and the
     // placement feature exists only in the package.
@@ -1636,4 +1641,91 @@ async fn installing_the_package_by_digest_is_refused_because_codex_is_reserved()
     assert_eq!(code, 1, "{refused}");
     assert_eq!(refused["err"]["code"], "package_id_reserved", "{refused}");
     harness.stop().await;
+}
+
+/// Renders `runtime-packages/codex/sandbox/config.toml` from the built package
+/// archive against the loopback Responses stub and drives the locked `codex`
+/// binary with its own `workspace-write` command sandbox enabled (row A17),
+/// confirming keys such as `supports_websockets = false` are accepted and a
+/// non-escalated shell command executes when unprivileged user namespaces are
+/// available (falling back to a normal prompt turn when `AppArmor` restricts
+/// them).
+#[test]
+#[ignore = "needs a real `codex` on PATH; run with POHUNEK_CODEX_E2E=1 and --ignored"]
+fn a_real_codex_loads_the_rendered_sandbox_config_and_runs_a_command() {
+    require_real_codex();
+    let definition = installed_definition();
+    let recipe = definition.sandbox().expect("codex sandbox recipe");
+    let raw = recipe
+        .file_bytes("sandbox/config.toml")
+        .expect("sandbox/config.toml bytes");
+    let template = std::str::from_utf8(raw).expect("UTF-8 config.toml");
+    let stub = ResponsesStub::start();
+    let rendered = template.replace("{base_url}", &stub.base_url());
+    assert!(
+        rendered.contains("supports_websockets = false"),
+        "rendered config must keep supports_websockets = false"
+    );
+
+    let root = pohunek_test_support::tempdir().expect("tempdir");
+    let codex_home = root.path().join(".codex");
+    let workdir = root.path().join("work");
+    fs::create_dir_all(&codex_home).expect("mkdir CODEX_HOME");
+    fs::create_dir_all(&workdir).expect("mkdir workdir");
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(&cfg_path, &rendered).expect("write rendered config.toml");
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600 config.toml");
+
+    let userns_restricted =
+        fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .is_ok_and(|raw| raw.trim() == "1");
+    let prompt = if userns_restricted {
+        "hello"
+    } else {
+        responses_stub::SANDBOX_COMMAND_MARKER
+    };
+
+    let path = std::env::var_os("PATH").expect("PATH");
+    let output = std::process::Command::new("codex")
+        .args([
+            "-a",
+            "never",
+            "exec",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "workspace-write",
+            "-m",
+            responses_stub::MODEL_ID,
+            "--color",
+            "never",
+            prompt,
+        ])
+        .current_dir(&workdir)
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", root.path())
+        .env("CODEX_HOME", &codex_home)
+        .env("CODEX_PROXY_API_KEY", "pohunek-proxy-placeholder")
+        .output()
+        .expect("run codex exec with rendered sandbox config");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "codex exec failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    let min_requests = if userns_restricted { 1 } else { 2 };
+    assert!(
+        stub.started() >= min_requests,
+        "expected loopback stub round trip (>= {min_requests}), got {} request(s):\nstderr:\n{stderr}",
+        stub.started()
+    );
+    if !userns_restricted {
+        assert!(
+            workdir.join("sandboxed.txt").is_file(),
+            "A17: codex must run the command inside workspace-write sandbox:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
 }
