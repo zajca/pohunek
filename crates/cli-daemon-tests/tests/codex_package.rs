@@ -1642,3 +1642,79 @@ async fn installing_the_package_by_digest_is_refused_because_codex_is_reserved()
     assert_eq!(refused["err"]["code"], "package_id_reserved", "{refused}");
     harness.stop().await;
 }
+
+/// Renders `runtime-packages/codex/sandbox/config.toml` from the built package
+/// archive against the loopback Responses stub and drives the locked `codex`
+/// binary with its own `workspace-write` command sandbox enabled (row A17),
+/// confirming keys such as `supports_websockets = false` are accepted and a
+/// shell command executes.
+#[test]
+#[ignore = "needs a real `codex` on PATH; run with POHUNEK_CODEX_E2E=1 and --ignored"]
+fn a_real_codex_loads_the_rendered_sandbox_config_and_runs_a_command() {
+    require_real_codex();
+    let definition = installed_definition();
+    let recipe = definition.sandbox().expect("codex sandbox recipe");
+    let raw = recipe
+        .file_bytes("sandbox/config.toml")
+        .expect("sandbox/config.toml bytes");
+    let template = std::str::from_utf8(raw).expect("UTF-8 config.toml");
+    let stub = responses_stub::Stub::start();
+    let rendered = template.replace("{base_url}", &stub.base_url());
+    assert!(
+        rendered.contains("supports_websockets = false"),
+        "rendered config must keep supports_websockets = false"
+    );
+
+    let root = pohunek_test_support::tempdir().expect("tempdir");
+    let codex_home = root.path().join(".codex");
+    let workdir = root.path().join("work");
+    fs::create_dir_all(&codex_home).expect("mkdir CODEX_HOME");
+    fs::create_dir_all(&workdir).expect("mkdir workdir");
+    let cfg_path = codex_home.join("config.toml");
+    fs::write(&cfg_path, &rendered).expect("write rendered config.toml");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 config.toml");
+    }
+
+    let path = std::env::var_os("PATH").expect("PATH");
+    let output = std::process::Command::new("codex")
+        .args([
+            "-a",
+            "never",
+            "exec",
+            "--skip-git-repo-check",
+            "--sandbox",
+            "workspace-write",
+            "-m",
+            responses_stub::MODEL_ID,
+            "--color",
+            "never",
+            responses_stub::APPROVAL_MARKER,
+        ])
+        .current_dir(&workdir)
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", root.path())
+        .env("CODEX_HOME", &codex_home)
+        .env("CODEX_PROXY_API_KEY", "pohunek-proxy-placeholder")
+        .output()
+        .expect("run codex exec with rendered sandbox config");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "codex exec failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        output.status
+    );
+    assert!(
+        stub.started() >= 2,
+        "expected tool-call round trip through loopback stub, got {} request(s):\nstderr:\n{stderr}",
+        stub.started()
+    );
+    assert!(
+        workdir.join("approved.txt").is_file(),
+        "A17: codex must run the command inside workspace-write sandbox:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}

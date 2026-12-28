@@ -60,7 +60,8 @@ mod assistant_index;
 
 #[path = "support/hermes_assistant.rs"]
 mod hermes_assistant;
-
+#[path = "hermes_package/sandbox_recipe.rs"]
+mod sandbox_recipe;
 use hermes_provider::{write_home, HermesProvider};
 use hermes_warmup::{launch_env_with_pycache, warm_hermes_bytecode};
 use plugin_harness::{path_str, Harness};
@@ -72,10 +73,8 @@ use worker_identity_answers::identity_answered_events;
 
 /// Directory of the package, relative to the workspace root.
 const PACKAGE_DIR: &str = "runtime-packages/hermes";
-
 /// Compatibility lock of the package, relative to the workspace root.
 const LOCK_PATH: &str = "compat/hermes/compatibility-lock.json";
-
 /// Where release [`GOLDEN_TAG`] kept the built-in Hermes detection manifest,
 /// relative to the workspace root; the golden's header names it.
 const BUILTIN_MANIFEST: &str = "crates/daemon/src/detect/manifests/hermes.toml";
@@ -111,10 +110,11 @@ const PACKAGE_ID: &str = "pohunek.runtime.hermes";
 /// Version of the package the descriptor declares.
 const PACKAGE_VERSION: &str = "1.4.0";
 const SANDBOX_FILES: &[&str] = &[
+    "sandbox/auth.json",
     "sandbox/config-chat.yaml",
     "sandbox/config-responses.yaml",
-    "sandbox/plugin/__init__.py",
-    "sandbox/plugin/plugin.yaml",
+    "sandbox/model_catalog.json",
+    "sandbox/models_dev_cache.json",
 ];
 
 /// Profile that pins the runtime package in the installation scenario.

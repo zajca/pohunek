@@ -45,13 +45,11 @@ mod plugin_harness;
 
 use model_stub::ModelStub;
 use plugin_harness::{path_str, Harness};
-
-/// Directory of the package source, relative to the workspace root.
+#[path = "pi_package/sandbox_recipe.rs"]
+mod sandbox_recipe;
 const PACKAGE_DIR: &str = "runtime-packages/pi";
-
 /// Compatibility lock of the package, relative to the workspace root.
 const LOCK_PATH: &str = "compat/pi/compatibility-lock.json";
-
 /// Package id the descriptor declares.
 const PACKAGE_ID: &str = "pohunek.runtime.pi";
 
