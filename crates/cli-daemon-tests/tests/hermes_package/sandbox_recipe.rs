@@ -2,15 +2,23 @@
 //! configs and offline metadata seed files.
 
 use std::fs;
-use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use package::{read_archive, Limits};
 use pohunek_daemon::agent::host::{definition_from_archive, SandboxFile, SandboxRecipe};
 
-use super::hermes_provider::{LOOPBACK_NO_PROXY, PROXY_VARIABLES};
+use super::hermes_provider::HermesProvider;
 use super::{built_archive, require_real_hermes};
+
+/// Guest files shipped by the Hermes `[sandbox]` recipe.
+pub(super) const SANDBOX_FILES: &[&str] = &[
+    "sandbox/auth.json",
+    "sandbox/config-chat.yaml",
+    "sandbox/config-responses.yaml",
+    "sandbox/model_catalog.json",
+    "sandbox/models_dev_cache.json",
+];
 
 const CHECK_SCRIPT: &str = r#"
 import json, os, sys, yaml
@@ -51,13 +59,6 @@ fn python_bin(hermes_bin: &Path) -> PathBuf {
         "expected sibling python at {} or POHUNEK_PYTHON_BIN",
         sibling.display()
     );
-}
-
-fn closed_proxy_url() -> String {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback port");
-    let port = listener.local_addr().expect("loopback address").port();
-    drop(listener);
-    format!("http://127.0.0.1:{port}")
 }
 
 fn check_protocol_config(
@@ -116,24 +117,18 @@ fn check_protocol_config(
         output.status
     );
 
-    let proxy = closed_proxy_url();
-    let mut plugins_cmd = std::process::Command::new(hermes_bin);
-    plugins_cmd
+    let provider = HermesProvider::start("");
+    let plugins = std::process::Command::new(hermes_bin)
         .args(["plugins", "list", "--json"])
         .env_clear()
         .env("PATH", &path)
         .env("HOME", root.path())
         .env("HERMES_HOME", &hermes_home)
-        .env("HERMES_SKIP_NODE_BOOTSTRAP", "1");
-    for variable in PROXY_VARIABLES {
-        plugins_cmd.env(variable, &proxy);
-    }
-    for variable in ["NO_PROXY", "no_proxy"] {
-        plugins_cmd.env(variable, LOOPBACK_NO_PROXY);
-    }
-    let plugins = plugins_cmd
+        .env("HERMES_SKIP_NODE_BOOTSTRAP", "1")
+        .envs(provider.proxy_env())
         .output()
         .expect("run hermes plugins list --json");
+    provider.assert_healthy();
     let p_stdout = String::from_utf8_lossy(&plugins.stdout);
     let p_stderr = String::from_utf8_lossy(&plugins.stderr);
     assert!(

@@ -69,6 +69,7 @@ use pohunek_test_support::catalog::{
     attestations_for, catalog_of, host_platform, root_of, signed, test_key, ANY_CORE, RUNTIME_API,
     WINDOW_END, WINDOW_START,
 };
+use sandbox_recipe::SANDBOX_FILES;
 use worker_identity_answers::identity_answered_events;
 
 /// Directory of the package, relative to the workspace root.
@@ -109,13 +110,6 @@ const PACKAGE_ID: &str = "pohunek.runtime.hermes";
 
 /// Version of the package the descriptor declares.
 const PACKAGE_VERSION: &str = "1.4.0";
-const SANDBOX_FILES: &[&str] = &[
-    "sandbox/auth.json",
-    "sandbox/config-chat.yaml",
-    "sandbox/config-responses.yaml",
-    "sandbox/model_catalog.json",
-    "sandbox/models_dev_cache.json",
-];
 
 /// Profile that pins the runtime package in the installation scenario.
 const PROFILE: &str = "hermes-package-test";
@@ -1325,7 +1319,8 @@ async fn the_signed_hermes_package_is_selected_and_failed_installs_preserve_it()
             .is_some_and(|grace| grace > 0),
         "Hermes declares the grace a first start after install needs"
     );
-    // The `[sandbox]` recipe table exists only in the package, not v0.34.2.
+    // The `[sandbox]` recipe table exists only in the package, not v0.34.
+    // Remove it before comparing against the stripped golden descriptor.
     assert!(
         package.remove("sandbox").is_some_and(|v| v.is_table()),
         "[sandbox] is declared"
