@@ -11,7 +11,10 @@ use tracing::warn;
 
 use super::custody::unnamed_host;
 use super::rights::descends_from;
-use super::{custody, runtime_error, SessionEntry, SessionRegistry};
+use super::{
+    custody, runtime_error, LaunchReservation, LaunchReservationGuard, RuntimeRef, SessionEntry,
+    SessionRegistry,
+};
 use crate::store::{MoveRole, WorktreeBinding};
 use crate::worktree::{canonical_or_original, PruneClaim, PruneRequest, RemovalLimit, RemoveOne};
 
@@ -649,5 +652,142 @@ impl Drop for RemovingWorktree<'_> {
             }
         }
         self.registry.inner.worktree_removal_done.notify_waiters();
+    }
+}
+
+/// Directories a launch targets, held in [`LaunchReservation`] so worktree
+/// removal refuses a worktree the launch is about to occupy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LaunchPaths {
+    pub(super) cwd: PathBuf,
+    pub(super) launch_dir: Option<PathBuf>,
+    pub(super) worktree_path: Option<PathBuf>,
+}
+
+impl LaunchPaths {
+    fn canonicalize(&self) -> Self {
+        Self {
+            cwd: canonical_or_original(&self.cwd),
+            launch_dir: self.launch_dir.as_deref().map(canonical_or_original),
+            worktree_path: self.worktree_path.as_deref().map(canonical_or_original),
+        }
+    }
+
+    fn overlaps(&self, canonical_worktree: &Path) -> bool {
+        self.cwd.starts_with(canonical_worktree)
+            || self
+                .launch_dir
+                .as_deref()
+                .is_some_and(|dir| dir.starts_with(canonical_worktree))
+            || self
+                .worktree_path
+                .as_deref()
+                .is_some_and(|path| path == canonical_worktree)
+    }
+}
+
+impl SessionRegistry {
+    /// Reserves `id` for a launch in flight, from before its agent starts
+    /// until its entry is installed or the launch fails. While the guard
+    /// lives, a hook report for `id` is judged by `hook_schema`, the schema
+    /// the launch's worker enforces, whether or not the registry holds an
+    /// entry for it, and worktree removal refuses any worktree overlapping
+    /// `paths`.
+    ///
+    /// Waits for any in-flight removal of an overlapping worktree to finish
+    /// before installing the reservation.
+    pub(super) async fn reserve_launch(
+        &self,
+        id: &SessionId,
+        agent_base: RuntimeRef,
+        hook_schema: Option<&'static pohunek_worker_protocol::HookSchema>,
+        paths: LaunchPaths,
+    ) -> LaunchReservationGuard {
+        let mut canonical_paths: Option<LaunchPaths> = None;
+        loop {
+            let notified = self.inner.worktree_removal_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let has_removals = !self
+                .inner
+                .removing_worktrees
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty();
+            if !has_removals {
+                let mut launching = self
+                    .inner
+                    .launching
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let removing = self
+                    .inner
+                    .removing_worktrees
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if removing.is_empty() {
+                    launching.insert(
+                        id.clone(),
+                        LaunchReservation {
+                            agent_base,
+                            hook_schema,
+                            worker_root: None,
+                            paths,
+                        },
+                    );
+                    return LaunchReservationGuard {
+                        registry: self.clone(),
+                        id: id.clone(),
+                    };
+                }
+                drop(removing);
+                drop(launching);
+                continue;
+            }
+            let canon = if let Some(canon) = &canonical_paths {
+                canon.clone()
+            } else {
+                let raw = paths.clone();
+                let computed = tokio::task::spawn_blocking(move || raw.canonicalize())
+                    .await
+                    .unwrap_or_else(|_| paths.clone());
+                canonical_paths = Some(computed.clone());
+                computed
+            };
+            let overlaps = {
+                let mut launching = self
+                    .inner
+                    .launching
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let removing = self
+                    .inner
+                    .removing_worktrees
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let overlaps = removing
+                    .keys()
+                    .any(|removed_path| canon.overlaps(removed_path));
+                if !overlaps {
+                    launching.insert(
+                        id.clone(),
+                        LaunchReservation {
+                            agent_base,
+                            hook_schema,
+                            worker_root: None,
+                            paths,
+                        },
+                    );
+                    return LaunchReservationGuard {
+                        registry: self.clone(),
+                        id: id.clone(),
+                    };
+                }
+                overlaps
+            };
+            if overlaps {
+                notified.await;
+            }
+        }
     }
 }

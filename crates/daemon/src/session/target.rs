@@ -1243,7 +1243,7 @@ impl SessionRegistry {
                 &id,
                 agent_base.clone(),
                 hook_schema,
-                super::LaunchPaths {
+                super::worktree_removal::LaunchPaths {
                     cwd: cwd.clone(),
                     launch_dir: snapshot.launch_checkout.as_ref().map(|lc| lc.cwd.clone()),
                     worktree_path: worktree_path.clone(),
