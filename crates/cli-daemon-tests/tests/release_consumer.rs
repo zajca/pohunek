@@ -130,21 +130,52 @@ fn consume(inputs: &Inputs) {
     // detached before the environment is removed.
     let processes = ProcessGuard::new(host.env.root());
 
-    // A release build runs no sandboxed sessions, whatever its archive holds.
     let (code, sandbox) = host.json(&["sandbox", "status"]);
     assert_ne!(code, 0, "{sandbox}");
-    assert_eq!(sandbox["ok"]["state"], "off", "{sandbox}");
-
-    // The setup of a sandbox is refused as well, and it leaves nothing of a
-    // sandbox behind.
-    let (code, setup) = host.json(&["sandbox", "setup"]);
-    assert_ne!(code, 0, "{setup}");
-    let sandbox_directory = host.env.data_home().join("sandbox");
-    assert!(
-        !sandbox_directory.exists(),
-        "the setup of a sandbox left {} behind",
-        sandbox_directory.display()
-    );
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        // R3: x86_64 Linux fills the sandbox slot, so status is never `off`.
+        let state = sandbox["ok"]["state"].as_str();
+        assert!(
+            matches!(state, Some("not_set_up" | "unavailable")),
+            "expected not_set_up or unavailable on x86_64 Linux, got {sandbox}"
+        );
+        if state == Some("unavailable") {
+            let (code, setup) = host.json(&["sandbox", "setup"]);
+            assert_ne!(code, 0, "{setup}");
+            let sandbox_directory = host.env.data_home().join("sandbox");
+            assert!(
+                !sandbox_directory.exists(),
+                "the setup of a sandbox left {} behind",
+                sandbox_directory.display()
+            );
+        }
+        // R5: shipped daemon and sandbox helpers carry no `stand-in-origins` marker.
+        for binary in ["pohunekd", "pohunek-sandbox", "pohunek-sandbox-guest"] {
+            let path = inputs.bin_dir.join(binary);
+            if path.is_file() {
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+                assert!(
+                    !bytes
+                        .windows(b"pohunek-stand-in-origins".len())
+                        .any(|window| window == b"pohunek-stand-in-origins"),
+                    "{} contains the stand-in-origins marker",
+                    path.display()
+                );
+            }
+        }
+    } else {
+        // R4: other targets keep answering `off` and refuse `setup`.
+        assert_eq!(sandbox["ok"]["state"], "off", "{sandbox}");
+        let (code, setup) = host.json(&["sandbox", "setup"]);
+        assert_ne!(code, 0, "{setup}");
+        let sandbox_directory = host.env.data_home().join("sandbox");
+        assert!(
+            !sandbox_directory.exists(),
+            "the setup of a sandbox left {} behind",
+            sandbox_directory.display()
+        );
+    }
 
     install_official(&host, &inputs.package, &catalog, &facts);
     let prepared = (driver.prepare)(&host.env);
