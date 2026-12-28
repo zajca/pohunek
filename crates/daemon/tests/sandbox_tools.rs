@@ -2403,6 +2403,10 @@ args = ["--resume", "{reference}"]
 [native_reference]
 strategy = "hook"
 
+[integration]
+handler = "hermes-hook-v1"
+hook_schema = "identity-v1"
+
 [sandbox]
 args = []
 
