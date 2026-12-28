@@ -173,6 +173,20 @@ fn check_sandbox(host: &Host, inputs: &Inputs) {
             matches!(state, Some("not_set_up" | "unavailable")),
             "expected not_set_up or unavailable on x86_64 Linux, got {sandbox}"
         );
+        assert!(
+            sandbox["ok"]["what"]
+                .as_str()
+                .is_some_and(|what| !what.is_empty()),
+            "expected non-empty ok.what on x86_64 Linux, got {sandbox}"
+        );
+        if state == Some("not_set_up") {
+            assert!(
+                sandbox["ok"]["downloads"]
+                    .as_array()
+                    .is_some_and(|downloads| !downloads.is_empty()),
+                "expected non-empty ok.downloads when not_set_up, got {sandbox}"
+            );
+        }
         if state == Some("unavailable") {
             assert_setup_refused(host);
         }
@@ -192,9 +206,15 @@ fn check_sandbox(host: &Host, inputs: &Inputs) {
             }
         }
     } else {
-        // R4: other targets keep answering `off` and refuse `setup`.
+        // R4: other targets keep answering `off` and refuse `setup` and `--sandbox`.
         assert_eq!(sandbox["ok"]["state"], "off", "{sandbox}");
         assert_setup_refused(host);
+        let (code, refused) = host.json(&["session", "new", "--sandbox", "--agent", "shell"]);
+        assert_ne!(code, 0, "{refused}");
+        assert_eq!(
+            refused["err"]["code"], "session_new_sandbox_unsupported",
+            "{refused}"
+        );
     }
 }
 
