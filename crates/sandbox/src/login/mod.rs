@@ -30,6 +30,13 @@ pub mod upstream;
 
 pub use store::{list, read, remove, write};
 
+/// Marker compiled into every binary linking this crate with `stand-in-origins`,
+/// even without `roles`, so release checks detect the test-only origin override
+/// regardless of which roles a binary links.
+#[cfg(feature = "stand-in-origins")]
+#[used]
+pub static STAND_IN_ORIGINS_MARKER: [u8; 24] = *b"pohunek-stand-in-origins";
+
 /// Where the upstream credential comes from.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
