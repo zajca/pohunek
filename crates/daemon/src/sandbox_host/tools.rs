@@ -2303,65 +2303,83 @@ fn resolve_program_exec(
                 return Ok(None);
             }
         }
-        check_program_venv(parent, resolved_root)?;
+    }
+    if let Some(resolved_parent) = resolved_exec.parent() {
+        if let Some(reason) = check_program_venv(resolved_parent, resolved_root)? {
+            if let Some(last) = looked.last_mut() {
+                *last = format!("{last} ({reason})");
+            }
+            return Ok(None);
+        }
     }
     // Keep the whole root directory so sibling helpers (e.g. codex-code-mode-host
     // or a Python venv) stay available inside the guest overlay.
     Ok(Some((vec![PathBuf::new()], candidate)))
 }
 
-/// Refuses a Python virtualenv executable whose interpreter or `pyvenv.cfg`
-/// `home` points outside `resolved_root` (i.e. relies on the host's Python).
-fn check_program_venv(exec_dir: &Path, resolved_root: &Path) -> Result<(), String> {
+/// Checks whether a Python virtualenv executable points outside
+/// `resolved_root` (i.e. relies on the host's Python).
+///
+/// Returns `Ok(Some(reason))` when the layout should be skipped so another
+/// `[[sandbox.program]]` candidate can be tried, or `Err` when reading
+/// `pyvenv.cfg` fails unexpectedly.
+fn check_program_venv(exec_dir: &Path, resolved_root: &Path) -> Result<Option<String>, String> {
     let Some(venv_dir) = exec_dir.parent() else {
-        return Ok(());
+        return Ok(None);
     };
     let pyvenv_cfg = venv_dir.join("pyvenv.cfg");
     if !fs::metadata(&pyvenv_cfg).is_ok_and(|meta| meta.is_file()) {
-        return Ok(());
+        return Ok(None);
     }
     for name in ["python", "python3"] {
         let interpreter = exec_dir.join(name);
         if fs::symlink_metadata(&interpreter).is_err() {
             continue;
         }
-        let target = fs::canonicalize(&interpreter).map_err(|error| {
-            format!(
-                "program venv interpreter `{}` could not be resolved: {error}",
-                interpreter.display()
-            )
-        })?;
+        let target = match fs::canonicalize(&interpreter) {
+            Ok(target) => target,
+            Err(error) => {
+                return Ok(Some(format!(
+                    "program venv interpreter `{}` could not be resolved: {error}",
+                    interpreter.display()
+                )));
+            }
+        };
         if !target.starts_with(resolved_root) {
-            return Err(format!(
+            return Ok(Some(format!(
                 "program venv interpreter `{}` resolves to `{}`, outside `{}` (host Python is not available inside the sandbox)",
                 interpreter.display(),
                 target.display(),
                 resolved_root.display()
-            ));
+            )));
         }
     }
-    if let Ok(cfg_text) = fs::read_to_string(&pyvenv_cfg) {
-        for line in cfg_text.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            if key.trim() != "home" {
-                continue;
-            }
-            let raw_home = Path::new(value.trim());
-            let canonical_home =
-                fs::canonicalize(raw_home).unwrap_or_else(|_missing| raw_home.to_path_buf());
-            if !canonical_home.starts_with(resolved_root) {
-                return Err(format!(
-                    "program venv `{}` uses host Python home `{}`, outside `{}` (host Python is not available inside the sandbox)",
-                    pyvenv_cfg.display(),
-                    raw_home.display(),
-                    resolved_root.display()
-                ));
-            }
+    let cfg_text = fs::read_to_string(&pyvenv_cfg).map_err(|error| {
+        format!(
+            "program venv `{}` could not be read: {error}",
+            pyvenv_cfg.display()
+        )
+    })?;
+    for line in cfg_text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "home" {
+            continue;
+        }
+        let raw_home = Path::new(value.trim());
+        let canonical_home =
+            fs::canonicalize(raw_home).unwrap_or_else(|_missing| raw_home.to_path_buf());
+        if !canonical_home.starts_with(resolved_root) {
+            return Ok(Some(format!(
+                "program venv `{}` uses host Python home `{}`, outside `{}` (host Python is not available inside the sandbox)",
+                pyvenv_cfg.display(),
+                raw_home.display(),
+                resolved_root.display()
+            )));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The note about a folder of `[sandbox] read` that does not go.

@@ -410,15 +410,17 @@ impl SandboxRecipe {
     }
 
     /// Whether `rule`, the recipe's fixed `args`, or any loaded static
-    /// `[[sandbox.file]]` references `{model}`.
+    /// `[[sandbox.file]]` applying to `rule`'s protocol references `{model}`.
     #[must_use]
     pub fn needs_model(&self, rule: &SandboxLoginRule) -> bool {
         rule.needs_model()
             || self.args.iter().any(|arg| arg.contains("{model}"))
-            || self
-                .file_contents
-                .values()
-                .any(|bytes| std::str::from_utf8(bytes).is_ok_and(|text| text.contains("{model}")))
+            || self.files.iter().any(|entry| {
+                (entry.protocol().is_none() || entry.protocol() == rule.protocol())
+                    && self.file_bytes(entry.source()).is_some_and(|bytes| {
+                        std::str::from_utf8(bytes).is_ok_and(|text| text.contains("{model}"))
+                    })
+            })
     }
 }
 
@@ -698,7 +700,10 @@ fn validate_files(raw: &[RawSandboxFile]) -> Result<Vec<SandboxFile>, Definition
             None => None,
         };
         if files.iter().any(|existing: &SandboxFile| {
-            existing.path == entry.path && existing.protocol == protocol
+            existing.path == entry.path
+                && (existing.protocol.is_none()
+                    || protocol.is_none()
+                    || existing.protocol == protocol)
         }) {
             return Err(field("sandbox.file.path", "is listed twice"));
         }
@@ -892,7 +897,6 @@ pub(super) fn validate_file_placeholders(
         while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
             cursor += 1;
         }
-        let ident_start = cursor;
         if cursor < bytes.len() && (bytes[cursor].is_ascii_alphabetic() || bytes[cursor] == b'_') {
             cursor += 1;
             while cursor < bytes.len()
@@ -900,13 +904,12 @@ pub(super) fn validate_file_placeholders(
             {
                 cursor += 1;
             }
-            let ident_end = cursor;
             while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
                 cursor += 1;
             }
             if cursor < bytes.len() && bytes[cursor] == b'}' {
-                let candidate = format!("{{{}}}", &value[ident_start..ident_end]);
-                if !ALLOWED_PLACEHOLDERS.contains(&candidate.as_str()) {
+                let token = &value[i..=cursor];
+                if !ALLOWED_PLACEHOLDERS.contains(&token) {
                     return Err(field(
                         name,
                         "placeholder must be {base_url}, {placeholder}, {model} or {workdir}",
