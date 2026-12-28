@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1674,11 +1674,8 @@ fn a_real_codex_loads_the_rendered_sandbox_config_and_runs_a_command() {
     fs::create_dir_all(&workdir).expect("mkdir workdir");
     let cfg_path = codex_home.join("config.toml");
     fs::write(&cfg_path, &rendered).expect("write rendered config.toml");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))
-            .expect("chmod 0600 config.toml")
-    };
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600 config.toml");
 
     let userns_restricted =
         fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
