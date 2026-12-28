@@ -1648,7 +1648,7 @@ async fn installing_the_package_by_digest_is_refused_because_codex_is_reserved()
 /// binary with its own `workspace-write` command sandbox enabled (row A17),
 /// confirming keys such as `supports_websockets = false` are accepted and a
 /// non-escalated shell command executes when unprivileged user namespaces are
-/// available (falling back to a normal prompt turn when AppArmor restricts
+/// available (falling back to a normal prompt turn when `AppArmor` restricts
 /// them).
 #[test]
 #[ignore = "needs a real `codex` on PATH; run with POHUNEK_CODEX_E2E=1 and --ignored"]
@@ -1677,8 +1677,8 @@ fn a_real_codex_loads_the_rendered_sandbox_config_and_runs_a_command() {
     {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))
-            .expect("chmod 0600 config.toml");
-    }
+            .expect("chmod 0600 config.toml")
+    };
 
     let userns_restricted =
         fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
