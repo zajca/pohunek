@@ -567,37 +567,27 @@ async fn wait_for_ready_child(
     main_pid: u32,
     ready: &Path,
 ) -> ProcessIdentity {
-    let deadline = Instant::now() + SPAWN_WAIT;
-    loop {
-        if ready.exists() {
-            let children = inspector.descendants(main_pid).expect("descendants");
-            if let Some(child) = children.first() {
-                assert_eq!(
-                    child.pgid, main_pid,
-                    "the child shares the job's process group"
-                );
-                return child.identity();
-            }
+    wait::wait_until("worker child armed SIGTERM trap", || async {
+        if !ready.exists() {
+            return None;
         }
-        assert!(
-            Instant::now() < deadline,
-            "worker child never armed SIGTERM trap"
+        let children = inspector.descendants(main_pid).expect("descendants");
+        let child = children.first()?;
+        assert_eq!(
+            child.pgid, main_pid,
+            "the child shares the job's process group"
         );
-        tokio::time::sleep(POLL).await;
-    }
+        Some(child.identity())
+    })
+    .await
 }
 
-async fn wait_until_absent(target: &str, label: &str, wait_deadline: Instant) {
-    loop {
-        if launchctl(&["print", target]).code() == Some(113) {
-            return;
-        }
-        assert!(
-            Instant::now() < wait_deadline,
-            "bootout never unloaded {label}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+async fn wait_until_absent(target: &str, label: &str) {
+    let description = format!("bootout to unload {label}");
+    wait::wait_until(&description, || async {
+        (launchctl(&["print", target]).code() == Some(113)).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -632,12 +622,11 @@ async fn interrupted_retire_after_bootout_stays_stopping_until_next_retire_kills
     let _child_guard = KillIdentity(child);
 
     let domain_target = format!("gui/{}/{label}", uid());
-    let wait_deadline = Instant::now() + exit_timeout + SPAWN_WAIT;
     let interrupted = tokio::select! {
         result = fixture.supervisor.retire(&id) => {
             panic!("first retire completed before interruption: {result:?}");
         }
-        () = wait_until_absent(&domain_target, &label, wait_deadline) => true,
+        () = wait_until_absent(&domain_target, &label) => true,
     };
     assert!(interrupted);
 
