@@ -41,6 +41,10 @@ mod job_path;
 mod launchctl;
 mod plist;
 mod registration;
+mod retirement;
+
+#[cfg(test)]
+mod retirement_tests;
 
 #[cfg(target_os = "macos")]
 mod backend;

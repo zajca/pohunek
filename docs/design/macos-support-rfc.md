@@ -276,10 +276,15 @@ there is no `NOTIFY_SOCKET` on Darwin.
 group once the main process is gone, and never `SIGKILL`s it; a member that
 ignores `SIGTERM` outlives the job (observed on macOS 15). The backend closes the
 gap in two layers. `retire` captures the job's process-group members (launchd
-makes the main process the group leader) before `bootout`, then sends survivors
-`SIGTERM` and, once `ExitTimeOut` has passed since `bootout` started, `SIGKILL`,
-checking each member's start identity before every signal: the same bound
-systemd's `KillMode=control-group` applies. Members forked after the capture,
+makes the main process the group leader) and records their PIDs, start
+identities, and `ExitTimeOut` durably in `.<label>.retirement` (`0o600`)
+before `bootout`, then sends survivors `SIGTERM` and, once `ExitTimeOut` has
+passed since `bootout` started, `SIGKILL`, checking each member's start
+identity before every signal: the same bound systemd's `KillMode=control-group`
+applies. If retirement is interrupted after `bootout`, the next `retire` of the
+same job loads that record, merges any newly matched live members, finishes the
+survivors, and removes the record only once every member is confirmed gone; a
+corrupt or unsafe record fails closed before `bootout` or any signal. Members forked after the capture,
 processes that left the group, and descendants of a crashed worker are handled
 by the daemon's reconciliation marker sweep: when worker death is proven, every
 same-user process whose `POHUNEK_RUNTIME_ID` marker equals exactly the lost
