@@ -49,6 +49,8 @@ pohunek-test-support = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Polling pidfds and --block-fd pipes without unsafe.
+rustix = { workspace = true, features = ["event"] }
 # The socket filter of the egress process.
 seccompiler.workspace = true
 # What the guest helper does as the first process of its machine.

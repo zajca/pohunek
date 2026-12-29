@@ -551,6 +551,44 @@ fn processes_named(marker: &str) -> Vec<u32> {
         .collect()
 }
 
+/// Waits until `outer` has cloned a child (so a signal or drop lands inside
+/// bubblewrap's pre-`PDEATHSIG` startup window on unfixed code) or exited.
+fn wait_for_outer_child(outer: u32, limit: std::time::Duration) {
+    let children = format!("/proc/{outer}/task/{outer}/children");
+    let wait_deadline = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < wait_deadline {
+        match std::fs::read_to_string(&children) {
+            Ok(text) if !text.trim().is_empty() => break,
+            Err(_) => break,
+            Ok(_) => std::thread::yield_now(),
+        }
+    }
+}
+
+/// Asserts that no process carrying `marker` in its argv survives past `limit`.
+fn assert_no_process_left(trial: usize, outer: u32, marker: &str, limit: std::time::Duration) {
+    let drain_deadline = std::time::Instant::now() + limit;
+    let leftovers = loop {
+        let found = processes_named(marker);
+        if found.is_empty() || std::time::Instant::now() >= drain_deadline {
+            break found;
+        }
+        std::thread::yield_now();
+    };
+    for &pid in &leftovers {
+        if let Ok(raw) = i32::try_from(pid) {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(raw),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+    assert!(
+        leftovers.is_empty(),
+        "trial {trial}: jail processes survived (outer={outer}): {leftovers:?}"
+    );
+}
+
 /// Killing a jail immediately after bubblewrap forks its inner PID 1 monitor
 /// must leave no orphaned monitor or child process behind (#2951).
 #[test]
@@ -576,39 +614,160 @@ fn killing_a_jail_right_after_spawn_leaves_no_process() {
         .expect("jail command");
         let mut running = keeper.spawn(command).expect("spawn the jail");
         let outer = running.id();
-        // Poll outer bwrap's direct children list (one file read, no full
-        // /proc scan) so the kill lands right after clone(), inside the
-        // pre-PDEATHSIG startup window on unfixed code.
-        let children = format!("/proc/{outer}/task/{outer}/children");
-        let wait_deadline = std::time::Instant::now() + DRAIN_LIMIT;
-        while std::time::Instant::now() < wait_deadline {
-            match std::fs::read_to_string(&children) {
-                Ok(text) if !text.trim().is_empty() => break,
-                Err(_) => break,
-                Ok(_) => std::thread::yield_now(),
-            }
-        }
+        wait_for_outer_child(outer, DRAIN_LIMIT);
         running.kill().expect("kill the jail");
         running.wait().expect("reap the jail");
-        let drain_deadline = std::time::Instant::now() + DRAIN_LIMIT;
-        let leftovers = loop {
-            let found = processes_named(&marker);
-            if found.is_empty() || std::time::Instant::now() >= drain_deadline {
-                break found;
-            }
-            std::thread::yield_now();
-        };
-        for &pid in &leftovers {
-            if let Ok(raw) = i32::try_from(pid) {
-                let _ = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(raw),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-            }
-        }
-        assert!(
-            leftovers.is_empty(),
-            "trial {trial}: jail processes survived kill (outer={outer}): {leftovers:?}"
-        );
+        assert_no_process_left(trial, outer, &marker, DRAIN_LIMIT);
     }
+}
+
+/// Dropping a `JailKeeper` immediately after `spawn` (without calling
+/// `RunningJail::kill`) must tear down the pinned inner monitor and leave no
+/// orphaned process behind (#2951).
+#[test]
+fn dropping_a_keeper_right_after_spawn_leaves_no_process() {
+    const TRIALS: usize = 32;
+    const DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let work = pohunek_test_support::tempdir().expect("work directory");
+    let Some(bwrap) = bubblewrap(work.path()) else {
+        return;
+    };
+    for trial in 0..TRIALS {
+        let marker = format!("pohunek-drop-race-{}-{trial}", std::process::id());
+        let command = Jail {
+            network: Network::Isolated,
+            mounts: system_mounts(),
+            program: "/usr/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 60".into(), marker.clone().into()],
+            keep_open: None,
+            env: Vec::new(),
+        }
+        .command(&bwrap)
+        .expect("jail command");
+        let keeper = JailKeeper::new().expect("keeper");
+        let mut running = keeper.spawn(command).expect("spawn the jail");
+        let outer = running.id();
+        wait_for_outer_child(outer, DRAIN_LIMIT);
+        drop(keeper);
+        running.wait().expect("reap the jail");
+        assert_no_process_left(trial, outer, &marker, DRAIN_LIMIT);
+    }
+}
+
+/// Builds a stand-in bubblewrap that holds `--block-fd` open, writes
+/// `info_payload` (or nothing, when `None`) to `--info-fd`, and writes
+/// `sentinel` if `--block-fd` ever unblocks via `"g"` or EOF.
+fn unpinnable_bubblewrap(
+    directory: &Path,
+    name: &str,
+    bind_fd: bool,
+    info_payload: Option<&str>,
+    sentinel: &Path,
+) -> Bubblewrap {
+    let path = directory.join(name);
+    let help = if bind_fd {
+        "--sync-fd --disable-userns --die-with-parent --new-session --info-fd --block-fd --ro-bind-fd"
+    } else {
+        "--sync-fd --disable-userns --die-with-parent --new-session --info-fd --block-fd"
+    };
+    let payload_repr = match info_payload {
+        Some(text) => format!("b'{text}'"),
+        None => "None".to_owned(),
+    };
+    let script = format!(
+        "#!/usr/bin/python3\n\
+import os, sys\n\
+args = sys.argv[1:]\n\
+if args and args[0] == '--help':\n\
+\x20   print('{help}')\n\
+\x20   sys.exit(0)\n\
+info_fd = int(args[args.index('--info-fd') + 1])\n\
+block_fd = int(args[args.index('--block-fd') + 1])\n\
+payload = {payload_repr}\n\
+if payload is not None:\n\
+\x20   os.write(info_fd, payload)\n\
+os.close(info_fd)\n\
+os.read(block_fd, 1)\n\
+open({sentinel:?}, 'wb').write(b'ran')\n",
+        sentinel = sentinel.to_string_lossy(),
+    );
+    pohunek_test_support::fs::write_file(&path, script.as_bytes()).expect("write the stand-in");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stand-in runnable");
+    Bubblewrap::at(path).expect("the stand-in has the options")
+}
+
+/// When `--block-fd` still has a live reader and the named child cannot be
+/// pinned (`ESRCH`, wrong parent, or missing `--info-fd`), `spawn` must fail
+/// closed instead of releasing the stand-in, and must not raw-kill an
+/// unrelated process (#2951).
+#[test]
+fn a_held_jail_that_cannot_be_pinned_fails_closed() {
+    if !Path::new("/usr/bin/python3").is_file() {
+        eprintln!("SKIPPED, /usr/bin/python3 is absent");
+        return;
+    }
+    let directory = pohunek_test_support::tempdir().expect("fixture directory");
+    let given = directory.path().join("given");
+    std::fs::write(&given, "checked").expect("write the given file");
+    let opened = Arc::new(OpenedFile::open(&given).expect("open the given file"));
+    let keeper = JailKeeper::new().expect("keeper");
+    let stand_in_jail = |mounts| Jail {
+        network: Network::Isolated,
+        mounts,
+        program: "/usr/bin/true".into(),
+        args: Vec::new(),
+        keep_open: None,
+        env: Vec::new(),
+    };
+    let assert_refused = |name, bind_fd, payload: Option<&str>, mounts, needle| {
+        let sentinel = directory.path().join(format!("ran-{name}"));
+        let bwrap = unpinnable_bubblewrap(directory.path(), name, bind_fd, payload, &sentinel);
+        let command = stand_in_jail(mounts).command(&bwrap).expect("command");
+        let error = keeper.spawn(command).expect_err("must fail closed");
+        assert!(error.to_string().contains(needle), "{name}: {error}");
+        assert!(!sentinel.exists(), "{name}: unpinned stand-in ran");
+    };
+
+    // OpenedFile (expected.is_empty()), ESRCH child-pid with live --block-fd reader.
+    assert_refused(
+        "bwrap-esrch",
+        true,
+        Some("{\"child-pid\": 99999999}"),
+        Vec::new(),
+        "--block-fd",
+    );
+    // OpenedFile (expected.is_empty()), closed --info-fd with live --block-fd reader.
+    assert_refused("bwrap-noinfo", true, None, Vec::new(), "process it holds");
+
+    // CheckedPath (!expected.is_empty()), unrelated live PID (wrong parent):
+    // must fail closed without killing the unrelated process.
+    let mut unrelated = Command::new("/usr/bin/sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn unrelated process");
+    let sentinel = directory.path().join("ran-parent");
+    let payload = format!("{{\"child-pid\": {}}}", unrelated.id());
+    let bwrap = unpinnable_bubblewrap(
+        directory.path(),
+        "bwrap-parent",
+        false,
+        Some(&payload),
+        &sentinel,
+    );
+    let command = stand_in_jail(vec![Mount {
+        source: Source::Opened(opened),
+        inside: GIVEN.into(),
+        access: Access::ReadOnly,
+    }])
+    .command(&bwrap)
+    .expect("wrong-parent command");
+    let result = keeper.spawn(command);
+    let unrelated_survived = unrelated.try_wait().expect("check unrelated").is_none();
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+    let error = result.expect_err("wrong-parent child-pid must fail closed");
+    assert!(error.to_string().contains("has parent"), "{error}");
+    assert!(!sentinel.exists(), "wrong-parent stand-in ran");
+    assert!(unrelated_survived, "unrelated process was raw-killed");
 }

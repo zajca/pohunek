@@ -15,7 +15,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd as _, RawFd};
+use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -29,7 +29,7 @@ use nix::unistd::Uid;
 
 mod start;
 
-use start::Held;
+use start::{inner, Held};
 pub use start::{JailCommand, RunningJail};
 
 /// Where distributions install bubblewrap. A fixed list, because the `PATH` of
@@ -445,10 +445,24 @@ impl JailKeeper {
         let thread = thread::Builder::new()
             .name("jail-keeper".to_owned())
             .spawn(move || {
+                let mut tracked: Vec<Arc<OwnedFd>> = Vec::new();
                 for (command, answer) in incoming {
+                    tracked.retain(|pidfd| inner::is_live(pidfd));
+                    let spawned = command.spawn();
+                    if let Ok(jail) = &spawned {
+                        if let Some(pidfd) = jail.inner_pidfd() {
+                            tracked.push(pidfd);
+                        }
+                    }
                     // A caller that stopped waiting drops the child handle,
                     // and the jail still ends with this thread.
-                    let _ = answer.send(command.spawn());
+                    let _ = answer.send(spawned);
+                }
+                // Signal every pinned inner monitor before this thread exits
+                // (which triggers PDEATHSIG on outer bubblewrap), so dropping
+                // the keeper cannot race bubblewrap's pre-PDEATHSIG window.
+                for pidfd in tracked {
+                    let _ = inner::kill(Some(&pidfd));
                 }
             })?;
         Ok(Self {
