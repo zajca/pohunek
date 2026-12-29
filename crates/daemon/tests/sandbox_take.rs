@@ -275,17 +275,7 @@ async fn a_crash_after_an_export_keeps_the_disk(
         .map(|(pid, _)| pid.to_string())
         .collect();
     kill(&every, &id.0).await;
-    pohunek_test_support::wait::wait_until("the daemon to see the run is over", || async {
-        let mut asking = connect_unix(socket).await;
-        let info: protocol::SessionInfo =
-            call(&mut asking, method::SESSION_INSPECT, json!(id)).await;
-        matches!(
-            info.runtime?.state,
-            protocol::RuntimeState::Lost | protocol::RuntimeState::Terminal
-        )
-        .then_some(())
-    })
-    .await;
+    wait_until_run_over(socket, id).await;
     let held = refused(local, method::SESSION_REMOVE, json!(id)).await;
     let step = held.recover.clone().unwrap_or_default();
     assert!(step.contains("session resume"), "{held:?}");
@@ -316,6 +306,7 @@ async fn a_crash_after_an_export_keeps_the_disk(
         .expect("the worker of the session")
         .0;
     kill(&[worker.to_string()], &id.0).await;
+    wait_until_run_over(socket, id).await;
 
     let held = refused(local, method::SESSION_REMOVE, json!(id)).await;
     assert_eq!(held.code, "sandbox_work_not_taken", "{held:?}");
@@ -324,6 +315,26 @@ async fn a_crash_after_an_export_keeps_the_disk(
         method::SESSION_REMOVE_DISCARDING_WORK,
         json!({"session_id": id}),
     )
+    .await;
+}
+
+/// Waits until the daemon records that session `id`'s runtime has ended.
+///
+/// `mark_worker_unavailable` updates `entry.runtime` and `info.runtime.state`
+/// atomically; removing before that transition runs `stop_with_intent` against
+/// the dead worker and can observe the retryable
+/// `session_runtime_reconnecting` error.
+async fn wait_until_run_over(socket: &Path, id: &protocol::SessionId) {
+    pohunek_test_support::wait::wait_until("the daemon to see the run is over", || async {
+        let mut asking = connect_unix(socket).await;
+        let info: protocol::SessionInfo =
+            call(&mut asking, method::SESSION_INSPECT, json!(id)).await;
+        matches!(
+            info.runtime?.state,
+            protocol::RuntimeState::Lost | protocol::RuntimeState::Terminal
+        )
+        .then_some(())
+    })
     .await;
 }
 
