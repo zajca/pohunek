@@ -43,7 +43,7 @@ pub const DEFAULT_SANDBOX_CPUS: u32 = 2;
 pub const DEFAULT_SANDBOX_MEMORY_MIB: u32 = 4096;
 /// Default disk limit in MiB given to a sandbox.
 pub const DEFAULT_SANDBOX_DISK_MIB: u32 = 20480;
-/// Default ports exposed by a sandbox.
+/// Default outbound destination ports reachable from a sandbox.
 pub const DEFAULT_SANDBOX_PORTS: [u16; 2] = [80, 443];
 /// Prefix that marks a sandbox read path as relative to the user's home.
 const HOME_PREFIX: &str = "~/";
@@ -51,7 +51,7 @@ const HOME_PREFIX: &str = "~/";
 /// Network policy of the sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SandboxNetwork {
-    /// Standard public network access.
+    /// Access to any host on the configured outbound ports.
     #[default]
     Public,
     /// Access limited to the listed hosts and ports.
@@ -92,7 +92,7 @@ pub struct SandboxSettings {
     pub network: SandboxNetwork,
     /// Hostnames reachable under [`SandboxNetwork::List`].
     pub names: Vec<String>,
-    /// Ports reachable under [`SandboxNetwork::List`].
+    /// Outbound destination ports reachable under any [`SandboxNetwork`] policy.
     pub ports: Vec<u16>,
 }
 
@@ -158,13 +158,25 @@ impl std::error::Error for SandboxConfigError {}
 /// daemon runs without a sandbox rather than with a different one.
 ///
 /// The rejected table is kept as the text it was read as: that is what is
-/// written back unchanged, and text compares and clones without reading the
-/// values again.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// written back unchanged. Equality compares only the validated settings for a
+/// valid section, and both the error and the kept text for a rejected one.
+#[derive(Debug, Clone)]
 pub(crate) struct SandboxSection {
     settings: Result<SandboxSettings, SandboxConfigError>,
     raw: String,
 }
+
+impl PartialEq for SandboxSection {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.settings, &other.settings) {
+            (Ok(left), Ok(right)) => left == right,
+            (Err(left), Err(right)) => left == right && self.raw == other.raw,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SandboxSection {}
 
 impl SandboxSection {
     /// The section of a file, from the table it carried.
@@ -201,6 +213,36 @@ impl SandboxSection {
     }
 }
 
+/// Refuses a top-level `[sandbox]` entry in a previous-schema file.
+///
+/// Schemas 2 to 6 reject it through `deny_unknown_fields`; schema 7 tolerates
+/// other unknown keys, so its upgrade arm checks explicitly instead of
+/// dropping the section silently.
+pub(crate) fn refuse_in_previous_schema(
+    path: &std::path::Path,
+    text: &str,
+    table: &Table,
+    schema: u32,
+) -> Result<(), crate::ConfigError> {
+    if !table.contains_key("sandbox") {
+        return Ok(());
+    }
+    let line = top_level_key_line(text, "sandbox").unwrap_or(1);
+    Err(crate::ConfigError::Parse {
+        path: path.to_path_buf(),
+        message: format!(
+            "unknown field `sandbox` (line {line}); a schema {schema} file does not accept `[sandbox]`"
+        ),
+    })
+}
+
+fn top_level_key_line(text: &str, name: &str) -> Option<usize> {
+    let document = toml_edit::ImDocument::parse(text).ok()?;
+    let (key, item) = document.as_table().get_key_value(name)?;
+    let span = key.span().or_else(|| item.span())?;
+    Some(crate::position(text, span.start).0)
+}
+
 /// Parses the optional `[sandbox]` table without failing the daemon start.
 ///
 /// Unknown keys and invalid values are reported as a [`SandboxConfigError`]
@@ -222,7 +264,10 @@ pub(crate) fn parse_sandbox_table(
             "names" => settings.names = parse_names(value)?,
             "ports" => settings.ports = parse_ports(value)?,
             other => {
-                return Err(SandboxConfigError::new(other, "unknown sandbox key"));
+                return Err(SandboxConfigError::new(
+                    &crate::key_names::display_key(other),
+                    "unknown sandbox key",
+                ));
             }
         }
     }

@@ -90,6 +90,15 @@
 //! [attach]                                         # optional table; every key optional
 //! ownership = "last_wins"                          # last_wins | sticky
 //!
+//! [sandbox]                                        # optional table; omitted while default
+//! read = ["~/work/shared", "/opt/data"]            # absolute or ~/ read-only paths
+//! cpus = 2                                         # >= 1
+//! memory_mib = 4096                                # >= 1
+//! disk_mib = 20480                                 # >= 1
+//! network = "public"                               # public | list
+//! names = []                                       # hostnames; requires network = "list" when non-empty
+//! ports = [80, 443]                                # reachable outbound ports (1..=65535)
+//!
 //! [limits]
 //! open_files = 8192                                # 256..=1048576
 //! ```
@@ -189,6 +198,14 @@
 //! it as an unknown table and stays sticky, because the policy reaches the
 //! client through `host.inspect`.
 //!
+//! `[sandbox]` sets the default resource limits, read-only host paths and
+//! outbound network policy of sandboxed sessions; see [`SandboxSettings`]. The
+//! table and every key are optional and omitted while equal to the defaults.
+//! Unlike strict tables, an invalid key or value does not fail the daemon
+//! start: [`ServiceConfig::sandbox`] returns [`SandboxConfigError`] naming
+//! the offending key, and rewrites preserve the rejected table unchanged so a
+//! closed network is not reopened.
+//!
 //! # Compatibility
 //!
 //! `schema_version` changes only for a breaking change: a removed or renamed
@@ -244,7 +261,8 @@
 //! is kept. Schemas 2 to 6 are read in their exact shapes: no release that wrote
 //! one could write an unknown key, so an unknown key in such a file is refused.
 //! A schema-7 file is read like a current file, so its unknown keys are kept
-//! through the upgrade, as the schema-7 releases kept them.
+//! through the upgrade, as the schema-7 releases kept them, except `[sandbox]`,
+//! which schemas 2 to 7 all refuse.
 //!
 //! A schema-7 file does not record the cache directory, so the caller passes it
 //! and the upgrade assigns `namespace.session_tmp_root` explicitly as
@@ -322,6 +340,7 @@ mod attach;
 mod daemon_bounds;
 mod error;
 mod inventory;
+mod key_names;
 mod memory;
 mod move_limits;
 pub mod preflight;
@@ -330,6 +349,7 @@ pub mod repo_hooks;
 pub mod runtimes;
 mod sandbox;
 
+use key_names::{closest_known_key, display_key};
 use repo_hooks::{parse_required_hooks, parse_trusted_repositories, validate_required_hooks};
 use sandbox::SandboxSection;
 #[doc(inline)]
@@ -897,14 +917,6 @@ pub fn body_after_header(bytes: &[u8]) -> &[u8] {
     }
     rest
 }
-
-/// Largest edit distance at which an unknown key is offered a known key as a
-/// "did you mean" hint.
-const MAX_SUGGESTION_DISTANCE: usize = 2;
-
-/// Longest unknown key path, in bytes, that a warning repeats; longer paths
-/// are cut so one hostile key cannot flood a log line or an error envelope.
-const MAX_REPORTED_PATH_BYTES: usize = 128;
 
 /// Per-process sequence making temporary file names unique between writes.
 ///
@@ -3121,6 +3133,7 @@ fn parse_upgrade_source_with(
                 limits: previous.limits,
             };
             debug_assert_eq!(previous.schema_version, 7);
+            sandbox::refuse_in_previous_schema(path, text, table, 7)?;
             let config = keep_unknown_keys(path, text, config_from_raw(raw)?)?;
             Ok((config, 7))
         }
@@ -3438,6 +3451,8 @@ impl UnknownScan<'_> {
             let known = shape.and_then(|shape| shape.get(name));
             let reported = display_key(name);
             match known {
+                // Schema 8 validates `[sandbox]` in `SandboxSection`; schemas
+                // 2 to 7 refuse it before `scan_unknown` runs.
                 Some(_) if parents.is_empty() && name == "sandbox" => {}
                 Some(toml::Value::Table(known_table)) => {
                     if let Some(child) = item.as_table_like() {
@@ -3488,59 +3503,6 @@ fn join_path(parents: &[String], name: &str) -> String {
     }
     path.push_str(name);
     path
-}
-
-/// Escapes control characters of a key name and bounds its length, so a
-/// hostile key cannot inject terminal escapes or flood a log line.
-fn display_key(name: &str) -> String {
-    let escaped: String = name.escape_debug().collect();
-    if escaped.len() <= MAX_REPORTED_PATH_BYTES {
-        return escaped;
-    }
-    let mut end = MAX_REPORTED_PATH_BYTES;
-    while !escaped.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &escaped[..end])
-}
-
-/// Returns the known sibling key closest to the unknown `name`, if any is
-/// within [`MAX_SUGGESTION_DISTANCE`].
-fn closest_known_key<'a>(shape: &'a toml::Table, name: &str) -> Option<&'a str> {
-    let length = name.chars().count();
-    shape
-        .keys()
-        .filter_map(|known| {
-            let distance = edit_distance(known, name)?;
-            (distance < length).then_some((distance, known.as_str()))
-        })
-        .min_by_key(|(distance, _known)| *distance)
-        .map(|(_distance, known)| known)
-}
-
-/// Levenshtein distance between two names, or `None` above
-/// [`MAX_SUGGESTION_DISTANCE`].
-fn edit_distance(known: &str, name: &str) -> Option<usize> {
-    let known: Vec<char> = known.chars().collect();
-    let name: Vec<char> = name.chars().collect();
-    if known.len().abs_diff(name.len()) > MAX_SUGGESTION_DISTANCE {
-        return None;
-    }
-    let mut previous: Vec<usize> = (0..=name.len()).collect();
-    for (row, known_char) in known.iter().enumerate() {
-        let mut current = vec![row + 1];
-        for (column, name_char) in name.iter().enumerate() {
-            let substitution = previous[column] + usize::from(known_char != name_char);
-            current.push(
-                substitution
-                    .min(previous[column + 1] + 1)
-                    .min(current[column] + 1),
-            );
-        }
-        previous = current;
-    }
-    let distance = previous[name.len()];
-    (distance <= MAX_SUGGESTION_DISTANCE).then_some(distance)
 }
 
 /// Merges the kept unknown items into the rendered typed document.
@@ -3854,7 +3816,7 @@ const REDACTED_PLACEHOLDER: &str = "<redacted>";
 ///
 /// A non-character-boundary offset backs up to the nearest boundary, so an
 /// offset into a multi-byte character reports the line the character starts on.
-fn position(text: &str, offset: usize) -> (usize, usize) {
+pub(crate) fn position(text: &str, offset: usize) -> (usize, usize) {
     let mut offset = offset.min(text.len());
     while !text.is_char_boundary(offset) {
         offset -= 1;
