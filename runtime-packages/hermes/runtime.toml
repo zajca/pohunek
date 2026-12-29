@@ -2,7 +2,7 @@
 
 schema = 1
 id = "pohunek.runtime.hermes"
-version = "1.4.0"
+version = "1.5.0"
 runtime_api = 1
 requires = ["placement-v1", "sandbox-recipe-v1"]
 
@@ -89,10 +89,18 @@ path = ".hermes/config.yaml"
 source = "sandbox/config-responses.yaml"
 protocol = "responses"
 
-# Hermes 0.20.0 leaves materialized user plugins `"not enabled"` until
-# `hermes plugins enable` runs (compat/hermes/compatibility-lock.json), and no
-# static-file enablement mechanism is verified for 0.20.0. Sandbox native
-# resume is therefore not enabled in this recipe.
+# Hermes 0.20.0 loads user plugins listed in `plugins.enabled` inside
+# `config.yaml` (`hermes_cli/plugins.py::_get_enabled_plugins`). Both protocol
+# configs list `pohunek`, enabling the hook-only sandbox reporter plugin
+# without exposing host CLI tools inside the guest.
+[[sandbox.file]]
+path = ".hermes/plugins/pohunek/plugin.yaml"
+source = "sandbox/plugin/plugin.yaml"
+
+[[sandbox.file]]
+path = ".hermes/plugins/pohunek/__init__.py"
+source = "sandbox/plugin/__init__.py"
+
 [[sandbox.file]]
 path = ".hermes/models_dev_cache.json"
 source = "sandbox/models_dev_cache.json"

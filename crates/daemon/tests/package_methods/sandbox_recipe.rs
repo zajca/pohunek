@@ -1309,6 +1309,12 @@ async fn shipped_codex_pi_and_hermes_packages_install_over_rpc_with_sandbox_reci
         );
     }
     assert!(codex_toml.contains("codex-code-mode-host"));
+    assert!(codex_toml
+        .contains("/usr/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64"));
+    assert!(codex_toml.contains(
+        "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64"
+    ));
+    assert!(codex_toml.contains("args = [\"--model\", \"{model}\"]"));
     let codex_installable = codex_toml
         .replace(
             "id = \"pohunek.runtime.codex\"",
@@ -1432,6 +1438,10 @@ async fn shipped_codex_pi_and_hermes_packages_install_over_rpc_with_sandbox_reci
             cfg.contains("title_generation:\n    enabled: false"),
             "{label} must disable title_generation"
         );
+        assert!(
+            cfg.contains("plugins:\n  enabled:\n    - pohunek"),
+            "{label} must enable the sandbox hook plugin in plugins.enabled"
+        );
         assert_eq!(
             cfg.matches("provider: custom:pohunek").count(),
             7,
@@ -1443,6 +1453,10 @@ async fn shipped_codex_pi_and_hermes_packages_install_over_rpc_with_sandbox_reci
     let hermes_model_catalog =
         std::fs::read(hermes_dir.join("sandbox/model_catalog.json")).expect("model_catalog");
     let hermes_auth = std::fs::read(hermes_dir.join("sandbox/auth.json")).expect("auth.json");
+    let hermes_plugin_yaml =
+        std::fs::read(hermes_dir.join("sandbox/plugin/plugin.yaml")).expect("plugin.yaml");
+    let hermes_plugin_init =
+        std::fs::read(hermes_dir.join("sandbox/plugin/__init__.py")).expect("__init__.py");
     let _: Value = serde_json::from_slice(&hermes_models_dev).expect("models_dev_cache is JSON");
     let _: Value = serde_json::from_slice(&hermes_model_catalog).expect("model_catalog is JSON");
     let _: Value = serde_json::from_slice(&hermes_auth).expect("auth.json is JSON");
@@ -1467,6 +1481,8 @@ async fn shipped_codex_pi_and_hermes_packages_install_over_rpc_with_sandbox_reci
             ("sandbox/models_dev_cache.json", &hermes_models_dev),
             ("sandbox/model_catalog.json", &hermes_model_catalog),
             ("sandbox/auth.json", &hermes_auth),
+            ("sandbox/plugin/plugin.yaml", &hermes_plugin_yaml),
+            ("sandbox/plugin/__init__.py", &hermes_plugin_init),
         ],
     )
     .await;
@@ -1496,6 +1512,10 @@ async fn sandbox_recipe_validates_siblings_login_args_and_file_protocol() {
         (
             "login-arg-token",
             "[[sandbox.login]]\nsource = \"api-key\"\nprotocol = \"responses\"\nargs = [\"{token}\"]\n",
+        ),
+        (
+            "login-model-arg-token",
+            "[[sandbox.login]]\nsource = \"gateway\"\nprotocol = \"responses\"\nmodel_args = [\"{token}\"]\n",
         ),
         (
             "file-bad-protocol",
@@ -1569,6 +1589,11 @@ protocol = "chat"
 [[sandbox.login]]
 source = "api-key"
 protocol = "responses"
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "responses"
+model_args = ["--model", "{model}"]
 
 [[sandbox.login]]
 source = "claude-subscription"
@@ -1647,6 +1672,17 @@ protocol = "anthropic"
     assert!(
         !scoped_recipe.needs_model(responses_rule),
         "responses file does not contain {{model}}"
+    );
+    let gateway_rule = scoped_recipe
+        .login_rule(
+            pohunek_sandbox::login::Source::Gateway,
+            pohunek_sandbox::login::Protocol::Responses,
+        )
+        .expect("gateway rule");
+    assert_eq!(gateway_rule.model_args(), ["--model", "{model}"]);
+    assert!(
+        !scoped_recipe.needs_model(gateway_rule),
+        "model_args must not force a model on model-free gateway logins"
     );
     assert!(
         scoped_recipe.needs_model(sub_rule),

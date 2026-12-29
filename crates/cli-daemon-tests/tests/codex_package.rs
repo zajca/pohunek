@@ -136,7 +136,7 @@ const GOLDEN_MANIFEST_NAME: &str = "codex";
 pub(super) const PACKAGE_ID: &str = "pohunek.runtime.codex";
 
 /// Version of the package the descriptor declares.
-const PACKAGE_VERSION: &str = "1.14.0";
+const PACKAGE_VERSION: &str = "1.15.0";
 
 /// Package version the golden built-in descriptor declares.
 const GOLDEN_PACKAGE_VERSION: &str = "1.0.0";
@@ -1738,4 +1738,76 @@ fn a_real_codex_loads_the_rendered_sandbox_config_and_runs_a_command() {
             "A17: codex must run the command inside workspace-write sandbox:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
+}
+
+#[test]
+fn codex_sandbox_recipe_declares_global_npm_layouts_and_gateway_model_forwarding() {
+    let definition = installed_definition();
+    let recipe = definition.sandbox().expect("codex sandbox recipe");
+    let programs: Vec<(&str, &str, &[String])> = recipe
+        .programs()
+        .iter()
+        .map(|program| (program.root(), program.exec(), program.siblings()))
+        .collect();
+    let sibling = ["codex-code-mode-host".to_owned()];
+    for (root, exec) in [
+        (
+            "/usr/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64",
+            "vendor/x86_64-unknown-linux-musl/bin/codex",
+        ),
+        (
+            "/usr/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64",
+            "vendor/aarch64-unknown-linux-musl/bin/codex",
+        ),
+        (
+            "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64",
+            "vendor/x86_64-unknown-linux-musl/bin/codex",
+        ),
+        (
+            "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64",
+            "vendor/aarch64-unknown-linux-musl/bin/codex",
+        ),
+    ] {
+        assert!(
+            programs
+                .iter()
+                .any(|(r, e, s)| *r == root && *e == exec && *s == sibling.as_slice()),
+            "missing global npm layout ({root}, {exec}) in {programs:?}"
+        );
+    }
+
+    let api_key_rule = recipe
+        .logins()
+        .iter()
+        .find(|rule| {
+            format!("{:?}", rule.source()) == "ApiKey"
+                && format!("{:?}", rule.protocol()) == "Some(Responses)"
+        })
+        .expect("api-key responses rule");
+    assert!(
+        api_key_rule.args().is_empty(),
+        "api-key rule must remain model-free"
+    );
+    assert!(
+        !recipe.needs_model(api_key_rule),
+        "api-key rule must not require {{model}}"
+    );
+
+    let gateway_rule = recipe
+        .logins()
+        .iter()
+        .find(|rule| {
+            format!("{:?}", rule.source()) == "Gateway"
+                && format!("{:?}", rule.protocol()) == "Some(Responses)"
+        })
+        .expect("gateway responses rule");
+    assert!(
+        gateway_rule.args().is_empty(),
+        "gateway rule must not require {{model}} unconditionally"
+    );
+    assert_eq!(gateway_rule.model_args(), ["--model", "{model}"]);
+    assert!(
+        !recipe.needs_model(gateway_rule),
+        "gateway rule forwards {{model}} only when the login declares a model"
+    );
 }

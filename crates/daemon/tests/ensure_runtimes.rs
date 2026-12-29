@@ -7502,7 +7502,7 @@ fn a_requested_runtime_with_the_same_version_under_another_digest_keeps_the_sele
     host.publish(&[REQUESTED]);
     host.request(false, &[REQUESTED]);
     let (bytes, digest) =
-        official_runtimes::variant_archive_with_program(REQUESTED, "1.4.0", "hermes-alt");
+        official_runtimes::same_version_variant_with_program(REQUESTED, "hermes-alt");
     host.publish_archives(2, &[(REQUESTED, &bytes, &digest)]);
 
     let report = host.request(false, &[REQUESTED]);

@@ -7,7 +7,7 @@
 
 schema = 1
 id = "pohunek.runtime.codex"
-version = "1.14.0"
+version = "1.15.0"
 runtime_api = 1
 requires = ["transcripts-head-paths-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "version-probe-prerelease-v1", "integration-codex-launch-hook-v1", "transfer-v1", "sandbox-recipe-v1"]
 
@@ -137,6 +137,31 @@ root = "~/.codex/packages/standalone"
 exec = "codex"
 siblings = ["codex-code-mode-host"]
 
+# Global npm install layouts verified against `@openai/codex@0.164.0`
+# (`npm install -g` nests the platform package under `codex/node_modules`).
+# The native musl binary runs directly without Node in the guest, and rooting
+# at the platform package keeps `exec` plain and avoids copying sibling npm
+# packages onto the program disk.
+[[sandbox.program]]
+root = "/usr/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64"
+exec = "vendor/x86_64-unknown-linux-musl/bin/codex"
+siblings = ["codex-code-mode-host"]
+
+[[sandbox.program]]
+root = "/usr/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64"
+exec = "vendor/aarch64-unknown-linux-musl/bin/codex"
+siblings = ["codex-code-mode-host"]
+
+[[sandbox.program]]
+root = "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64"
+exec = "vendor/x86_64-unknown-linux-musl/bin/codex"
+siblings = ["codex-code-mode-host"]
+
+[[sandbox.program]]
+root = "/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-arm64"
+exec = "vendor/aarch64-unknown-linux-musl/bin/codex"
+siblings = ["codex-code-mode-host"]
+
 [[sandbox.login]]
 source = "api-key"
 protocol = "responses"
@@ -147,6 +172,7 @@ env = { CODEX_PROXY_API_KEY = "{placeholder}" }
 source = "gateway"
 protocol = "responses"
 base = "api"
+model_args = ["--model", "{model}"]
 env = { CODEX_PROXY_API_KEY = "{placeholder}" }
 
 [[sandbox.file]]

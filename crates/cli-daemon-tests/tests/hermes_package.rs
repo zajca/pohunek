@@ -109,7 +109,7 @@ const PACKAGE_ACTIVE_TURN_PROMPT: &str = "# Hermes staff symbol, and an empty co
 const PACKAGE_ID: &str = "pohunek.runtime.hermes";
 
 /// Version of the package the descriptor declares.
-const PACKAGE_VERSION: &str = "1.4.0";
+const PACKAGE_VERSION: &str = "1.5.0";
 
 /// Profile that pins the runtime package in the installation scenario.
 const PROFILE: &str = "hermes-package-test";
@@ -2130,14 +2130,14 @@ async fn an_unusable_selection_without_an_install_is_a_typed_source_error() {
     let hermes = HermesFixture::new(&harness.env);
 
     let mut alternate = package_entries();
-    set_version(&mut alternate, "1.4.1");
+    set_version(&mut alternate, "1.5.1");
     let (bytes, alternate_digest) = archive_of(&alternate);
-    let archive = write_archive(&harness, "hermes-1.4.1.tar.zst", &bytes);
+    let archive = write_archive(&harness, "hermes-1.5.1.tar.zst", &bytes);
     let catalog = write_catalog(
         &harness,
         &key,
         2,
-        vec![catalog_entry("1.4.1", &alternate_digest)],
+        vec![catalog_entry("1.5.1", &alternate_digest)],
     );
     update_package(&harness, &archive, &catalog, &alternate_digest).await;
     let (code, removed) = harness
@@ -2256,20 +2256,20 @@ async fn assert_damaged_roots_are_refused(
 }
 
 /// Records catalog sequence 2, which revokes `revoked`, by installing Hermes
-/// 1.4.1 through it unselected, and returns the digest of 1.4.1.
+/// 1.5.1 through it unselected, and returns the digest of 1.5.1.
 async fn record_revoking_catalog(
     harness: &Harness,
     key: &ed25519_dalek::SigningKey,
     revoked: &PackageDigest,
 ) -> PackageDigest {
     let mut alternate = package_entries();
-    set_version(&mut alternate, "1.4.1");
+    set_version(&mut alternate, "1.5.1");
     let (bytes, alternate_digest) = archive_of(&alternate);
-    let archive = write_archive(harness, "hermes-1.4.1.tar.zst", &bytes);
+    let archive = write_archive(harness, "hermes-1.5.1.tar.zst", &bytes);
     let mut revoking = catalog_of(
         2,
         WINDOW_END,
-        vec![catalog_entry("1.4.1", &alternate_digest)],
+        vec![catalog_entry("1.5.1", &alternate_digest)],
     );
     revoking.revoked_digests = vec![revoked.clone()];
     let catalog = harness.env.root().join("runtime-catalog-revoking.json");
@@ -2478,17 +2478,17 @@ async fn update_moves_an_install_to_the_newly_selected_package() {
     assert_eq!(hermes.status(&harness).await["outdated"], false);
 
     let mut second = package_entries();
-    set_version(&mut second, "1.4.1");
+    set_version(&mut second, "1.5.1");
     let mut skill = entry(&second, &format!("operator/{SKILL_PATH}")).to_vec();
     skill.extend_from_slice(b"\n<!-- second package version -->\n");
     replace_operator_file(&mut second, SKILL_PATH, skill.clone());
     let (bytes, second_digest) = archive_of(&second);
-    let archive = write_archive(&harness, "hermes-1.4.1.tar.zst", &bytes);
+    let archive = write_archive(&harness, "hermes-1.5.1.tar.zst", &bytes);
     let catalog = write_catalog(
         &harness,
         &key,
         2,
-        vec![catalog_entry("1.4.1", &second_digest)],
+        vec![catalog_entry("1.5.1", &second_digest)],
     );
     update_package(&harness, &archive, &catalog, &second_digest).await;
     let status = hermes.status(&harness).await;
@@ -3158,7 +3158,7 @@ async fn sidecar_violations_in_a_signed_package_fail_install() {
     let mut published = Vec::new();
     for (index, (name, mut entries)) in cases.into_iter().enumerate() {
         // Above the installed package version, so each case is a new version.
-        let version = format!("1.4.{}", index + 1);
+        let version = format!("1.5.{}", index + 1);
         set_version(&mut entries, &version);
         let (bytes, case_digest) = archive_of(&entries);
         let archive = write_archive(&harness, &format!("hermes-{version}.tar.zst"), &bytes);
@@ -3697,13 +3697,13 @@ fn a_release_with_a_newer_package_version_installs_beside_the_old_one() {
     let key = test_key();
     let first = sealed_release(&env, &key, |_| {});
     assert!(install_release(&env, &first, &["--yes"]).status.success());
-    let second = second_release(&env, &key, "1.4.1");
+    let second = second_release(&env, &key, "1.5.1");
 
     let output = install_release(&env, &second, &["--yes"]);
 
     assert!(output.status.success(), "{}", json_of(&output));
     let document = json_of(&output);
-    assert_eq!(document["ok"]["packages"][0]["version"], "1.4.1");
+    assert_eq!(document["ok"]["packages"][0]["version"], "1.5.1");
     assert_eq!(
         document["ok"]["preview"]["packages"][0]["status"],
         "install"
@@ -3711,7 +3711,7 @@ fn a_release_with_a_newer_package_version_installs_beside_the_old_one() {
     let registry = fs::read_to_string(env.state_home().join("pohunek/plugins/registry.json"))
         .expect("registry");
     assert!(
-        registry.contains("1.4.0") && registry.contains("1.4.1"),
+        registry.contains("1.5.0") && registry.contains("1.5.1"),
         "{registry}"
     );
 }

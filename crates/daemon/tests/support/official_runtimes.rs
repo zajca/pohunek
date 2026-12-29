@@ -577,6 +577,16 @@ pub(crate) fn variant_archive_with_program(
     })
 }
 
+/// [`variant_archive_with_program`] keeping the runtime's shipped version.
+pub(crate) fn same_version_variant_with_program(
+    runtime: &str,
+    program: &str,
+) -> (Vec<u8>, PackageDigest) {
+    let (bytes, digest) = built_archive(runtime);
+    let version = catalog_entry(runtime, &bytes, &digest).version;
+    variant_archive_with_program(runtime, version.as_str(), program)
+}
+
 /// The archive of `runtime-packages/<runtime>` whose descriptor declares
 /// `package_id` instead of the official package id.
 fn third_party_archive(runtime: &str, package_id: &str) -> (Vec<u8>, PackageDigest) {

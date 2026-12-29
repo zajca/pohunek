@@ -56,6 +56,13 @@ pub(crate) const LOGINS_DIRECTORY: &str = "logins";
 /// Longest accepted login name, matching the sandbox store's file-stem rule.
 const MAX_NAME_BYTES: usize = 128;
 
+/// Longest accepted model identifier, in bytes.
+///
+/// Generous enough for provider-prefixed IDs (for example Bedrock or
+/// `OpenRouter` names) while keeping rendered recipe files and CLI argument
+/// vectors bounded.
+const MAX_MODEL_BYTES: usize = 256;
+
 /// Prefix of the acknowledgement marker saved for an accepted disclosure.
 const CLAUDE_ACKNOWLEDGEMENT_PREFIX: &str = "claude-terms-v";
 
@@ -561,6 +568,35 @@ fn store_secret(
     }
 }
 
+/// Validates that every configured model ID is safe for raw `{model}`
+/// placeholder substitution in JSON, YAML, TOML, and argument arrays.
+fn validate_models(models: &[String]) -> Result<(), ProtocolError> {
+    for model in models {
+        if !valid_model(model) {
+            return Err(refused_error(
+                &format!("{model:?} is not a valid model identifier"),
+                "use non-empty printable model IDs (up to 256 bytes) without leading dashes, \
+                 whitespace, quotes, backticks, backslashes, braces, or control characters",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a model ID is non-empty, bounded, printable, and free of
+/// characters that break quoted recipe files, placeholder scanning, or CLI
+/// option parsing.
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= MAX_MODEL_BYTES
+        && !model.starts_with('-')
+        && model.chars().all(|ch| {
+            !ch.is_control()
+                && !ch.is_whitespace()
+                && !matches!(ch, '"' | '\'' | '`' | '\\' | '{' | '}')
+        })
+}
+
 /// Validates the request and builds the candidate plan, without writing.
 fn prepare<F>(
     params: &SandboxLoginAddParams,
@@ -571,6 +607,7 @@ where
     F: Fn(&str, u16) -> Result<Vec<IpAddr>, String>,
 {
     validate_claude_request(params, source)?;
+    validate_models(&params.models)?;
     let protocol = store_protocol(params.protocol.unwrap_or_else(|| default_protocol(source)))?;
     let raw_origin = params.origin.as_deref().unwrap_or(match source {
         Source::ClaudeSubscription => CLAUDE_ORIGIN,
@@ -2021,5 +2058,62 @@ mod tests {
             matcher.classify("POST", "/custom/health"),
             RouteDecision::Forbidden
         );
+    }
+
+    #[test]
+    fn add_validates_models_before_proposing_or_storing() {
+        let temp = pohunek_test_support::tempdir().expect("temp dir");
+        let dir = login_dir(&temp);
+        let valid = [
+            "gpt-5.2",
+            "claude-sonnet-4-5-20250929",
+            "anthropic/claude-3.7-sonnet",
+            "meta-llama/llama-3.3-70b-instruct:free",
+            "us.anthropic.claude-3-5-sonnet-20241022-v2:0",
+            "model@20250101",
+            "modèle-1",
+        ];
+        let mut ok_request = api_key_params("models-ok");
+        ok_request.models = valid.iter().map(|id| (*id).to_owned()).collect();
+        let saved = save(&dir, ok_request);
+        let expected: Vec<String> = valid.iter().map(|id| (*id).to_owned()).collect();
+        assert_eq!(saved.models, expected);
+        assert_eq!(
+            store::read(&dir, "models-ok").expect("read").models,
+            expected
+        );
+
+        let too_long = "a".repeat(MAX_MODEL_BYTES + 1);
+        for bad in [
+            "",
+            "   ",
+            "gpt 4",
+            "gpt-4\n",
+            "gpt-4\r",
+            "gpt-4\t",
+            "gpt\0-4",
+            "gpt\x1b[31m",
+            "gpt\u{7f}",
+            "gpt\u{85}",
+            "gpt\"4",
+            "gpt'4",
+            "gpt`4",
+            "gpt\\4",
+            "{model}",
+            "-flag",
+            too_long.as_str(),
+        ] {
+            let mut request = api_key_params("models-bad");
+            request.models = vec![bad.to_owned()];
+            let error = add_with_resolver(&dir, request, offline)
+                .expect_err(&format!("model {bad:?} must be refused"));
+            assert_eq!(error.code, SANDBOX_LOGIN_REFUSED_CODE, "{bad:?}");
+            assert!(
+                !error.msg.chars().any(char::is_control),
+                "error message must escape control characters: {:?}",
+                error.msg
+            );
+            assert!(!dir.join("models-bad.json").exists(), "{bad:?}");
+        }
     }
 }

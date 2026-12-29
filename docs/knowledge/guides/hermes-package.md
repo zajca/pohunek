@@ -18,23 +18,24 @@ directory holds exactly what the archive holds:
 
 ```text
 runtime-packages/hermes/
-  runtime.toml    runtime descriptor (package pohunek.runtime.hermes 1.4.0)
+  runtime.toml    runtime descriptor (package pohunek.runtime.hermes 1.5.0)
   detect.toml     detection manifest named by `detect_manifest`
   operator.toml   closed sidecar: every operator payload file and its SHA-256
   operator/       the operator plugin payload the sidecar lists
   sandbox/        static guest files for `sandbox-recipe-v1` (config-chat.yaml,
                   config-responses.yaml, models_dev_cache.json,
-                  model_catalog.json, auth.json)
+                  model_catalog.json, auth.json, plugin/plugin.yaml,
+                  plugin/__init__.py)
 ```
 
 The `sandbox-recipe-v1` recipe routes `model` and all six `auxiliary.*` tasks
 through `provider: custom:pohunek` with `context_length: 64000`, uses
-`codex_responses` for Responses logins, and seeds offline catalog and
+`codex_responses` for Responses logins, seeds offline catalog and
 Copilot-suppression files (`models_dev_cache.json`, `cache/model_catalog.json`,
-`auth.json`). Because Hermes `0.20.0` leaves materialized user plugins `"not
-enabled"` until `hermes plugins enable` runs and no static-file enablement
-mechanism is verified for `0.20.0`, sandbox native resume is not enabled in
-this package version.
+`auth.json`), and enables the hook-only `pohunek` user plugin statically via
+`plugins.enabled: [pohunek]` (`hermes_cli/plugins.py::_get_enabled_plugins` in
+Hermes `0.20.0`), restoring sandbox native resume/hook reporting without
+exposing host CLI tools inside the guest.
 
 Its compatibility lock, the PTY goldens captured from a real Hermes and the
 evidence notes stay outside the archive, in `compat/hermes/`
