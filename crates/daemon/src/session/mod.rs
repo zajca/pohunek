@@ -1059,6 +1059,9 @@ struct SessionRegistryInner {
     /// `session.adopt` of a session inside one of those trees is refused, so
     /// a cascade never removes a session the owner just moved elsewhere.
     removing_roots: std::sync::Mutex<HashMap<SessionId, usize>>,
+    /// Worktree paths whose removal is running; signaled on drop.
+    removing_worktrees: std::sync::Mutex<HashMap<PathBuf, usize>>,
+    worktree_removal_done: tokio::sync::Notify,
     /// Test hook that drops every resume-binding write, standing for a daemon
     /// that died between the session record and its projection.
     #[cfg(test)]
@@ -3296,6 +3299,8 @@ impl SessionRegistry {
                 persist_lock: Mutex::new(()),
                 move_streams: move_stream::MoveStreams::default(),
                 removing_roots: std::sync::Mutex::new(HashMap::new()),
+                removing_worktrees: std::sync::Mutex::new(HashMap::new()),
+                worktree_removal_done: tokio::sync::Notify::new(),
                 #[cfg(test)]
                 resume_writes_blocked: AtomicBool::new(false),
                 #[cfg(test)]
@@ -4989,6 +4994,9 @@ impl SessionRegistry {
         }
         let sandbox_budget = self.require_ready_sandbox(&params).await?;
         let guard = self.lock_lifecycle(&id).await;
+        let _launch_reservation = self
+            .reserve_create_launch(&id, &params, &resolved, &fallback_cwd, spawned_by.as_ref())
+            .await?;
         let intent = create_intent_record(
             self,
             &id,
@@ -5020,7 +5028,10 @@ impl SessionRegistry {
                 fetched_ref = target.fetched_ref.take();
                 #[cfg(test)]
                 self.hold_bound_create(&id).await;
-                let relocation = if params.sandbox {
+                let refined = self.refine_launch_target(&id, &params, &target).await;
+                let relocation = if let Err(error) = refined {
+                    Err(error)
+                } else if params.sandbox {
                     Ok(())
                 } else {
                     self.check_store_relocation(&resolved, &target.launch_cwd, search_path)
@@ -10215,35 +10226,6 @@ impl SessionRegistry {
         }
     }
 
-    /// Reserves `id` for a launch in flight, from before its agent starts
-    /// until its entry is installed or the launch fails. While the guard
-    /// lives, a hook report for `id` is judged by `hook_schema`, the schema
-    /// the launch's worker enforces, whether or not the registry holds an
-    /// entry for it.
-    pub(super) fn reserve_launch(
-        &self,
-        id: &SessionId,
-        agent_base: RuntimeRef,
-        hook_schema: Option<&'static pohunek_worker_protocol::HookSchema>,
-    ) -> LaunchReservationGuard {
-        self.inner
-            .launching
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                id.clone(),
-                LaunchReservation {
-                    agent_base,
-                    hook_schema,
-                    worker_root: None,
-                },
-            );
-        LaunchReservationGuard {
-            registry: self.clone(),
-            id: id.clone(),
-        }
-    }
-
     /// Records the worker a launch started, before its PTY child exists.
     pub(super) fn record_launch_worker(&self, id: &SessionId, worker: ProcessIdentity) {
         if let Some(reservation) = self
@@ -10500,21 +10482,21 @@ impl SessionRegistry {
     }
 }
 
-/// A launch in flight: the facts a hook report is judged by before the
-/// session's entry exists.
+/// A launch in flight: hook schema, worker root, targeted paths, and parent.
 #[derive(Debug, Clone)]
-struct LaunchReservation {
-    agent_base: RuntimeRef,
-    hook_schema: Option<&'static pohunek_worker_protocol::HookSchema>,
-    /// The launched worker, recorded before it forks the PTY child.
-    worker_root: Option<ProcessIdentity>,
+pub(in crate::session) struct LaunchReservation {
+    pub(in crate::session) agent_base: RuntimeRef,
+    pub(in crate::session) hook_schema: Option<&'static pohunek_worker_protocol::HookSchema>,
+    pub(in crate::session) worker_root: Option<ProcessIdentity>,
+    pub(in crate::session) paths: worktree_removal::LaunchPaths,
+    pub(in crate::session) spawned_by: Option<SessionId>,
 }
 
 /// Releases a launch reservation when dropped: after the launch installed its
 /// entry, and on every path that ends the launch without one.
 pub(super) struct LaunchReservationGuard {
-    registry: SessionRegistry,
-    id: SessionId,
+    pub(super) registry: SessionRegistry,
+    pub(super) id: SessionId,
 }
 
 impl Drop for LaunchReservationGuard {
