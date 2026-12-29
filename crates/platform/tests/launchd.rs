@@ -388,7 +388,7 @@ async fn retire_finishes_a_durably_recorded_survivor_skips_reused_pids_and_rejec
 
     // R1: a survivor recorded before an interrupted retirement is ended by the
     // next `retire` even when the launchd job is already absent.
-    let interrupted = key("s-2924", "aaaa0001");
+    let interrupted = key("s-2924", "aaaa2342");
     let interrupted_id = interrupted.service_id();
     let interrupted_label = fixture.namespace.worker_label(&interrupted);
     let mut survivor_child = KillChild(
@@ -421,7 +421,7 @@ async fn retire_finishes_a_durably_recorded_survivor_skips_reused_pids_and_rejec
     assert!(!record_path.exists(), "durable record removed after exit");
 
     // R2: a live process whose PID matches but start identity differs is skipped.
-    let reused = key("s-2924", "aaaa0002");
+    let reused = key("s-2924", "aaaa2343");
     let reused_id = reused.service_id();
     let reused_label = fixture.namespace.worker_label(&reused);
     let bystander_child = KillChild(
@@ -458,7 +458,7 @@ async fn retire_finishes_a_durably_recorded_survivor_skips_reused_pids_and_rejec
     drop(bystander_child);
 
     // R4: a corrupt record fails closed without removing the record.
-    let corrupt = key("s-2924", "aaaa0003");
+    let corrupt = key("s-2924", "aaaa2344");
     let corrupt_id = corrupt.service_id();
     let corrupt_record = write_record(&corrupt, "not a retirement record\n");
     assert!(matches!(
