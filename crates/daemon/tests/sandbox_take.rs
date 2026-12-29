@@ -270,9 +270,9 @@ async fn a_crash_after_an_export_keeps_the_disk(
         "wr-lost",
     )
     .await;
-    let every: Vec<String> = processes_naming(&id.0)
+    let every: Vec<u32> = processes_naming(&id.0)
         .into_iter()
-        .map(|(pid, _)| pid.to_string())
+        .map(|(pid, _)| pid)
         .collect();
     kill(&every, &id.0).await;
     wait_until_run_over(socket, id).await;
@@ -305,7 +305,7 @@ async fn a_crash_after_an_export_keeps_the_disk(
         .find(|(_, arguments)| arguments.iter().any(|argument| argument == "--session-id"))
         .expect("the worker of the session")
         .0;
-    kill(&[worker.to_string()], &id.0).await;
+    kill(&[worker], &id.0).await;
     wait_until_run_over(socket, id).await;
 
     let held = refused(local, method::SESSION_REMOVE, json!(id)).await;
@@ -339,13 +339,22 @@ async fn wait_until_run_over(socket: &Path, id: &protocol::SessionId) {
 }
 
 /// Kills `processes` of session `id` and waits until none of it is left.
-async fn kill(processes: &[String], id: &str) {
-    let status = std::process::Command::new("kill")
-        .arg("-KILL")
-        .args(processes)
-        .status()
-        .expect("run kill");
-    assert!(status.success(), "{status}");
+///
+/// A process listed by [`processes_naming`] can exit before `SIGKILL` reaches
+/// it (for example, once another process in the same list is killed), so
+/// `ESRCH` is ignored per PID while other errors still fail the test.
+async fn kill(processes: &[u32], id: &str) {
+    for &pid in processes {
+        let raw = i32::try_from(pid).expect("PID fits i32");
+        assert!(raw > 0, "PID must be positive: {pid}");
+        match nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(raw),
+            nix::sys::signal::Signal::SIGKILL,
+        ) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+            Err(error) => panic!("kill -KILL {pid}: {error}"),
+        }
+    }
     pohunek_test_support::wait::wait_until("no process of the session", || async {
         processes_naming(id).is_empty().then_some(())
     })
