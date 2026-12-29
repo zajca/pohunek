@@ -1770,6 +1770,22 @@ impl SandboxHost {
         notes: &mut Vec<String>,
         budget: Option<Budget>,
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ProtocolError> {
+        self.added_folders_with(notes, budget, |wait| self.look_at_read(wait))
+            .await
+    }
+
+    /// [`Self::added_folders`] parameterized by the lookup function so tests
+    /// can verify the deadline passed to `look_at_read` on virtual time.
+    async fn added_folders_with<F, Fut>(
+        &self,
+        notes: &mut Vec<String>,
+        budget: Option<Budget>,
+        look: F,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ProtocolError>
+    where
+        F: FnOnce(Duration) -> Fut,
+        Fut: std::future::Future<Output = Vec<(PathBuf, Found)>>,
+    {
         let allowed = self.part_limit(budget);
         let mut folders = Vec::new();
         let mut below = Vec::new();
@@ -1784,7 +1800,7 @@ impl SandboxHost {
         }
         // `look_at_read` has no inner cooperative deadline, so pass `allowed`
         // directly instead of `backstop_limit` (which would double `part_deadline`).
-        for (named, found) in self.look_at_read(allowed).await {
+        for (named, found) in look(allowed).await {
             match found {
                 Found::Folder(folder, places) => {
                     folders.push(folder);
@@ -2665,5 +2681,55 @@ mod tests {
         assert!(extra_pin.pinned);
         assert_eq!(extra_pin.disk_name(), "rust-pinned");
         assert_eq!(extra_pin.name, "rust");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn added_folders_waits_one_part_deadline_not_backstop() {
+        let dir = pohunek_test_support::tempdir().expect("tempdir");
+        let stalled = dir.path().join("stalled");
+        let host = SandboxHost::new(super::super::SandboxHostConfig {
+            directory: dir.path().join("sandbox"),
+            supervisor: dir.path().join("supervisor"),
+            guest: dir.path().join("guest"),
+            machine: super::super::MachineSize {
+                cpus: 1,
+                memory_mib: 512,
+                disk_mib: 256,
+            },
+            idle_export_interval: Duration::from_mins(10),
+            home: dir.path().join("home"),
+            read: vec![stalled.clone()],
+            create_budget: Duration::from_secs(60),
+            part_deadline: Duration::from_secs(10),
+            tool_spare_bytes: TOOL_SPARE_BYTES,
+            host_root: dir.path().to_path_buf(),
+            network: pohunek_sandbox::egress::Policy::default(),
+            config_error: None,
+        });
+        let budget = host.start_budget();
+        let start = tokio::time::Instant::now();
+        let mut notes = Vec::new();
+        let result = host
+            .added_folders_with(&mut notes, Some(budget), |wait| {
+                let stalled = stalled.clone();
+                async move {
+                    tokio::time::sleep(wait).await;
+                    vec![(stalled, Found::Unanswered)]
+                }
+            })
+            .await
+            .expect("added_folders_with");
+        assert_eq!(
+            tokio::time::Instant::now().duration_since(start),
+            Duration::from_secs(10)
+        );
+        assert_eq!(result, (Vec::new(), Vec::new()));
+        assert_eq!(
+            notes,
+            vec![format!(
+                "`[sandbox] read` names {}, which is left out: it was not read within 10 s",
+                stalled.display()
+            )]
+        );
     }
 }

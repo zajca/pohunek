@@ -591,17 +591,11 @@ async fn a_folder_that_does_not_answer_costs_no_other() {
     // does is to look at a few small files and at disks that are there.
     settings.create_budget = Duration::from_secs(60);
     settings.part_deadline = Duration::from_secs(10);
-    let started = std::time::Instant::now();
     let prepared = SandboxHost::new(settings)
         .prepare("s-01UNANSWERED", &work, None)
         .await;
-    let elapsed = started.elapsed();
     // Ahead of the runtime, which waits for the threads held in the mount.
     drop(mount);
-    assert!(
-        elapsed < Duration::from_secs(18),
-        "dead-mount read waited {elapsed:?} (expected close to 10 s part_deadline, not 2x)"
-    );
     let notes = prepared.expect("an instance beside the mount").notes;
     let named = format!("names {}, which is left out", stalled.display());
     assert!(notes.iter().any(|note| note.contains(&named)), "{notes:?}");

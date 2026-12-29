@@ -769,6 +769,77 @@ async fn a_tool_that_spends_the_share_leaves_the_reserve_for_the_instance() {
     );
 }
 
+/// An extra project-pinned Rust toolchain built during `prepare` is named
+/// `rust-pinned-<digest>.ext4`, so a subsequent `status` does not ask the owner
+/// to run `pohunek sandbox setup` (which cannot build or clear pinned disks).
+#[tokio::test]
+async fn pinned_toolchain_disk_does_not_ask_for_setup_after_prepare() {
+    let fixture = Fixture::new(Provider::Answering, Duration::from_secs(10));
+    let toolchains = fixture.home.join(".rustup/toolchains");
+    write(
+        &toolchains.join("1.84.0-x86_64-unknown-linux-gnu/bin/rustc"),
+        "default rustc",
+    );
+    write(
+        &toolchains.join("1.80.0-x86_64-unknown-linux-gnu/bin/rustc"),
+        "pinned rustc",
+    );
+    write(
+        &fixture.home.join(".rustup/settings.toml"),
+        "default_toolchain = \"1.84.0-x86_64-unknown-linux-gnu\"\n",
+    );
+    let ready = fixture.host.setup(None).await.expect("setup");
+    assert_eq!(ready.state, SandboxSetupState::Ready, "{ready:?}");
+
+    let git = host_git(&fixture.root);
+    let repository = fixture.root.join("repository");
+    repository_with_one_commit(&git, &repository);
+    fs::write(
+        repository.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.80.0\"\n",
+    )
+    .expect("write rust-toolchain.toml");
+    run_git(&git, &repository, &["add", "rust-toolchain.toml"]);
+    run_git(
+        &git,
+        &repository,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "pin rust",
+        ],
+    );
+
+    let prepared = fixture
+        .host
+        .prepare("s-01PINNED", &work_of(&git, &repository), None)
+        .await
+        .expect("prepare with pinned toolchain");
+    assert!(prepared.notes.is_empty(), "{:?}", prepared.notes);
+    assert!(
+        disk(&fixture.root, "rust-pinned").is_some(),
+        "expected rust-pinned disk in {:?}",
+        tools(&fixture.root)
+    );
+
+    let status = fixture.host.status().await.expect("status");
+    assert!(
+        status
+            .tools_left_out
+            .iter()
+            .all(|note| !note.contains("not checked") && !note.contains("sandbox setup")),
+        "{:?}",
+        status.tools_left_out
+    );
+}
+
 /// Supervisor script that records every staged file path inside each `seed`
 /// request's staging tree before reporting success.
 fn recording_supervisor_script(root: &Path) -> PathBuf {
