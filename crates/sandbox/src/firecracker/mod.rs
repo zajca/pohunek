@@ -35,7 +35,7 @@ pub use run::{run, Session};
 use crate::artifact::{io_error, verify, Stamp};
 use crate::host::{jail_refusal, kernel_release, Vendor};
 use crate::import::{self, Answer, GitProgram};
-use crate::jail::{Access, Bubblewrap, Jail, JailError, JailKeeper};
+use crate::jail::{Access, Bubblewrap, Jail, JailError, JailKeeper, RunningJail};
 use crate::probe::ToolProbeFailure;
 use crate::tools::ToolDisk;
 use crate::{
@@ -991,7 +991,7 @@ fn run_jail(bubblewrap: &Bubblewrap, jail: &Jail) -> Result<String, RunError> {
     let keeper = JailKeeper::new().map_err(RunError::Run)?;
     let output = keeper
         .spawn(command)
-        .and_then(std::process::Child::wait_with_output)
+        .and_then(RunningJail::wait_with_output)
         .map_err(RunError::Run)?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())

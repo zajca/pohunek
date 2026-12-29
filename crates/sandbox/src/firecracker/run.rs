@@ -10,7 +10,6 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,7 +25,7 @@ use crate::control::{GuestUser, Program};
 use crate::egress;
 use crate::egress::resolver::{self, Follower};
 use crate::gate::{judge, CpuReport};
-use crate::jail::{Access, Bubblewrap, Jail, JailCommand, JailKeeper, OpenedFile};
+use crate::jail::{Access, Bubblewrap, Jail, JailCommand, JailKeeper, OpenedFile, RunningJail};
 #[cfg(feature = "roles")]
 use crate::login::serve::RoleInit;
 #[cfg(feature = "roles")]
@@ -231,8 +230,9 @@ fn run_session(
     };
     // Renews the resolver file of the session's jails for as long as it runs.
     let _resolver = session_jails.resolver;
-    let connect_terminal =
-        |machine: &mut Child| accept(&ports.terminal, machine, Instant::now() + GATE_DEADLINE);
+    let connect_terminal = |machine: &mut RunningJail| {
+        accept(&ports.terminal, machine, Instant::now() + GATE_DEADLINE)
+    };
     session::serve(
         guest,
         connect_terminal,
@@ -255,7 +255,10 @@ fn unavailable(what: String) -> SandboxError {
 
 /// Tells the worker that the launch holds, and ends the machine when the
 /// worker cannot be told.
-fn confirm_launch(confirm: &mut Option<PathBuf>, machine: &mut Child) -> Result<(), SandboxError> {
+fn confirm_launch(
+    confirm: &mut Option<PathBuf>,
+    machine: &mut RunningJail,
+) -> Result<(), SandboxError> {
     let Some(socket) = confirm.take() else {
         return Ok(());
     };
@@ -571,7 +574,7 @@ fn record_report(directory: &Path, report: Option<CpuReport>) -> Result<(), Sand
 fn pass_gate(
     directory: &Path,
     control: &UnixListener,
-    machine: &mut Child,
+    machine: &mut RunningJail,
     seen: &mut Option<CpuReport>,
 ) -> Result<UnixStream, String> {
     let deadline = Instant::now() + GATE_DEADLINE;
@@ -589,7 +592,7 @@ fn pass_gate(
 
 fn accept(
     control: &UnixListener,
-    machine: &mut Child,
+    machine: &mut RunningJail,
     deadline: Instant,
 ) -> Result<UnixStream, String> {
     loop {

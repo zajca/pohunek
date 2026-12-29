@@ -8,7 +8,6 @@ use std::fs;
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Child;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,7 +21,7 @@ use crate::artifact::{io_error, verify};
 use crate::control::{receive, send, GuestMessage, HostMessage};
 use crate::deadline::Deadlined;
 use crate::gate::judge;
-use crate::jail::{Access, JailKeeper, OpenedFile};
+use crate::jail::{Access, JailKeeper, OpenedFile, RunningJail};
 use crate::probe::{ToolProbeDisk, ToolProbeFailure, MAX_PROBE_MESSAGE_BYTES, PROBE_DEADLINE};
 use crate::tools::ToolDisk;
 use crate::{SandboxError, VsockPort};
@@ -72,10 +71,10 @@ impl Drop for ProbeDirectory {
 
 /// Kills and reaps the probe machine when dropped, before [`ProbeDirectory`]
 /// removes its disk and sockets.
-struct MachineGuard(Child);
+struct MachineGuard(RunningJail);
 
 impl MachineGuard {
-    fn child_mut(&mut self) -> &mut Child {
+    fn child_mut(&mut self) -> &mut RunningJail {
         &mut self.0
     }
 }
@@ -204,7 +203,7 @@ pub(super) fn probe_tools(
 
 /// Lets the guest through the gate and asks it what does not start.
 fn ask(
-    machine: &mut Child,
+    machine: &mut RunningJail,
     control: &UnixListener,
     disks: &[ToolDisk],
     directory: &Path,
@@ -244,7 +243,7 @@ fn ask(
 /// Waits for the guest's connection to the control port.
 fn accept(
     control: &UnixListener,
-    machine: &mut Child,
+    machine: &mut RunningJail,
     deadline: Instant,
     directory: &Path,
 ) -> Result<UnixStream, SandboxError> {

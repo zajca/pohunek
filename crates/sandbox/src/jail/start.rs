@@ -4,18 +4,21 @@
 
 use std::fs::{File, Metadata};
 use std::io::{self, PipeReader, PipeWriter, Read as _, Write as _};
-use std::os::fd::{AsRawFd as _, RawFd};
+use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{
+    Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
+};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::fcntl::{fcntl, FcntlArg, FdFlag};
-use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
+use rustix::io::Errno as RustixErrno;
+use rustix::process::{pidfd_open, pidfd_send_signal, Pid as RustixPid, PidfdFlags, Signal};
 
 use super::OpenedFile;
 
@@ -34,6 +37,91 @@ const INFO_BYTES: usize = 4096;
 /// Held while descriptor flags are prepared for one spawn.
 static SPAWNING: Mutex<()> = Mutex::new(());
 
+/// A running bubblewrap jail and the descriptor that pins its inner PID 1.
+///
+/// Bubblewrap forks an inner PID 1 monitor before arming `PR_SET_PDEATHSIG`
+/// and after calling `setsid()`. Killing only the outer process during that
+/// startup window orphans the inner monitor (which can block forever on
+/// bubblewrap's internal `eventfd`). [`Self::kill`] signals the pinned inner
+/// monitor first so the kernel tears down the entire PID namespace, then kills
+/// the outer process.
+#[derive(Debug)]
+pub struct RunningJail {
+    child: Child,
+    inner: Option<OwnedFd>,
+}
+
+impl RunningJail {
+    /// Returns the host process identifier of the outer bubblewrap process.
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Forces the jail to exit, tearing down its inner PID namespace first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if signaling the inner monitor (other than
+    /// `ESRCH`) or the outer bubblewrap process fails.
+    pub fn kill(&mut self) -> io::Result<()> {
+        // Signal the pinned inner PID 1 first so the kernel zaps the jail's
+        // whole PID namespace even if outer bwrap is still in startup before
+        // inner bwrap armed PR_SET_PDEATHSIG.
+        let inner = self.inner.as_ref().map_or(Ok(()), |pidfd| {
+            match pidfd_send_signal(pidfd, Signal::KILL) {
+                Ok(()) | Err(RustixErrno::SRCH) => Ok(()),
+                Err(error) => Err(io::Error::from(error)),
+            }
+        });
+        let outer = self.child.kill();
+        inner.and(outer)
+    }
+
+    /// Attempts to collect the exit status of the outer bubblewrap process
+    /// without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error from [`Child::try_wait`].
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Waits for the outer bubblewrap process to exit and returns its status.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error from [`Child::wait`].
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.child.wait()
+    }
+
+    /// Waits for the outer bubblewrap process to exit and returns its output.
+    ///
+    /// # Errors
+    ///
+    /// Returns the I/O error from [`Child::wait_with_output`].
+    pub fn wait_with_output(self) -> io::Result<Output> {
+        self.child.wait_with_output()
+    }
+
+    /// Takes the handle for the jail's standard input, if piped.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    /// Takes the handle for the jail's standard output, if piped.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Takes the handle for the jail's standard error, if piped.
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+}
+
 /// A jail ready to start. A [`super::JailKeeper`] starts it.
 #[derive(Debug)]
 pub struct JailCommand {
@@ -43,8 +131,9 @@ pub struct JailCommand {
     pub(super) passed: Vec<Arc<OpenedFile>>,
     /// The file bubblewrap keeps open for as long as the jail runs.
     pub(super) kept: Option<Arc<File>>,
-    /// Set when bubblewrap must wait until the mounts are verified.
-    pub(super) held: Option<Held>,
+    /// Pipes that pause bubblewrap until its inner monitor is pinned and any
+    /// checked path mounts are verified.
+    pub(super) held: Held,
 }
 
 /// The pipes of a held jail and what it must show before it is released.
@@ -82,13 +171,14 @@ impl JailCommand {
     ///
     /// A held jail runs its program only after every opened file was found at
     /// its place in the jail; otherwise it is killed and this fails.
-    pub(super) fn spawn(mut self) -> io::Result<Child> {
+    pub(super) fn spawn(mut self) -> io::Result<RunningJail> {
         let alone = SPAWNING.lock().unwrap_or_else(PoisonError::into_inner);
         close_others_on_exec()?;
         let mut inherited: Vec<RawFd> = self.passed.iter().map(|file| file.raw()).collect();
-        if let Some(held) = &self.held {
-            inherited.extend([held.info.1.as_raw_fd(), held.release.0.as_raw_fd()]);
-        }
+        inherited.extend([
+            self.held.info.1.as_raw_fd(),
+            self.held.release.0.as_raw_fd(),
+        ]);
         if let Some(file) = &self.kept {
             inherited.push(file.as_raw_fd());
         }
@@ -102,15 +192,12 @@ impl JailCommand {
         if let Some(file) = &self.kept {
             set_flags(file.as_raw_fd(), FdFlag::FD_CLOEXEC)?;
         }
-        let Some(held) = self.held else {
-            return child;
-        };
         // Bubblewrap's ends are closed here, so its exit ends the read below.
         let Held {
             info: (info, info_writer),
             release: (release_reader, release),
             expected,
-        } = held;
+        } = self.held;
         drop((info_writer, release_reader));
         drop(alone);
         verify_and_release(child?, info, release, &expected)
@@ -122,8 +209,32 @@ fn verify_and_release(
     info: PipeReader,
     mut release: PipeWriter,
     expected: &[(PathBuf, Arc<OpenedFile>)],
-) -> io::Result<Child> {
+) -> io::Result<RunningJail> {
     let held = held_process(info);
+    if expected.is_empty() {
+        // A bubblewrap that failed before cloning (or a stand-in in tests)
+        // exits without writing --info-fd; return the child so the caller
+        // reads its exit status and stderr.
+        let Ok(process) = held else {
+            drop(release);
+            return Ok(RunningJail { child, inner: None });
+        };
+        let inner = pin_child(child.id(), process);
+        if let Err(error) = release.write_all(b"g") {
+            if error.kind() != io::ErrorKind::BrokenPipe {
+                kill_inner(inner.as_ref());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+        drop(release);
+        return Ok(RunningJail { child, inner });
+    }
+    let inner = held
+        .as_ref()
+        .ok()
+        .and_then(|process| pin_child(child.id(), *process));
     let verified = held
         .as_ref()
         .map_err(|error| io::Error::new(error.kind(), error.to_string()))
@@ -135,20 +246,45 @@ fn verify_and_release(
         })
         .and_then(|()| release.write_all(b"g"));
     match verified {
-        Ok(()) => Ok(child),
+        Ok(()) => {
+            drop(release);
+            Ok(RunningJail { child, inner })
+        }
         Err(error) => {
             // Closing the release pipe lets bubblewrap go on, so both of its
             // processes are killed while it is still open. A process with a
             // pending SIGKILL runs no further instruction of its program.
-            if let Ok(process) = held {
-                // Gone already is what this asks for.
-                let _ = kill(process, Signal::SIGKILL);
-            }
+            kill_inner(inner.as_ref());
             let _ = child.kill();
             let _ = child.wait();
             drop(release);
             Err(error)
         }
+    }
+}
+
+/// Pins `inner_pid` with a pidfd after confirming `outer_pid` is its parent so
+/// a later signal cannot target a reused PID.
+fn pin_child(outer_pid: u32, inner_pid: Pid) -> Option<OwnedFd> {
+    let pid = RustixPid::from_raw(inner_pid.as_raw())?;
+    let pidfd = pidfd_open(pid, PidfdFlags::empty()).ok()?;
+    (parent_of(inner_pid) == Some(outer_pid)).then_some(pidfd)
+}
+
+fn parent_of(process: Pid) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn kill_inner(inner: Option<&OwnedFd>) {
+    if let Some(pidfd) = inner {
+        // Gone already is what this asks for.
+        let _ = pidfd_send_signal(pidfd, Signal::KILL);
     }
 }
 

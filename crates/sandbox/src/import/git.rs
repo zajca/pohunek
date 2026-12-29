@@ -9,7 +9,7 @@ use std::process::Stdio;
 
 use crate::firecracker::jail_error;
 use crate::host::{bubblewrap_could_not_jail, jail_refusal};
-use crate::jail::{Access, Bubblewrap, Jail, JailKeeper, Mount, Network, Source};
+use crate::jail::{Access, Bubblewrap, Jail, JailKeeper, Mount, Network, RunningJail, Source};
 use crate::SandboxError;
 
 /// Where distributions install git, tried before the `PATH`.
@@ -131,7 +131,7 @@ impl GitProgram {
         let keeper = JailKeeper::new().map_err(|error| no_jail(&error.to_string()))?;
         let output = keeper
             .spawn(command)
-            .and_then(std::process::Child::wait_with_output)
+            .and_then(RunningJail::wait_with_output)
             .map_err(|error| no_jail(&error.to_string()))?;
         if output.status.success() {
             return Ok(());

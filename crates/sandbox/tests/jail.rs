@@ -16,13 +16,14 @@ use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::Arc;
 
 use nix::fcntl::{fcntl, FcntlArg};
 use pohunek_sandbox::import::GitProgram;
 use pohunek_sandbox::jail::{
-    Access, BindMethod, Bubblewrap, Jail, JailError, JailKeeper, Mount, Network, OpenedFile, Source,
+    Access, BindMethod, Bubblewrap, Jail, JailError, JailKeeper, Mount, Network, OpenedFile,
+    RunningJail, Source,
 };
 use pohunek_sandbox::SandboxError;
 use rustix::fs::{flock, FlockOperation};
@@ -198,7 +199,7 @@ fn a_jailed_process_reaches_only_what_it_was_given() {
         command.stdout(Stdio::piped()).stderr(Stdio::inherit());
         let output = keeper
             .spawn(command)
-            .and_then(Child::wait_with_output)
+            .and_then(RunningJail::wait_with_output)
             .expect("run the jail");
         assert!(output.status.success(), "{network:?}: {}", output.status);
         let output = String::from_utf8(output.stdout).expect("UTF-8 report");
@@ -255,7 +256,9 @@ fn a_jail_never_shows_another_file_than_the_one_opened() {
             .expect("move the given file");
         std::fs::write(&given, "swapped").expect("put another file in its place");
 
-        let ran = keeper.spawn(command).and_then(Child::wait_with_output);
+        let ran = keeper
+            .spawn(command)
+            .and_then(RunningJail::wait_with_output);
         match bwrap.binding() {
             BindMethod::OpenedFile => {
                 let output = String::from_utf8(ran.expect("run").stdout).expect("UTF-8");
@@ -409,8 +412,8 @@ fn a_jail_outlives_the_thread_that_asked_for_it_and_ends_with_its_keeper() {
             .expect("asking thread")
     })
     .expect("spawn the jail");
-    let mut output = BufReader::new(child.stdout.take().expect("piped output"));
-    let mut input = child.stdin.take().expect("piped input");
+    let mut output = BufReader::new(child.take_stdout().expect("piped output"));
+    let mut input = child.take_stdin().expect("piped input");
     read_until(&mut output, "held");
     writeln!(input, "ping").expect("write to the jail");
     read_until(&mut output, "echo ping");
@@ -459,7 +462,7 @@ fn supervisor_child() {
         .expect("jail command");
     command.stdout(Stdio::piped());
     let mut child = keeper.spawn(command).expect("spawn the jail");
-    let mut output = BufReader::new(child.stdout.take().expect("piped output"));
+    let mut output = BufReader::new(child.take_stdout().expect("piped output"));
     read_until(&mut output, "held");
     println!("supervising");
     // The holder never exits, so this waits until the supervisor is killed.
@@ -530,5 +533,82 @@ fn the_git_probe_tells_a_host_without_jails_from_a_git_that_does_not_run() {
             "{what}"
         );
         assert!(remedy.starts_with("Install git"), "{remedy}");
+    }
+}
+
+/// Host process identifiers whose command line contains `marker`.
+fn processes_named(marker: &str) -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .expect("read /proc")
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+            let cmdline = std::fs::read(entry.path().join("cmdline")).ok()?;
+            String::from_utf8_lossy(&cmdline)
+                .contains(marker)
+                .then_some(pid)
+        })
+        .collect()
+}
+
+/// Killing a jail immediately after bubblewrap forks its inner PID 1 monitor
+/// must leave no orphaned monitor or child process behind (#2951).
+#[test]
+fn killing_a_jail_right_after_spawn_leaves_no_process() {
+    const TRIALS: usize = 32;
+    const DRAIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let work = pohunek_test_support::tempdir().expect("work directory");
+    let Some(bwrap) = bubblewrap(work.path()) else {
+        return;
+    };
+    let keeper = JailKeeper::new().expect("keeper");
+    for trial in 0..TRIALS {
+        let marker = format!("pohunek-kill-race-{}-{trial}", std::process::id());
+        let command = Jail {
+            network: Network::Isolated,
+            mounts: system_mounts(),
+            program: "/usr/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 60".into(), marker.clone().into()],
+            keep_open: None,
+            env: Vec::new(),
+        }
+        .command(&bwrap)
+        .expect("jail command");
+        let mut running = keeper.spawn(command).expect("spawn the jail");
+        let outer = running.id();
+        // Poll outer bwrap's direct children list (one file read, no full
+        // /proc scan) so the kill lands right after clone(), inside the
+        // pre-PDEATHSIG startup window on unfixed code.
+        let children = format!("/proc/{outer}/task/{outer}/children");
+        let wait_deadline = std::time::Instant::now() + DRAIN_LIMIT;
+        while std::time::Instant::now() < wait_deadline {
+            match std::fs::read_to_string(&children) {
+                Ok(text) if !text.trim().is_empty() => break,
+                Err(_) => break,
+                Ok(_) => std::thread::yield_now(),
+            }
+        }
+        running.kill().expect("kill the jail");
+        running.wait().expect("reap the jail");
+        let drain_deadline = std::time::Instant::now() + DRAIN_LIMIT;
+        let leftovers = loop {
+            let found = processes_named(&marker);
+            if found.is_empty() || std::time::Instant::now() >= drain_deadline {
+                break found;
+            }
+            std::thread::yield_now();
+        };
+        for &pid in &leftovers {
+            if let Ok(raw) = i32::try_from(pid) {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(raw),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+        assert!(
+            leftovers.is_empty(),
+            "trial {trial}: jail processes survived kill (outer={outer}): {leftovers:?}"
+        );
     }
 }
