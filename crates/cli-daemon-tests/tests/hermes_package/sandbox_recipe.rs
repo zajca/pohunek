@@ -242,7 +242,7 @@ print("HERMES_SANDBOX_HOOK_PLUGIN_OK")
 "#;
     let sock_path = root.path().join("h.sock");
     let output = std::process::Command::new("python3")
-        .args(["-c", script])
+        .args(["-B", "-c", script])
         .arg(&plugin_path)
         .arg(&sock_path)
         .env("POHUNEK_ENV", "1")
