@@ -1,0 +1,4 @@
+---
+kind: fixed
+---
+Tool probe loader-failure detection no longer treats exit-0 output, signaled exits, generic `Permission denied` / `exec format error` / `ELF interpreter` messages, prose mentioning `GLIBC_`, or `cannot open shared object file` lines without a `.so` name as loader failures. Exceeding the overall probe deadline now reports `ProbeIncomplete` and sends `GuestMessage::Failed` instead of returning a partial list that the daemon caches as clean. Firecracker probe directories and child processes are now cleaned up via RAII guards on early errors and panics, and stale `probe-<pid>` directories left behind by dead processes are swept on the next probe. Sandbox probe tests now write fixtures through `pohunek_test_support::fs` to avoid `ETXTBSY` races under parallel test execution. ([#2956](https://github.com/zajca/pohunek/issues/2956))

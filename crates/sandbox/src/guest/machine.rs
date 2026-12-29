@@ -189,12 +189,13 @@ fn probe(control: &mut File, disks: &[ToolProbeDisk]) -> io::Result<()> {
     // The root image comes first, the tool disks follow it.
     enter_root(false, !folders.is_empty())?;
     crate::tools::mount_tools(&folders, 1, None)?;
-    let failed = pohunek_sandbox::probe::probe_folders(disks);
-    send(
-        control,
-        &GuestMessage::ToolsProbed { failed },
-        MAX_PROBE_MESSAGE_BYTES,
-    )?;
+    let message = match pohunek_sandbox::probe::probe_folders(disks) {
+        Ok(failed) => GuestMessage::ToolsProbed { failed },
+        Err(incomplete) => GuestMessage::Failed {
+            reason: incomplete.to_string(),
+        },
+    };
+    send(control, &message, MAX_PROBE_MESSAGE_BYTES)?;
     // The host closes once it has read the message.
     let mut rest = [0];
     let _ = control.read(&mut rest);

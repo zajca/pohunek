@@ -2,12 +2,12 @@
 //! network, no seed and no login, that starts every program of the tool
 //! folders once and tells which of them did not start.
 
-// Rust guideline compliant 2026-12-25
+// Rust guideline compliant 2026-12-29
 
 use std::fs;
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::Arc;
 use std::thread;
@@ -47,6 +47,88 @@ const PROBE_DIRECTORY: &str = "probe";
 /// Name of the probe's socket directory, in the probe's directory.
 const SOCKETS: &str = "s";
 
+/// Removes the probe's temporary directory when dropped, including on early
+/// errors and unwinding panics.
+struct ProbeDirectory(PathBuf);
+
+impl ProbeDirectory {
+    fn create(state_directory: &Path) -> Result<Self, SandboxError> {
+        remove_stale(state_directory);
+        let path = state_directory.join(format!("{PROBE_DIRECTORY}-{}", std::process::id()));
+        create_private_directory(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ProbeDirectory {
+    fn drop(&mut self) {
+        let _removed = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Kills and reaps the probe machine when dropped, before [`ProbeDirectory`]
+/// removes its disk and sockets.
+struct MachineGuard(Child);
+
+impl MachineGuard {
+    fn child_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for MachineGuard {
+    fn drop(&mut self) {
+        let _kill = self.0.kill();
+        let _wait = self.0.wait();
+    }
+}
+
+/// Removes `probe-<pid>` directories left behind by processes that are no
+/// longer running (for example after `SIGKILL` or `SIGTERM`).
+fn remove_stale(state_directory: &Path) {
+    let prefix = format!("{PROBE_DIRECTORY}-");
+    let current = std::process::id();
+    let Ok(entries) = fs::read_dir(state_directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(pid_text) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Ok(pid) = pid_text.parse::<u32>() else {
+            continue;
+        };
+        if pid == current || is_dead(pid) {
+            let _removed = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Whether no live process owns `pid`.
+fn is_dead(pid: u32) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw <= 0 {
+        return false;
+    }
+    matches!(
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None),
+        Err(nix::errno::Errno::ESRCH)
+    )
+}
+
 /// Boots a machine with the root image and the tool disks, and asks the guest
 /// which programs of the tool folders do not start.
 ///
@@ -76,13 +158,8 @@ pub(super) fn probe_tools(
         let opened = OpenedFile::open(&disk.path).map_err(|source| io_error(&disk.path, source))?;
         read_only_disks.push(Arc::new(opened));
     }
-    let directory = provider
-        .state_directory
-        .join(format!("{PROBE_DIRECTORY}-{}", std::process::id()));
-    // A directory of an earlier probe of this process is of no use.
-    let _removed = fs::remove_dir_all(&directory);
-    create_private_directory(&directory)?;
-    let session = directory.join("session.ext4");
+    let directory = ProbeDirectory::create(&provider.state_directory)?;
+    let session = directory.path().join("session.ext4");
     create_session_disk(&session, PROBE_DISK_MIB)?;
     let session_disk = OpenedFile::open(&session).map_err(|source| io_error(&session, source))?;
     let files = vmm::MachineFiles {
@@ -91,11 +168,11 @@ pub(super) fn probe_tools(
         read_only_disks,
         session_disk: Some(Arc::new(session_disk)),
     };
-    let sockets = directory.join(SOCKETS);
+    let sockets = directory.path().join(SOCKETS);
     create_private_directory(&sockets)?;
     let control = listen_on(&sockets, VsockPort::Control)?;
-    let config = directory.join("config.json");
-    let template = directory.join("cpu.json");
+    let config = directory.path().join("config.json");
+    let template = directory.path().join("cpu.json");
     write_json(
         &config,
         &vmm::probe_configuration(disks.len(), PROBE_CPUS, PROBE_MEMORY_MIB),
@@ -114,16 +191,15 @@ pub(super) fn probe_tools(
     let command = jail
         .command(&bubblewrap)
         .map_err(|error| jail_error(&error))?;
-    let keeper = JailKeeper::new().map_err(|source| io_error(&directory, source))?;
-    let mut machine = keeper
-        .spawn(command)
-        .map_err(|source| io_error(bubblewrap.path(), source))?;
-    let outcome = ask(&mut machine, &control, disks, &directory);
-    // The machine has answered; it is of no use now.
-    let _kill = machine.kill();
-    let _wait = machine.wait();
-    let _removed = fs::remove_dir_all(&directory);
-    outcome
+    let keeper = JailKeeper::new().map_err(|source| io_error(directory.path(), source))?;
+    let mut machine = MachineGuard(
+        keeper
+            .spawn(command)
+            .map_err(|source| io_error(bubblewrap.path(), source))?,
+    );
+    // `machine` drops before `directory`, killing and reaping the VM before
+    // its disk and sockets are removed.
+    ask(machine.child_mut(), &control, disks, directory.path())
 }
 
 /// Lets the guest through the gate and asks it what does not start.
@@ -217,4 +293,102 @@ fn name_of(path: &Path) -> String {
         || path.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn probe_directory_is_removed_on_drop_and_unwind() {
+        let state = pohunek_test_support::tempdir().expect("state directory");
+        let path = {
+            let guard = ProbeDirectory::create(state.path()).expect("create probe directory");
+            let path = guard.path().to_path_buf();
+            fs::write(path.join("session.ext4"), b"data").expect("write session placeholder");
+            assert!(path.is_dir());
+            path
+        };
+        assert!(!path.exists(), "drop removed {}", path.display());
+
+        let state_for_panic = state.path().to_path_buf();
+        let path_slot = std::sync::Mutex::new(None);
+        let slot_ref = &path_slot;
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let guard = ProbeDirectory::create(&state_for_panic).expect("create probe directory");
+            fs::write(guard.path().join("config.json"), b"{}").expect("write config placeholder");
+            *slot_ref.lock().expect("lock path slot") = Some(guard.path().to_path_buf());
+            panic!("simulated early failure during probe");
+        }));
+        assert!(outcome.is_err());
+        let unwound = path_slot.into_inner().expect("path slot").expect("path");
+        assert!(!unwound.exists(), "unwind removed {}", unwound.display());
+    }
+
+    #[test]
+    fn stale_probe_directory_of_dead_process_is_removed_and_live_is_kept() {
+        let state = pohunek_test_support::tempdir().expect("state directory");
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let dead_pid = child.id();
+        let _status = child.wait().expect("reap child");
+
+        let abandoned = state.path().join(format!("{PROBE_DIRECTORY}-{dead_pid}"));
+        fs::create_dir(&abandoned).expect("create abandoned probe dir");
+        fs::write(abandoned.join("session.ext4"), b"stale").expect("write stale file");
+
+        let live = state
+            .path()
+            .join(format!("{PROBE_DIRECTORY}-{}", std::process::id()));
+        // A directory owned by another live process must stay untouched.
+        let parent_pid = nix::unistd::getppid().as_raw();
+        let other_live = state.path().join(format!("{PROBE_DIRECTORY}-{parent_pid}"));
+        fs::create_dir(&other_live).expect("create other live probe dir");
+
+        let unrelated = state.path().join("instances");
+        fs::create_dir(&unrelated).expect("create unrelated dir");
+
+        let guard = ProbeDirectory::create(state.path()).expect("create current probe directory");
+        assert_eq!(guard.path(), live);
+        assert!(
+            !abandoned.exists(),
+            "stale dir {} was removed",
+            abandoned.display()
+        );
+        assert!(
+            other_live.is_dir(),
+            "live dir {} was kept",
+            other_live.display()
+        );
+        assert!(unrelated.is_dir(), "unrelated dir was kept");
+        drop(guard);
+        assert!(!live.exists(), "current probe dir was removed on drop");
+    }
+
+    #[test]
+    fn stale_symlink_is_not_removed_or_followed() {
+        let state = pohunek_test_support::tempdir().expect("state directory");
+        let target = pohunek_test_support::tempdir().expect("target directory");
+        let marker = target.path().join("keep");
+        fs::write(&marker, b"ok").expect("write marker");
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let dead_pid = child.id();
+        let _status = child.wait().expect("reap child");
+
+        let link = state.path().join(format!("{PROBE_DIRECTORY}-{dead_pid}"));
+        std::os::unix::fs::symlink(target.path(), &link).expect("create symlink");
+
+        let _guard = ProbeDirectory::create(state.path()).expect("create probe directory");
+        assert!(link.is_symlink(), "symlink was left untouched");
+        assert!(marker.is_file(), "symlink target was untouched");
+    }
 }
