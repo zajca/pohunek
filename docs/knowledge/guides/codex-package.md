@@ -157,7 +157,10 @@ copies of that descriptor and its detection manifest in
   non-blank title means `idle`, read from the absence of a spinner and of
   `Action Required` rather than from a title of its own. Screen rules cover
   prompts that block the turn: the folder trust dialog at the top of the
-  screen, the startup update popup (`startup_update_prompt`, below),
+  screen, the startup update popup (`startup_update_prompt`, below), the hook
+  review prompt (`hooks_review_prompt`, 30 columns and wider) and the resume
+  directory question (`resume_directory_prompt`, 20 columns and wider, both
+  captured on Codex 0.180.0 in `compat/codex/screens/regressions/`),
   the confirmation lines Codex prints after its last prompt
   marker (`press enter to confirm or esc to cancel`, `enter to submit answer`,
   `enter to submit all`) and the weaker `[y/n]`-style prompts

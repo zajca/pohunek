@@ -862,6 +862,231 @@ fn check_captured_startup_dialog(
     );
 }
 
+/// Directory holding the Codex 0.180.0 screen regressions for prompts not yet
+/// part of the locked 0.164.0 capture set (#2922).
+const REGRESSIONS_DIR: &str = "compat/codex/screens/regressions";
+
+/// Release the #2922 regression fixtures were captured from.
+const REGRESSION_RELEASE: &str = "0.180.0";
+
+fn assert_rows_match_tracker(surface: &str, columns: u16, bytes: &[u8], rows: &[String]) {
+    let mut tracker = pohunek_terminal::TerminalTracker::new(40, columns);
+    tracker.feed(bytes);
+    let mut rendered: Vec<String> = tracker
+        .snapshot(0)
+        .visible_text
+        .lines()
+        .map(|line| line.trim_end().to_owned())
+        .collect();
+    let mut expected = rows.to_vec();
+    while expected.last().is_some_and(String::is_empty) {
+        expected.pop();
+    }
+    while rendered.last().is_some_and(String::is_empty) {
+        rendered.pop();
+    }
+    assert_eq!(
+        rendered, expected,
+        "{surface}-{columns} rows match TerminalTracker"
+    );
+}
+
+fn check_regression_capture(
+    definition: &RuntimeDefinition,
+    surface: &str,
+    columns: u16,
+    required: &[&str],
+) {
+    let activity = |rows: &[String], cols| {
+        let now = Instant::now();
+        let mut detector = Detector::new(
+            u16::try_from(rows.len().max(40)).expect("capture height"),
+            cols,
+            now,
+            manifest_idle_probe_config(definition),
+        );
+        detector
+            .feed(now, &frame_bytes(None, rows))
+            .into_iter()
+            .rfind(|transition| transition.source == StateSource::Screen)
+            .map(|transition| transition.activity)
+    };
+    let path = workspace_root()
+        .join(REGRESSIONS_DIR)
+        .join(format!("{surface}-{columns}.json"));
+    let capture: Value =
+        serde_json::from_str(&fs::read_to_string(path).expect("read regression capture"))
+            .expect("parse regression capture");
+    assert_eq!(
+        capture["codex_version"].as_str(),
+        Some(REGRESSION_RELEASE),
+        "{surface}-{columns}"
+    );
+    assert_eq!(
+        capture["columns"].as_u64(),
+        Some(u64::from(columns)),
+        "{surface}-{columns}"
+    );
+    let rows: Vec<String> = capture["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row.as_str().expect("row").to_owned())
+        .collect();
+    let raw = capture["raw_hex"].as_str().expect("raw PTY bytes");
+    let bytes: Vec<u8> = (0..raw.len())
+        .step_by(2)
+        .map(|offset| u8::from_str_radix(&raw[offset..offset + 2], 16).expect("hex byte"))
+        .collect();
+
+    assert_rows_match_tracker(surface, columns, &bytes, &rows);
+
+    // Replay raw bytes with a synthetic stale idle title: the visible blocker holds.
+    let mut probe = LatchProbe::start(manifest_idle_probe_config(definition), 40, columns);
+    probe.feed(&bytes);
+    probe.feed(b"\x1b]0;synthetic-stale-idle\x07");
+    probe.tick(3);
+    probe.assert_ready(
+        false,
+        &format!("{surface}-{columns}: captured dialog outranks stale title"),
+    );
+    assert_eq!(
+        activity(&rows, columns),
+        Some(AgentActivity::Blocked),
+        "{surface}-{columns}"
+    );
+
+    // Removing any single required line prevents matching at widths where
+    // each phrase sits on its own row.
+    if columns >= 80 {
+        for fragment in required {
+            assert!(
+                rows.iter().any(|row| row.contains(fragment)),
+                "{surface}-{columns} lacks {fragment}"
+            );
+            let partial: Vec<String> = rows
+                .iter()
+                .filter(|row| !row.contains(fragment))
+                .cloned()
+                .collect();
+            assert_eq!(
+                activity(&partial, columns),
+                None,
+                "{surface}-{columns}: missing {fragment}"
+            );
+        }
+    }
+    let quoted: Vec<String> = rows.iter().map(|row| format!("| {row}")).collect();
+    assert_eq!(
+        activity(&quoted, columns),
+        None,
+        "quoted {surface}-{columns}"
+    );
+    let mut buried = vec![String::from("The transcript discusses this dialog:")];
+    buried.extend(rows);
+    assert_eq!(
+        activity(&buried, columns),
+        None,
+        "buried {surface}-{columns}"
+    );
+}
+
+/// Hook-review and resume-directory screens captured from Codex 0.180.0 (#2922):
+/// both classify as `blocked` from the screen alone and outrank a synthetic
+/// stale idle title, while partial, quoted, or buried text matches nothing.
+#[test]
+fn the_hooks_review_and_resume_directory_dialogs_are_blocked_from_the_screen() {
+    let definition = installed_definition();
+    let cases: [(&str, &[u16], &[&str]); 2] = [
+        (
+            "hooks-review",
+            &[30, 80, 160],
+            &[
+                "Hooks need review",
+                "new or changed.",
+                "1. Review hooks",
+                "2. Trust all and continue",
+                "3. Continue without trusting",
+            ],
+        ),
+        (
+            "resume-directory",
+            &[20, 30, 80, 160],
+            &[
+                "Working directory · resume",
+                "1. Use session directory",
+                "2. Use current directory",
+                "3. Always use session directory",
+                "4. Always use current directory",
+            ],
+        ),
+    ];
+    for (surface, widths, required) in cases {
+        for &columns in widths {
+            check_regression_capture(&definition, surface, columns, required);
+        }
+    }
+
+    // Plural hook count and a moved selection cursor stay blocked.
+    let plural_hooks = dialog(&[
+        "  Hooks need review",
+        "  2 hooks are new or changed.",
+        "  Hooks can run outside the sandbox after you trust them.",
+        "  1. Review hooks",
+        "› 2. Trust all and continue",
+        "  3. Continue without trusting (hooks won't run)",
+        "  enter confirm · esc skip",
+    ]);
+    assert_eq!(
+        screen_activity(&definition, &plural_hooks, 80),
+        Some(AgentActivity::Blocked)
+    );
+
+    // At 30 columns Codex 0.180.0 wraps the plural hook count across two lines.
+    let plural_hooks_30 = dialog(&[
+        "  Hooks need review",
+        "  2 hooks are new or",
+        "  changed.",
+        "  Hooks can run outside the",
+        "  sandbox after you trust",
+        "  them.",
+        "› 1. Review hooks",
+        "  2. Trust all and continue",
+        "  3. Continue without trusting",
+        "     (hooks won't run)",
+        "  enter confirm · esc skip",
+    ]);
+    assert_eq!(
+        screen_activity(&definition, &plural_hooks_30, 30),
+        Some(AgentActivity::Blocked)
+    );
+
+    // Moved cursor on the resume directory prompt stays blocked.
+    let resume_moved = dialog(&[
+        "  Working directory · resume",
+        "  Session = latest cwd recorded in the resumed session",
+        "  Current = your current working directory",
+        "  1. Use session directory (/work/old)",
+        "  2. Use current directory (/work/new)",
+        "› 3. Always use session directory",
+        "  4. Always use current directory",
+        "  enter continue · esc use session · ^c quit",
+    ]);
+    assert_eq!(
+        screen_activity(&definition, &resume_moved, 80),
+        Some(AgentActivity::Blocked)
+    );
+
+    // The OSC 7501 sequence Codex 0.180.0 emits on hook review carries `id=startup/hooks`,
+    // which the parser classifies as a child record rather than a root blocked status.
+    assert_eq!(
+        pohunek_terminal::parse_program_status(
+            b"state=blocked:app=codex:kind=permission:id=startup/hooks"
+        ),
+        Some(pohunek_terminal::ProgramStatusReport::Child)
+    );
+}
+
 /// Rows of the measured update popup capture at `columns`.
 fn popup_rows(columns: u16) -> Vec<String> {
     fs::read_to_string(

@@ -457,6 +457,12 @@ const FOLDER_TRUST_RULE: &str = "folder_trust_prompt";
 /// popup of Codex 0.160, which the built-in never matched.
 const UPDATE_POPUP_RULE: &str = "startup_update_prompt";
 
+/// Rule the package adds for the hook-trust review screen (Codex 0.180.0).
+const HOOKS_REVIEW_RULE: &str = "hooks_review_prompt";
+
+/// Rule the package adds for the resume working-directory question (Codex 0.180.0).
+const RESUME_DIRECTORY_RULE: &str = "resume_directory_prompt";
+
 /// The manifest file is the golden built-in manifest of release v0.34.2 plus
 /// folder, update and login/settings rules: same process matchers, and
 /// every built-in rule in the same order with the same fields.
@@ -477,6 +483,8 @@ fn the_package_manifest_preserves_builtin_rules_and_adds_startup_dialog_rules() 
                 Some(
                     FOLDER_TRUST_RULE
                         | UPDATE_POPUP_RULE
+                        | HOOKS_REVIEW_RULE
+                        | RESUME_DIRECTORY_RULE
                         | "startup_login_prompt"
                         | "startup_api_key_prompt"
                         | "startup_incompatible_settings_prompt"
@@ -534,6 +542,8 @@ fn the_package_manifest_preserves_builtin_rules_and_adds_startup_dialog_rules() 
             "startup_api_key_prompt",
             "startup_incompatible_settings_prompt",
             UPDATE_POPUP_RULE,
+            HOOKS_REVIEW_RULE,
+            RESUME_DIRECTORY_RULE,
             "live_strong_blocker",
             "weak_blocker",
             BACKGROUND_RULE,

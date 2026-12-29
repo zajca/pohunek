@@ -18,6 +18,9 @@
 # - startup_update_prompt: the update popup Codex 0.160 and 0.164 draw over the
 #   screen at startup when a newer release is available; its capture lives in
 #   compat/codex/screens/update-popup/.
+# - hooks_review_prompt and resume_directory_prompt: the hook-trust review and
+#   resume working-directory prompts (captured on 0.180.0 in
+#   compat/codex/screens/regressions/).
 # - startup_login_prompt, startup_api_key_prompt and
 #   startup_incompatible_settings_prompt: complete visible startup dialogs,
 #   captured at 80/160 columns in compat/codex/screens/startup-dialogs/.
@@ -153,6 +156,44 @@ all = [
   { line_regex = ['(?i)^\s*(?:›|❯)?\s*1\.\s*update now\b'] },
   { line_regex = ['(?i)^\s*(?:›|❯)?\s*2\.\s*skip\s*$'] },
   { line_regex = ['(?i)^\s*(?:›|❯)?\s*3\.\s*skip until next version\s*$'] },
+]
+
+# Shown when a user hook has no matching trust record (measured on 0.180.0 at
+# 30, 40, 80 and 160 columns; 20 columns clips the heading to "Hooks need
+# revie"). The screen sets no terminal title, and its OSC 7501 record carries
+# `id=startup/hooks`, which the root-status parser ignores as a child record,
+# so this screen rule is what classifies it as blocked.
+[[rules]]
+id = "hooks_review_prompt"
+state = "blocked"
+priority = 1000
+region = "top_non_empty_lines(16)"
+visible_blocker = true
+all = [
+  { regex = ['(?i)\A\s*hooks\s+need\s+review\s*(?:\n|\z)'] },
+  { regex = ['(?im)^\s*\d+\s+hooks?\s+(?:is|are)\s+new\s+or\s+changed\.\s*$'] },
+  { regex = ['(?im)^\s*(?:>|›|❯)?\s*1\.\s*review\s+hooks\s*$'] },
+  { regex = ['(?im)^\s*(?:>|›|❯)?\s*2\.\s*trust\s+all\s+and\s+continue\s*$'] },
+  { regex = ["(?im)^\\s*(?:>|›|❯)?\\s*3\\.\\s*continue\\s+without\\s+trusting\\s+\\(hooks\\s+won't\\s+run\\)\\s*$"] },
+]
+
+# Shown by `codex resume <id>` when the session's recorded directory differs
+# from the current one (measured on 0.180.0 at 20, 30, 40, 80 and 160
+# columns). It sets neither a terminal title nor an OSC 7501 record. At 20
+# columns the wrapped dialog uses 31 non-empty lines with short paths, so the
+# region matches `folder_trust_prompt`.
+[[rules]]
+id = "resume_directory_prompt"
+state = "blocked"
+priority = 1000
+region = "top_non_empty_lines(32)"
+visible_blocker = true
+all = [
+  { regex = ['(?i)\A\s*working\s+directory\s+·\s+resume\s*(?:\n|\z)'] },
+  { regex = ['(?im)^\s*(?:>|›|❯)?\s*1\.\s*use\s+session\s+directory\s*\('] },
+  { regex = ['(?im)^\s*(?:>|›|❯)?\s*2\.\s*use\s+current\s+directory\s*\('] },
+  { regex = ['(?im)^\s*(?:>|›|❯)?\s*3\.\s*always\s+use\s+session\s+directory\s*$'] },
+  { regex = ['(?im)^\s*(?:>|›|❯)?\s*4\.\s*always\s+use\s+current\s+directory\s*$'] },
 ]
 
 [[rules]]
