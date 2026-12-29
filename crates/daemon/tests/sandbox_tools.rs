@@ -155,6 +155,57 @@ fn elf_with_a_missing_interpreter(interpreter: &str) -> Vec<u8> {
     image
 }
 
+/// Compiles a minimal `-nostdlib` ELF executable whose `DT_NEEDED` names
+/// `soname`, without installing that library alongside it, so the guest's real
+/// dynamic loader fails with the missing-shared-library error.
+fn elf_with_a_missing_library(build_dir: &Path, soname: &str) -> Vec<u8> {
+    let lib_src = build_dir.join("libmissing.c");
+    let main_src = build_dir.join("main.c");
+    let lib_so = build_dir.join(soname);
+    let lib_link = build_dir.join("libmissing.so");
+    let bin = build_dir.join("missing-library");
+    std::fs::create_dir_all(build_dir).expect("create ELF build dir");
+    std::fs::write(&lib_src, "void missing_sym(void) {}\n").expect("write stub library source");
+    std::fs::write(
+        &main_src,
+        "extern void missing_sym(void);\nvoid _start(void) { missing_sym(); }\n",
+    )
+    .expect("write stub main source");
+    let cc = |args: &[&str]| {
+        let output = std::process::Command::new("cc")
+            .args(args)
+            .output()
+            .expect("run cc to build missing-library ELF fixture");
+        assert!(
+            output.status.success(),
+            "cc {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let soname_flag = format!("-Wl,-soname,{soname}");
+    cc(&[
+        "-shared",
+        &soname_flag,
+        "-nostdlib",
+        "-o",
+        lib_so.to_str().expect("utf-8 path"),
+        lib_src.to_str().expect("utf-8 path"),
+    ]);
+    std::os::unix::fs::symlink(&lib_so, &lib_link).expect("symlink libmissing.so");
+    let lib_dir_flag = format!("-L{}", build_dir.display());
+    cc(&[
+        "-nostdlib",
+        "-Wl,-e,_start",
+        "-Wl,--no-as-needed",
+        &lib_dir_flag,
+        "-o",
+        bin.to_str().expect("utf-8 path"),
+        main_src.to_str().expect("utf-8 path"),
+        "-lmissing",
+    ]);
+    std::fs::read(&bin).expect("read compiled missing-library ELF")
+}
+
 /// A session on a daemon whose `[sandbox] read` is `read`, which ran `script`
 /// until it showed every one of `wanted`. Returns the warnings of the create
 /// about what was left out, and the copies of tool folders there were while the
@@ -540,11 +591,17 @@ async fn a_folder_that_does_not_answer_costs_no_other() {
     // does is to look at a few small files and at disks that are there.
     settings.create_budget = Duration::from_secs(60);
     settings.part_deadline = Duration::from_secs(10);
+    let started = std::time::Instant::now();
     let prepared = SandboxHost::new(settings)
         .prepare("s-01UNANSWERED", &work, None)
         .await;
+    let elapsed = started.elapsed();
     // Ahead of the runtime, which waits for the threads held in the mount.
     drop(mount);
+    assert!(
+        elapsed < Duration::from_secs(18),
+        "dead-mount read waited {elapsed:?} (expected close to 10 s part_deadline, not 2x)"
+    );
     let notes = prepared.expect("an instance beside the mount").notes;
     let named = format!("names {}, which is left out", stalled.display());
     assert!(notes.iter().any(|note| note.contains(&named)), "{notes:?}");
@@ -1059,12 +1116,10 @@ async fn the_tool_probe_names_the_programs_that_do_not_start_in_the_machine() {
     // A program the kernel refuses for the loader it names.
     let elf = elf_with_a_missing_interpreter("/nonexistent/ld-pohunek-scenario.so.1");
     executable(&bins.join("no-interpreter"), &elf);
-    // A program whose shared library is not beside it.
-    executable(
-        &bins.join("missing-library"),
-        b"#!/bin/sh\necho 'tool: error while loading shared libraries: libmissing.so.1: \
-          cannot open shared object file: No such file or directory' >&2\nexit 1\n",
-    );
+    // A real ELF executable linked against a shared library absent from the guest.
+    let build_dir = pohunek_test_support::tempdir().expect("ELF build tempdir");
+    let missing_lib_elf = elf_with_a_missing_library(build_dir.path(), "libmissing.so.1");
+    executable(&bins.join("missing-library"), &missing_lib_elf);
 
     let servers = spawn_servers_configured("probe", Some(""), |_config| {}).await;
     let mut local = connect_unix(&servers.socket).await;

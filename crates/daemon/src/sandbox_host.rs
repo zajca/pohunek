@@ -705,20 +705,28 @@ impl SandboxHost {
 
     /// The launch that runs session `id` again on its session disk.
     ///
+    /// The instance keeps the plan it was created with — including its network
+    /// policy, machine size, and tool disks — rather than re-applying updated
+    /// `[sandbox]` settings from the service file; only the kernel, initrd,
+    /// and the validated `login` grant are updated.
+    ///
     /// The session runs with `login`, as the daemon resolved it from the
     /// login store. Without one the instance keeps the login its plan names.
     ///
     /// # Errors
     ///
-    /// Returns a `sandbox_unavailable` error for a host that is not ready and
-    /// for an instance of which something is gone, and a
-    /// `sandbox_login_refused` error for a login the session may not run
-    /// with.
+    /// Returns a `sandbox_unavailable` error for a host that is not ready, for
+    /// a refused `[sandbox]` section, and for an instance of which something is
+    /// gone, and a `sandbox_login_refused` error for a login the session may
+    /// not run with.
     pub async fn resume(
         &self,
         id: &str,
         login: Option<LoginUse>,
     ) -> Result<SandboxLaunch, ProtocolError> {
+        if let Some(refusal) = self.refusal() {
+            return Err(refusal);
+        }
         let _turn = self.turn.lock().await;
         let (files, instance) = self.addressed(id).await?;
         self.recheck(&files, None).await?;
@@ -913,6 +921,9 @@ impl SandboxHost {
     /// Returns a `sandbox_unavailable` error for a file that is absent from
     /// `source` or is not the pinned one, or that cannot be installed.
     pub async fn setup(&self, source: Option<&Path>) -> Result<SandboxStatus, ProtocolError> {
+        if let Some(status) = self.refused() {
+            return Ok(self.described(status));
+        }
         let turn = self.turn.lock().await;
         let files = match self.files().await {
             Ok(files) => files,
@@ -1415,4 +1426,143 @@ fn hexadecimal(digest: &[u8]) -> String {
         let _ = write!(text, "{byte:02x}");
         text
     })
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use protocol::SandboxPacking;
+
+    use super::*;
+
+    fn test_host(
+        root: &Path,
+        config_error: Option<String>,
+        network: Policy,
+    ) -> (SandboxHost, PathBuf) {
+        let sandbox = root.join("sandbox");
+        let images = sandbox.join("images");
+        let mut downloads = Vec::new();
+        for (name, content) in [
+            ("firecracker", "monitor"),
+            ("cpu-template-helper", "helper"),
+            ("kernel-x86_64", "kernel"),
+            ("rootfs-x86_64.ext4", "rootfs"),
+        ] {
+            let bytes = content.as_bytes();
+            let sha256 = hexadecimal(&Sha256::digest(bytes));
+            let folder = images.join(&sha256);
+            fs::create_dir_all(&folder).expect("create image folder");
+            fs::write(folder.join(name), bytes).expect("write image file");
+            downloads.push(SandboxDownload {
+                url: format!("https://example.invalid/{name}"),
+                sha256: sha256.clone(),
+                bytes: bytes.len() as u64,
+                packing: SandboxPacking::Plain,
+                files: vec![SandboxFile {
+                    name: name.to_owned(),
+                    member: None,
+                    sha256,
+                    bytes: bytes.len() as u64,
+                }],
+            });
+        }
+        let guest = root.join("guest");
+        fs::write(&guest, "guest").expect("write guest");
+        let log = root.join("requests.jsonl");
+        let supervisor = root.join("supervisor");
+        pohunek_test_support::fs::write_executable(
+            &supervisor,
+            format!(
+                "#!/bin/sh\nrequest=$(cat)\nprintf '%s\\n' \"$request\" >> '{}'\n\
+                 case \"$request\" in\n\
+                   *'\"action\":{{\"name\":\"probe\"'*) printf '{{\"result\":\"ready\",\"version\":\"1.2.3\"}}' ;;\n\
+                   *'\"action\":{{\"name\":\"resume\"'*) printf '{{\"result\":\"prepared\",\"arguments\":[\"--instance\",\"s-01\"]}}' ;;\n\
+                   *) printf '{{\"result\":\"done\"}}' ;;\n\
+                 esac\n",
+                log.display()
+            ),
+        )
+        .expect("write supervisor");
+        let mut host = SandboxHost::new(SandboxHostConfig {
+            directory: sandbox,
+            supervisor,
+            guest,
+            machine: MachineSize {
+                cpus: 1,
+                memory_mib: 512,
+                disk_mib: 256,
+            },
+            idle_export_interval: Duration::from_mins(10),
+            home: root.join("home"),
+            read: Vec::new(),
+            create_budget: DEFAULT_CREATE_BUDGET,
+            part_deadline: DEFAULT_PART_DEADLINE,
+            tool_spare_bytes: TOOL_SPARE_BYTES,
+            host_root: root.to_path_buf(),
+            network,
+            config_error,
+        });
+        host.downloads = downloads;
+        (host, log)
+    }
+
+    #[tokio::test]
+    async fn setup_and_resume_refuse_invalid_sandbox_config() {
+        let directory = pohunek_test_support::tempdir().expect("tempdir");
+        let (host, log) = test_host(
+            directory.path(),
+            Some("unknown key `bogus`".to_owned()),
+            Policy::default(),
+        );
+
+        let status = host.setup(None).await.expect("setup returns status");
+        assert_eq!(status.state, SandboxSetupState::Unavailable, "{status:?}");
+        assert!(
+            status
+                .what
+                .as_deref()
+                .is_some_and(|what| what.contains("bogus")),
+            "{status:?}"
+        );
+        assert!(
+            !log.exists(),
+            "setup must not invoke the supervisor when config is refused"
+        );
+
+        let error = host
+            .resume("s-01REFUSED", None)
+            .await
+            .expect_err("resume must refuse invalid config");
+        assert_eq!(error.code, "sandbox_unavailable", "{error:?}");
+        assert!(error.msg.contains("bogus"), "{error:?}");
+        assert!(
+            !log.exists(),
+            "resume must not invoke the supervisor when config is refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_recorded_policy_instead_of_sending_updated_network() {
+        let directory = pohunek_test_support::tempdir().expect("tempdir");
+        let updated = Policy {
+            ports: vec![443],
+            names: Some(vec!["updated.example".to_owned()]),
+        };
+        let (host, log) = test_host(directory.path(), None, updated);
+
+        let launch = host
+            .resume("s-01POLICY", None)
+            .await
+            .expect("resume succeeds");
+        assert_eq!(launch.instance, "s-01POLICY");
+        let requests = fs::read_to_string(&log).expect("requests log");
+        let resume_line = requests
+            .lines()
+            .find(|line| line.contains("\"name\":\"resume\""))
+            .expect("resume request recorded");
+        assert!(
+            !resume_line.contains("updated.example"),
+            "resume must not re-apply updated [sandbox] network policy: {resume_line}"
+        );
+    }
 }
