@@ -7,6 +7,8 @@
 mod attach_ownership;
 #[path = "memory_tables.rs"]
 mod memory_tables;
+#[path = "sandbox_section.rs"]
+mod sandbox_section;
 #[path = "service_config.rs"]
 mod service_config;
 #[path = "support.rs"]
