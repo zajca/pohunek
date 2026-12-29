@@ -101,13 +101,19 @@ impl SimHarness {
         Worker::connect_via(self.dialer(), &self.socket_path, SESSION_ID, DAEMON_ID).await
     }
 
-    async fn finish(self) -> FrameTrace {
+    async fn finish(mut self) -> FrameTrace {
         let trace = self.network.trace();
         self.network.unregister_endpoint(&self.socket_path);
-        self.handle.terminate().await;
         self.server_task.abort();
-        let _ = self.server_task.await;
+        let _ = (&mut self.server_task).await;
+        self.handle.terminate().await;
         trace
+    }
+}
+
+impl Drop for SimHarness {
+    fn drop(&mut self) {
+        self.server_task.abort();
     }
 }
 

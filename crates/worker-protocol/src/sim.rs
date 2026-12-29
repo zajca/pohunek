@@ -361,6 +361,106 @@ enum RxEnd {
     Reset,
 }
 
+/// Incremental length-prefix state for one in-flight `LinkProtocol::Data` frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataFrameFraming {
+    /// Reading the leading 4-byte big-endian header length.
+    HeaderLen { bytes: [u8; 4], len: usize },
+    /// Reading the 4-byte big-endian payload length at `payload_len_offset`.
+    PayloadLen {
+        payload_len_offset: usize,
+        bytes: [u8; 4],
+        len: usize,
+    },
+    /// Full frame length (`4 + header_len + 4 + payload_len`) is latched.
+    KnownTotal { total_len: usize },
+    /// Length arithmetic overflowed `usize`; treat remaining bytes as incomplete.
+    Overflow,
+}
+
+impl Default for DataFrameFraming {
+    fn default() -> Self {
+        Self::HeaderLen {
+            bytes: [0; 4],
+            len: 0,
+        }
+    }
+}
+
+impl DataFrameFraming {
+    fn observe_byte(&mut self, offset: usize, byte: u8) {
+        match self {
+            Self::HeaderLen { bytes, len } if offset == *len && *len < 4 => {
+                bytes[*len] = byte;
+                *len += 1;
+                if *len == 4 {
+                    let Some(hlen) = usize::try_from(u32::from_be_bytes(*bytes)).ok() else {
+                        *self = Self::Overflow;
+                        return;
+                    };
+                    let Some(payload_len_offset) = 4_usize.checked_add(hlen) else {
+                        *self = Self::Overflow;
+                        return;
+                    };
+                    *self = Self::PayloadLen {
+                        payload_len_offset,
+                        bytes: [0; 4],
+                        len: 0,
+                    };
+                }
+            }
+            Self::PayloadLen {
+                payload_len_offset,
+                bytes,
+                len,
+            } if payload_len_offset.checked_add(*len) == Some(offset) && *len < 4 => {
+                bytes[*len] = byte;
+                *len += 1;
+                if *len == 4 {
+                    let Some(plen) = usize::try_from(u32::from_be_bytes(*bytes)).ok() else {
+                        *self = Self::Overflow;
+                        return;
+                    };
+                    let Some(total_len) = payload_len_offset
+                        .checked_add(4)
+                        .and_then(|n| n.checked_add(plen))
+                    else {
+                        *self = Self::Overflow;
+                        return;
+                    };
+                    *self = Self::KnownTotal { total_len };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn peek_total_len(self, delivered: usize, tx_buf: &VecDeque<u8>) -> Option<usize> {
+        let mut state = self;
+        loop {
+            match state {
+                Self::HeaderLen { len, .. } => {
+                    let idx = len.checked_sub(delivered)?;
+                    let byte = *tx_buf.get(idx)?;
+                    state.observe_byte(len, byte);
+                }
+                Self::PayloadLen {
+                    payload_len_offset,
+                    len,
+                    ..
+                } => {
+                    let need_off = payload_len_offset.checked_add(len)?;
+                    let idx = need_off.checked_sub(delivered)?;
+                    let byte = *tx_buf.get(idx)?;
+                    state.observe_byte(need_off, byte);
+                }
+                Self::KnownTotal { total_len } => return Some(total_len),
+                Self::Overflow => return None,
+            }
+        }
+    }
+}
+
 struct PipeState {
     capacity: usize,
     tx_buf: VecDeque<u8>,
@@ -371,6 +471,8 @@ struct PipeState {
     frame_bytes_delivered: usize,
     /// Bytes of the current frame buffered for normalized control labeling.
     frame_bytes_accum: Vec<u8>,
+    /// Latched length-prefix state for the current `LinkProtocol::Data` frame.
+    data_framing: DataFrameFraming,
     /// Frame index currently stopped by a `Pause` fault, if any.
     paused_frame: Option<u64>,
     /// True once the writer end was closed cleanly (`poll_shutdown` or drop).
@@ -393,6 +495,7 @@ impl PipeState {
             chunk_index: 0,
             frame_bytes_delivered: 0,
             frame_bytes_accum: Vec::new(),
+            data_framing: DataFrameFraming::default(),
             paused_frame: None,
             tx_eof: false,
             rx_end: RxEnd::Open,
@@ -1068,9 +1171,10 @@ fn resolve_target_offset(
     total_frame_est: usize,
     frame_complete_in_tx: bool,
 ) -> Option<usize> {
+    let is_final = frame_complete_in_tx || pipe.tx_eof;
     match offset {
         CutOffset::Bytes(n) => {
-            let ceiling = if frame_complete_in_tx {
+            let ceiling = if is_final {
                 total_frame_est.saturating_sub(1).max(1)
             } else {
                 n.max(1)
@@ -1078,7 +1182,7 @@ fn resolve_target_offset(
             Some(n.clamp(1, ceiling))
         }
         CutOffset::MidFrame => {
-            if frame_complete_in_tx {
+            if is_final {
                 Some((total_frame_est / 2).max(1))
             } else if pipe.tx_buf.len() >= pipe.capacity {
                 Some((pipe.frame_bytes_delivered.saturating_add(pipe.tx_buf.len()) / 2).max(1))
@@ -1098,16 +1202,22 @@ fn transfer_chunk(
     trace_events: &mut Vec<TraceEntry>,
     wakers: &mut Vec<Waker>,
 ) {
+    let mut moved = 0_usize;
     for _ in 0..chunk {
-        if let Some(byte) = pipe.tx_buf.pop_front() {
-            pipe.rx_buf.push_back(byte);
-            if protocol == LinkProtocol::Control {
-                pipe.frame_bytes_accum.push(byte);
-            }
+        let Some(byte) = pipe.tx_buf.pop_front() else {
+            break;
+        };
+        pipe.rx_buf.push_back(byte);
+        if protocol == LinkProtocol::Control {
+            pipe.frame_bytes_accum.push(byte);
+        } else if protocol == LinkProtocol::Data {
+            pipe.data_framing
+                .observe_byte(pipe.frame_bytes_delivered + moved, byte);
         }
+        moved += 1;
     }
     let frame_idx = pipe.frame_index;
-    pipe.frame_bytes_delivered += chunk;
+    pipe.frame_bytes_delivered += moved;
     pipe.chunk_index += 1;
     let frame_label = match protocol {
         LinkProtocol::Control => "control",
@@ -1119,7 +1229,7 @@ fn transfer_chunk(
         dir,
         frame_index: frame_idx,
         frame_label,
-        action: TraceAction::Deliver { bytes: chunk },
+        action: TraceAction::Deliver { bytes: moved },
     });
     if let Some(w) = pipe.reader_waker.take() {
         wakers.push(w);
@@ -1188,6 +1298,7 @@ fn finish_frame(
     };
     pipe.frame_bytes_accum.clear();
     pipe.frame_bytes_delivered = 0;
+    pipe.data_framing = DataFrameFraming::default();
     pipe.chunk_index = 0;
     pipe.frame_index += 1;
     trace_events.push(TraceEntry {
@@ -1225,15 +1336,19 @@ fn step_link_dir(
                 frame_label: "eof",
                 action: TraceAction::Closed,
             });
+            if inner.pipes.iter().all(|p| p.rx_end != RxEnd::Open) {
+                inner.closed = true;
+            }
             return Some(true);
         }
         return None;
     }
 
     let frame_idx = pipe.frame_index;
-    let avail_len = frame_bytes_available(protocol, &pipe.tx_buf);
-    let total_frame_est = pipe.frame_bytes_delivered.saturating_add(avail_len);
-    let frame_complete_in_tx = frame_terminator_pos(protocol, &pipe.tx_buf).is_some();
+    let (avail_len, total_frame_est, frame_complete_in_tx) = inspect_frame(protocol, pipe);
+    if avail_len == 0 {
+        return None;
+    }
 
     let h = step_hash(ctx.seed, link.link_id, dir, frame_idx, pipe.chunk_index);
     let raw_chunk = if ctx.max_chunk == 1 {
@@ -1241,7 +1356,7 @@ fn step_link_dir(
     } else {
         (usize::try_from(h).unwrap_or(0) % ctx.max_chunk) + 1
     };
-    let mut chunk = raw_chunk.min(avail_len).max(1);
+    let mut chunk = raw_chunk.min(avail_len);
 
     let active_target = matching_cut(ctx.plan, link.link_id, dir, frame_idx)
         .map(|(offset, mode)| (offset, Some(mode)))
@@ -1309,6 +1424,17 @@ fn step_link_dir(
     Some(notify_observer)
 }
 
+fn candidate_selection_hash(
+    seed: u64,
+    candidates: &[(Arc<LinkState>, Direction, u64, u64)],
+) -> u64 {
+    let mut h = splitmix64(seed);
+    for (link, dir, frame_index, chunk_index) in candidates {
+        h = splitmix64(h ^ step_hash(seed, link.link_id, *dir, *frame_index, *chunk_index));
+    }
+    h
+}
+
 fn step_once(state: &NetworkState) -> bool {
     let (seed, plan, released_pauses, released_partitions, links) = {
         let inner = lock(&state.inner);
@@ -1325,33 +1451,32 @@ fn step_once(state: &NetworkState) -> bool {
         )
     };
     let mut candidates = collect_candidates(&links, &plan, &released_partitions);
-    if candidates.is_empty() {
-        return false;
-    }
-    let pick = if candidates.len() == 1 {
-        0
-    } else {
-        let (_, dir0, fi0, ci0) = &candidates[0];
-        let h = step_hash(seed, candidates[0].0.link_id, *dir0, *fi0, *ci0);
-        usize::try_from(h).unwrap_or(0) % candidates.len()
-    };
-    let (link, dir, _, _) = candidates.swap_remove(pick);
     let ctx = StepContext {
         seed,
         max_chunk: chunk_max_for(&plan),
         plan: &plan,
         released_pauses: &released_pauses,
     };
-    let mut trace_events = Vec::new();
-    let mut wakers = Vec::new();
-    let Some(notify_observer) = step_link_dir(&ctx, &link, dir, &mut trace_events, &mut wakers)
-    else {
-        return false;
-    };
-    for waker in wakers {
-        waker.wake();
+    while !candidates.is_empty() {
+        let pick = if candidates.len() == 1 {
+            0
+        } else {
+            let h = candidate_selection_hash(seed, &candidates);
+            usize::try_from(h).unwrap_or(0) % candidates.len()
+        };
+        let (link, dir, _, _) = candidates.swap_remove(pick);
+        let mut trace_events = Vec::new();
+        let mut wakers = Vec::new();
+        if let Some(notify_observer) =
+            step_link_dir(&ctx, &link, dir, &mut trace_events, &mut wakers)
+        {
+            for waker in wakers {
+                waker.wake();
+            }
+            return flush_side_effects(state, trace_events, notify_observer, true);
+        }
     }
-    flush_side_effects(state, trace_events, notify_observer, true)
+    false
 }
 
 fn flush_side_effects(
@@ -1369,35 +1494,35 @@ fn flush_side_effects(
     moved
 }
 
-fn frame_terminator_pos(protocol: LinkProtocol, buf: &VecDeque<u8>) -> Option<usize> {
+fn inspect_frame(protocol: LinkProtocol, pipe: &PipeState) -> (usize, usize, bool) {
     match protocol {
-        LinkProtocol::Control | LinkProtocol::Undecided => buf.iter().position(|b| *b == b'\n'),
+        LinkProtocol::Control | LinkProtocol::Undecided => {
+            let term = pipe.tx_buf.iter().position(|b| *b == b'\n');
+            let avail = term.map_or(pipe.tx_buf.len(), |pos| pos + 1);
+            (
+                avail,
+                pipe.frame_bytes_delivered.saturating_add(avail),
+                term.is_some(),
+            )
+        }
         LinkProtocol::Data => {
-            if buf.len() < 4 {
-                return None;
+            let total_len = pipe
+                .data_framing
+                .peek_total_len(pipe.frame_bytes_delivered, &pipe.tx_buf);
+            if let Some(total) = total_len {
+                let remaining = total.saturating_sub(pipe.frame_bytes_delivered);
+                let avail = pipe.tx_buf.len().min(remaining);
+                let complete = pipe.tx_buf.len() >= remaining;
+                (avail, total, complete)
+            } else {
+                (
+                    pipe.tx_buf.len(),
+                    pipe.frame_bytes_delivered.saturating_add(pipe.tx_buf.len()),
+                    false,
+                )
             }
-            let hlen = read_be_u32(buf, 0)?;
-            let payload_len_off = 4_usize.checked_add(hlen)?;
-            if buf.len() < payload_len_off.checked_add(4)? {
-                return None;
-            }
-            let plen = read_be_u32(buf, payload_len_off)?;
-            let total = payload_len_off.checked_add(4)?.checked_add(plen)?;
-            (buf.len() >= total).then_some(total.saturating_sub(1))
         }
     }
-}
-
-fn frame_bytes_available(protocol: LinkProtocol, buf: &VecDeque<u8>) -> usize {
-    frame_terminator_pos(protocol, buf).map_or(buf.len(), |pos| pos + 1)
-}
-
-fn read_be_u32(buf: &VecDeque<u8>, offset: usize) -> Option<usize> {
-    let b0 = *buf.get(offset)?;
-    let b1 = *buf.get(offset + 1)?;
-    let b2 = *buf.get(offset + 2)?;
-    let b3 = *buf.get(offset + 3)?;
-    usize::try_from(u32::from_be_bytes([b0, b1, b2, b3])).ok()
 }
 
 fn label_control_frame(line: &[u8]) -> &'static str {
@@ -1432,4 +1557,452 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    fn encode_data_frame(header: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + header.len() + payload.len());
+        let hlen = u32::try_from(header.len()).expect("header fits u32");
+        let plen = u32::try_from(payload.len()).expect("payload fits u32");
+        out.extend_from_slice(&hlen.to_be_bytes());
+        out.extend_from_slice(header);
+        out.extend_from_slice(&plen.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn register_read_all_endpoint(network: &SimNetwork, path: &Path) -> oneshot::Receiver<Vec<u8>> {
+        let (tx, rx) = oneshot::channel();
+        let slot = Arc::new(Mutex::new(Some(tx)));
+        network.register_endpoint(
+            path.to_path_buf(),
+            Arc::new(move |mut server| {
+                let slot = Arc::clone(&slot);
+                tokio::spawn(async move {
+                    let got = read_all_with_timeout(&mut server)
+                        .await
+                        .expect("server read_to_end");
+                    if let Some(done) = lock(&slot).take() {
+                        let _ = done.send(got);
+                    }
+                });
+            }),
+        );
+        rx
+    }
+
+    async fn read_all_with_timeout(stream: &mut SimStream) -> io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buf))
+            .await
+            .expect("read_to_end timed out")?;
+        Ok(buf)
+    }
+
+    #[test]
+    fn data_frame_framing_handles_split_lengths_and_overflow() {
+        let header = br#"{"kind":"output","seq":1,"pad":"0123456789abcdef0123456789abcdef0123456789abcdef"}"#;
+        let payload = [0x00, 0x00, 0x00, 0x01, 0x7f, 0xff, 0xff, 0xff, 0x42];
+        let frame = encode_data_frame(header, &payload);
+
+        let mut framing = DataFrameFraming::default();
+        let mut queue: VecDeque<u8> = frame.iter().copied().collect();
+        let mut delivered = 0_usize;
+
+        while let Some(byte) = queue.pop_front() {
+            assert_eq!(
+                framing.peek_total_len(
+                    delivered,
+                    &VecDeque::from_iter(std::iter::once(byte).chain(queue.iter().copied()))
+                ),
+                Some(frame.len()),
+                "total length must stay latched at delivered={delivered}"
+            );
+            framing.observe_byte(delivered, byte);
+            delivered += 1;
+        }
+        assert_eq!(
+            framing,
+            DataFrameFraming::KnownTotal {
+                total_len: frame.len()
+            }
+        );
+
+        let mut huge = DataFrameFraming::default();
+        for (i, b) in u32::MAX.to_be_bytes().into_iter().enumerate() {
+            huge.observe_byte(i, b);
+        }
+        assert_eq!(huge.peek_total_len(4, &VecDeque::new()), None);
+        if let Some(expected_offset) = 4_usize.checked_add(usize::try_from(u32::MAX).unwrap_or(0)) {
+            assert_eq!(
+                huge,
+                DataFrameFraming::PayloadLen {
+                    payload_len_offset: expected_offset,
+                    bytes: [0; 4],
+                    len: 0,
+                }
+            );
+        } else {
+            assert_eq!(huge, DataFrameFraming::Overflow);
+        }
+        assert_eq!(
+            DataFrameFraming::Overflow.peek_total_len(0, &VecDeque::new()),
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn data_frame_chunked_tracking_and_boundaries() {
+        let header0 = br#"{"kind":"data","stream":"s0","pad":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
+        let header1 = br#"{"kind":"data","stream":"s1","pad":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#;
+        // Payload starts with bytes that would look like tiny/huge lengths if re-parsed mid-frame.
+        let payload0: Vec<u8> = (0_u8..48).map(|i| i.wrapping_mul(17)).collect();
+        let payload1: Vec<u8> = (0_u8..40)
+            .map(|i| 0xff_u8.wrapping_sub(i.wrapping_mul(7)))
+            .collect();
+        let frame0 = encode_data_frame(header0, &payload0);
+        let frame1 = encode_data_frame(header1, &payload1);
+        let mut combined = frame0.clone();
+        combined.extend_from_slice(&frame1);
+
+        for max_bytes in [1_usize, 7_usize] {
+            let plan = FaultPlan::new().with_fault(Fault::Chunking { max_bytes });
+            let network = SimNetwork::new(0x2640_d001, plan);
+            let path = PathBuf::from("/sim/data-chunked");
+            let server_rx = register_read_all_endpoint(&network, &path);
+
+            let (mut client, _closer) = network.dial(&path, None).expect("dial data link");
+            client
+                .write_all(&combined)
+                .await
+                .expect("write back-to-back data frames");
+            client.shutdown().await.expect("shutdown data writer");
+
+            let received = tokio::time::timeout(Duration::from_secs(5), server_rx)
+                .await
+                .expect("wait for server data")
+                .expect("server task completed");
+            assert_eq!(
+                received, combined,
+                "byte mismatch for max_bytes={max_bytes}"
+            );
+
+            let completed: Vec<u64> = network
+                .trace()
+                .into_iter()
+                .filter(|entry| {
+                    entry.dir == Direction::ClientToServer
+                        && entry.action == TraceAction::FrameComplete
+                })
+                .map(|entry| {
+                    assert_eq!(entry.frame_label, "data_frame");
+                    entry.frame_index
+                })
+                .collect();
+            assert_eq!(
+                completed,
+                vec![0, 1],
+                "expected exact FrameComplete entries for max_bytes={max_bytes}"
+            );
+        }
+
+        // Combining Chunking with Cut(MidFrame) on frame 1 must finish frame 0 and cut frame 1.
+        let plan = FaultPlan::new()
+            .with_fault(Fault::Chunking { max_bytes: 7 })
+            .with_fault(Fault::Cut {
+                link: 0,
+                dir: Direction::ClientToServer,
+                frame_index: 1,
+                offset: CutOffset::MidFrame,
+                mode: CutMode::Eof,
+            });
+        let network = SimNetwork::new(0x2640_d002, plan);
+        let path = PathBuf::from("/sim/data-cut");
+        let server_rx = register_read_all_endpoint(&network, &path);
+
+        let (mut client, _closer) = network.dial(&path, None).expect("dial data cut link");
+        client
+            .write_all(&combined)
+            .await
+            .expect("write back-to-back data frames");
+        let received = tokio::time::timeout(Duration::from_secs(5), server_rx)
+            .await
+            .expect("wait for cut data")
+            .expect("server task completed");
+        let expected_len = frame0.len() + (frame1.len() / 2).max(1);
+        assert_eq!(received.len(), expected_len);
+        assert_eq!(&*received, &combined[..expected_len]);
+
+        let trace = network.trace();
+        assert!(trace.iter().any(|e| {
+            e.frame_index == 0
+                && e.frame_label == "data_frame"
+                && e.action == TraceAction::FrameComplete
+        }));
+        assert!(trace.iter().any(|e| {
+            e.frame_index == 1 && e.action == TraceAction::Cut { mode: CutMode::Eof }
+        }));
+        tokio::time::timeout(Duration::from_secs(5), network.wait_closed(0))
+            .await
+            .expect("cut link must close");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn candidate_scheduling_advances_client_under_continuous_server_output() {
+        let mut saw_initial_s2c_pick = false;
+        for seed in 0x2640_1000_u64..0x2640_1010_u64 {
+            let plan = FaultPlan::new().with_fault(Fault::Chunking { max_bytes: 1 });
+            let state = Arc::new(NetworkState {
+                inner: Mutex::new(NetworkInner {
+                    seed,
+                    plan,
+                    next_link_id: 1,
+                    endpoints: BTreeMap::new(),
+                    links: Vec::new(),
+                    trace: Vec::new(),
+                    released_pauses: Vec::new(),
+                    released_partitions: Vec::new(),
+                }),
+                wake_driver: Notify::new(),
+                wake_observer: Notify::new(),
+            });
+            let link = Arc::new(LinkState {
+                link_id: 0,
+                network: Arc::downgrade(&state),
+                inner: Mutex::new(LinkInner {
+                    protocol: LinkProtocol::Control,
+                    pipes: [
+                        PipeState::new(DEFAULT_LINK_CAPACITY),
+                        PipeState::new(DEFAULT_LINK_CAPACITY),
+                    ],
+                    closed: false,
+                }),
+            });
+            lock(&state.inner)
+                .links
+                .push((PathBuf::from("/sim/sched"), Arc::clone(&link)));
+
+            let c2s_line = b"{}\n";
+            let s2c_line = b"{\"e\":1}\n";
+            let mut link_inner = lock(&link.inner);
+            link_inner.pipes[Direction::ClientToServer.index()]
+                .tx_buf
+                .extend(c2s_line);
+            link_inner.pipes[Direction::ServerToClient.index()]
+                .tx_buf
+                .extend(s2c_line);
+            drop(link_inner);
+
+            let cands = collect_candidates(&[Arc::clone(&link)], &FaultPlan::new(), &[]);
+            assert_eq!(cands.len(), 2);
+            if usize::try_from(candidate_selection_hash(seed, &cands)).unwrap_or(0) % 2 == 1 {
+                saw_initial_s2c_pick = true;
+            }
+
+            let mut c2s_completed_at = None;
+            let mut steps = 0_usize;
+            while steps < 64 {
+                assert!(step_once(&state), "step_once stalled at step {steps}");
+                steps += 1;
+                // Keep ServerToClient continuously populated.
+                let mut link_inner = lock(&link.inner);
+                let s2c = &mut link_inner.pipes[Direction::ServerToClient.index()];
+                if s2c.tx_buf.len() < 32 {
+                    s2c.tx_buf.extend(s2c_line);
+                }
+                if link_inner.pipes[Direction::ClientToServer.index()].frame_index == 1 {
+                    c2s_completed_at = Some(steps);
+                    break;
+                }
+            }
+            assert!(
+                c2s_completed_at.is_some(),
+                "ClientToServer starved under continuous ServerToClient output for seed=0x{seed:x}"
+            );
+        }
+        assert!(
+            saw_initial_s2c_pick,
+            "test seed range must cover initial ServerToClient pick"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stalled_mid_frame_candidate_does_not_starve_other_ready_pipe() {
+        for seed in 0x2640_2000_u64..0x2640_2008_u64 {
+            let plan = FaultPlan::new()
+                .with_fault(Fault::Chunking { max_bytes: 2 })
+                .with_fault(Fault::Pause {
+                    link: 0,
+                    dir: Direction::ClientToServer,
+                    frame_index: 0,
+                    offset: CutOffset::MidFrame,
+                });
+            let network = SimNetwork::new(seed, plan);
+            let path = PathBuf::from("/sim/no-starve");
+            let (server_tx, server_rx) = oneshot::channel();
+            let server_slot = Arc::new(Mutex::new(Some(server_tx)));
+            network.register_endpoint(
+                path.clone(),
+                Arc::new(move |mut server| {
+                    let slot = Arc::clone(&server_slot);
+                    tokio::spawn(async move {
+                        let line = b"{\"ok\":true}\n";
+                        server.write_all(line).await.expect("write s2c frame");
+                        if let Some(done) = lock(&slot).take() {
+                            let _ = done.send(());
+                        }
+                        // Keep server alive until client finishes reading.
+                        let mut scratch = [0_u8; 32];
+                        let _ = server.read(&mut scratch).await;
+                    });
+                }),
+            );
+
+            let (mut client, _closer) = network.dial(&path, None).expect("dial no-starve link");
+            // Partial control frame (< capacity, no '\n') stalls ClientToServer awaiting MidFrame bytes.
+            client
+                .write_all(b"{\"partial\":")
+                .await
+                .expect("write partial c2s frame");
+            tokio::time::timeout(Duration::from_secs(5), server_rx)
+                .await
+                .expect("server write timed out")
+                .expect("server task completed");
+
+            let mut received = vec![0_u8; 12];
+            tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut received))
+                .await
+                .expect("s2c starved behind stalled c2s MidFrame candidate")
+                .expect("read s2c line");
+            assert_eq!(&received, b"{\"ok\":true}\n");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mid_frame_writer_drop_resolves_cut_pause_and_eof() {
+        let partial = b"{\"partial\":1234";
+
+        // Cut(MidFrame, Eof) on dropped partial writer.
+        let plan = FaultPlan::new().with_fault(Fault::Cut {
+            link: 0,
+            dir: Direction::ClientToServer,
+            frame_index: 0,
+            offset: CutOffset::MidFrame,
+            mode: CutMode::Eof,
+        });
+        let network = SimNetwork::new(0x2640_3001, plan);
+        let path = PathBuf::from("/sim/drop-cut-mid");
+        let rx = register_read_all_endpoint(&network, &path);
+        let (mut client, _closer) = network.dial(&path, None).expect("dial");
+        client.write_all(partial).await.expect("write partial");
+        drop(client);
+        let got = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("cut-mid wait")
+            .expect("server done");
+        assert_eq!(got, &partial[..(partial.len() / 2).max(1)]);
+        tokio::time::timeout(Duration::from_secs(5), network.wait_closed(0))
+            .await
+            .expect("wait_closed after mid-frame cut");
+
+        // Cut(Bytes(100), Eof) clamps to frame_len - 1 on dropped partial writer.
+        let plan = FaultPlan::new().with_fault(Fault::Cut {
+            link: 0,
+            dir: Direction::ClientToServer,
+            frame_index: 0,
+            offset: CutOffset::Bytes(100),
+            mode: CutMode::Eof,
+        });
+        let network = SimNetwork::new(0x2640_3002, plan);
+        let rx = register_read_all_endpoint(&network, &path);
+        let (mut client, _closer) = network.dial(&path, None).expect("dial");
+        client.write_all(partial).await.expect("write partial");
+        drop(client);
+        let got = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("cut-bytes wait")
+            .expect("server done");
+        assert_eq!(got, &partial[..partial.len() - 1]);
+        tokio::time::timeout(Duration::from_secs(5), network.wait_closed(0))
+            .await
+            .expect("wait_closed after clamped byte cut");
+
+        // Pause(MidFrame) on dropped partial writer resolves, then drains remaining bytes + EOF.
+        let plan = FaultPlan::new().with_fault(Fault::Pause {
+            link: 0,
+            dir: Direction::ClientToServer,
+            frame_index: 0,
+            offset: CutOffset::MidFrame,
+        });
+        let network = SimNetwork::new(0x2640_3003, plan);
+        let rx = register_read_all_endpoint(&network, &path);
+        let (mut client, _closer) = network.dial(&path, None).expect("dial");
+        client.write_all(partial).await.expect("write partial");
+        drop(client);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            network.wait_paused_and_drained(0, Direction::ClientToServer, 0),
+        )
+        .await
+        .expect("pause must resolve on tx_eof");
+        network.release_pause(0, Direction::ClientToServer, 0);
+        let got = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("pause drain wait")
+            .expect("server done");
+        assert_eq!(got, partial);
+        tokio::time::timeout(Duration::from_secs(5), network.wait_closed(0))
+            .await
+            .expect("wait_closed after pause release and EOF");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_closed_completes_on_clean_eof() {
+        let network = SimNetwork::new(0x2640_4001, FaultPlan::new());
+        let path = PathBuf::from("/sim/clean-eof");
+        let (tx, rx) = oneshot::channel();
+        let slot = Arc::new(Mutex::new(Some(tx)));
+        network.register_endpoint(
+            path.clone(),
+            Arc::new(move |mut server| {
+                let slot = Arc::clone(&slot);
+                tokio::spawn(async move {
+                    let got = read_all_with_timeout(&mut server).await.expect("read c2s");
+                    assert_eq!(got, b"{\"ping\":1}\n");
+                    server
+                        .write_all(b"{\"pong\":1}\n")
+                        .await
+                        .expect("write s2c");
+                    drop(server);
+                    if let Some(done) = lock(&slot).take() {
+                        let _ = done.send(());
+                    }
+                });
+            }),
+        );
+        let (mut client, _closer) = network.dial(&path, None).expect("dial");
+        client
+            .write_all(b"{\"ping\":1}\n")
+            .await
+            .expect("write c2s");
+        client.shutdown().await.expect("shutdown c2s");
+        let reply = read_all_with_timeout(&mut client).await.expect("read s2c");
+        assert_eq!(reply, b"{\"pong\":1}\n");
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("server finished")
+            .expect("server ok");
+        tokio::time::timeout(Duration::from_secs(5), network.wait_closed(0))
+            .await
+            .expect("wait_closed must resolve on clean EOF");
+    }
 }
