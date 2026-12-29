@@ -357,6 +357,121 @@ async fn start_inspect_and_retire_one_worker() {
     ));
 }
 
+/// Kills and reaps a spawned test child on drop so a failing assertion never
+/// leaks a process.
+struct KillChild(std::process::Child);
+
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        let _killed = self.0.kill();
+        let _status = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn retire_finishes_a_durably_recorded_survivor_skips_reused_pids_and_rejects_corrupt_state() {
+    let fixture = Fixture::new();
+    let inspector = HostInspector::new();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&fixture.definitions)
+        .expect("definitions directory created");
+    let write_record = |key: &WorkerKey, body: &str| {
+        let label = fixture.namespace.worker_label(key);
+        let path = fixture.definitions.join(format!(".{label}.retirement"));
+        std::fs::write(&path, body).expect("retirement record written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("private retirement record");
+        path
+    };
+
+    // R1: a survivor recorded before an interrupted retirement is ended by the
+    // next `retire` even when the launchd job is already absent.
+    let interrupted = key("s-2924", "aaaa0001");
+    let interrupted_id = interrupted.service_id();
+    let interrupted_label = fixture.namespace.worker_label(&interrupted);
+    let mut survivor_child = KillChild(
+        Command::new("/bin/sleep")
+            .arg("600")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn survivor"),
+    );
+    let survivor = inspector
+        .identity(survivor_child.0.id())
+        .expect("read survivor identity")
+        .expect("survivor alive");
+    let record_path = write_record(
+        &interrupted,
+        &format!(
+            "pohunek-launchd-retirement 1\nlabel {interrupted_label}\nexit_timeout_ms 2000\nmember {} {}\n",
+            survivor.pid,
+            survivor.start_identity.get()
+        ),
+    );
+    fixture
+        .supervisor
+        .retire(&interrupted_id)
+        .await
+        .expect("resumed retirement finishes recorded survivor");
+    let _status = survivor_child.0.wait().expect("reap survivor");
+    assert!(!record_path.exists(), "durable record removed after exit");
+
+    // R2: a live process whose PID matches but start identity differs is skipped.
+    let reused = key("s-2924", "aaaa0002");
+    let reused_id = reused.service_id();
+    let reused_label = fixture.namespace.worker_label(&reused);
+    let bystander_child = KillChild(
+        Command::new("/bin/sleep")
+            .arg("600")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn bystander"),
+    );
+    let bystander = inspector
+        .identity(bystander_child.0.id())
+        .expect("read bystander identity")
+        .expect("bystander alive");
+    let reused_record = write_record(
+        &reused,
+        &format!(
+            "pohunek-launchd-retirement 1\nlabel {reused_label}\nexit_timeout_ms 2000\nmember {} {}\n",
+            bystander.pid,
+            bystander.start_identity.get().wrapping_add(1)
+        ),
+    );
+    fixture
+        .supervisor
+        .retire(&reused_id)
+        .await
+        .expect("retirement skips reused PID");
+    assert!(
+        inspector.is_running(bystander).expect("bystander liveness"),
+        "reused PID must never be signalled"
+    );
+    assert!(!reused_record.exists(), "record removed after skipping");
+    drop(bystander_child);
+
+    // R4: a corrupt record fails closed without removing the record.
+    let corrupt = key("s-2924", "aaaa0003");
+    let corrupt_id = corrupt.service_id();
+    let corrupt_record = write_record(&corrupt, "not a retirement record\n");
+    assert!(matches!(
+        fixture.supervisor.retire(&corrupt_id).await,
+        Err(Error::InvalidData {
+            operation: "retire",
+            ..
+        })
+    ));
+    assert!(corrupt_record.exists(), "corrupt record stays in place");
+    std::fs::remove_file(&corrupt_record).expect("cleanup corrupt record");
+}
+
 #[tokio::test]
 async fn inspecting_a_worker_while_it_retires_never_reports_invalid_data() {
     let fixture = Fixture::new();
@@ -776,6 +891,14 @@ async fn exit_timeout_ends_a_term_ignoring_process_group() {
     assert!(
         elapsed >= exit_timeout.mul_f32(0.75),
         "retirement took {elapsed:?}, shorter than ExitTimeOut"
+    );
+    let label = fixture.namespace.worker_label(&key);
+    assert!(
+        !fixture
+            .definitions
+            .join(format!(".{label}.retirement"))
+            .exists(),
+        "durable retirement record must be removed after clean retirement"
     );
 }
 

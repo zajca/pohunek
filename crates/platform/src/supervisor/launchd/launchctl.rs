@@ -221,10 +221,6 @@ impl Launchctl {
     }
 
     /// Returns the configured per-command deadline.
-    #[cfg_attr(
-        not(target_os = "macos"),
-        expect(dead_code, reason = "only the macOS backend extends deadlines")
-    )]
     pub(crate) fn deadline(&self) -> Duration {
         self.deadline
     }

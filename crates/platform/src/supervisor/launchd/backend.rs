@@ -1,10 +1,9 @@
 //! launchd worker supervisor and daemon agent backends.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::super::{
     DaemonSupervisor, Error, ExitEvidence, JobDefinition, JobExit, JobLogs, Namespace, Operation,
@@ -12,10 +11,11 @@ use super::super::{
     MAX_JOB_TIMEOUT,
 };
 use super::discovery::{classify, refuse_rejected, set_aside_loaded};
-use super::launchctl::{Launchctl, Status};
+use super::launchctl::Launchctl;
 use super::plist::{self, Stored, MAX_DEFINITION_BYTES};
 use super::registration::{self, definition_name, fs_error, remove_file, DEFINITION_MODE};
-use super::{run_error, status_error, Presence};
+use super::retirement::{self, EndOutcome, ProcessControl, Timing};
+use super::Presence;
 use crate::filesystem::TrustedDir;
 use crate::process::{
     DarwinInspector, ExitReportWatch, Pid, ProcessExit, ProcessFact, ProcessIdentity,
@@ -48,20 +48,6 @@ const STDERR_SUFFIX: &str = ".err.log";
 /// Mirrors the systemd backend's unit listing bound. Far above any real
 /// session count; more entries mean the directory is not ours to trust.
 pub const MAX_DISCOVERED_DEFINITIONS: usize = 4_096;
-
-/// Extra time after a job's `ExitTimeOut` for launchd to reap it and drop the
-/// label.
-///
-/// launchd sends `SIGKILL` when `ExitTimeOut` expires; unregistering follows
-/// within milliseconds, and the margin absorbs scheduling delays on loaded
-/// hosts. Shorter margins turn a slow reap into a spurious timeout.
-const ABSENCE_MARGIN: Duration = Duration::from_secs(5);
-
-/// Delay between `print` probes while waiting for a label to disappear.
-///
-/// Each probe spawns `launchctl`; 100 ms keeps a 30 s wait under 300 spawns
-/// while adding at most a tenth of a second to retirement.
-const ABSENCE_POLL: Duration = Duration::from_millis(100);
 
 /// Worker argument introducing the session ID.
 const SESSION_ID_ARGUMENT: &str = "--session-id";
@@ -389,9 +375,9 @@ impl LaunchdSupervisor {
             session_id: key.session_id().to_owned(),
             generation: key.generation().to_owned(),
         };
-        let before = self
+        let outcome = self
             .jobs
-            .end_job(OPERATION, &label, stored.as_ref(), rule)
+            .end_job(OPERATION, directory.as_ref(), &label, stored.as_ref(), rule)
             .await?;
         if let Some(directory) = &directory {
             remove_file(directory, &file_name, OPERATION)?;
@@ -400,9 +386,18 @@ impl LaunchdSupervisor {
             remove_file(&logs, &format!("{label}{STDOUT_SUFFIX}"), OPERATION)?;
             remove_file(&logs, &format!("{label}{STDERR_SUFFIX}"), OPERATION)?;
         }
-        match before {
-            Presence::Loaded => Ok(()),
-            Presence::Absent => Err(Error::NotFound(id.clone())),
+        match outcome {
+            EndOutcome {
+                presence: Presence::Loaded,
+                ..
+            }
+            | EndOutcome {
+                had_pending: true, ..
+            } => Ok(()),
+            EndOutcome {
+                presence: Presence::Absent,
+                had_pending: false,
+            } => Err(Error::NotFound(id.clone())),
         }
     }
 }
@@ -478,15 +473,23 @@ impl Supervisor for LaunchdSupervisor {
     /// `ExitTimeOut`. With `AbandonProcessGroup=false` it only sends `SIGTERM`
     /// to the remaining process group once the main process is gone, so a
     /// member that ignores it would outlive the job (observed on macOS 15).
-    /// Members captured before `bootout` therefore get `SIGTERM` and, once
+    /// Members captured before `bootout` are therefore recorded durably in
+    /// `.<label>.retirement` (`0o600`), then get `SIGTERM` and, once
     /// `ExitTimeOut` has passed since `bootout` started, `SIGKILL`: the same
-    /// bound systemd's `KillMode=control-group` applies. Members forked after
+    /// bound systemd's `KillMode=control-group` applies. Each signal checks
+    /// the member's start identity first so a reused PID is never signalled,
+    /// and the durable record is removed only once every member is confirmed
+    /// gone. An interrupted retirement of an already-absent label is finished
+    /// by the next `retire` call and returns `Ok(())`. Members forked after
     /// the capture, and processes that left the group, are left to the
-    /// daemon's ownership-marker sweep. An absent label still has leftover
-    /// files, including a definition an interrupted `start` left set aside,
-    /// removed and returns [`Error::NotFound`]. Several processes
-    /// matching the definition are [`Error::InvalidData`] before anything is
-    /// booted out or removed, because the group to end is unknown.
+    /// daemon's ownership-marker sweep. An absent label without a pending
+    /// durable record still has leftover files, including a definition an
+    /// interrupted `start` left set aside, removed and returns
+    /// [`Error::NotFound`]. A corrupt, mismatched, oversized, or unsafe
+    /// retirement record fails closed before `bootout` or any signal is sent.
+    /// Several processes matching the definition are [`Error::InvalidData`]
+    /// before anything is booted out or removed, because the group to end is
+    /// unknown.
     fn retire<'a>(&'a self, id: &'a ServiceId) -> Operation<'a, ()> {
         Box::pin(self.retire_worker(id))
     }
@@ -796,6 +799,39 @@ struct Jobs {
     inspector: DarwinInspector,
 }
 
+/// Process liveness and signalling backed by Darwin `libproc` and `kill`.
+struct DarwinControl {
+    inspector: DarwinInspector,
+}
+
+impl ProcessControl for DarwinControl {
+    fn is_running(
+        &self,
+        operation: &'static str,
+        identity: ProcessIdentity,
+    ) -> Result<bool, Error> {
+        self.inspector
+            .is_running(identity)
+            .map_err(|error| process_error(operation, error))
+    }
+
+    fn send_signal(
+        &self,
+        operation: &'static str,
+        pid: NativePid,
+        signal: Signal,
+    ) -> Result<bool, Error> {
+        match kill_process(pid, signal) {
+            Ok(()) => Ok(true),
+            Err(rustix::io::Errno::SRCH) => Ok(false),
+            Err(error) => Err(Error::Operation {
+                operation,
+                source: Box::new(std::io::Error::from(error)),
+            }),
+        }
+    }
+}
+
 impl Jobs {
     fn new(uid: u32, command_deadline: Duration) -> Result<Self, Error> {
         if command_deadline.is_zero() {
@@ -808,10 +844,6 @@ impl Jobs {
             launchctl: Launchctl::new(command_deadline),
             inspector: DarwinInspector::new(),
         })
-    }
-
-    fn target(&self, label: &str) -> String {
-        format!("{}/{label}", self.domain)
     }
 
     async fn presence(&self, operation: &'static str, label: &str) -> Result<Presence, Error> {
@@ -849,76 +881,51 @@ impl Jobs {
         label: &str,
         exit_timeout: Duration,
     ) -> Result<Presence, Error> {
-        let target = self.target(label);
-        // `bootout` waits for the job to exit, which launchd bounds by
-        // `ExitTimeOut` before it sends `SIGKILL`.
-        let completion = self
-            .launchctl
-            .run_within(
-                "bootout",
-                &[OsStr::new(&target)],
-                self.launchctl.deadline() + exit_timeout,
-            )
-            .await
-            .map_err(|error| run_error(operation, error))?;
-        let before = match completion.status {
-            Status::Success => Presence::Loaded,
-            Status::NoSuchProcess | Status::NoSuchService => Presence::Absent,
-            Status::InputOutput | Status::InProgress | Status::NoSuchDomain | Status::Unmapped => {
-                return Err(status_error(operation, &self.domain, &completion));
-            }
-        };
-        let deadline = Instant::now() + exit_timeout + ABSENCE_MARGIN;
-        while self.presence(operation, label).await? == Presence::Loaded {
-            if Instant::now() >= deadline {
-                return Err(Error::Timeout { operation });
-            }
-            tokio::time::sleep(ABSENCE_POLL).await;
-        }
-        Ok(before)
+        retirement::unload(
+            &self.launchctl,
+            &self.domain,
+            operation,
+            label,
+            exit_timeout,
+            Timing::PRODUCTION,
+        )
+        .await
     }
 
-    /// Boots `label` out and ends the rest of its process group, waiting
-    /// until both are gone.
-    ///
-    /// launchd sends the main process `SIGTERM`, then `SIGKILL` after
-    /// `ExitTimeOut`. With `AbandonProcessGroup=false` it only sends `SIGTERM`
-    /// to the remaining process group once the main process is gone, so a
-    /// member that ignores it would outlive the job (observed on macOS 15).
-    /// The group of the process matching `stored` is therefore captured
-    /// before `bootout`, and its members get `SIGTERM` and, once `ExitTimeOut`
-    /// has passed since `bootout` started, `SIGKILL`. Without a usable
-    /// `stored` definition the wait is bounded by [`MAX_JOB_TIMEOUT`] and no
-    /// group is captured. Returns whether the label was loaded.
-    ///
-    /// A process launchd spawns between the capture and `bootout` (an
-    /// interval firing or a `KeepAlive` respawn) is not captured: once
-    /// `bootout` returns, its main process is gone, so its group can no
-    /// longer be found, and a member that ignores launchd's `SIGTERM`
-    /// survives. A job's executable that ends its own children on
-    /// `SIGTERM` closes that window.
+    /// Boots `label` out and ends its captured and durably recorded process
+    /// group, waiting until both are gone.
     async fn end_job(
         &self,
         operation: &'static str,
+        directory: Option<&TrustedDir>,
         label: &str,
         stored: Option<&Stored>,
         rule: ArgvRule,
-    ) -> Result<Presence, Error> {
-        let exit_timeout = stored.map_or(MAX_JOB_TIMEOUT, |stored| {
-            stored.exit_timeout.min(MAX_JOB_TIMEOUT)
-        });
-        let members = match stored {
-            Some(stored) => {
-                self.group_members(operation, Expected::new(stored, rule))
-                    .await?
-            }
-            None => Vec::new(),
+    ) -> Result<EndOutcome, Error> {
+        let control = DarwinControl {
+            inspector: self.inspector,
         };
-        let stopping = Instant::now();
-        let before = self.unload(operation, label, exit_timeout).await?;
-        self.end_group(operation, &members, stopping + exit_timeout)
-            .await?;
-        Ok(before)
+        let stored_exit_timeout = stored.map(|stored| stored.exit_timeout.min(MAX_JOB_TIMEOUT));
+        retirement::end_job(
+            &self.launchctl,
+            &self.domain,
+            operation,
+            directory,
+            label,
+            stored_exit_timeout,
+            Timing::PRODUCTION,
+            &control,
+            || async {
+                match stored {
+                    Some(stored) => {
+                        self.group_members(operation, Expected::new(stored, rule))
+                            .await
+                    }
+                    None => Ok(Vec::new()),
+                }
+            },
+        )
+        .await
     }
 
     /// Observes one loaded job from `print`, its stored definition, and the
@@ -1021,96 +1028,6 @@ impl Jobs {
             .filter(|fact| fact.pgid == main.pid)
             .map(ProcessFact::identity)
             .collect())
-    }
-
-    /// Ends captured process-group members that outlived their job.
-    ///
-    /// Survivors get `SIGTERM`, then `SIGKILL` at `kill_at`, and must be gone
-    /// within [`ABSENCE_MARGIN`] after that.
-    async fn end_group(
-        &self,
-        operation: &'static str,
-        members: &[ProcessIdentity],
-        kill_at: Instant,
-    ) -> Result<(), Error> {
-        if self.signal_running(operation, members, Signal::TERM)? == 0 {
-            return Ok(());
-        }
-        while Instant::now() < kill_at {
-            tokio::time::sleep(ABSENCE_POLL).await;
-            if self.running(operation, members)? == 0 {
-                return Ok(());
-            }
-        }
-        self.signal_running(operation, members, Signal::KILL)?;
-        let deadline = Instant::now() + ABSENCE_MARGIN;
-        while self.running(operation, members)? > 0 {
-            if Instant::now() >= deadline {
-                return Err(Error::Timeout { operation });
-            }
-            tokio::time::sleep(ABSENCE_POLL).await;
-        }
-        Ok(())
-    }
-
-    /// Counts the members that are still running.
-    fn running(
-        &self,
-        operation: &'static str,
-        members: &[ProcessIdentity],
-    ) -> Result<usize, Error> {
-        let mut running = 0;
-        for member in members {
-            if self
-                .inspector
-                .is_running(*member)
-                .map_err(|error| process_error(operation, error))?
-            {
-                running += 1;
-            }
-        }
-        Ok(running)
-    }
-
-    /// Signals every member that is still running; returns how many were.
-    ///
-    /// Darwin has no process descriptors, so the start identity is checked
-    /// immediately before `kill`; PID reuse within that window would need the
-    /// whole PID space to wrap between two system calls.
-    fn signal_running(
-        &self,
-        operation: &'static str,
-        members: &[ProcessIdentity],
-        signal: Signal,
-    ) -> Result<usize, Error> {
-        let mut signalled = 0;
-        for member in members {
-            if !self
-                .inspector
-                .is_running(*member)
-                .map_err(|error| process_error(operation, error))?
-            {
-                continue;
-            }
-            let pid = i32::try_from(member.pid)
-                .ok()
-                .and_then(NativePid::from_raw)
-                .ok_or_else(|| Error::InvalidData {
-                    operation,
-                    detail: format!("process id {} is out of range", member.pid),
-                })?;
-            match kill_process(pid, signal) {
-                Ok(()) => signalled += 1,
-                Err(rustix::io::Errno::SRCH) => {}
-                Err(error) => {
-                    return Err(Error::Operation {
-                        operation,
-                        source: Box::new(std::io::Error::from(error)),
-                    });
-                }
-            }
-        }
-        Ok(signalled)
     }
 
     /// Finds the single same-user process launchd spawned for `expected`.
