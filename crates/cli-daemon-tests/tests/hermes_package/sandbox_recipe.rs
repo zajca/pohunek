@@ -241,7 +241,7 @@ for msg in received[:4]:
     else:
         assert "start_identity" not in msg or isinstance(msg["start_identity"], int), msg
 real_environ = mod.os.environ
-for bad_socket in ("relative.sock", "/tmp/bad\x00.sock"):
+for bad_socket in ("relative.sock", "/work/bad\x00.sock"):
     fake_env = dict(real_environ)
     fake_env["POHUNEK_WORKER_SOCKET_PATH"] = bad_socket
     mod.os.environ = fake_env
