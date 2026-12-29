@@ -1245,9 +1245,10 @@ fn first_link(path: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-/// The places of the tool homes that lie behind the link at `link` to the
-/// folder `target`, where they are on this host: a version that a tool manager
-/// links in is still that version.
+/// The places of the tool homes and common credential paths that lie behind
+/// the link at `link` to the folder `target`, where they are on this host: a
+/// version that a tool manager links in is still that version, and a symlinked
+/// `.docker` directory still hides its `config.json`.
 fn places_through(link: &Path, target: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for home in link.ancestors().skip(1) {
@@ -1255,7 +1256,7 @@ fn places_through(link: &Path, target: &Path) -> Vec<PathBuf> {
             continue;
         };
         let depth = below.components().count();
-        for place in home_places() {
+        for place in home_places().chain(CREDENTIAL_PATHS.iter().map(Path::new)) {
             let wanted: Vec<_> = place.components().collect();
             let on_the_way = depth < wanted.len()
                 && wanted

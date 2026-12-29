@@ -798,11 +798,45 @@ fn read_host_for(fixture: &Fixture, supervisor: PathBuf, read: Vec<PathBuf>) -> 
     host
 }
 
+/// Sets up two symlinked `.docker` cases under `root`: one `.docker` symlink
+/// inside a read folder, and one `.docker` symlink named directly in
+/// `[sandbox] read`.
+fn symlinked_docker_read_folders(root: &Path) -> (PathBuf, PathBuf) {
+    let linked_inside = root.join("linked-inside");
+    write(
+        &linked_inside.join("docker-cfg/config.json"),
+        "secret-linked-docker",
+    );
+    write(
+        &linked_inside.join("docker-cfg/docker-cfg-ok.txt"),
+        "safe-linked-docker",
+    );
+    std::os::unix::fs::symlink("docker-cfg", linked_inside.join(".docker"))
+        .expect("symlink .docker inside read folder");
+
+    let direct_docker_cfg = root.join("direct-docker-cfg");
+    write(
+        &direct_docker_cfg.join("config.json"),
+        "secret-direct-docker",
+    );
+    write(
+        &direct_docker_cfg.join("direct-docker-ok.txt"),
+        "safe-direct-docker",
+    );
+    let direct_parent = root.join("direct-parent");
+    fs::create_dir_all(&direct_parent).expect("create direct-parent");
+    let direct_docker_link = direct_parent.join(".docker");
+    std::os::unix::fs::symlink(&direct_docker_cfg, &direct_docker_link)
+        .expect("symlink directly named .docker");
+    (linked_inside, direct_docker_link)
+}
+
 /// Items 2 & 3 (#2946): common credential files (`.npmrc`, `.netrc`,
 /// `.pypirc`, `.git-credentials`, `.docker/config.json`) stay out of
-/// `[sandbox] read` folders even outside tool homes, while an ordinary
-/// top-level `credentials/` directory goes in (and real uv stores or a
-/// top-level `credentials` file stay out).
+/// `[sandbox] read` folders even outside tool homes (including through
+/// symlinked `.docker` directories), while an ordinary top-level
+/// `credentials/` directory goes in (and real uv stores or a top-level
+/// `credentials` file stay out).
 #[tokio::test]
 async fn sandbox_read_blocks_credential_files_and_allows_ordinary_credentials_dir() {
     let fixture = Fixture::new(Provider::Answering, Duration::from_secs(10));
@@ -832,10 +866,19 @@ async fn sandbox_read_blocks_credential_files_and_allows_ordinary_credentials_di
     write(&top_file.join("credentials"), "secret-top-file");
     write(&top_file.join("ok.txt"), "beside-top-file");
 
+    let (linked_inside, direct_docker_link) = symlinked_docker_read_folders(&fixture.root);
+
     let host = read_host_for(
         &fixture,
         supervisor,
-        vec![app.clone(), uv_dir, with_toml, top_file],
+        vec![
+            app.clone(),
+            uv_dir,
+            with_toml,
+            top_file,
+            linked_inside,
+            direct_docker_link,
+        ],
     );
     let git = host_git(&fixture.root);
     let repository = fixture.root.join("repository");
@@ -854,6 +897,8 @@ async fn sandbox_read_blocks_credential_files_and_allows_ordinary_credentials_di
         ".docker/README",
         "credentials/notes.txt",
         "ok.txt",
+        "docker-cfg/docker-cfg-ok.txt",
+        "direct-docker-ok.txt",
     ] {
         assert!(has(expected), "expected {expected} in staged:\n{staged}");
     }
@@ -863,6 +908,8 @@ async fn sandbox_read_blocks_credential_files_and_allows_ordinary_credentials_di
         ".pypirc",
         ".git-credentials",
         ".docker/config.json",
+        "docker-cfg/config.json",
+        "/config.json",
         "token.txt",
         "credentials.toml",
         "other.txt",
