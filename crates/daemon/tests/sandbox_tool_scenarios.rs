@@ -710,3 +710,567 @@ async fn a_tool_that_spends_the_share_leaves_the_reserve_for_the_instance() {
         prepared.notes
     );
 }
+
+/// Supervisor script that records every staged file path inside each `seed`
+/// request's staging tree before reporting success.
+fn recording_supervisor_script(root: &Path) -> PathBuf {
+    let script = root.join("recording-supervisor");
+    let log = root.join("staged.txt");
+    let body = format!(
+        r#"#!/bin/sh
+request=$(cat)
+case "$request" in
+  *'"action":{{"name":"preflight"'*) action=preflight ;;
+  *'"action":{{"name":"setup"'*) action=setup ;;
+  *'"action":{{"name":"probe_tools"'*) action=probe_tools ;;
+  *'"action":{{"name":"probe"'*) action=probe ;;
+  *'"action":{{"name":"seed"'*) action=seed ;;
+  *'"action":{{"name":"prepare"'*) action=prepare ;;
+  *'"action":{{"name":"remove"'*) action=remove ;;
+  *) action=other ;;
+esac
+case "$action" in
+  preflight|setup) printf '{{"result":"done"}}' ;;
+  probe) printf '{{"result":"ready","version":"1.2.3"}}' ;;
+  seed)
+    repo=$(printf '%s' "$request" | sed -n 's/.*"repository":"\([^"]*\)".*/\1/p')
+    disk=$(printf '%s' "$request" | sed -n 's/.*"disk":"\([^"]*\)".*/\1/p')
+    find "$repo" -mindepth 2 \( -type f -o -type l \) | sed "s|^$repo/||" >> '{log}'
+    printf 'a disk' > "$disk"
+    printf '{{"result":"done"}}'
+    ;;
+  probe_tools) printf '{{"result":"tools_probed","failed":[]}}' ;;
+  prepare) printf '{{"result":"prepared","arguments":["--instance","s-01"]}}' ;;
+  remove) printf '{{"result":"gone"}}' ;;
+  *) printf '{{"result":"failed","message":"unexpected request"}}' ;;
+esac
+"#,
+        log = log.display()
+    );
+    fs::write(&script, body).expect("write recording supervisor");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+        .expect("make recording supervisor executable");
+    script
+}
+
+/// Builds a [`SandboxHost`] sharing `fixture`'s sandbox dir and fake image
+/// downloads, configured with `supervisor` and `[sandbox] read = read`.
+fn read_host_for(fixture: &Fixture, supervisor: PathBuf, read: Vec<PathBuf>) -> SandboxHost {
+    let mut host = SandboxHost::new(SandboxHostConfig {
+        directory: fixture.root.join("sandbox"),
+        supervisor,
+        guest: fixture.root.join("guest"),
+        machine: MachineSize {
+            cpus: 1,
+            memory_mib: 512,
+            disk_mib: 256,
+        },
+        idle_export_interval: Duration::from_mins(10),
+        home: fixture.home.clone(),
+        read,
+        create_budget: DEFAULT_CREATE_BUDGET,
+        part_deadline: Duration::from_secs(10),
+        tool_spare_bytes: TOOL_SPARE_BYTES,
+        host_root: fixture.root.clone(),
+        network: Policy::default(),
+        config_error: None,
+    });
+    let images = fixture.root.join("sandbox/images");
+    let downloads = [
+        ("firecracker", "monitor"),
+        ("cpu-template-helper", "helper"),
+        ("kernel-x86_64", "kernel"),
+        ("rootfs-x86_64.ext4", "rootfs"),
+    ]
+    .into_iter()
+    .map(|(name, content)| {
+        let file = installed(&images, name, content);
+        SandboxDownload {
+            url: format!("https://example.invalid/{name}"),
+            sha256: file.sha256.clone(),
+            bytes: file.bytes,
+            packing: SandboxPacking::Plain,
+            files: vec![file],
+        }
+    })
+    .collect();
+    host.set_downloads(downloads);
+    host
+}
+
+/// Sets up two symlinked `.docker` cases under `root`: one `.docker` symlink
+/// inside a read folder, and one `.docker` symlink named directly in
+/// `[sandbox] read`.
+fn symlinked_docker_read_folders(root: &Path) -> (PathBuf, PathBuf) {
+    let linked_inside = root.join("linked-inside");
+    write(
+        &linked_inside.join("docker-cfg/config.json"),
+        "secret-linked-docker",
+    );
+    write(
+        &linked_inside.join("docker-cfg/docker-cfg-ok.txt"),
+        "safe-linked-docker",
+    );
+    std::os::unix::fs::symlink("docker-cfg", linked_inside.join(".docker"))
+        .expect("symlink .docker inside read folder");
+
+    let direct_docker_cfg = root.join("direct-docker-cfg");
+    write(
+        &direct_docker_cfg.join("config.json"),
+        "secret-direct-docker",
+    );
+    write(
+        &direct_docker_cfg.join("direct-docker-ok.txt"),
+        "safe-direct-docker",
+    );
+    let direct_parent = root.join("direct-parent");
+    fs::create_dir_all(&direct_parent).expect("create direct-parent");
+    let direct_docker_link = direct_parent.join(".docker");
+    std::os::unix::fs::symlink(&direct_docker_cfg, &direct_docker_link)
+        .expect("symlink directly named .docker");
+    (linked_inside, direct_docker_link)
+}
+
+/// Items 2 & 3 (#2946): common credential files (`.npmrc`, `.netrc`,
+/// `.pypirc`, `.git-credentials`, `.docker/config.json`) stay out of
+/// `[sandbox] read` folders even outside tool homes (including through
+/// symlinked `.docker` directories), while an ordinary top-level
+/// `credentials/` directory goes in (and real uv stores or a top-level
+/// `credentials` file stay out).
+#[tokio::test]
+async fn sandbox_read_blocks_credential_files_and_allows_ordinary_credentials_dir() {
+    let fixture = Fixture::new(Provider::Answering, Duration::from_secs(10));
+    let supervisor = recording_supervisor_script(&fixture.root);
+    let app = fixture.root.join("app");
+    write(&app.join("keep.txt"), "safe");
+    write(&app.join(".npmrc"), "secret-npm");
+    write(&app.join(".netrc"), "secret-netrc");
+    write(&app.join(".pypirc"), "secret-pypirc");
+    write(&app.join(".git-credentials"), "secret-git");
+    write(&app.join(".docker/config.json"), "secret-docker");
+    write(&app.join(".docker/README"), "safe-docker-readme");
+    write(&app.join("credentials/notes.txt"), "ordinary-dir-content");
+    write(&app.join("credentials/.npmrc"), "secret-inside-creds-dir");
+
+    let uv_dir = fixture.root.join("uv");
+    write(&uv_dir.join("credentials/token.txt"), "secret-uv");
+
+    let with_toml = fixture.root.join("with-toml");
+    write(
+        &with_toml.join("credentials/credentials.toml"),
+        "secret-toml",
+    );
+    write(&with_toml.join("credentials/other.txt"), "beside-toml");
+
+    let top_file = fixture.root.join("top-file");
+    write(&top_file.join("credentials"), "secret-top-file");
+    write(&top_file.join("ok.txt"), "beside-top-file");
+
+    let (linked_inside, direct_docker_link) = symlinked_docker_read_folders(&fixture.root);
+
+    let host = read_host_for(
+        &fixture,
+        supervisor,
+        vec![
+            app.clone(),
+            uv_dir,
+            with_toml,
+            top_file,
+            linked_inside,
+            direct_docker_link,
+        ],
+    );
+    let git = host_git(&fixture.root);
+    let repository = fixture.root.join("repository");
+    repository_with_one_commit(&git, &repository);
+
+    let prepared = host
+        .prepare("s-01READ", &work_of(&git, &repository), None)
+        .await
+        .expect("prepare succeeds");
+
+    let staged = fs::read_to_string(fixture.root.join("staged.txt")).expect("staged list");
+    let has = |suffix: &str| staged.lines().any(|line| line.ends_with(suffix));
+
+    for expected in [
+        "keep.txt",
+        ".docker/README",
+        "credentials/notes.txt",
+        "ok.txt",
+        "docker-cfg/docker-cfg-ok.txt",
+        "direct-docker-ok.txt",
+    ] {
+        assert!(has(expected), "expected {expected} in staged:\n{staged}");
+    }
+    for blocked in [
+        ".npmrc",
+        ".netrc",
+        ".pypirc",
+        ".git-credentials",
+        ".docker/config.json",
+        "docker-cfg/config.json",
+        "/config.json",
+        "token.txt",
+        "credentials.toml",
+        "other.txt",
+        "/credentials",
+    ] {
+        assert!(
+            !has(blocked),
+            "blocked {blocked} leaked into staged:\n{staged}"
+        );
+    }
+    assert!(
+        prepared
+            .notes
+            .iter()
+            .any(|note| note.contains("(a place of credentials)")),
+        "{:?}",
+        prepared.notes
+    );
+}
+
+/// Item 4 (#2946): `leads_to_what_stays` resolves symlinks before collapsing
+/// `..` so a link like `sym/../secret` is flagged when it truly leaves the
+/// tool folder into `$HOME`, and not flagged when it truly resolves outside
+/// `$HOME`.
+#[tokio::test]
+async fn leads_to_what_stays_follows_symlinks_before_collapsing_dotdot() {
+    let fixture = Fixture::new(Provider::Answering, Duration::from_secs(10));
+    let bin = fixture.home.join(".cargo/bin");
+    // `escape` -> `sym/../secret` where `sym` -> `<home>/private/sub`.
+    // Lexical collapse gives `<home>/.cargo/bin/secret` (inside tops);
+    // real resolution gives `<home>/private/secret` (inside home, outside tops).
+    let private_sub = fixture.home.join("private/sub");
+    fs::create_dir_all(&private_sub).expect("create private sub");
+    write(&fixture.home.join("private/secret"), "secret");
+    std::os::unix::fs::symlink(&private_sub, bin.join("sym")).expect("create sym");
+    std::os::unix::fs::symlink("sym/../secret", bin.join("escape")).expect("create escape");
+
+    // `stay` -> `ext/../../../outside` where `ext` -> `<root>/outside-root/a/b`.
+    // Lexical collapse gives `<home>/outside` (inside home, outside tops);
+    // real resolution gives `<root>/outside` (outside home).
+    let outside_dir = fixture.root.join("outside-root/a/b");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    std::os::unix::fs::symlink(&outside_dir, bin.join("ext")).expect("create ext");
+    std::os::unix::fs::symlink("ext/../../../outside", bin.join("stay")).expect("create stay");
+
+    let git = host_git(&fixture.root);
+    let repository = fixture.root.join("repository");
+    repository_with_one_commit(&git, &repository);
+
+    let prepared = fixture
+        .host
+        .prepare("s-01LINKS", &work_of(&git, &repository), None)
+        .await
+        .expect("prepare succeeds");
+
+    let joined = prepared.notes.join("\n");
+    assert!(
+        joined.contains("escape (a link to sym/../secret)"),
+        "expected escape note, got:\n{joined}"
+    );
+    assert!(
+        !joined.contains("stay (a link to ext/../../../outside)"),
+        "unexpected false-positive stay note:\n{joined}"
+    );
+}
+
+/// Creates a bare result repository with a base commit and a tip commit holding
+/// three ~200 KB paths whose diffs exceed `MAX_SESSION_DIFF_BYTES`, returning
+/// `(work_dir, base_commit, tip_commit)`.
+fn write_huge_path_result_repo(
+    root: &Path,
+    git: &Path,
+    session_id: &str,
+    tails: &[&str],
+) -> (PathBuf, String, String) {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let work = root.join("work");
+    let results = root
+        .join("sandbox/results")
+        .join(format!("{session_id}.git"));
+    fs::create_dir_all(&work).expect("create work");
+    fs::create_dir_all(results.parent().expect("results parent")).expect("create results parent");
+    repository_with_one_commit(git, &work);
+    let base_commit = run_git(git, &work, &["rev-parse", "HEAD"]);
+
+    // Three ~200 KB paths: each `diff --git a/<p> b/<p>` header is ~402 KB
+    // (under the 512 KiB `split()` header read cap), and the ~150 KB blob pushes
+    // each file over `MAX_SESSION_DIFF_BYTES` so all three go into `left_out`.
+    // Without shortening, echoing each path twice in the note produces ~1.2 MB.
+    let body = "x\n".repeat(75 * 1024);
+    let mut hash_cmd = Command::new(git)
+        .arg("-C")
+        .arg(&work)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn hash-object");
+    hash_cmd
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(body.as_bytes())
+        .expect("write blob");
+    let hash_out = hash_cmd.wait_with_output().expect("wait hash-object");
+    assert!(hash_out.status.success());
+    let blob = String::from_utf8_lossy(&hash_out.stdout).trim().to_owned();
+
+    let deep = format!("{}/", "d".repeat(200)).repeat(1000);
+    let mut index_entries = String::new();
+    for tail in tails {
+        writeln!(index_entries, "100644 {blob}\t{deep}{tail}").expect("write index line");
+    }
+    let mut idx_cmd = Command::new(git)
+        .arg("-C")
+        .arg(&work)
+        .args(["update-index", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn update-index");
+    idx_cmd
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(index_entries.as_bytes())
+        .expect("write index info");
+    assert!(idx_cmd.wait().expect("wait update-index").success());
+
+    let tree = run_git(git, &work, &["write-tree"]);
+    let tip_commit = run_git(
+        git,
+        &work,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            &tree,
+            "-p",
+            &base_commit,
+            "-m",
+            "huge paths",
+        ],
+    );
+    run_git(git, &work, &["update-ref", "HEAD", &tip_commit]);
+    let cloned = Command::new(git)
+        .args(["clone", "--bare", "-q"])
+        .arg(&work)
+        .arg(&results)
+        .status()
+        .expect("clone bare");
+    assert!(cloned.success());
+    (work, base_commit, tip_commit)
+}
+
+/// Persists a stopped sandboxed session pointing at `(base_commit, tip_commit)`
+/// and returns the serialized store file content.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one persisted session record literal"
+)]
+fn write_stopped_sandbox_store(
+    root: &Path,
+    session_id: &str,
+    work: PathBuf,
+    base_commit: String,
+    tip_commit: String,
+) -> String {
+    use pohunek_daemon_store::{DesiredState, RuntimeRecord, SessionRecord, Store};
+    use protocol::{
+        RuntimeRef, RuntimeState, SandboxAttestation, SandboxKind, SandboxNetwork, SandboxProvider,
+        SandboxResult, SandboxSnapshotState, SessionCapabilities, SessionId, SessionInfo,
+        SessionSandbox, SessionState, StateSource,
+    };
+
+    let now = "2026-12-29T00:00:00Z".to_owned();
+    let sandbox = SessionSandbox {
+        provider: SandboxProvider::Firecracker,
+        kind: SandboxKind::Vm,
+        network: SandboxNetwork::Public,
+        attestation: SandboxAttestation::Channel,
+        login: None,
+        login_use: None,
+        image: "0".repeat(64),
+        base_commit,
+        branch: "sandbox/diff-notes".to_owned(),
+        result: Some(SandboxResult {
+            commit: tip_commit,
+            commits_failure: None,
+            snapshot_state: SandboxSnapshotState::Clean,
+            snapshot: None,
+            snapshot_failure: None,
+            exported_at: now.clone(),
+            left_out: Vec::new(),
+            left_out_omitted: 0,
+        }),
+        fully_exported: true,
+        only_memory_left: false,
+        taken: None,
+        refused: Vec::new(),
+    };
+    let info = SessionInfo {
+        blocked_kind: None,
+        agent_error: None,
+        activity_epoch: None,
+        activity_revision: None,
+        spawned_by: None,
+        attention_isolated_by: None,
+        initial_input: None,
+        recovery_note: None,
+        id: SessionId(session_id.to_owned()),
+        external: Some(false),
+        name: Some("diff-notes".to_owned()),
+        agent: "shell".to_owned(),
+        agent_base: RuntimeRef::shell(),
+        agent_display_name: None,
+        capabilities: SessionCapabilities::default(),
+        cwd: work,
+        cwd_source: None,
+        pid: 0,
+        runtime: None,
+        cols: 80,
+        rows: 24,
+        state: SessionState::Done,
+        state_source: StateSource::Process,
+        activity: None,
+        subagents: Vec::new(),
+        background: None,
+        active_agent: None,
+        active_agent_base: None,
+        active_agent_pid: None,
+        active_agent_session_id: None,
+        active_agent_session_path: None,
+        native_last_activity_at: None,
+        native_session_id: None,
+        native_session_path: None,
+        project_id: None,
+        project_label: None,
+        is_linked_worktree: None,
+        repo: None,
+        branch: None,
+        worktree_path: None,
+        warnings: Vec::new(),
+        capability_refusals: None,
+        children: None,
+        placement: None,
+        output_force_closed: false,
+        preparation: None,
+        custody: None,
+        metadata: std::collections::BTreeMap::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ended_at: Some(now),
+        exit_code: Some(0),
+        agent_options: std::collections::BTreeMap::new(),
+        skip_repo_hooks: false,
+        attach_ownership: None,
+        sandbox: Some(Box::new(sandbox)),
+    };
+    let store_path = root.join("metadata.jsonl");
+    Store::new(store_path.clone())
+        .record_session(&SessionRecord {
+            create_request: None,
+            launch_rights: None,
+            worker_process: None,
+            custody: None,
+            schema_version: 1,
+            session_id: session_id.to_owned(),
+            desired_state: DesiredState::Stopped,
+            transaction: None,
+            info,
+            recovery: None,
+            active_agent_origin: None,
+            native_identity_ordering: None,
+            runtime: RuntimeRecord {
+                state: RuntimeState::Terminal,
+                worker_id: None,
+                worker_instance_id: None,
+                service_id: None,
+                generation: None,
+                executable: None,
+                reason: None,
+            },
+        })
+        .expect("record session");
+    fs::read_to_string(&store_path).expect("read store")
+}
+
+/// Item 1 (#2946): `session.diff` bounds `not shown for its size` notes when
+/// omitted files have huge paths so the JSON-RPC response stays within
+/// `MAX_CONTROL_LINE_BYTES`.
+#[tokio::test]
+async fn session_diff_bounds_notes_for_very_long_omitted_paths() {
+    use protocol::{method, SessionDiffResult, MAX_CONTROL_LINE_BYTES};
+    use serde_json::json;
+
+    let fixture = pohunek_test_support::tempdir_with_prefix("ph-diff-notes-").expect("tempdir");
+    let root = fixture.path();
+    let git = host_git(root);
+    let session_id = "s-diff-notes";
+    let tails = ["tail-alpha", "tail-beta", "tail-gamma"];
+    let (work, base_commit, tip_commit) =
+        write_huge_path_result_repo(root, &git, session_id, &tails);
+    let store_content =
+        write_stopped_sandbox_store(root, session_id, work, base_commit, tip_commit);
+
+    let servers = crate::package_methods::spawn_servers_configured(
+        "diff-notes",
+        Some(&store_content),
+        |_| {},
+    )
+    .await;
+    servers
+        .registry
+        .reconcile_workers()
+        .await
+        .expect("load persisted session");
+    servers.registry.enable_sandbox(SandboxHostConfig {
+        directory: root.join("sandbox"),
+        supervisor: root.join("missing-supervisor"),
+        guest: root.join("missing-guest"),
+        machine: MachineSize {
+            cpus: 1,
+            memory_mib: 512,
+            disk_mib: 256,
+        },
+        idle_export_interval: Duration::from_mins(10),
+        home: root.join("home"),
+        read: Vec::new(),
+        create_budget: DEFAULT_CREATE_BUDGET,
+        part_deadline: Duration::from_secs(10),
+        tool_spare_bytes: TOOL_SPARE_BYTES,
+        host_root: root.to_path_buf(),
+        network: Policy::default(),
+        config_error: None,
+    });
+    let mut local = crate::package_methods::connect_unix(&servers.socket).await;
+    let diff: SessionDiffResult = crate::package_methods::call(
+        &mut local,
+        method::SESSION_DIFF,
+        json!({"session_id": session_id}),
+    )
+    .await;
+
+    let serialized = serde_json::to_string(&diff).expect("serialize diff result");
+    assert!(
+        serialized.len() < MAX_CONTROL_LINE_BYTES,
+        "response exceeded line limit: {} bytes",
+        serialized.len()
+    );
+    assert!(diff.truncated, "expected truncated diff");
+    let note = diff.note.expect("expected note");
+    assert!(note.contains("bytes shortened"), "{note}");
+    assert!(!note.contains("git --no-pager"), "{note}");
+    for tail in tails {
+        assert!(note.contains(tail), "missing {tail} in note: {note}");
+    }
+}

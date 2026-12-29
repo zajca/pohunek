@@ -148,6 +148,12 @@ const CARGO_HOME_MARKS: &[&str] = &["registry", "bin/cargo"];
 /// anywhere, moved by what only a shell knows, so below a folder of
 /// `[sandbox] read` a file of such a name is left out wherever it is.
 const LOGIN_FILES: &[&str] = &["auth.json", ".credentials.json", "oauth_creds.json"];
+/// Names of common credential files left out wherever they appear inside a
+/// `[sandbox] read` folder (even outside known tool homes).
+const CREDENTIAL_FILES: &[&str] = &[".npmrc", ".netrc", ".pypirc", ".git-credentials"];
+/// Relative paths of credential files left out wherever they appear inside a
+/// `[sandbox] read` folder (including when `read` names their parent folder).
+const CREDENTIAL_PATHS: &[&str] = &[".docker/config.json"];
 /// Environment files left out of agent program disks so a credential beside an
 /// install never enters a guest.
 const ENV_FILE: &str = ".env";
@@ -774,7 +780,13 @@ fn places_below(folder: &Path) -> Vec<PathBuf> {
                 let settings = CARGO_SETTINGS.iter().any(|name| rest == Path::new(name));
                 let place = folder.join(rest);
                 // Cargo's own are files: a folder of such a name is another's.
-                let another = *home == ".cargo" && is_directory(&place);
+                // An ordinary top-level `credentials/` directory is allowed too,
+                // matching `is_place_of` for deeper directories.
+                let another = (*home == ".cargo" && is_directory(&place))
+                    || (*home == ".local/share/uv"
+                        && rest == Path::new("credentials")
+                        && is_directory(&place)
+                        && !is_uv_credentials_dir(folder, &place));
                 (!rest.as_os_str().is_empty() && !another && (cargo_home || !settings))
                     .then_some(place)
             })
@@ -1005,18 +1017,15 @@ impl Walk<'_> {
     /// Whether the link at `path` names something of the home that no listed
     /// folder holds, so it leads nowhere inside.
     fn leads_to_what_stays(&self, path: &Path, target: &Path) -> bool {
-        let mut resolved = PathBuf::new();
-        let joined = path.parent().unwrap_or(path).join(target);
-        for part in joined.components() {
-            match part {
-                Component::ParentDir => {
-                    resolved.pop();
-                }
-                Component::CurDir => {}
-                part => resolved.push(part),
-            }
-        }
-        resolved.starts_with(self.home) && !self.tops.iter().any(|top| resolved.starts_with(top))
+        let resolved = resolve_with_links(&path.parent().unwrap_or(path).join(target));
+        let in_home = resolved.starts_with(self.home)
+            || fs::canonicalize(self.home).is_ok_and(|real| resolved.starts_with(real));
+        let in_tops = self
+            .tops
+            .iter()
+            .chain(&self.resolved)
+            .any(|top| resolved.starts_with(top));
+        in_home && !in_tops
     }
 
     fn record(&mut self, folder: usize, entry: &Path, metadata: &Metadata, target: &[u8]) {
@@ -1060,12 +1069,14 @@ fn home_places() -> impl Iterator<Item = &'static Path> {
 }
 
 /// Whether `path`, in the folder of `[sandbox] read` at `root`, is a login
-/// file of an agent, or a place of credentials of a tool home that lies at any
-/// depth of that folder. A place of more than one name shows its home also
-/// above the folder, which can lie inside one.
+/// file of an agent, a common credential file, or a place of credentials of a
+/// tool home that lies at any depth of that folder. A place of more than one
+/// name shows its home also above the folder, which can lie inside one.
 fn is_place_within(root: &Path, path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default();
     if LOGIN_FILES.iter().any(|login| name == *login)
+        || CREDENTIAL_FILES.iter().any(|cred| name == *cred)
+        || CREDENTIAL_PATHS.iter().any(|rel| path.ends_with(rel))
         || name == ENV_FILE
         || name
             .as_encoded_bytes()
@@ -1113,12 +1124,18 @@ fn is_place_of(home: &Path, below: &Path, rest: &Path) -> bool {
     }
     // uv keeps a folder of this name, with a file of tokens in it.
     if folder {
-        return home.file_name().is_some_and(|name| name == "uv")
-            || fs::symlink_metadata(home.join(below).join("credentials.toml")).is_ok();
+        return is_uv_credentials_dir(home, &home.join(below));
     }
     cargo
         || home.file_name().is_some_and(|name| name == "uv")
         || fs::symlink_metadata(home.join("credentials.toml")).is_ok()
+}
+
+/// Whether `place` (a directory directly inside `home`) looks like uv's
+/// credentials store rather than an ordinary directory named `credentials`.
+fn is_uv_credentials_dir(home: &Path, place: &Path) -> bool {
+    home.file_name().is_some_and(|name| name == "uv")
+        || fs::symlink_metadata(place.join("credentials.toml")).is_ok()
 }
 
 /// Where the links below `root` that are places of credentials lead, and the
@@ -1175,6 +1192,38 @@ fn places_on_the_way(named: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// Resolves `path` by following each symlink before collapsing any later `..`
+/// (up to [`MAX_LINKS_ON_THE_WAY`] hops). Unlike `fs::canonicalize`, it still
+/// returns a best-effort path when the final component does not exist.
+fn resolve_with_links(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _followed in 0..MAX_LINKS_ON_THE_WAY {
+        let Some((link, rest)) = first_link(&current) else {
+            return normalize_lexical(&current);
+        };
+        let Ok(to) = fs::read_link(&link) else {
+            return normalize_lexical(&current);
+        };
+        current = link.parent().unwrap_or(&link).join(to).join(rest);
+    }
+    normalize_lexical(&current)
+}
+
+/// Collapses `.` and `..` lexically without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            part => resolved.push(part),
+        }
+    }
+    resolved
+}
+
 /// The first link on `path`, and what of the path follows it. A `..` is taken
 /// away only up to that link: behind a link it leads to the folder above the
 /// place where the link ends.
@@ -1196,9 +1245,10 @@ fn first_link(path: &Path) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-/// The places of the tool homes that lie behind the link at `link` to the
-/// folder `target`, where they are on this host: a version that a tool manager
-/// links in is still that version.
+/// The places of the tool homes and common credential paths that lie behind
+/// the link at `link` to the folder `target`, where they are on this host: a
+/// version that a tool manager links in is still that version, and a symlinked
+/// `.docker` directory still hides its `config.json`.
 fn places_through(link: &Path, target: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for home in link.ancestors().skip(1) {
@@ -1206,7 +1256,7 @@ fn places_through(link: &Path, target: &Path) -> Vec<PathBuf> {
             continue;
         };
         let depth = below.components().count();
-        for place in home_places() {
+        for place in home_places().chain(CREDENTIAL_PATHS.iter().map(Path::new)) {
             let wanted: Vec<_> = place.components().collect();
             let on_the_way = depth < wanted.len()
                 && wanted

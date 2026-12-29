@@ -28,6 +28,19 @@ use crate::worktree::{run_output_bounded, GitScope, RepoHookLayer, GIT_COMMAND_T
 
 /// Most files that did not fit which the note names.
 const NAMED_LEFT_OUT: usize = 20;
+/// Most JSON-escaped bytes the `not shown for its size` note lines may take.
+/// Leaves ample headroom beside [`MAX_SESSION_DIFF_BYTES`] (512 KiB) inside
+/// [`protocol::MAX_CONTROL_LINE_BYTES`] (1 MiB) for the envelope and other
+/// notes.
+const MAX_LEFT_OUT_NOTE_BYTES: usize = 64 * 1024;
+/// Most raw bytes of a path that a diff note spells out in full (and offers a
+/// `git diff` command for); longer paths are shortened without a command so a
+/// few huge paths cannot push the response past the control line limit.
+const MAX_FULL_PATH_BYTES: usize = 512;
+/// Bytes kept from the start and end of a path shortened in the diff note,
+/// matching `sandbox.take`.
+const SHORT_HEAD_BYTES: usize = 32;
+const SHORT_TAIL_BYTES: usize = 64;
 /// Digits of a commit id a label shows.
 const SHORT_ID: usize = 12;
 /// What starts the diff of each file.
@@ -324,30 +337,28 @@ fn fitted(results: &ResultRepository, mut parts: Vec<Part>) -> Compared {
     let truncated = !omitted.is_empty();
     omitted.sort_by_key(|file| !file.first);
     let directory = shell_word(&results.directory.to_string_lossy());
-    let mut left_out: Vec<String> = omitted
-        .iter()
-        .take(NAMED_LEFT_OUT)
-        .map(|file| {
-            // Only a name that a shell takes unchanged makes a command.
-            let name = quoted_guest_name(&file.path);
-            let command = match std::str::from_utf8(&file.path) {
-                Ok(path) if name == path => format!(
-                    "; read it on the daemon's computer with `git --no-pager --git-dir {directory} diff \
-                     --no-ext-diff --no-textconv {} {} -- {} | cat -v`",
-                    file.from,
-                    file.to,
-                    shell_word(path)
-                ),
-                _ => String::new(),
-            };
-            format!("not shown for its size: `{name}`{command}")
-        })
-        .collect();
-    if omitted.len() > NAMED_LEFT_OUT {
-        left_out.push(format!(
-            "and {} more files not shown for their size",
-            omitted.len() - NAMED_LEFT_OUT
-        ));
+    let mut left_out: Vec<String> = Vec::new();
+    let mut note_bytes: usize = 0;
+    for file in omitted.iter().take(NAMED_LEFT_OUT) {
+        let mut line = left_out_line(&directory, file);
+        // Reserve 2 bytes for the JSON-escaped `\n` separator when joined.
+        let mut cost = escaped_len(&line).saturating_add(2);
+        // If a single line alone exceeds the budget (for example due to an
+        // unusually long result directory path), drop its command and shorten
+        // its path.
+        if cost > MAX_LEFT_OUT_NOTE_BYTES {
+            line = format!("not shown for its size: `{}`", short_guest_name(&file.path));
+            cost = escaped_len(&line).saturating_add(2);
+        }
+        if !left_out.is_empty() && note_bytes.saturating_add(cost) > MAX_LEFT_OUT_NOTE_BYTES {
+            break;
+        }
+        note_bytes = note_bytes.saturating_add(cost);
+        left_out.push(line);
+    }
+    let unnamed = omitted.len().saturating_sub(left_out.len());
+    if unnamed > 0 {
+        left_out.push(format!("and {unnamed} more files not shown for their size"));
     }
     Compared {
         diff,
@@ -464,6 +475,45 @@ fn split(output: &mut dyn BufRead, first: &[bool]) -> io::Result<Vec<Option<Stri
         close(&mut files, current);
     }
     Ok(files)
+}
+
+/// Formats one `not shown for its size` note line, shortening paths longer
+/// than [`MAX_FULL_PATH_BYTES`] and omitting the command when the path is
+/// shortened or not shell-safe.
+fn left_out_line(directory: &str, file: &File) -> String {
+    if file.path.len() > MAX_FULL_PATH_BYTES {
+        return format!("not shown for its size: `{}`", short_guest_name(&file.path));
+    }
+    // Only a name that a shell takes unchanged makes a command.
+    let name = quoted_guest_name(&file.path);
+    let command = match std::str::from_utf8(&file.path) {
+        Ok(path) if name == path => format!(
+            "; read it on the daemon's computer with `git --no-pager --git-dir {directory} diff \
+             --no-ext-diff --no-textconv {} {} -- {} | cat -v`",
+            file.from,
+            file.to,
+            shell_word(path)
+        ),
+        _ => String::new(),
+    };
+    format!("not shown for its size: `{name}`{command}")
+}
+
+/// `path` with its middle replaced by a byte count marker, matching
+/// `sandbox.take`.
+fn short_guest_name(path: &[u8]) -> String {
+    let Some(cut) = path
+        .len()
+        .checked_sub(SHORT_HEAD_BYTES + SHORT_TAIL_BYTES)
+        .filter(|cut| *cut > 0)
+    else {
+        return quoted_guest_name(path);
+    };
+    format!(
+        "{}[... {cut} bytes shortened ...]{}",
+        quoted_guest_name(&path[..SHORT_HEAD_BYTES]),
+        quoted_guest_name(&path[path.len() - SHORT_TAIL_BYTES..])
+    )
 }
 
 /// The bytes `text` takes as a JSON string.

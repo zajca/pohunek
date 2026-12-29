@@ -265,3 +265,95 @@ fn preparation_and_launch_reach_the_peer_the_name_first_selected() {
         "the output never shows the pinned selector: {stdout}"
     );
 }
+
+#[test]
+fn missing_agent_on_remote_host_names_the_host_in_the_install_step() {
+    let env = TestEnv::new().expect("create the hermetic test environment");
+    let root = env.root().to_path_buf();
+    for directory in ["run/pohunek", "state/pohunek", "config", "home"] {
+        fs::create_dir_all(root.join(directory)).expect("create the test directory");
+    }
+    for directory in ["run/pohunek", "state/pohunek"] {
+        fs::set_permissions(
+            root.join(directory),
+            fs::Permissions::from_mode(PRIVATE_DIR_MODE),
+        )
+        .expect("make the directory owner-private");
+    }
+    let (library, capture) = connect_redirect::build(&root);
+    let status = pin_overlay::status(
+        None,
+        &[pin_overlay::Peer::new(
+            "peer-a.netbird.test",
+            FIRST_IP,
+            "key-first",
+        )],
+    );
+    let path = pin_overlay::install(&root.join("bin"), &capture, &status, &status);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind the fixture");
+    let port = listener.local_addr().expect("fixture address").port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let stream = stream.expect("accept a fixture connection");
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).expect("read a fixture line") == 0 {
+                        return;
+                    }
+                    let request: Request =
+                        serde_json::from_str(line.trim_end()).expect("parse a request");
+                    let result = match request.method() {
+                        protocol::method::DAEMON_HEALTH => json!({
+                            "status": "ok",
+                            "daemon_version": "fixture",
+                            "protocol_version": PROTOCOL_VERSION.get()
+                        }),
+                        protocol::method::HOST_INSPECT => {
+                            let mut caps = capabilities();
+                            caps.supported_agents.clear();
+                            caps.runtimes.clear();
+                            serde_json::to_value(caps).expect("serialize capabilities")
+                        }
+                        other => panic!("unexpected request: {other}"),
+                    };
+                    let response = Response::ok(PROTOCOL_VERSION, request.id(), result)
+                        .expect("valid fixture response");
+                    writeln!(
+                        reader.get_mut(),
+                        "{}",
+                        serde_json::to_string(&response).expect("serialize the response")
+                    )
+                    .expect("write the fixture response");
+                }
+            });
+        }
+    });
+
+    let output = env
+        .command(pohunek_test_support::bin_exe("pohunek"))
+        .env("PATH", &path)
+        .env("LD_PRELOAD", &library)
+        .env("POHUNEK_TEST_CONNECT_CAPTURE", &capture)
+        .env("POHUNEK_REMOTE_PORT", port.to_string())
+        .args(["assistant", "--host", "peer-a", "--project", "demo"])
+        .output()
+        .expect("run pohunek assistant");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "expected failure, stdout: {}, stderr: {stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("no capable assistant agent runtime is available"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`pohunek plugin install runtime/packages/<runtime>.tar.zst --catalog runtime/runtime-catalog.json` on peer-a"),
+        "install hint must name peer-a:\n{stderr}"
+    );
+}

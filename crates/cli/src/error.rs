@@ -1041,6 +1041,8 @@ pub(crate) fn human_error_text(err: &CliError) -> String {
 
 /// The daemon's code for a path git opens no repository at.
 const NOT_A_GIT_REPO_CODE: &str = "not_a_git_repo";
+/// The code for an assistant launch whose host reports no capable runtime.
+const NO_CAPABLE_AGENT_CODE: &str = "no_capable_agent";
 
 /// `err` of a command that reached `host`, with the host in what its step says
 /// to run: without it the command would change this machine.
@@ -1054,7 +1056,10 @@ pub(crate) fn for_host(err: CliError, host: &str) -> CliError {
     // These also come from the command line itself, about the same host.
     let about_the_host = matches!(
         protocol.code.as_str(),
-        SANDBOX_REQUIRED_CODE | SANDBOX_UNAVAILABLE_CODE | NOT_A_GIT_REPO_CODE
+        SANDBOX_REQUIRED_CODE
+            | SANDBOX_UNAVAILABLE_CODE
+            | NOT_A_GIT_REPO_CODE
+            | NO_CAPABLE_AGENT_CODE
     );
     let Some(step) = protocol
         .recover
