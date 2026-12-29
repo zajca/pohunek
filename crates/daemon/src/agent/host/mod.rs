@@ -80,10 +80,10 @@ pub use registry::{
     RESERVED_RUNTIME_IDS,
 };
 pub use sandbox::{
-    is_allowed_program_root, SandboxBase, SandboxFile, SandboxFirstRun, SandboxLoginRule,
-    SandboxProgram, SandboxProposal, SandboxRecipe, SandboxRefused, ALLOWED_PLACEHOLDERS,
-    HOME_TOOL_ROOTS, MAX_FIRST_RUN_VALUE_BYTES, MAX_SANDBOX_FILE_BYTES, PROGRAM_ROOTS,
-    SANDBOX_RECIPE_FEATURE,
+    is_allowed_first_run_value, is_allowed_program_root, SandboxBase, SandboxFile, SandboxFirstRun,
+    SandboxLoginRule, SandboxProgram, SandboxProposal, SandboxRecipe, SandboxRefused,
+    ALLOWED_PLACEHOLDERS, HOME_TOOL_ROOTS, MAX_FIRST_RUN_VALUE_BYTES, MAX_SANDBOX_FILE_BYTES,
+    PROGRAM_ROOTS, SANDBOX_RECIPE_FEATURE,
 };
 pub use source::LaunchSource;
 pub(crate) use source::{ProfileInputs, RevisionKeys};

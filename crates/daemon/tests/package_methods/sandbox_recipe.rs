@@ -178,6 +178,34 @@ async fn sandbox_recipe_requires_feature_and_rejects_disallowed_fields() {
             "e6-email",
             "[[sandbox.first_run]]\nfile = \".claude.json\"\nkeys = [\"userEmail\"]\n",
         ),
+        (
+            "e6-default-undeclared-key",
+            "[[sandbox.first_run]]\nfile = \".claude.json\"\nkeys = [\"theme\"]\ndefaults = { hasCompletedOnboarding = true }\n",
+        ),
+        (
+            "e6-default-forbidden-key",
+            "[[sandbox.first_run]]\nfile = \".claude.json\"\nkeys = [\"theme\"]\ndefaults = { accessToken = \"x\" }\n",
+        ),
+        (
+            "e6-default-number",
+            "[[sandbox.first_run]]\nfile = \".claude.json\"\nkeys = [\"theme\"]\ndefaults = { theme = 42 }\n",
+        ),
+        (
+            "e6-default-table",
+            "[[sandbox.first_run]]\nfile = \".claude.json\"\nkeys = [\"theme\"]\ndefaults = { theme = { nested = true } }\n",
+        ),
+        (
+            "e6-default-array",
+            "[[sandbox.first_run]]\nfile = \".claude.json\"\nkeys = [\"theme\"]\ndefaults = { theme = [\"dark\"] }\n",
+        ),
+        (
+            "e6-default-too-long",
+            "[[sandbox.first_run]]\nfile = \".claude.json\"\nkeys = [\"theme\"]\ndefaults = { theme = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" }\n",
+        ),
+        (
+            "e6-default-non-ascii",
+            "[[sandbox.first_run]]\nfile = \".claude.json\"\nkeys = [\"theme\"]\ndefaults = { theme = \"d\\u00e9rk\" }\n",
+        ),
     ];
 
     for (label, table) in refused_cases {
@@ -235,6 +263,7 @@ source = "sandbox/config.toml"
 [[sandbox.first_run]]
 file = ".claude.json"
 keys = ["hasCompletedOnboarding", "theme"]
+defaults = { hasCompletedOnboarding = true, theme = "dark" }
 
 [[sandbox.proposal]]
 name = "mistral"

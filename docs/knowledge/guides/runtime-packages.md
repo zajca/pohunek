@@ -974,6 +974,7 @@ source = "sandbox/config.toml"
 [[sandbox.first_run]]
 file = ".claude.json"
 keys = ["hasCompletedOnboarding", "theme"]
+defaults = { hasCompletedOnboarding = true, theme = "dark" }
 
 [[sandbox.proposal]]
 name = "example"
@@ -993,7 +994,11 @@ host commands, ports and network names), placeholders other than `{base_url}`,
 host or guest (`POHUNEK_*`, `LD_*`, `PATH`, `HOME`, `SHELL`, `USER`, `LOGNAME`,
 `TMPDIR`), files outside the guest home, missing or oversized `[[sandbox.file]]`
 sources (limit 64 KiB), and `first_run` key names containing `token`, `key`,
-`secret`, `auth`, `account` or `mail`. `[[sandbox.program]]` roots must lie
+`secret`, `auth`, `account` or `mail`. `first_run` entries may declare an optional `defaults` table of safe scalar
+fallbacks (booleans or plain printable ASCII strings of at most 64 bytes) for
+keys listed in `keys`; defaults apply on session create when a key is absent on
+the host or the host file is missing, unreadable, a symlink, oversized, or not a
+JSON object, while valid host values always win. `[[sandbox.program]]` roots must lie
 strictly below `/usr/lib`, `/usr/local/lib`, `/opt`, a known tool folder, or
 one of core's fixed home program roots (`.local/share/claude`,
 `.codex/packages/standalone`, `.hermes/hermes-agent`), and are checked again

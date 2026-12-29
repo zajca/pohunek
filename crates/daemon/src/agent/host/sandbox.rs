@@ -260,6 +260,9 @@ pub struct SandboxFirstRun {
     file: String,
     /// Allowed top-level key names.
     keys: Vec<String>,
+    /// Fallback scalar values written when a declared key is absent on the host
+    /// or the host file cannot be safely read.
+    defaults: BTreeMap<String, serde_json::Value>,
 }
 
 impl SandboxFirstRun {
@@ -273,6 +276,12 @@ impl SandboxFirstRun {
     #[must_use]
     pub fn keys(&self) -> &[String] {
         &self.keys
+    }
+
+    /// Fallback scalar values keyed by names listed in [`Self::keys`].
+    #[must_use]
+    pub fn defaults(&self) -> &BTreeMap<String, serde_json::Value> {
+        &self.defaults
     }
 }
 
@@ -493,6 +502,8 @@ pub(super) struct RawSandboxFile {
 pub(super) struct RawSandboxFirstRun {
     file: String,
     keys: Vec<String>,
+    #[serde(default)]
+    defaults: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -736,6 +747,20 @@ fn validate_files(raw: &[RawSandboxFile]) -> Result<Vec<SandboxFile>, Definition
     Ok(files)
 }
 
+/// Whether a JSON value is an allowed `first_run` scalar (`bool` or plain
+/// printable ASCII string of at most [`MAX_FIRST_RUN_VALUE_BYTES`]).
+#[must_use]
+pub fn is_allowed_first_run_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Bool(_) => true,
+        serde_json::Value::String(text) => {
+            text.len() <= MAX_FIRST_RUN_VALUE_BYTES
+                && text.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
+        }
+        _ => false,
+    }
+}
+
 fn validate_first_run(raw: &[RawSandboxFirstRun]) -> Result<Vec<SandboxFirstRun>, DefinitionError> {
     if raw.len() > MAX_SANDBOX_FIRST_RUN {
         return Err(field("sandbox.first_run", "has too many entries"));
@@ -757,9 +782,37 @@ fn validate_first_run(raw: &[RawSandboxFirstRun]) -> Result<Vec<SandboxFirstRun>
         for key in &entry.keys {
             validate_first_run_key(key)?;
         }
+        let mut defaults = BTreeMap::new();
+        for (key, raw_value) in &entry.defaults {
+            if !entry.keys.contains(key) {
+                return Err(field(
+                    "sandbox.first_run.defaults",
+                    "default key must be listed in keys",
+                ));
+            }
+            validate_first_run_key(key)?;
+            let value = match raw_value {
+                toml::Value::Boolean(flag) => serde_json::Value::Bool(*flag),
+                toml::Value::String(text) => serde_json::Value::String(text.clone()),
+                _ => {
+                    return Err(field(
+                        "sandbox.first_run.defaults",
+                        "default value must be a boolean or plain ASCII string",
+                    ));
+                }
+            };
+            if !is_allowed_first_run_value(&value) {
+                return Err(field(
+                    "sandbox.first_run.defaults",
+                    "default string must be printable ASCII of at most 64 bytes",
+                ));
+            }
+            defaults.insert(key.clone(), value);
+        }
         entries.push(SandboxFirstRun {
             file: entry.file.clone(),
             keys: entry.keys.clone(),
+            defaults,
         });
     }
     Ok(entries)
