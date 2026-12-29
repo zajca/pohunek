@@ -147,6 +147,9 @@ fn probe_notes(directory: &Path, images: &Images) -> Vec<String> {
         .filter(|cache| cache.image_digest == image_digest);
     let mut notes = Vec::new();
     for disk in current_disks(directory) {
+        if is_pinned_disk(&disk) {
+            continue;
+        }
         let entry = current.and_then(|cache| {
             cache
                 .disks
@@ -165,6 +168,12 @@ fn probe_notes(directory: &Path, images: &Images) -> Vec<String> {
         }
     }
     notes
+}
+
+/// Whether `disk` is a project-pinned toolchain disk that `setup` never builds
+/// or probes.
+fn is_pinned_disk(disk: &DiskName) -> bool {
+    disk.tool.ends_with("-pinned")
 }
 
 /// Whether `failure` is about the programs of `disk`.
@@ -368,9 +377,8 @@ mod tests {
         let reply = root.join("probe-reply.json");
         fs::write(&reply, probe_reply).expect("write the probe reply");
         let supervisor = root.join("supervisor");
-        fs::write(&supervisor, supervisor_script(&log, &reply)).expect("write the supervisor");
-        fs::set_permissions(&supervisor, fs::Permissions::from_mode(0o755))
-            .expect("make the supervisor run");
+        pohunek_test_support::fs::write_executable(&supervisor, supervisor_script(&log, &reply))
+            .expect("write the supervisor");
         let home = root.join("home");
         write(&home.join(".cargo/bin/broken-tool"), "#!/bin/sh\nexit 0\n");
         let mut host = SandboxHost::new(SandboxHostConfig {
@@ -588,6 +596,35 @@ mod tests {
                 .iter()
                 .any(|note| note.contains("rust")
                     && note.contains("not checked since it changed; run `pohunek sandbox setup`")),
+            "{:?}",
+            status.tools_left_out
+        );
+    }
+
+    /// A project-pinned toolchain disk (`rust-pinned-<digest>.ext4`) cannot be
+    /// cleared by `pohunek sandbox setup`, so `status` must not ask for `setup`
+    /// while still checking the default `rust` disk normally.
+    #[tokio::test]
+    async fn a_pinned_toolchain_disk_does_not_ask_for_setup() {
+        let (_directory, host, root) = fixture(NO_FAILURES);
+        let ready = host.setup(None).await.expect("setup");
+        assert_eq!(ready.state, SandboxSetupState::Ready, "{ready:?}");
+        let tools = root.join("sandbox/tools");
+        let calls = probe_tools_calls(&root);
+
+        // Newer pinned toolchain disk built by a session create.
+        fs::write(
+            tools.join("rust-pinned-0123456789abcdef.ext4"),
+            "pinned rust disk",
+        )
+        .expect("write a pinned disk");
+        let status = host.status().await.expect("status");
+        assert_eq!(probe_tools_calls(&root), calls, "{:?}", actions(&root));
+        assert!(
+            status
+                .tools_left_out
+                .iter()
+                .all(|note| !note.contains("not checked") && !note.contains("sandbox setup")),
             "{:?}",
             status.tools_left_out
         );

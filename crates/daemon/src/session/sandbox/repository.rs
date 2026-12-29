@@ -116,8 +116,7 @@ const AUTO_RUN_NAMES: &[&str] = &[
 /// A git on the owner's repository, which can be a bare one: it is then named
 /// as one, which `safe.bareRepository=explicit` requires.
 pub(super) fn owner_command(repository: &Path, scope: &GitScope) -> Result<Command, String> {
-    let bare = !repository.join(".git").exists() && repository.join("HEAD").is_file();
-    scoped_git_command(repository, scope, bare.then_some("."))
+    scoped_git_command(repository, scope, crate::worktree::bare_git_dir(repository))
 }
 
 /// Runs [`owner_command`] with `args`.

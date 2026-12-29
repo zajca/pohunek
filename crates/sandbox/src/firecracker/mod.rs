@@ -504,6 +504,11 @@ impl Firecracker {
     /// another login than its plan names is refused, so that a session never
     /// reaches an upstream its owner did not allow.
     ///
+    /// The resumed instance keeps its original recorded plan — including its
+    /// network policy (`plan.network`), machine size, and tool disks — rather
+    /// than re-applying updated `[sandbox]` settings; only `kernel`, `initrd`,
+    /// and the validated `login` grant are replaced.
+    ///
     /// # Errors
     ///
     /// Returns [`SandboxError::Unavailable`] for what is gone,

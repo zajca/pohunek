@@ -643,9 +643,8 @@ fn add_refuses(repository: &Path, git: &GitScope, branch: &str) -> Result<Option
 /// The `--git-dir` value that opens `repository`.
 ///
 /// A directory with no `.git` entry but a `HEAD` file is a bare repository, and
-/// `safe.bareRepository=explicit` opens one only where it is named as one: the
-/// same rule [`crate::session::sandbox::repository::owner_command`] follows.
-fn bare_git_dir(repository: &Path) -> Option<&'static str> {
+/// `safe.bareRepository=explicit` opens one only where it is named as one.
+pub(crate) fn bare_git_dir(repository: &Path) -> Option<&'static str> {
     (!repository.join(".git").exists() && repository.join("HEAD").is_file()).then_some(".")
 }
 

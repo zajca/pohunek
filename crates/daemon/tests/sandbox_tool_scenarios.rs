@@ -13,7 +13,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,9 +35,6 @@ const STALLED_BYTES: u64 = 9 * 1024 * 1024;
 /// The size of a tool that is above the limit of one disk: the limit is
 /// 4 GiB, so one byte more is above it.
 const TOO_LARGE_BYTES: u64 = 4 * 1024 * 1024 * 1024 + 1;
-/// What the provider answers when the file system fills while it writes the
-/// disk of a tool.
-const FULL: &str = r#"{"result":"unavailable","what":"No space left on device","remedy":"free room on the file system of the tools directory, then run `pohunek sandbox setup` again"}"#;
 /// The provider of a scenario: it answers what the setup asks.
 const PROVIDER: &str = r#"#!/bin/sh
 request=$(cat)
@@ -51,7 +48,7 @@ case "$request" in
   *'"action":{"name":"remove"'*) action=remove ;;
   *) action=other ;;
 esac
-[ "$action" = "@SLOW@" ] && { : > "@MARK@"; exec sleep 600; }
+[ "$action" = "@SLOW@" ] && { : > "@MARK@"; while [ ! -e "@RELEASE@" ]; do sleep 0.05; done; }
 case "$action" in
   preflight|setup) printf '{"result":"done"}' ;;
   probe) printf '{"result":"ready","version":"1.2.3"}' ;;
@@ -71,12 +68,13 @@ esac
 /// The answer of the provider to a disk it writes.
 const DISK_WRITTEN: &str = r#"printf 'a disk' > "$disk"; printf '{"result":"done"}'"#;
 /// Longest a create of a scenario may wait for the build it holds, the turn it
-/// waits for or the provider: far above what a prompt answer takes, and far
-/// below the deadline of a request the provider never answers.
-const SHORT_BUDGET: Duration = Duration::from_secs(2);
+/// waits for or the provider: far above what a prompt answer takes on a loaded
+/// host, and far below the deadline of a request the provider never answers.
+const SHORT_BUDGET: Duration = Duration::from_secs(5);
 /// The whole create of the scenario that spends its tool share on a request
-/// that never ends, and starts the instance from what the budget reserved.
-const RESERVE_BUDGET: Duration = Duration::from_secs(6);
+/// that never ends, and starts the instance from what the budget reserved
+/// (9 s tool share, 3 s instance reserve).
+const RESERVE_BUDGET: Duration = Duration::from_secs(12);
 
 /// What the provider of a scenario answers, and what it does not answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,9 +144,8 @@ impl Fixture {
         let guest = root.join("guest");
         fs::write(&guest, "guest").expect("write the guest");
         let supervisor = root.join("supervisor");
-        fs::write(&supervisor, supervisor_script(&root, provider)).expect("write the supervisor");
-        fs::set_permissions(&supervisor, fs::Permissions::from_mode(0o755))
-            .expect("make the supervisor run");
+        pohunek_test_support::fs::write_executable(&supervisor, supervisor_script(&root, provider))
+            .expect("write the supervisor");
         let home = root.join("home");
         write(&home.join(".cargo/bin/tool"), "the rust tool");
         write(
@@ -187,21 +184,71 @@ impl Fixture {
     fn stopped_answering(&self) -> PathBuf {
         self.root.join("stopped-answering")
     }
+
+    /// The gate file that lets a blocked provider answer and exit cleanly.
+    fn release_gate(&self) -> PathBuf {
+        self.root.join("release-provider")
+    }
+
+    /// Opens the provider's release gate so blocked requests finish cleanly.
+    fn release(&self) {
+        let _ = fs::write(self.release_gate(), "go");
+    }
 }
 
-/// The provider of the fixture: it answers every request of the setup, leaves
-/// `@SLOW@` unanswered, and writes the disk of the rust tool as `provider`
-/// says.
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Shell snippet that exercises a real kernel `ENOSPC` condition: first tries
+/// mounting a 64 KiB `tmpfs` inside an unprivileged user+mount namespace and
+/// formatting/filling a disk image there; if user namespaces are unavailable,
+/// falls back to writing to `/dev/full`.
+fn full_disk_script(root: &Path) -> String {
+    let mnt = root.join("t8-mnt");
+    format!(
+        "printf 'half of a disk' > \"$disk.new\"; \
+         err=''; mnt='{mnt}'; mkdir -p \"$mnt\" 2>/dev/null || true; \
+         if command -v unshare >/dev/null 2>&1; then \
+           err=$(unshare --user --map-root-user --mount sh -c \
+             'mount -t tmpfs -o size=64k tmpfs \"$1\" || exit 2; \
+              truncate -s 16M \"$1/disk.new\" || exit 3; \
+              if command -v mke2fs >/dev/null 2>&1; then \
+                mke2fs -q -F -t ext4 \"$1/disk.new\"; \
+              else \
+                dd if=/dev/zero of=\"$1/disk.new\" bs=64k count=4; \
+              fi' sh \"$mnt\" 2>&1); \
+         fi; \
+         rmdir \"$mnt\" 2>/dev/null || true; \
+         case \"$err\" in *'No space left on device'*) ;; *) \
+           if [ -w /dev/full ]; then err=$(dd if=/dev/zero of=/dev/full bs=1 count=1 2>&1); fi ;; \
+         esac; \
+         safe=$(printf '%s' \"$err\" | tr '\\r\\n\"' '   ' | tr '\\\\' '/'); \
+         case \"$err\" in \
+           *'No space left on device'*) \
+             printf '{{\"result\":\"unavailable\",\"what\":\"%s\",\"remedy\":\"free room on the file system of the tools directory, then run `pohunek sandbox setup` again\"}}' \"$safe\" ;; \
+           *) \
+             printf '{{\"result\":\"failed\",\"message\":\"did not trigger ENOSPC: %s\"}}' \"$safe\" ;; \
+         esac",
+        mnt = mnt.display()
+    )
+}
+
+/// The provider of the fixture: it answers every request of the setup, holds
+/// `@SLOW@` on the release gate, and writes the disk of the rust tool as
+/// `provider` says.
 fn supervisor_script(root: &Path, provider: Provider) -> String {
-    let failure = root.join("seed-failure.json");
-    fs::write(&failure, FULL).expect("write the failure of the provider");
     let mark = root.join("stopped-answering");
+    let release = root.join("release-provider");
     let rust = match provider {
-        Provider::Full => format!(
-            "printf 'half of a disk' > \"$disk.new\"; cat '{}'",
-            failure.display()
+        Provider::Full => full_disk_script(root),
+        Provider::SlowRustSeed => format!(
+            ": > '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; printf '{{\"result\":\"done\"}}'",
+            mark.display(),
+            release.display()
         ),
-        Provider::SlowRustSeed => format!(": > '{}'; exec sleep 600", mark.display()),
         Provider::Answering | Provider::SlowProbe | Provider::SlowProbeTools => {
             DISK_WRITTEN.to_owned()
         }
@@ -215,6 +262,7 @@ fn supervisor_script(root: &Path, provider: Provider) -> String {
         .replace("@RUST@", &rust)
         .replace("@SLOW@", slow)
         .replace("@MARK@", &mark.display().to_string())
+        .replace("@RELEASE@", &release.display().to_string())
 }
 
 /// A file of the installed images with its pinned digest, kept under the
@@ -305,12 +353,12 @@ fn notes(root: &Path) -> Vec<String> {
 /// repository of a scenario is built by the rules of the scenario alone.
 fn host_git(root: &Path) -> PathBuf {
     let path = root.join("git");
-    write(
+    pohunek_test_support::fs::write_executable(
         &path,
         "#!/bin/sh\nexport GIT_CONFIG_GLOBAL=/dev/null\nexport GIT_CONFIG_NOSYSTEM=1\n\
          exec /usr/bin/git \"$@\"\n",
-    );
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("make git run");
+    )
+    .expect("make git run");
     path
 }
 
@@ -401,9 +449,9 @@ async fn t3_a_stalled_copy_leaves_the_tool_out_and_the_next_tool_arrives() {
     let stalled = fixture.home.join(".cargo/bin/tool");
     let size = usize::try_from(STALLED_BYTES).expect("the size of the file fits in a memory");
     fs::write(&stalled, vec![0_u8; size]).expect("write the tool");
-    // The copy waits longer than the deadline of its part, and less than the
-    // backstop of the build: the part is given up on, and the copy goes on.
-    let held = Held::of(&stalled, Duration::from_secs(3));
+    // Hold the copy strictly until `held.release()` below (far above
+    // `part_deadline` and its 2x backstop) so the gate never races a timer.
+    let held = Held::of(&stalled, Duration::from_secs(60));
     let root = fixture.root.clone();
     let host = Arc::clone(&fixture.host);
     let setup = tokio::spawn(async move { host.setup(None).await });
@@ -438,7 +486,7 @@ async fn t3_a_stalled_copy_leaves_the_tool_out_and_the_next_tool_arrives() {
     assert!(
         notes
             .iter()
-            .any(|note| note.contains("rust") && note.contains("not read within 2 s")),
+            .any(|note| note.contains("rust") && note.contains("not copied within 2 s")),
         "{notes:?}"
     );
     // The tool that comes after it arrives.
@@ -580,8 +628,13 @@ async fn t2_a_create_waiting_for_a_build_gives_up_within_its_budget() {
         "no instance of the refused create is written"
     );
 
-    setup.abort();
-    let _ = setup.await;
+    assert!(
+        !setup.is_finished(),
+        "prepare gave up while setup was still gated"
+    );
+    fixture.release();
+    let ready = setup.await.expect("setup joins").expect("setup completes");
+    assert_eq!(ready.state, SandboxSetupState::Ready, "{ready:?}");
 }
 
 /// T15: the status of a host about to start a session waits for no other
@@ -608,8 +661,13 @@ async fn t15_a_status_for_a_launch_gives_up_within_its_budget() {
     assert_eq!(error.code, "sandbox_unavailable", "{error:?}");
     assert!(error.msg.contains("the sandbox turn lock"), "{}", error.msg);
 
-    setup.abort();
-    let _ = setup.await;
+    assert!(
+        !setup.is_finished(),
+        "status_for_launch gave up while setup was still gated"
+    );
+    fixture.release();
+    let ready = setup.await.expect("setup joins").expect("setup completes");
+    assert_eq!(ready.state, SandboxSetupState::Ready, "{ready:?}");
 }
 
 /// T5: a request the provider never answers is given up on once the budget of
@@ -711,6 +769,77 @@ async fn a_tool_that_spends_the_share_leaves_the_reserve_for_the_instance() {
     );
 }
 
+/// An extra project-pinned Rust toolchain built during `prepare` is named
+/// `rust-pinned-<digest>.ext4`, so a subsequent `status` does not ask the owner
+/// to run `pohunek sandbox setup` (which cannot build or clear pinned disks).
+#[tokio::test]
+async fn pinned_toolchain_disk_does_not_ask_for_setup_after_prepare() {
+    let fixture = Fixture::new(Provider::Answering, Duration::from_secs(10));
+    let toolchains = fixture.home.join(".rustup/toolchains");
+    write(
+        &toolchains.join("1.84.0-x86_64-unknown-linux-gnu/bin/rustc"),
+        "default rustc",
+    );
+    write(
+        &toolchains.join("1.80.0-x86_64-unknown-linux-gnu/bin/rustc"),
+        "pinned rustc",
+    );
+    write(
+        &fixture.home.join(".rustup/settings.toml"),
+        "default_toolchain = \"1.84.0-x86_64-unknown-linux-gnu\"\n",
+    );
+    let ready = fixture.host.setup(None).await.expect("setup");
+    assert_eq!(ready.state, SandboxSetupState::Ready, "{ready:?}");
+
+    let git = host_git(&fixture.root);
+    let repository = fixture.root.join("repository");
+    repository_with_one_commit(&git, &repository);
+    fs::write(
+        repository.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.80.0\"\n",
+    )
+    .expect("write rust-toolchain.toml");
+    run_git(&git, &repository, &["add", "rust-toolchain.toml"]);
+    run_git(
+        &git,
+        &repository,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "pin rust",
+        ],
+    );
+
+    let prepared = fixture
+        .host
+        .prepare("s-01PINNED", &work_of(&git, &repository), None)
+        .await
+        .expect("prepare with pinned toolchain");
+    assert!(prepared.notes.is_empty(), "{:?}", prepared.notes);
+    assert!(
+        disk(&fixture.root, "rust-pinned").is_some(),
+        "expected rust-pinned disk in {:?}",
+        tools(&fixture.root)
+    );
+
+    let status = fixture.host.status().await.expect("status");
+    assert!(
+        status
+            .tools_left_out
+            .iter()
+            .all(|note| !note.contains("not checked") && !note.contains("sandbox setup")),
+        "{:?}",
+        status.tools_left_out
+    );
+}
+
 /// Supervisor script that records every staged file path inside each `seed`
 /// request's staging tree before reporting success.
 fn recording_supervisor_script(root: &Path) -> PathBuf {
@@ -747,9 +876,7 @@ esac
 "#,
         log = log.display()
     );
-    fs::write(&script, body).expect("write recording supervisor");
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
-        .expect("make recording supervisor executable");
+    pohunek_test_support::fs::write_executable(&script, body).expect("write recording supervisor");
     script
 }
 

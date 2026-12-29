@@ -85,7 +85,7 @@ pub(crate) use hook_gate::{
 pub(crate) use hook_review::{
     hook_places, LazyFetch, Object as RepositoryObject, RepositoryReader,
 };
-pub(crate) use remote::{branch_holder, note_backup, Holder};
+pub(crate) use remote::{bare_git_dir, branch_holder, note_backup, Holder};
 use remote::{create_remote_worktree, plan_remote_branch, verify_start, RemotePlan};
 pub(crate) use removal::{HeldCheckout, PruneClaim, PruneRequest, RemovalLimit, RemoveOne};
 pub(crate) use repo_hook_permission::shell_word;

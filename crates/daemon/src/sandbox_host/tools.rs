@@ -232,6 +232,22 @@ pub(super) struct Source {
     /// Whether this disk carries an agent program (applies credential and
     /// `.env` exclusions across the walk).
     program_walk: bool,
+    /// Whether this disk carries a project-pinned toolchain that `setup` never
+    /// builds or probes.
+    pinned: bool,
+}
+
+impl Source {
+    /// The file-name prefix of this source's disk. Pinned toolchain disks use
+    /// `rust-pinned` so `status` and `prune` distinguish them from the default
+    /// `rust` disk that `setup` builds and probes.
+    fn disk_name(&self) -> &'static str {
+        if self.pinned {
+            "rust-pinned"
+        } else {
+            self.name
+        }
+    }
 }
 
 /// A folder of `[sandbox] read`, or a part of one, in a folder of a source. It
@@ -445,6 +461,7 @@ fn add_folders(found: &mut Vec<Source>, mut folders: Vec<PathBuf>) {
         added: Vec::new(),
         bins: Vec::new(),
         program_walk: false,
+        pinned: false,
     };
     for folder in folders {
         let holding = tops
@@ -595,7 +612,27 @@ fn plain(
         added: Vec::new(),
         bins,
         program_walk: false,
+        pinned: false,
     })
+}
+
+/// The toolchain folders under `rustup/toolchains` matching any name in
+/// `wanted` (exact or followed by a target triple).
+fn matching_toolchains(rustup: &Path, wanted: &[&str]) -> Vec<PathBuf> {
+    children(&rustup.join("toolchains"))
+        .into_iter()
+        .filter(|name| {
+            wanted.iter().any(|wanted| {
+                name == wanted
+                    // A target triple follows, not a date.
+                    || name
+                        .strip_prefix(wanted)
+                        .and_then(|rest| rest.strip_prefix('-'))
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic()))
+            })
+        })
+        .map(|name| Path::new("toolchains").join(name))
+        .collect()
 }
 
 /// The default toolchain and the one the project pins, and cargo's programs.
@@ -614,21 +651,11 @@ fn rust(home: &Path, pinned: Option<&str>) -> Option<Source> {
             )
         })
     });
-    let wanted: Vec<&str> = default.as_deref().into_iter().chain(pinned).collect();
-    let mut toolchains: Vec<PathBuf> = children(&rustup.join("toolchains"))
-        .into_iter()
-        .filter(|name| {
-            wanted.iter().any(|wanted| {
-                name == wanted
-                    // A target triple follows, not a date.
-                    || name
-                        .strip_prefix(wanted)
-                        .and_then(|rest| rest.strip_prefix('-'))
-                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphabetic()))
-            })
-        })
-        .map(|name| Path::new("toolchains").join(name))
-        .collect();
+    let default_only: Vec<&str> = default.as_deref().into_iter().collect();
+    let default_toolchains = matching_toolchains(&rustup, &default_only);
+    let wanted: Vec<&str> = default_only.into_iter().chain(pinned).collect();
+    let mut toolchains = matching_toolchains(&rustup, &wanted);
+    let has_pinned_extra = toolchains.len() > default_toolchains.len();
     let cargo = home.join(".cargo");
     let mut folders = Vec::new();
     let mut bins = Vec::new();
@@ -646,6 +673,7 @@ fn rust(home: &Path, pinned: Option<&str>) -> Option<Source> {
         added: Vec::new(),
         bins,
         program_walk: false,
+        pinned: has_pinned_extra,
     })
 }
 
@@ -678,6 +706,7 @@ fn node(home: &Path) -> Option<Source> {
         folders: vec![(nvm, vec![entry])],
         added: Vec::new(),
         program_walk: false,
+        pinned: false,
     })
 }
 
@@ -710,6 +739,7 @@ fn uv(home: &Path) -> Option<Source> {
             added: Vec::new(),
             bins: Vec::new(),
             program_walk: false,
+            pinned: false,
         });
         source.bins.push(bin.clone());
         source.folders.push((bin, entries));
@@ -1740,6 +1770,22 @@ impl SandboxHost {
         notes: &mut Vec<String>,
         budget: Option<Budget>,
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ProtocolError> {
+        self.added_folders_with(notes, budget, |wait| self.look_at_read(wait))
+            .await
+    }
+
+    /// [`Self::added_folders`] parameterized by the lookup function so tests
+    /// can verify the deadline passed to `look_at_read` on virtual time.
+    async fn added_folders_with<F, Fut>(
+        &self,
+        notes: &mut Vec<String>,
+        budget: Option<Budget>,
+        look: F,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), ProtocolError>
+    where
+        F: FnOnce(Duration) -> Fut,
+        Fut: std::future::Future<Output = Vec<(PathBuf, Found)>>,
+    {
         let allowed = self.part_limit(budget);
         let mut folders = Vec::new();
         let mut below = Vec::new();
@@ -1752,8 +1798,9 @@ impl SandboxHost {
             }
             return Ok((folders, below));
         }
-        let wait = backstop_limit(budget, allowed);
-        for (named, found) in self.look_at_read(wait).await {
+        // `look_at_read` has no inner cooperative deadline, so pass `allowed`
+        // directly instead of `backstop_limit` (which would double `part_deadline`).
+        for (named, found) in look(allowed).await {
             match found {
                 Found::Folder(folder, places) => {
                     folders.push(folder);
@@ -1928,7 +1975,7 @@ impl SandboxHost {
                 return None;
             }
             let planned = Planned::of(source, &parts);
-            let disk = directory.join(format!("{}-{}.ext4", source.name, planned.digest));
+            let disk = directory.join(format!("{}-{}.ext4", source.disk_name(), planned.digest));
             let mounts = planned.mounts.clone();
             let failure = if disk.is_file() {
                 None
@@ -1996,7 +2043,7 @@ impl SandboxHost {
             return Err((too_large, reason));
         }
         let number = self.staged.fetch_add(1, Ordering::Relaxed);
-        let stem = format!("{}-{}", source.name, planned.digest);
+        let stem = format!("{}-{}", source.disk_name(), planned.digest);
         let mut staged =
             Staged(directory.join(format!("{stem}{TREE}{}-{number}", std::process::id())));
         let folders = Arc::new(planned.folders);
@@ -2193,6 +2240,7 @@ pub(super) fn resolve_program_layout(
                 added: Vec::new(),
                 bins,
                 program_walk: true,
+                pinned: false,
             },
             exec_guest,
         ));
@@ -2599,5 +2647,89 @@ fn entries(directory: &Path) -> io::Result<Vec<PathBuf>> {
         Ok(entries) => entries.map(|entry| Ok(entry?.path())).collect(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_marks_only_extra_pinned_toolchain_as_pinned_disk() {
+        let dir = pohunek_test_support::tempdir().expect("tempdir");
+        let home = dir.path();
+        let toolchains = home.join(".rustup/toolchains");
+        fs::create_dir_all(toolchains.join("1.84.0-x86_64-unknown-linux-gnu"))
+            .expect("create default toolchain");
+        fs::create_dir_all(toolchains.join("1.80.0-x86_64-unknown-linux-gnu"))
+            .expect("create pinned toolchain");
+        fs::write(
+            home.join(".rustup/settings.toml"),
+            "default_toolchain = \"1.84.0-x86_64-unknown-linux-gnu\"\n",
+        )
+        .expect("write settings");
+
+        let default = rust(home, None).expect("default rust source");
+        assert!(!default.pinned);
+        assert_eq!(default.disk_name(), "rust");
+
+        let same_pin = rust(home, Some("1.84.0")).expect("same pin rust source");
+        assert!(!same_pin.pinned);
+        assert_eq!(same_pin.disk_name(), "rust");
+
+        let extra_pin = rust(home, Some("1.80.0")).expect("extra pin rust source");
+        assert!(extra_pin.pinned);
+        assert_eq!(extra_pin.disk_name(), "rust-pinned");
+        assert_eq!(extra_pin.name, "rust");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn added_folders_waits_one_part_deadline_not_backstop() {
+        let dir = pohunek_test_support::tempdir().expect("tempdir");
+        let stalled = dir.path().join("stalled");
+        let host = SandboxHost::new(super::super::SandboxHostConfig {
+            directory: dir.path().join("sandbox"),
+            supervisor: dir.path().join("supervisor"),
+            guest: dir.path().join("guest"),
+            machine: super::super::MachineSize {
+                cpus: 1,
+                memory_mib: 512,
+                disk_mib: 256,
+            },
+            idle_export_interval: Duration::from_mins(10),
+            home: dir.path().join("home"),
+            read: vec![stalled.clone()],
+            create_budget: Duration::from_secs(60),
+            part_deadline: Duration::from_secs(10),
+            tool_spare_bytes: TOOL_SPARE_BYTES,
+            host_root: dir.path().to_path_buf(),
+            network: pohunek_sandbox::egress::Policy::default(),
+            config_error: None,
+        });
+        let budget = host.start_budget();
+        let start = tokio::time::Instant::now();
+        let mut notes = Vec::new();
+        let result = host
+            .added_folders_with(&mut notes, Some(budget), |wait| {
+                let stalled = stalled.clone();
+                async move {
+                    tokio::time::sleep(wait).await;
+                    vec![(stalled, Found::Unanswered)]
+                }
+            })
+            .await
+            .expect("added_folders_with");
+        assert_eq!(
+            tokio::time::Instant::now().duration_since(start),
+            Duration::from_secs(10)
+        );
+        assert_eq!(result, (Vec::new(), Vec::new()));
+        assert_eq!(
+            notes,
+            vec![format!(
+                "`[sandbox] read` names {}, which is left out: it was not read within 10 s",
+                stalled.display()
+            )]
+        );
     }
 }

@@ -721,8 +721,6 @@ fn k9_succeeds_with_note_when_recording_taken_fails() {
 
 #[test]
 fn k10_never_runs_owner_hooks_including_reference_transaction() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let tmp = pohunek_test_support::tempdir().expect("temp dir");
     let (owner, results, base, c, s) = taken_pair(tmp.path());
 
@@ -733,7 +731,7 @@ fn k10_never_runs_owner_hooks_including_reference_transaction() {
     // A hook of the owner would leave a mark and refuse the update.
     let mark = owner.join("hook-ran");
     let hook = owner.join(".git/hooks/reference-transaction");
-    std::fs::write(
+    pohunek_test_support::fs::write_executable(
         &hook,
         format!(
             "#!/bin/sh\ntouch '{}'\nexit 1\n",
@@ -741,8 +739,6 @@ fn k10_never_runs_owner_hooks_including_reference_transaction() {
         ),
     )
     .expect("the hook is written");
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
-        .expect("the hook is executable");
 
     let take = take_of(
         &owner,
@@ -765,13 +761,11 @@ fn k10_never_runs_owner_hooks_including_reference_transaction() {
 /// A `git` that runs every command under `safe.bareRepository=explicit`, which
 /// opens a bare repository only where it is named as one.
 fn git_that_names_bare_repositories(directory: &Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let git = crate::agent::trusted_program("git", &crate::runtime::SearchPath::process())
         .expect("git resolves");
     std::fs::create_dir_all(directory).expect("the wrapper directory");
     let wrapper = directory.join("git");
-    std::fs::write(
+    pohunek_test_support::fs::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\nexec {} -c safe.bareRepository=explicit \"$@\"\n",
@@ -779,8 +773,6 @@ fn git_that_names_bare_repositories(directory: &Path) -> std::path::PathBuf {
         ),
     )
     .expect("the wrapper is written");
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-        .expect("the wrapper is executable");
     wrapper
 }
 

@@ -9932,11 +9932,11 @@ fn validate_new_params(params: &SessionNewParams) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// The durable intent of a `session.new` (RFC section 14, phase 2): a
-/// `create/preparing` record with no worker generation, written before the
-/// target is bound so that a worktree the create binds is reachable from a
-/// record; reconciliation of a record that names no generation proves
-/// nothing was launched and compensates it.
+/// Durable intent of a `session.new` (RFC section 14, phase 2): a
+/// `create/preparing` record with no worker generation, written before target
+/// binding so any bound worktree is reachable and reconciliation can prove
+/// nothing launched and compensate it. The launch directory is provisional
+/// until [`SessionRegistry::run_pty_registration`] replaces the intent.
 ///
 /// # Errors
 ///
