@@ -57,7 +57,10 @@ pub(super) struct Entries {
 /// silently. A file that vanished since enumeration is skipped as retired.
 /// A valid `.<label>.retirement` of a worker of `namespace` is listed in
 /// [`Entries::pending_retirement`]; a corrupt, mismatched, oversized, or
-/// unsafe one is listed in [`Entries::rejected`].
+/// unsafe one is listed in [`Entries::rejected`]. Any worker whose
+/// `<label>.plist` or `.<label>.retirement` is rejected is excluded from both
+/// [`Entries::candidates`] and [`Entries::pending_retirement`] so discovery
+/// skips it instead of failing inside `inspect`.
 /// A set-aside name of a worker of `namespace` is listed in
 /// [`Entries::set_aside`] when `names` lacks that worker's `<label>.plist`;
 /// otherwise the definition stands for the job and the set-aside file is
@@ -74,6 +77,7 @@ pub(super) fn classify(
     operation: &'static str,
 ) -> Result<Entries, Error> {
     let mut entries = Entries::default();
+    let mut rejected_keys = HashSet::new();
     let listed: HashSet<&OsStr> = names.iter().map(OsString::as_os_str).collect();
     for name in names {
         let Some(name) = name.to_str() else {
@@ -92,7 +96,10 @@ pub(super) fn classify(
                 match classify_record(directory, label, operation)? {
                     RecordCheck::Valid => entries.pending_retirement.push(key),
                     RecordCheck::Missing => {}
-                    RecordCheck::Rejected => entries.rejected.push(name.to_owned()),
+                    RecordCheck::Rejected => {
+                        rejected_keys.insert(key);
+                        entries.rejected.push(name.to_owned());
+                    }
                 }
             }
             continue;
@@ -106,7 +113,10 @@ pub(super) fn classify(
         match directory.read_file(name, DEFINITION_MODE, MAX_DEFINITION_BYTES) {
             Ok(bytes) => match plist::parse(&bytes) {
                 Ok(stored) if stored.label == label => entries.candidates.push(key),
-                Ok(_) | Err(_) => entries.rejected.push(name.to_owned()),
+                Ok(_) | Err(_) => {
+                    rejected_keys.insert(key);
+                    entries.rejected.push(name.to_owned());
+                }
             },
             // Retired between enumeration and read.
             Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {}
@@ -118,9 +128,20 @@ pub(super) fn classify(
                 | FsError::UnsafeAcl { .. }
                 | FsError::UnsafeLinkCount { .. }
                 | FsError::FileTooLarge { .. },
-            ) => entries.rejected.push(name.to_owned()),
+            ) => {
+                rejected_keys.insert(key);
+                entries.rejected.push(name.to_owned());
+            }
             Err(error) => return Err(fs_error(operation)(error)),
         }
+    }
+    if !rejected_keys.is_empty() {
+        entries
+            .candidates
+            .retain(|key| !rejected_keys.contains(key));
+        entries
+            .pending_retirement
+            .retain(|key| !rejected_keys.contains(key));
     }
     Ok(entries)
 }
@@ -531,5 +552,53 @@ mod tests {
         )
         .expect("vanished record is skipped");
         assert_eq!(vanished_entries, Entries::default());
+    }
+
+    #[test]
+    fn rejected_record_or_plist_excludes_its_key_from_candidates_and_pending() {
+        use super::super::retirement::record_name;
+
+        let fixture = Fixture::new();
+        let healthy = fixture.label("s-1");
+        fixture.plant(&format!("{healthy}.plist"), &document(&healthy), 0o600);
+
+        let corrupt_record = fixture.label("s-2");
+        fixture.plant(
+            &format!("{corrupt_record}.plist"),
+            &document(&corrupt_record),
+            0o600,
+        );
+        fixture.plant(&record_name(&corrupt_record), b"corrupt\n", 0o600);
+
+        let unsafe_record = fixture.label("s-3");
+        fixture.plant(
+            &format!("{unsafe_record}.plist"),
+            &document(&unsafe_record),
+            0o600,
+        );
+        fixture.plant(
+            &record_name(&unsafe_record),
+            &retirement_doc(&unsafe_record),
+            0o644,
+        );
+
+        let corrupt_plist = fixture.label("s-4");
+        fixture.plant(&format!("{corrupt_plist}.plist"), b"not a plist", 0o600);
+        fixture.plant(
+            &record_name(&corrupt_plist),
+            &retirement_doc(&corrupt_plist),
+            0o600,
+        );
+
+        let entries = fixture.classify();
+        assert_eq!(entries.candidates, vec![key("s-1")]);
+        assert!(entries.pending_retirement.is_empty());
+        let mut expected = vec![
+            record_name(&corrupt_record),
+            record_name(&unsafe_record),
+            format!("{corrupt_plist}.plist"),
+        ];
+        expected.sort();
+        assert_eq!(entries.rejected, expected);
     }
 }

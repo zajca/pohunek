@@ -38,6 +38,8 @@ plist.workspace = true
 plist.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# `test-util` provides the paused clock for deterministic timer tests.
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]

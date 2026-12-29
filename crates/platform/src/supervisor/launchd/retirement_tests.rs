@@ -254,27 +254,45 @@ fn loaded_then_absent_script(marker: &Path) -> String {
     )
 }
 
-#[tokio::test]
+fn assert_pending_in_discovery(fixture: &Fixture) {
+    let namespace = Namespace::parse(NAMESPACE).expect("valid namespace");
+    let expected_key = WorkerKey::new("s-2924", "abcd2345").expect("valid worker key");
+    let names = fixture.directory.entry_names().expect("entry names");
+    let entries = discovery::classify(&fixture.directory, &names, &namespace, "discover")
+        .expect("discovery classifies");
+    assert_eq!(entries.candidates, vec![expected_key.clone()]);
+    assert_eq!(entries.pending_retirement, vec![expected_key]);
+    assert!(entries.rejected.is_empty());
+}
+
+fn minimal_plist(label: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+         <key>Label</key><string>{label}</string>\
+         <key>ProgramArguments</key><array><string>/bin/sh</string></array>\
+         <key>ExitTimeOut</key><integer>1</integer></dict></plist>"
+    )
+}
+
+#[tokio::test(start_paused = true)]
 async fn r1_interrupted_after_bootout_before_sigkill_finishes_on_second_retire() {
     let fixture = Fixture::new();
     let main = fixture.control.spawn(4_110, 110, Behaviour::ExitOnTerm);
     let survivor = fixture.control.spawn(4_111, 111, Behaviour::ExitOnKill);
-    let plist_name = format!("{LABEL}.plist");
-    let plist_bytes = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
-         <key>Label</key><string>{LABEL}</string>\
-         <key>ProgramArguments</key><array><string>/bin/sh</string></array>\
-         <key>ExitTimeOut</key><integer>1</integer></dict></plist>"
+    let plist_path = fixture.plant_raw(
+        &format!("{LABEL}.plist"),
+        minimal_plist(LABEL).as_bytes(),
+        RETIREMENT_MODE,
     );
-    let plist_path = fixture.plant_raw(&plist_name, plist_bytes.as_bytes(), RETIREMENT_MODE);
     let bootout_marker = fixture.path.join(".bootout-unloaded");
     let term_sent = Arc::new(tokio::sync::Notify::new());
     fixture
         .control
         .notify_on_signal(survivor.pid, Signal::TERM, Arc::clone(&term_sent));
 
-    // Step 1 persists the record, finishes `bootout`, sends `SIGTERM`, and is
-    // cancelled at the first sleep before escalating to `SIGKILL`.
+    // Pause auto-advance while real `/bin/sh` subprocesses run inside `unload`
+    // so `end_group` cannot race past `SIGTERM` to `SIGKILL` under load.
+    let inhibitor = pohunek_test_support::time::AutoAdvanceInhibitor::new();
     let first_script = loaded_then_absent_script(&bootout_marker);
     let first_launchctl = launchctl(&first_script);
     let first_retire = retirement::end_job(
@@ -288,44 +306,37 @@ async fn r1_interrupted_after_bootout_before_sigkill_finishes_on_second_retire()
         &fixture.control,
         || async { Ok(vec![main, survivor]) },
     );
-    let interrupted = tokio::select! {
+    tokio::select! {
         result = first_retire => panic!("first retire should have been cancelled: {result:?}"),
-        () = term_sent.notified() => true,
-    };
-    assert!(interrupted);
+        () = term_sent.notified() => {}
+    }
     assert!(bootout_marker.exists(), "bootout must have completed");
     assert!(
         fixture.record_path().exists(),
-        "durable record must survive interruption after bootout"
+        "durable record must survive interruption"
     );
     assert!(
         plist_path.exists(),
-        "definition plist must remain on disk after interruption"
+        "definition plist must survive interruption"
     );
     assert!(!fixture.control.is_pid_alive(main.pid));
-    assert!(
-        fixture.control.is_pid_alive(survivor.pid),
-        "SIGTERM-ignoring survivor must still be alive before SIGKILL"
-    );
+    assert!(fixture.control.is_pid_alive(survivor.pid));
     assert_eq!(
         fixture.control.signals_for(survivor.pid),
         vec![Signal::TERM]
     );
+    assert_pending_in_discovery(&fixture);
 
-    // Discovery sees the pending retirement record without rejecting it.
-    let namespace = Namespace::parse(NAMESPACE).expect("valid namespace");
-    let expected_key = WorkerKey::new("s-2924", "abcd2345").expect("valid worker key");
-    let names = fixture.directory.entry_names().expect("entry names");
-    let entries = discovery::classify(&fixture.directory, &names, &namespace, "discover")
-        .expect("discovery classifies");
-    assert_eq!(entries.candidates, vec![expected_key.clone()]);
-    assert_eq!(entries.pending_retirement, vec![expected_key]);
-    assert!(entries.rejected.is_empty());
-
-    // Step 2 resumes against the now-absent label, escalates the survivor to
-    // `SIGKILL`, and removes the durable record.
-    let outcome = retirement::end_job(
-        &launchctl(absent_launchctl_script()),
+    // Step 2 resumes against the now-absent label. Keep the clock frozen while
+    // `unload` spawns `/bin/sh`, then release so virtual time advances through
+    // the persisted `exit_timeout_ms` to `SIGKILL`.
+    let second_term = Arc::new(tokio::sync::Notify::new());
+    fixture
+        .control
+        .notify_on_signal(survivor.pid, Signal::TERM, Arc::clone(&second_term));
+    let second_launchctl = launchctl(absent_launchctl_script());
+    let mut second_retire = std::pin::pin!(retirement::end_job(
+        &second_launchctl,
         DOMAIN,
         "retire",
         Some(&fixture.directory),
@@ -334,9 +345,15 @@ async fn r1_interrupted_after_bootout_before_sigkill_finishes_on_second_retire()
         TEST_TIMING,
         &fixture.control,
         || async { panic!("capture must not run without a stored definition") },
-    )
-    .await
-    .expect("second retire finishes survivor");
+    ));
+    tokio::select! {
+        result = &mut second_retire => panic!("second retire finished before SIGTERM: {result:?}"),
+        () = second_term.notified() => {}
+    }
+    inhibitor.release().await;
+    let outcome = second_retire
+        .await
+        .expect("second retire finishes survivor");
     assert_eq!(
         outcome,
         EndOutcome {
@@ -345,11 +362,7 @@ async fn r1_interrupted_after_bootout_before_sigkill_finishes_on_second_retire()
         }
     );
     assert!(!fixture.control.is_pid_alive(survivor.pid));
-    assert_eq!(
-        fixture.control.signals_for(main.pid),
-        vec![Signal::TERM],
-        "already-exited main process must not be signalled again"
-    );
+    assert_eq!(fixture.control.signals_for(main.pid), vec![Signal::TERM]);
     assert_eq!(
         fixture.control.signals_for(survivor.pid),
         vec![Signal::TERM, Signal::TERM, Signal::KILL]

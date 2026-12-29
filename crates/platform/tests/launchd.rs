@@ -414,24 +414,36 @@ async fn assert_stopping_and_refused(
     ));
 }
 
-async fn assert_corrupt_record_fails_closed(fixture: &Fixture, key: &WorkerKey) {
+async fn assert_rejected_record_case(
+    fixture: &Fixture,
+    key: &WorkerKey,
+    healthy_id: &ServiceId,
+    body: &str,
+    mode: u32,
+    expect_operation_error: bool,
+) {
     let id = key.service_id();
     let definition = fixture.worker(key, SLEEPING_WORKER, Duration::from_secs(5));
-    let record = write_retirement_record(fixture, key, "not a retirement record\n");
-    assert!(matches!(
-        fixture.supervisor.inspect(&id).await,
-        Err(Error::InvalidData {
-            operation: "inspect",
-            ..
-        })
-    ));
-    assert!(matches!(
-        fixture.supervisor.start(&id, &definition).await,
-        Err(Error::InvalidData {
-            operation: "start",
-            ..
-        })
-    ));
+    let record = write_retirement_record(fixture, key, body);
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(mode)).expect("record mode");
+    let check_err = |result: Result<(), Error>, op: &'static str| match result {
+        Err(Error::Operation { operation, .. }) if expect_operation_error => {
+            assert_eq!(operation, op);
+        }
+        Err(Error::InvalidData { operation, .. }) if !expect_operation_error => {
+            assert_eq!(operation, op);
+        }
+        other => panic!("unexpected result for {op} (mode {mode:#o}): {other:?}"),
+    };
+    check_err(fixture.supervisor.inspect(&id).await.map(|_| ()), "inspect");
+    check_err(fixture.supervisor.start(&id, &definition).await, "start");
+    let discovered = fixture
+        .supervisor
+        .discover()
+        .await
+        .expect("lenient discovery skips rejected record and returns healthy worker");
+    assert!(discovered.iter().any(|obs| obs.id == *healthy_id));
+    assert!(discovered.iter().all(|obs| obs.id != id));
     assert!(matches!(
         fixture.supervisor.discover_strict().await,
         Err(Error::InvalidData {
@@ -439,15 +451,52 @@ async fn assert_corrupt_record_fails_closed(fixture: &Fixture, key: &WorkerKey) 
             ..
         })
     ));
-    assert!(matches!(
-        fixture.supervisor.retire(&id).await,
-        Err(Error::InvalidData {
-            operation: "retire",
-            ..
-        })
-    ));
-    assert!(record.exists(), "corrupt record stays in place");
-    std::fs::remove_file(&record).expect("cleanup corrupt record");
+    check_err(fixture.supervisor.retire(&id).await, "retire");
+    assert!(record.exists(), "rejected record stays in place");
+    std::fs::remove_file(&record).expect("cleanup rejected record");
+}
+
+async fn assert_corrupt_record_fails_closed(fixture: &Fixture, key: &WorkerKey) {
+    let healthy = self::key("s-2924", "aaaa2345");
+    let healthy_id = healthy.service_id();
+    let healthy_def = fixture.worker(&healthy, SLEEPING_WORKER, Duration::from_secs(5));
+    fixture
+        .supervisor
+        .start(&healthy_id, &healthy_def)
+        .await
+        .expect("healthy worker starts");
+    wait_for(|| fixture.supervisor.inspect(&healthy_id), running).await;
+
+    // Plant a valid `<label>.plist` alongside each rejected retirement record
+    // so discovery must exclude the key rather than aborting inside `inspect`.
+    let label = fixture.namespace.worker_label(key);
+    let plist_path = fixture.definition_path(key);
+    std::fs::write(&plist_path, plist_document(&label, &["/bin/sleep", "600"]))
+        .expect("valid plist written");
+    std::fs::set_permissions(&plist_path, std::fs::Permissions::from_mode(0o600))
+        .expect("private plist");
+
+    assert_rejected_record_case(
+        fixture,
+        key,
+        &healthy_id,
+        "not a retirement record\n",
+        0o600,
+        false,
+    )
+    .await;
+    let valid_body = format!(
+        "pohunek-launchd-retirement 1\nlabel {label}\nexit_timeout_ms 2000\nmember 42 100\n"
+    );
+    assert_rejected_record_case(fixture, key, &healthy_id, &valid_body, 0o644, true).await;
+
+    assert!(plist_path.exists(), "plist stays in place");
+    std::fs::remove_file(&plist_path).expect("cleanup valid plist");
+    fixture
+        .supervisor
+        .retire(&healthy_id)
+        .await
+        .expect("healthy worker retires");
 }
 
 #[tokio::test]
@@ -585,7 +634,18 @@ async fn wait_for_ready_child(
 async fn wait_until_absent(target: &str, label: &str) {
     let description = format!("bootout to unload {label}");
     wait::wait_until(&description, || async {
-        (launchctl(&["print", target]).code() == Some(113)).then_some(())
+        let status = tokio::process::Command::new("/bin/launchctl")
+            .env_clear()
+            .current_dir("/")
+            .args(["print", target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await
+            .expect("launchctl runs");
+        (status.code() == Some(113)).then_some(())
     })
     .await;
 }
@@ -606,7 +666,10 @@ async fn interrupted_retire_after_bootout_stays_stopping_until_next_retire_kills
         ready.display(),
         ready.display()
     );
-    let exit_timeout = Duration::from_secs(4);
+    // Generous margin so `first retire` cannot race `wait_until_absent` on a
+    // loaded CI runner; the first retire exits `bootout` immediately on
+    // `SIGTERM`, so only the second retire waits this span.
+    let exit_timeout = Duration::from_secs(15);
     let definition = fixture.worker(&key, &script, exit_timeout);
     fixture
         .supervisor
