@@ -17,8 +17,6 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 use nix::unistd::Pid;
-use rustix::io::Errno as RustixErrno;
-use rustix::process::{pidfd_open, pidfd_send_signal, Pid as RustixPid, PidfdFlags, Signal};
 
 use super::OpenedFile;
 
@@ -68,14 +66,9 @@ impl RunningJail {
         // Signal the pinned inner PID 1 first so the kernel zaps the jail's
         // whole PID namespace even if outer bwrap is still in startup before
         // inner bwrap armed PR_SET_PDEATHSIG.
-        let inner = self.inner.as_ref().map_or(Ok(()), |pidfd| {
-            match pidfd_send_signal(pidfd, Signal::KILL) {
-                Ok(()) | Err(RustixErrno::SRCH) => Ok(()),
-                Err(error) => Err(io::Error::from(error)),
-            }
-        });
-        let outer = self.child.kill();
-        inner.and(outer)
+        let inner_killed = inner::kill(self.inner.as_ref());
+        let outer_killed = self.child.kill();
+        inner_killed.and(outer_killed)
     }
 
     /// Attempts to collect the exit status of the outer bubblewrap process
@@ -219,10 +212,10 @@ fn verify_and_release(
             drop(release);
             return Ok(RunningJail { child, inner: None });
         };
-        let inner = pin_child(child.id(), process);
+        let inner = inner::pin(child.id(), process);
         if let Err(error) = release.write_all(b"g") {
             if error.kind() != io::ErrorKind::BrokenPipe {
-                kill_inner(inner.as_ref());
+                let _ = inner::kill(inner.as_ref());
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(error);
@@ -234,7 +227,7 @@ fn verify_and_release(
     let inner = held
         .as_ref()
         .ok()
-        .and_then(|process| pin_child(child.id(), *process));
+        .and_then(|process| inner::pin(child.id(), *process));
     let verified = held
         .as_ref()
         .map_err(|error| io::Error::new(error.kind(), error.to_string()))
@@ -254,7 +247,7 @@ fn verify_and_release(
             // Closing the release pipe lets bubblewrap go on, so both of its
             // processes are killed while it is still open. A process with a
             // pending SIGKILL runs no further instruction of its program.
-            kill_inner(inner.as_ref());
+            let _ = inner::kill(inner.as_ref());
             let _ = child.kill();
             let _ = child.wait();
             drop(release);
@@ -263,28 +256,62 @@ fn verify_and_release(
     }
 }
 
-/// Pins `inner_pid` with a pidfd after confirming `outer_pid` is its parent so
-/// a later signal cannot target a reused PID.
-fn pin_child(outer_pid: u32, inner_pid: Pid) -> Option<OwnedFd> {
-    let pid = RustixPid::from_raw(inner_pid.as_raw())?;
-    let pidfd = pidfd_open(pid, PidfdFlags::empty()).ok()?;
-    (parent_of(inner_pid) == Some(outer_pid)).then_some(pidfd)
+/// Pinning and killing bubblewrap's inner PID 1 monitor via a Linux pidfd.
+#[cfg(target_os = "linux")]
+mod inner {
+    use std::io;
+    use std::os::fd::OwnedFd;
+
+    use nix::unistd::Pid;
+    use rustix::io::Errno;
+    use rustix::process::{pidfd_open, pidfd_send_signal, Pid as RustixPid, PidfdFlags, Signal};
+
+    /// Pins `inner_pid` with a pidfd after confirming `outer_pid` is its parent
+    /// so a later signal cannot target a reused PID.
+    pub(super) fn pin(outer_pid: u32, inner_pid: Pid) -> Option<OwnedFd> {
+        let pid = RustixPid::from_raw(inner_pid.as_raw())?;
+        let pidfd = pidfd_open(pid, PidfdFlags::empty()).ok()?;
+        (parent_of(inner_pid) == Some(outer_pid)).then_some(pidfd)
+    }
+
+    fn parent_of(process: Pid) -> Option<u32> {
+        let status = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// Sends `SIGKILL` to the pinned inner monitor, ignoring `ESRCH`.
+    pub(super) fn kill(pidfd: Option<&OwnedFd>) -> io::Result<()> {
+        pidfd.map_or(Ok(()), |pidfd| {
+            match pidfd_send_signal(pidfd, Signal::KILL) {
+                Ok(()) | Err(Errno::SRCH) => Ok(()),
+                Err(error) => Err(io::Error::from(error)),
+            }
+        })
+    }
 }
 
-fn parent_of(process: Pid) -> Option<u32> {
-    let status = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("PPid:"))?
-        .trim()
-        .parse()
-        .ok()
-}
+#[cfg(not(target_os = "linux"))]
+mod inner {
+    use std::io;
+    use std::os::fd::OwnedFd;
 
-fn kill_inner(inner: Option<&OwnedFd>) {
-    if let Some(pidfd) = inner {
-        // Gone already is what this asks for.
-        let _ = pidfd_send_signal(pidfd, Signal::KILL);
+    use nix::unistd::Pid;
+
+    pub(super) fn pin(_outer_pid: u32, _inner_pid: Pid) -> Option<OwnedFd> {
+        None
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the signature of the Linux variant"
+    )]
+    pub(super) fn kill(_pidfd: Option<&OwnedFd>) -> io::Result<()> {
+        Ok(())
     }
 }
 
