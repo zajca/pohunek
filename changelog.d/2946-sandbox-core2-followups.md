@@ -1,0 +1,4 @@
+---
+kind: fixed
+---
+Bounded `session.diff` notes for very long omitted paths (shortening paths over 512 bytes, omitting the shell `git diff` command for shortened paths, and capping total JSON-escaped note bytes at 64 KiB) so responses stay within the 1 MiB control line limit. In `[sandbox] read`, excluded `.npmrc`, `.netrc`, `.pypirc`, `.git-credentials`, and `.docker/config.json` anywhere inside a named folder while allowing an ordinary top-level `credentials/` directory (keeping `uv/credentials/`, directories containing `credentials.toml`, and top-level `credentials` files excluded). Resolved symlinks before collapsing `..` in `leads_to_what_stays` notes, and updated `pohunek assistant --host <host>` to name the remote host in the `no_capable_agent` install step. ([#2946](https://github.com/zajca/pohunek/issues/2946))
