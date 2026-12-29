@@ -23,7 +23,7 @@ default = ["libghostty"]
 #
 # It also makes a registry that observes the real process table take the
 # shared host lock of unreadable-holder tests (`pohunek_test_support::host_lock`).
-test-util = ["dep:pohunek-test-support", "pohunek-host-state/test-util", "pohunek-native-session/test-util", "pohunek-daemon-store/test-util"]
+test-util = ["dep:pohunek-test-support", "pohunek-host-state/test-util", "pohunek-native-session/test-util", "pohunek-daemon-store/test-util", "pohunek-worker-protocol/sim", "pohunek-session-worker/test-util"]
 # The libghostty-vt screen model of the worker terminal snapshot (issue
 # #2538); forwarded so one feature switch controls the whole product.
 libghostty = ["pohunek-terminal/libghostty", "pohunek-session-worker/libghostty"]

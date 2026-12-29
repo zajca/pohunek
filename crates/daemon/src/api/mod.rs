@@ -2107,7 +2107,7 @@ mod tests {
 
     fn data_stream(stream: UnixStream) -> DataStream {
         DataStream {
-            stream,
+            stream: crate::runtime::WorkerStream::from(stream),
             version: Version::new(1).expect("version"),
             stream_id: StreamId::new("a-typed-error").expect("stream id"),
             worker_instance_id: WorkerInstanceId::new("runtime-typed-error").expect("runtime id"),

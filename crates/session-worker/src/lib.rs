@@ -34,6 +34,7 @@ mod master_writer;
 mod notification;
 mod output;
 mod placement;
+mod prefix_stream;
 mod probe;
 mod pty;
 mod query;

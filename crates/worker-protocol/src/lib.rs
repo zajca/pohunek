@@ -43,6 +43,8 @@ mod env;
 mod hook_schema;
 mod id;
 mod secret;
+#[cfg(feature = "sim")]
+pub mod sim;
 mod text;
 mod token;
 mod version;

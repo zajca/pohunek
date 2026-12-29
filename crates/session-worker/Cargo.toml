@@ -22,7 +22,7 @@ path = "src/main.rs"
 default = ["libghostty"]
 # Test-only seams of the worker server (M-TEST-UTIL); never enabled by a
 # release build.
-test-util = []
+test-util = ["pohunek-worker-protocol/sim"]
 # The libghostty-vt screen model of the worker terminal snapshot (issue
 # #2538); forwarded so one feature switch controls the whole product.
 libghostty = ["pohunek-terminal/libghostty"]

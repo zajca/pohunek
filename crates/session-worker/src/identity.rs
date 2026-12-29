@@ -181,6 +181,11 @@ pub(crate) struct PeerContext {
     /// they do not own set it to `false`, because there is no live process
     /// behind their synthetic identity to recheck.
     recheck_process: bool,
+    /// Keeps the peer end of a synthetic socket pair open for the lifetime of
+    /// the context so repeated simulated connections do not leak descriptors.
+    #[cfg(any(test, feature = "test-util"))]
+    #[expect(dead_code, reason = "held only for its Drop lifetime")]
+    keepalive: Option<std::os::unix::net::UnixStream>,
 }
 
 impl PeerContext {
@@ -209,6 +214,8 @@ impl PeerContext {
             binding,
             identity,
             recheck_process: true,
+            #[cfg(any(test, feature = "test-util"))]
+            keepalive: None,
         })
     }
 
@@ -267,6 +274,29 @@ impl PeerContext {
         }
     }
 
+    /// Builds a live context bound to the current process for simulated streams.
+    ///
+    /// Uses a private Unix socket pair so [`PeerContext::reverify`] continues
+    /// to check the kernel binding and process liveness without leaking
+    /// descriptors when the context drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerError::PeerIdentity`] if the socket pair cannot be
+    /// created or attested.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn for_own_process() -> Result<Self, WorkerError> {
+        let (accepted, client) =
+            std::os::unix::net::UnixStream::pair().map_err(|_error| WorkerError::PeerIdentity {
+                reason: RejectReason::PeerUnavailable,
+            })?;
+        let context = Self::capture(&accepted)?;
+        Ok(Self {
+            keepalive: Some(client),
+            ..context
+        })
+    }
+
     /// Builds a test context that still rechecks the operating-system record.
     ///
     /// Use this where the supplied identity names a real live process, so the
@@ -274,9 +304,10 @@ impl PeerContext {
     #[cfg(test)]
     pub(crate) fn for_test_live(identity: OsProcessIdentity) -> Self {
         let (context, client) = Self::for_test_live_with_client(identity);
-        // The peer end stays open so the kernel keeps attesting the pair.
-        std::mem::forget(client);
-        context
+        Self {
+            keepalive: Some(client),
+            ..context
+        }
     }
 
     /// Builds a live test context and returns the client end with it.
@@ -295,6 +326,7 @@ impl PeerContext {
                 binding: peer::Binding::capture(&accepted).expect("test peer binding"),
                 identity,
                 recheck_process: true,
+                keepalive: None,
             },
             client,
         )

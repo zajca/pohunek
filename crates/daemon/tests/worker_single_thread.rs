@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use pohunek_daemon::runtime::{
     DataStream, EnvironmentSource, SubprocessWorkerEnvironment, SubprocessWorkerLauncher,
+    WorkerReadHalf, WorkerWriteHalf,
 };
 use pohunek_daemon::session::{
     RedeemedRuntime, SessionRegistry, SessionRegistryConfig, ShellCommand,
@@ -39,7 +40,6 @@ use protocol::{
     AttachOwnership, AttachStreamFormat, SessionAttachParams, SessionId, SessionInputParams,
     SessionNewParams, SessionState, ENV_DAEMON_ID, ENV_SESSION_ID,
 };
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
 
 #[path = "../src/procwatch/readable_host.rs"]
@@ -204,7 +204,7 @@ fn thread_names(pid: u32) -> Vec<String> {
 
 /// Reads every frame of `reader` until the stream ends or `stop` is set,
 /// adding the output payload bytes to `bytes`.
-async fn drain(mut reader: OwnedReadHalf, bytes: Arc<AtomicU64>, mut stop: watch::Receiver<bool>) {
+async fn drain(mut reader: WorkerReadHalf, bytes: Arc<AtomicU64>, mut stop: watch::Receiver<bool>) {
     loop {
         tokio::select! {
             _ = stop.wait_for(|stopped| *stopped) => return,
@@ -230,7 +230,7 @@ struct AttachIdentity {
 }
 
 /// Splits an attach into its identity and its socket halves.
-fn split(data: DataStream) -> (AttachIdentity, OwnedReadHalf, OwnedWriteHalf) {
+fn split(data: DataStream) -> (AttachIdentity, WorkerReadHalf, WorkerWriteHalf) {
     let DataStream {
         stream,
         version,
@@ -254,7 +254,7 @@ fn split(data: DataStream) -> (AttachIdentity, OwnedReadHalf, OwnedWriteHalf) {
 ///
 /// The worker accepts only the next stream-scoped sequence, starting at 1.
 async fn send_input(
-    writer: &mut OwnedWriteHalf,
+    writer: &mut WorkerWriteHalf,
     attach: &AttachIdentity,
     sequence: usize,
     bytes: &[u8],

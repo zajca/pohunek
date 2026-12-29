@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pohunek_platform::logging::config;
@@ -40,7 +39,7 @@ use protocol::{
 };
 use sha2::{Digest, Sha256};
 use time::format_description::well_known::Rfc3339;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{
     broadcast, mpsc, oneshot, watch, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore,
@@ -87,6 +86,7 @@ use crate::journal::{
 };
 use crate::launch::{self, LaunchClaimStatus, Verification};
 use crate::output::{OutputCompletion, RingSearch};
+use crate::prefix_stream::PrefixStream;
 use crate::query::AttachStreamGuard;
 use crate::{
     Command, ControllerLease, Exit, InputFragment, InputPlan, Journal, LeaseError, LeaseOwner,
@@ -578,6 +578,43 @@ impl ServerHandle {
             shared: Arc::clone(&self.shared),
         }
     }
+
+    /// Serves one simulated client stream using this process's attested peer.
+    ///
+    /// Runs the same protocol dispatch as accepted Unix connections so
+    /// simulation tests exercise production handlers and lease cleanup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkerError`] when kernel peer attestation fails.
+    #[cfg(feature = "test-util")]
+    pub fn serve_simulated(
+        &self,
+        stream: pohunek_worker_protocol::sim::SimStream,
+    ) -> Result<(), WorkerError> {
+        let peer = Arc::new(PeerContext::for_own_process()?);
+        let shared = Arc::clone(&self.shared);
+        self.shared.spawn_task(async move {
+            if let Err(error) = serve_attested(shared, stream, peer).await {
+                event!(
+                    name: "worker.connection.failed",
+                    Level::WARN,
+                    worker.endpoint = Endpoint::Control.name(),
+                    error.type = "private_protocol",
+                    error.message = %error,
+                    "worker connection failed: {{error.message}}",
+                );
+            }
+        });
+        Ok(())
+    }
+
+    /// Waits until no controller lease is active on this server.
+    #[cfg(feature = "test-util")]
+    pub async fn wait_controller_released(&self) {
+        let mut epoch = self.shared.lease_epoch_tx.subscribe();
+        let _ = epoch.wait_for(|_| !self.shared.lease.is_active()).await;
+    }
 }
 
 /// A held terminal journal commit; see [`ServerHandle::hold_terminal_commit`].
@@ -1020,10 +1057,21 @@ impl Connection {
     }
 }
 
-async fn serve_connection(shared: Arc<Shared>, mut stream: UnixStream) -> Result<(), WorkerError> {
+async fn serve_connection(shared: Arc<Shared>, stream: UnixStream) -> Result<(), WorkerError> {
     // The peer is bound before the classifier byte is read, so no request shape
     // can be parsed from an unattested connection.
     let peer = Arc::new(PeerContext::capture(&stream)?);
+    serve_attested(shared, stream, peer).await
+}
+
+async fn serve_attested<S>(
+    shared: Arc<Shared>,
+    mut stream: S,
+    peer: Arc<PeerContext>,
+) -> Result<(), WorkerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let mut prefix = [0_u8; 1];
     let read = stream
         .read_exact(&mut prefix)
@@ -1040,11 +1088,14 @@ async fn serve_connection(shared: Arc<Shared>, mut stream: UnixStream) -> Result
     }
 }
 
-async fn serve_json(
+async fn serve_json<S>(
     shared: Arc<Shared>,
-    stream: PrefixStream<UnixStream>,
+    stream: PrefixStream<S>,
     peer: Arc<PeerContext>,
-) -> Result<(), WorkerError> {
+) -> Result<(), WorkerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (read_half, write_half) = tokio::io::split(stream);
     let mut reader = ControlReader::new(read_half);
     let mut writer = ControlWriter::new(write_half);
@@ -3463,11 +3514,14 @@ async fn mark_runtime_faulted_at_offset(
     clippy::too_many_lines,
     reason = "opening redeems the token and captures the stream's start state in one authenticated sequence"
 )]
-async fn serve_data(
+async fn serve_data<S>(
     shared: Arc<Shared>,
-    stream: PrefixStream<UnixStream>,
+    stream: PrefixStream<S>,
     peer: Arc<PeerContext>,
-) -> Result<(), WorkerError> {
+) -> Result<(), WorkerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut read_half, mut write_half) = tokio::io::split(stream);
     // Register before redemption so a lease release in the handoff window is
     // retained by the watch receiver instead of becoming an invisible past event.
@@ -7817,65 +7871,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-#[derive(Debug)]
-struct PrefixStream<S> {
-    prefix: Option<u8>,
-    inner: S,
-}
-
-impl<S> PrefixStream<S> {
-    fn new(prefix: u8, inner: S) -> Self {
-        Self {
-            prefix: Some(prefix),
-            inner,
-        }
-    }
-}
-
-impl<S> AsyncRead for PrefixStream<S>
-where
-    S: AsyncRead + Unpin,
-{
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if let Some(prefix) = self.prefix.take() {
-            buf.put_slice(&[prefix]);
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S> AsyncWrite for PrefixStream<S>
-where
-    S: AsyncWrite + Unpin,
-{
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
 }
 
 #[cfg(test)]
