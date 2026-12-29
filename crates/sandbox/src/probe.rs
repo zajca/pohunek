@@ -13,7 +13,7 @@
 //! machine it booted. The host asks for it over the control port and learns
 //! what did not start.
 
-// Rust guideline compliant 2026-12-25
+// Rust guideline compliant 2026-12-29
 
 use std::fs;
 use std::io::{self, Read as _};
@@ -89,27 +89,74 @@ pub struct ToolProbeDisk {
     pub folders: ToolFolders,
 }
 
+/// The probe reached its overall deadline before every program was checked.
+///
+/// Callers must not cache [`Self::failed`] as a complete probe result, since
+/// programs from [`Self::program`] onward were not probed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the tool probe reached its deadline before probing {program}")]
+pub struct ProbeIncomplete {
+    /// The tool disk holding [`Self::program`].
+    pub tool: String,
+    /// The first program that could not be probed before the deadline.
+    pub program: String,
+    /// Failures found before the deadline expired.
+    pub failed: Vec<ToolProbeFailure>,
+}
+
 /// The programs of the folders of `disks` that do not start.
 ///
 /// The programs are started where the folders are, so the loader of the
 /// machine that holds the disks decides what starts.
-#[must_use]
-pub fn probe_folders(disks: &[ToolProbeDisk]) -> Vec<ToolProbeFailure> {
+///
+/// # Errors
+///
+/// Returns [`ProbeIncomplete`] when [`PROBE_DEADLINE`] expires before every
+/// program has been probed.
+pub fn probe_folders(disks: &[ToolProbeDisk]) -> Result<Vec<ToolProbeFailure>, ProbeIncomplete> {
+    probe_folders_within(disks, PROBE_DEADLINE)
+}
+
+/// The programs of the folders of `disks` that do not start, bounded by
+/// `timeout` across the whole probe.
+///
+/// # Errors
+///
+/// Returns [`ProbeIncomplete`] when `timeout` expires before every program has
+/// been probed, so callers never treat an incomplete run as clean.
+pub fn probe_folders_within(
+    disks: &[ToolProbeDisk],
+    timeout: Duration,
+) -> Result<Vec<ToolProbeFailure>, ProbeIncomplete> {
     let mut failed = Vec::new();
-    let deadline = Instant::now() + PROBE_DEADLINE;
+    let deadline = Instant::now() + timeout;
     for disk in disks {
         for directory in &disk.folders.bins {
             for program in programs(Path::new(directory)) {
-                if Instant::now() >= deadline {
-                    return failed;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(ProbeIncomplete {
+                        tool: disk.tool.clone(),
+                        program: program.to_string_lossy().into_owned(),
+                        failed,
+                    });
                 }
-                if let Some(failure) = probe_program(&disk.tool, &program, PROBE_TIMEOUT) {
-                    failed.push(failure);
+                let truncated = remaining < PROBE_TIMEOUT;
+                match probe_program(&disk.tool, &program, PROBE_TIMEOUT.min(remaining)) {
+                    Some(failure) => failed.push(failure),
+                    None if truncated && Instant::now() >= deadline => {
+                        return Err(ProbeIncomplete {
+                            tool: disk.tool.clone(),
+                            program: program.to_string_lossy().into_owned(),
+                            failed,
+                        });
+                    }
+                    None => {}
                 }
             }
         }
     }
-    failed
+    Ok(failed)
 }
 
 /// The files of `directory`, which are the programs of a tool folder.
@@ -209,7 +256,13 @@ pub fn probe_program(tool: &str, program: &Path, timeout: Duration) -> Option<To
         }
         None => String::new(),
     };
-    ended.and_then(|_status| loader_failure(tool, &name, &text))
+    // Only a non-zero exit status can be a loader refusal: a program that
+    // exited 0 or was killed by a signal started. Exit 127 is not required yet
+    // because daemon VM tests still simulate a missing shared library with a
+    // script exiting 1 (#2956).
+    ended
+        .filter(|status| !status.success() && status.code().is_some())
+        .and_then(|_status| loader_failure(tool, &name, &text))
 }
 
 /// Kills a program and everything it started.
@@ -286,12 +339,13 @@ fn line_failure(tool: &str, program: &str, line: &str) -> Option<ToolProbeFailur
     }
     // The name of a library the loader names before it says it is missing.
     if text.contains("cannot open shared object file") {
-        let name = library(text);
-        let reason = match &name {
-            Some(name) => format!("the shared library {name} is missing"),
-            None => "a shared library is missing".to_owned(),
-        };
-        return Some(failure(tool, program, reason, name));
+        let name = library(text)?;
+        return Some(failure(
+            tool,
+            program,
+            format!("the shared library {name} is missing"),
+            Some(name),
+        ));
     }
     // A symbol the program cannot bind, which names its library.
     for marker in ["undefined symbol:", "symbol not found:"] {
@@ -305,38 +359,12 @@ fn line_failure(tool: &str, program: &str, line: &str) -> Option<ToolProbeFailur
         }
     }
     // The C library the program was built against, and the version it wants.
-    if text.contains("not found") {
-        if let Some(version) = glibc(text) {
-            return Some(failure(
-                tool,
-                program,
-                format!("the C library version {version} is missing"),
-                Some(version),
-            ));
-        }
-    }
-    if text.contains("ELF interpreter") {
+    if let Some(version) = glibc(text) {
         return Some(failure(
             tool,
             program,
-            "the interpreter of the program is missing".to_owned(),
-            None,
-        ));
-    }
-    if text.contains("exec format error") {
-        return Some(failure(
-            tool,
-            program,
-            "the program is not a program of this machine".to_owned(),
-            None,
-        ));
-    }
-    if text.contains("Permission denied") {
-        return Some(failure(
-            tool,
-            program,
-            "the program is not executable".to_owned(),
-            None,
+            format!("the C library version {version} is missing"),
+            Some(version),
         ));
     }
     None
@@ -367,14 +395,18 @@ fn library(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The C library version the line names, as `GLIBC_2.34`.
+/// The C library version the line names in glibc's
+/// ``version `GLIBC_2.34' not found`` format.
 fn glibc(text: &str) -> Option<String> {
-    let start = text.find("GLIBC_")?;
-    let version: String = text[start..]
+    let rest = text.split_once("version `GLIBC_")?.1;
+    let suffix: String = rest
         .chars()
         .take_while(|character| {
             character.is_ascii_alphanumeric() || *character == '.' || *character == '_'
         })
         .collect();
-    (!version.is_empty()).then_some(version)
+    if suffix.is_empty() || !rest[suffix.len()..].starts_with("' not found") {
+        return None;
+    }
+    Some(format!("GLIBC_{suffix}"))
 }

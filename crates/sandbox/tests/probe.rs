@@ -1,6 +1,6 @@
 //! The probe of the tool folders: which programs of a tool disk do not start.
 
-// Rust guideline compliant 2026-12-25
+// Rust guideline compliant 2026-12-29
 
 use std::fs;
 use std::io::Write as _;
@@ -13,17 +13,25 @@ use std::time::Duration;
 
 use pohunek_sandbox::firecracker::Images;
 use pohunek_sandbox::host_command::{Action, Reply, Request};
-use pohunek_sandbox::probe::{probe_folders, probe_program, ToolProbeDisk, ToolProbeFailure};
+use pohunek_sandbox::probe::{
+    probe_folders, probe_folders_within, probe_program, ToolProbeDisk, ToolProbeFailure,
+};
 use pohunek_sandbox::tools::{ToolDisk, ToolFolders};
 use pohunek_sandbox::{Artifact, Digest};
 
 /// The name of the tool disk the programs are on.
 const TOOL: &str = "rust-0123abcd.ext4";
 
-/// Writes a program with the given mode.
+/// Writes a program with the given mode without keeping a write descriptor
+/// open in this process.
 fn program(path: &Path, content: &str, mode: u32) {
-    fs::write(path, content).expect("the program is written");
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("the mode of the program");
+    if mode == 0o755 {
+        pohunek_test_support::fs::write_executable(path, content).expect("the program is written");
+    } else {
+        pohunek_test_support::fs::write_file(path, content).expect("the program is written");
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .expect("the mode of the program");
+    }
 }
 
 /// A folder of programs, with a program of every kind of failure and a
@@ -45,14 +53,14 @@ fn folders(root: &Path) -> ToolProbeDisk {
     program(
         &bins.join("no-library"),
         "#!/bin/sh\necho 'tool: error while loading shared libraries: libmissing.so.1: \
-         cannot open shared object file: No such file or directory' >&2\nexit 1\n",
+         cannot open shared object file: No such file or directory' >&2\nexit 127\n",
         0o755,
     );
     // A program built against another C library.
     program(
         &bins.join("wrong-c-library"),
         "#!/bin/sh\ncat <<'EOF' >&2\ntool: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.34' not \
-         found (required by ./tool)\nEOF\nexit 1\n",
+         found (required by ./tool)\nEOF\nexit 127\n",
         0o755,
     );
     ToolProbeDisk {
@@ -66,7 +74,7 @@ fn folders(root: &Path) -> ToolProbeDisk {
 
 /// The failures the probe names for `disks`.
 fn probe(disks: &[ToolProbeDisk]) -> Vec<ToolProbeFailure> {
-    probe_folders(disks)
+    probe_folders(disks).expect("the probe completes within its deadline")
 }
 
 /// A tool disk whose one folder of programs is `bins`.
@@ -203,6 +211,87 @@ fn a_program_that_leaves_a_child_holding_its_output_does_not_hold_the_probe() {
     probing.join().expect("the probe thread ends");
     // The program itself answered and ended, so it started.
     assert_eq!(outcome, None);
+}
+
+/// Program stderr text must not trigger false loader failures when the program
+/// exited 0, was killed by a signal, or printed generic OS error prose.
+#[test]
+fn stderr_text_is_not_a_loader_failure_when_program_starts() {
+    let directory = pohunek_test_support::tempdir().expect("a temporary directory");
+    let bins = directory.path().join("bin");
+    fs::create_dir_all(&bins).expect("the folder of programs");
+    let cases = [
+        (
+            "exit-zero-loader-text",
+            "#!/bin/sh\necho 'tool: error while loading shared libraries: libmissing.so.1: \
+             cannot open shared object file: No such file or directory' >&2\nexit 0\n",
+        ),
+        (
+            "signaled-loader-text",
+            "#!/bin/sh\necho 'tool: error while loading shared libraries: libmissing.so.1: \
+             cannot open shared object file: No such file or directory' >&2\nkill -9 $$\n",
+        ),
+        (
+            "permission-denied-text",
+            "#!/bin/sh\necho 'tool: /etc/secret: Permission denied' >&2\nexit 1\n",
+        ),
+        (
+            "exec-format-error-text",
+            "#!/bin/sh\necho 'tool: helper: exec format error' >&2\nexit 1\n",
+        ),
+        (
+            "elf-interpreter-text",
+            "#!/bin/sh\necho 'tool: note about ELF interpreter paths' >&2\nexit 1\n",
+        ),
+        (
+            "glibc-prose-not-found",
+            "#!/bin/sh\necho 'tool: GLIBC_2.34 docs not found' >&2\nexit 1\n",
+        ),
+        (
+            "shared-object-prose-without-library",
+            "#!/bin/sh\necho 'tool: hint: cannot open shared object file' >&2\nexit 1\n",
+        ),
+    ];
+    for (name, script) in cases {
+        let path = bins.join(name);
+        program(&path, script, 0o755);
+        assert_eq!(
+            probe_program(TOOL, &path, Duration::from_secs(5)),
+            None,
+            "{name} started and must not be reported as a loader failure"
+        );
+    }
+}
+
+/// Stopping at the overall probe deadline must return an error so callers
+/// never cache unprobed binaries as clean.
+#[test]
+fn probe_past_deadline_reports_incomplete() {
+    let directory = pohunek_test_support::tempdir().expect("a temporary directory");
+    let bins = directory.path().join("bin");
+    fs::create_dir_all(&bins).expect("the folder of programs");
+    let disk = disk_of(directory.path(), &bins);
+
+    // Zero programs still complete cleanly even with no time left.
+    assert_eq!(
+        probe_folders_within(std::slice::from_ref(&disk), Duration::ZERO),
+        Ok(Vec::new())
+    );
+
+    // A slow program followed by an unprobed program exceeds the deadline.
+    program(&bins.join("a-slow"), "#!/bin/sh\nsleep 30\n", 0o755);
+    program(
+        &bins.join("b-unprobed"),
+        "#!/nonexistent/interpreter\nexit 0\n",
+        0o755,
+    );
+    let incomplete = probe_folders_within(&[disk], Duration::from_millis(100))
+        .expect_err("an expired probe deadline must not read as clean");
+    assert_eq!(incomplete.tool, TOOL);
+    assert!(
+        incomplete.program.ends_with("a-slow") || incomplete.program.ends_with("b-unprobed"),
+        "{incomplete:?}"
+    );
 }
 
 /// An artifact that is named, without being there.
