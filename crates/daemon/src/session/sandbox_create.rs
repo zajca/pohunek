@@ -23,8 +23,8 @@ use super::sandbox::refuse_head_as_branch;
 use super::target::TargetResolution;
 use super::{runtime_error, SessionRegistry};
 use crate::agent::host::{
-    RuntimeDefinition, SandboxBase, SandboxFirstRun, SandboxLoginRule, SandboxRecipe,
-    MAX_FIRST_RUN_VALUE_BYTES,
+    is_allowed_first_run_value, RuntimeDefinition, SandboxBase, SandboxFirstRun, SandboxLoginRule,
+    SandboxRecipe,
 };
 use crate::agent::ResolvedAgent;
 use crate::integration::launch_input::{FileKind, LaunchInputContext, LaunchKind};
@@ -290,19 +290,18 @@ pub(super) fn render_recipe_login(
     })
 }
 
-/// Reads safe top-level scalar values (`bool` or plain printable ASCII string
-/// of at most [`MAX_FIRST_RUN_VALUE_BYTES`]) from a host JSON file without
-/// following symlinks.
-fn read_first_run_file(home: &Path, entry: &SandboxFirstRun) -> Option<GuestFile> {
+/// Reads a host JSON object without following symlinks, returning `None` when
+/// the file is missing, unreadable, a symlink, not a regular file, larger than
+/// [`MAX_FIRST_RUN_FILE_BYTES`], or not a JSON object.
+fn read_host_json_object(host_path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let host_path = home.join(entry.file());
     let no_follow = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
     let mut file = std::fs::File::options()
         .read(true)
         .custom_flags(no_follow)
-        .open(&host_path)
+        .open(host_path)
         .ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_FIRST_RUN_FILE_BYTES {
@@ -310,22 +309,29 @@ fn read_first_run_file(home: &Path, entry: &SandboxFirstRun) -> Option<GuestFile
     }
     let mut body = Vec::new();
     file.read_to_end(&mut body).ok()?;
-    let serde_json::Value::Object(map) = serde_json::from_slice(&body).ok()? else {
-        return None;
-    };
+    match serde_json::from_slice(&body).ok()? {
+        serde_json::Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
+/// Reads safe top-level scalar values (`bool` or plain printable ASCII string
+/// of at most `MAX_FIRST_RUN_VALUE_BYTES`) from a host JSON file without
+/// following symlinks, falling back to any declared `defaults` for missing keys
+/// or when the host file cannot be safely read.
+fn read_first_run_file(home: &Path, entry: &SandboxFirstRun) -> Option<GuestFile> {
+    let host_path = home.join(entry.file());
+    let host_map = read_host_json_object(&host_path);
     let mut kept = serde_json::Map::new();
     for key in entry.keys() {
-        let Some(value) = map.get(key) else { continue };
-        let allowed = match value {
-            serde_json::Value::Bool(_) => true,
-            serde_json::Value::String(text) => {
-                text.len() <= MAX_FIRST_RUN_VALUE_BYTES
-                    && text.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
-            }
-            _ => false,
-        };
-        if allowed {
+        if let Some(value) = host_map
+            .as_ref()
+            .and_then(|map| map.get(key))
+            .filter(|value| is_allowed_first_run_value(value))
+        {
             kept.insert(key.clone(), value.clone());
+        } else if let Some(default) = entry.defaults().get(key) {
+            kept.insert(key.clone(), default.clone());
         }
     }
     if kept.is_empty() {

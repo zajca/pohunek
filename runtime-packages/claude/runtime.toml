@@ -6,7 +6,7 @@
 
 schema = 1
 id = "pohunek.runtime.claude"
-version = "2.6.0"
+version = "2.6.1"
 runtime_api = 1
 requires = ["naming-launch-args-v1", "placement-v1", "program-status-gate-v1", "agent-skill-v1", "program-status-staleness-v1", "package-setup-v1", "integration-claude-launch-hook-v1", "transfer-v1", "sandbox-recipe-v1"]
 
@@ -148,9 +148,20 @@ protocol = "anthropic"
 base = "origin"
 env = { ANTHROPIC_BASE_URL = "{base_url}", ANTHROPIC_AUTH_TOKEN = "{placeholder}", DISABLE_UPDATES = "1", DISABLE_INSTALLATION_CHECKS = "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1" }
 
+# Claude Code shows the interactive first-run welcome/theme picker whenever
+# `.claude.json` lacks `hasCompletedOnboarding: true` (including when the host
+# file is missing, unreadable, a symlink, or exceeds the size limit) and omits
+# the default `theme` key after migration. Keep explicit host values when
+# present, and copy only `theme` from `.claude/settings.json` so non-default
+# themes migrated there (e.g. `light`, `auto`, `dark-ansi`) are preserved.
 [[sandbox.first_run]]
 file = ".claude.json"
 keys = ["hasCompletedOnboarding", "theme"]
+defaults = { hasCompletedOnboarding = true, theme = "dark" }
+
+[[sandbox.first_run]]
+file = ".claude/settings.json"
+keys = ["theme"]
 
 [[sandbox.refused]]
 login = "Cloud provider credentials (Bedrock, Vertex, Foundry)"

@@ -324,3 +324,5 @@ runtime sandbox.login[].args[] string - sandbox-recipe-v1
 runtime sandbox.file[].protocol string optional sandbox-recipe-v1
 runtime sandbox.login[].model_args array optional sandbox-recipe-v1
 runtime sandbox.login[].model_args[] string - sandbox-recipe-v1
+runtime sandbox.first_run[].defaults map optional sandbox-recipe-v1
+runtime sandbox.first_run[].defaults.* any - sandbox-recipe-v1

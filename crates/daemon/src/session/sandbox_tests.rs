@@ -341,3 +341,178 @@ env = { CODEX_PROXY_API_KEY = "{placeholder}" }
         .expect("model-bearing gateway login succeeds");
     assert_eq!(rendered.args, vec!["--fixed", "--model", "gpt-5"]);
 }
+
+/// Loads the shipped `runtime-packages/claude` definition from disk so the
+/// first-run test verifies the real Claude sandbox recipe end to end.
+#[cfg(unix)]
+fn shipped_claude_definition() -> crate::agent::host::RuntimeDefinition {
+    let dir = pohunek_test_support::workspace_root().join("runtime-packages/claude");
+    let entries = [
+        package::ArchiveEntry {
+            path: "runtime.toml".to_owned(),
+            executable: false,
+            contents: fs::read(dir.join("runtime.toml")).expect("read claude runtime.toml"),
+        },
+        package::ArchiveEntry {
+            path: "detect.toml".to_owned(),
+            executable: false,
+            contents: fs::read(dir.join("detect.toml")).expect("read claude detect.toml"),
+        },
+        package::ArchiveEntry {
+            path: "bin/claude-accounts".to_owned(),
+            executable: true,
+            contents: fs::read(dir.join("bin/claude-accounts")).expect("read claude-accounts"),
+        },
+    ];
+    let digest = package::PackageDigest::parse(&format!("sha256:{}", "c".repeat(64)))
+        .expect("synthetic digest");
+    crate::agent::host::definition_from_archive(&entries, &digest)
+        .expect("shipped claude definition parses")
+}
+
+#[cfg(unix)]
+fn render_claude_first_run(
+    home: &std::path::Path,
+    kind: crate::integration::launch_input::LaunchKind,
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    let definition = shipped_claude_definition();
+    let recipe = definition.sandbox().expect("claude sandbox recipe");
+    let login = super::super::sandbox_create::SandboxLoginContext {
+        source: pohunek_sandbox::login::Source::ClaudeSubscription,
+        protocol: pohunek_sandbox::login::Protocol::Anthropic,
+        model: None,
+    };
+    let launch = super::super::sandbox_create::build_guest_launch(
+        &SessionId("s-claude-first-run".to_owned()),
+        kind,
+        &definition,
+        recipe,
+        home,
+        Some(&login),
+        std::path::Path::new("/work"),
+        &[],
+    )
+    .expect("build_guest_launch succeeds");
+    launch
+        .files
+        .into_iter()
+        .filter_map(|file| {
+            let rel = std::path::Path::new(&file.path).strip_prefix(home).ok()?;
+            let value = serde_json::from_slice(&file.bytes).expect("first_run JSON");
+            Some((rel.to_string_lossy().into_owned(), value))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_first_run_defaults_and_preserves_host_values() {
+    use crate::integration::launch_input::LaunchKind;
+
+    // 1. Missing host `.claude.json` and `.claude/settings.json`: defaults seed `.claude.json`
+    //    and do not invent `.claude/settings.json`.
+    let missing_home = temp_dir("claude-fr-missing");
+    let files = render_claude_first_run(&missing_home, LaunchKind::Create);
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(
+        files[".claude.json"],
+        serde_json::json!({ "hasCompletedOnboarding": true, "theme": "dark" })
+    );
+
+    // 2. Host `.claude.json` has `hasCompletedOnboarding: true` without `theme`:
+    //    preserves onboarding and fills default `theme`.
+    let no_theme_home = temp_dir("claude-fr-no-theme");
+    fs::write(
+        no_theme_home.join(".claude.json"),
+        serde_json::json!({ "hasCompletedOnboarding": true, "oauthAccount": { "email": "x" } })
+            .to_string(),
+    )
+    .expect("write .claude.json");
+    let files = render_claude_first_run(&no_theme_home, LaunchKind::Create);
+    assert_eq!(
+        files[".claude.json"],
+        serde_json::json!({ "hasCompletedOnboarding": true, "theme": "dark" })
+    );
+
+    // 3. Host `.claude.json` with explicit `theme` and `hasCompletedOnboarding`:
+    //    both host values are preserved; `.claude/settings.json` stays absent.
+    let explicit_home = temp_dir("claude-fr-explicit");
+    fs::write(
+        explicit_home.join(".claude.json"),
+        serde_json::json!({ "hasCompletedOnboarding": true, "theme": "auto" }).to_string(),
+    )
+    .expect("write .claude.json");
+    let files = render_claude_first_run(&explicit_home, LaunchKind::Create);
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(
+        files[".claude.json"],
+        serde_json::json!({ "hasCompletedOnboarding": true, "theme": "auto" })
+    );
+
+    // 4. Host `.claude.json` has `theme` without `hasCompletedOnboarding`, and
+    //    `.claude/settings.json` carries a migrated theme plus hooks:
+    //    `hasCompletedOnboarding` defaults to `true`, host `.claude.json` theme
+    //    is kept, and only `theme` is copied from `.claude/settings.json`.
+    let partial_home = temp_dir("claude-fr-partial");
+    fs::create_dir_all(partial_home.join(".claude")).expect("mkdir .claude");
+    fs::write(
+        partial_home.join(".claude.json"),
+        serde_json::json!({ "theme": "light" }).to_string(),
+    )
+    .expect("write .claude.json");
+    fs::write(
+        partial_home.join(".claude/settings.json"),
+        serde_json::json!({ "theme": "dark-ansi", "hooks": { "Stop": [] } }).to_string(),
+    )
+    .expect("write settings.json");
+    let files = render_claude_first_run(&partial_home, LaunchKind::Create);
+    assert_eq!(
+        files[".claude.json"],
+        serde_json::json!({ "hasCompletedOnboarding": true, "theme": "light" })
+    );
+    assert_eq!(
+        files[".claude/settings.json"],
+        serde_json::json!({ "theme": "dark-ansi" })
+    );
+
+    // 5. Symlinked, invalid JSON, or oversized (> 1 MiB) host `.claude.json`
+    //    is never followed and still falls back to safe defaults.
+    let bad_home = temp_dir("claude-fr-symlink");
+    let decoy = bad_home.join("decoy.json");
+    fs::write(
+        &decoy,
+        serde_json::json!({ "hasCompletedOnboarding": false, "theme": "solarized" }).to_string(),
+    )
+    .expect("write decoy");
+    std::os::unix::fs::symlink(&decoy, bad_home.join(".claude.json")).expect("symlink");
+    let files = render_claude_first_run(&bad_home, LaunchKind::Create);
+    assert_eq!(
+        files[".claude.json"],
+        serde_json::json!({ "hasCompletedOnboarding": true, "theme": "dark" })
+    );
+
+    let invalid_home = temp_dir("claude-fr-invalid");
+    fs::write(invalid_home.join(".claude.json"), "{ not json").expect("write invalid json");
+    let files = render_claude_first_run(&invalid_home, LaunchKind::Create);
+    assert_eq!(
+        files[".claude.json"],
+        serde_json::json!({ "hasCompletedOnboarding": true, "theme": "dark" })
+    );
+
+    let oversized_home = temp_dir("claude-fr-oversized");
+    let padding = "x".repeat(1024 * 1024 + 16);
+    fs::write(
+        oversized_home.join(".claude.json"),
+        format!(r#"{{"hasCompletedOnboarding":false,"theme":"light","pad":"{padding}"}}"#),
+    )
+    .expect("write oversized json");
+    let files = render_claude_first_run(&oversized_home, LaunchKind::Create);
+    assert_eq!(
+        files[".claude.json"],
+        serde_json::json!({ "hasCompletedOnboarding": true, "theme": "dark" })
+    );
+
+    // 6. Resume does not emit `first_run` files.
+    let resumed = render_claude_first_run(&explicit_home, LaunchKind::Resume);
+    assert!(resumed.is_empty(), "{resumed:?}");
+}
