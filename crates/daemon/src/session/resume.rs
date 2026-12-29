@@ -1197,6 +1197,25 @@ impl SessionRegistry {
         // binding without a snapshot program falls back to the base kind's
         // compiled spec.
         let id = SessionId(binding.session_id.clone());
+        let (repo, branch, worktree_path) =
+            self.restore_worktree_metadata(&binding.session_id).await;
+        // Reserve before recovery checks and relaunch preparation so a
+        // concurrent removal cannot delete the checkout mid-resume, and so a
+        // removal already in flight finishes before we check `binding.cwd`.
+        let _launch_reservation = self
+            .reserve_launch(
+                &id,
+                binding.agent_base.clone(),
+                None,
+                super::worktree_removal::LaunchPaths {
+                    cwd: binding.cwd.clone(),
+                    launch_dir: binding.launch_checkout.as_ref().map(|lc| lc.cwd.clone()),
+                    worktree_path: worktree_path.clone(),
+                },
+                binding.spawned_by.as_ref().map(|s| s.session_id.clone()),
+                Some(binding.cwd.clone()),
+            )
+            .await?;
         let mut outdated_hooks = self
             .outdated_relaunch_warnings(&binding, &relaunch, &relaunch.search_path)
             .await;
@@ -1313,11 +1332,8 @@ impl SessionRegistry {
         };
         // A resumed session relaunches in its recorded cwd, which already is the
         // worktree path for worktree sessions (the worktree persists on disk
-        // across a daemon restart). With the unified store the session's worktree
-        // metadata (repo/branch/worktree_path) is restored too, so inspect/list
-        // show it again after a restart.
-        let (repo, branch, worktree_path) =
-            self.restore_worktree_metadata(&binding.session_id).await;
+        // across a daemon restart). Worktree metadata was restored above so the
+        // launch reservation protects it from the start of resume.
         // The project context was captured on the binding when it was persisted
         // (F5), so restore it directly: no git re-detection on the cwd at startup,
         // and a detection failure can no longer silently drop the metadata. An

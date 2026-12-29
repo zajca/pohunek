@@ -1059,10 +1059,8 @@ struct SessionRegistryInner {
     /// `session.adopt` of a session inside one of those trees is refused, so
     /// a cascade never removes a session the owner just moved elsewhere.
     removing_roots: std::sync::Mutex<HashMap<SessionId, usize>>,
-    /// Canonical worktree paths whose removal passed the live-use check and
-    /// is running, with how many removals hold each path.
+    /// Worktree paths whose removal is running; signaled on drop.
     removing_worktrees: std::sync::Mutex<HashMap<PathBuf, usize>>,
-    /// Signaled when a worktree removal drops its `removing_worktrees` entry.
     worktree_removal_done: tokio::sync::Notify,
     /// Test hook that drops every resume-binding write, standing for a daemon
     /// that died between the session record and its projection.
@@ -4996,6 +4994,9 @@ impl SessionRegistry {
         }
         let sandbox_budget = self.require_ready_sandbox(&params).await?;
         let guard = self.lock_lifecycle(&id).await;
+        let _launch_reservation = self
+            .reserve_create_launch(&id, &params, &resolved, &fallback_cwd, spawned_by.as_ref())
+            .await?;
         let intent = create_intent_record(
             self,
             &id,
@@ -5027,7 +5028,10 @@ impl SessionRegistry {
                 fetched_ref = target.fetched_ref.take();
                 #[cfg(test)]
                 self.hold_bound_create(&id).await;
-                let relocation = if params.sandbox {
+                let refined = self.refine_launch_target(&id, &params, &target).await;
+                let relocation = if let Err(error) = refined {
+                    Err(error)
+                } else if params.sandbox {
                     Ok(())
                 } else {
                     self.check_store_relocation(&resolved, &target.launch_cwd, search_path)
@@ -10478,16 +10482,14 @@ impl SessionRegistry {
     }
 }
 
-/// A launch in flight: the facts a hook report is judged by before the
-/// session's entry exists, plus the directories the launch targets.
+/// A launch in flight: hook schema, worker root, targeted paths, and parent.
 #[derive(Debug, Clone)]
 pub(in crate::session) struct LaunchReservation {
     pub(in crate::session) agent_base: RuntimeRef,
     pub(in crate::session) hook_schema: Option<&'static pohunek_worker_protocol::HookSchema>,
-    /// The launched worker, recorded before it forks the PTY child.
     pub(in crate::session) worker_root: Option<ProcessIdentity>,
-    /// Directories targeted by the launch while its entry is not yet committed.
     pub(in crate::session) paths: worktree_removal::LaunchPaths,
+    pub(in crate::session) spawned_by: Option<SessionId>,
 }
 
 /// Releases a launch reservation when dropped: after the launch installed its

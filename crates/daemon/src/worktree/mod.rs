@@ -87,7 +87,7 @@ pub(crate) use hook_review::{
 };
 pub(crate) use remote::{branch_holder, note_backup, Holder};
 use remote::{create_remote_worktree, plan_remote_branch, verify_start, RemotePlan};
-pub(crate) use removal::{PruneClaim, PruneRequest, RemovalLimit, RemoveOne};
+pub(crate) use removal::{HeldCheckout, PruneClaim, PruneRequest, RemovalLimit, RemoveOne};
 pub(crate) use repo_hook_permission::shell_word;
 use repo_hook_permission::RepoHook;
 pub(crate) use repo_hook_permission::RequiredHookFailure;

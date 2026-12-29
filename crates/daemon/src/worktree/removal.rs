@@ -8,7 +8,7 @@
 
 // Rust guideline compliant 2026-11-15
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use protocol::{ProtocolError, SessionWarning};
@@ -17,14 +17,62 @@ use tracing::warn;
 use super::{canonical_or_original, store_error, ProjectPrune, WorktreeManager};
 use crate::store::{StoreMutation, WorktreeBinding};
 
+/// Canonical checkout directories held by a session outside the caller's tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldCheckout {
+    /// Session holding the checkout.
+    pub(crate) session_id: String,
+    /// Canonical launch directory, if recorded.
+    pub(crate) launch_dir: Option<PathBuf>,
+    /// Canonical current directory.
+    pub(crate) cwd: PathBuf,
+    /// Canonical recorded `worktree_path`, if any.
+    pub(crate) worktree_path: Option<PathBuf>,
+}
+
+impl HeldCheckout {
+    /// Whether this checkout holds `canonical_worktree`: component-wise for
+    /// launch and current directories, exact for `worktree_path`.
+    #[must_use]
+    pub(crate) fn holds(&self, canonical_worktree: &Path) -> bool {
+        self.launch_dir
+            .as_deref()
+            .is_some_and(|dir| dir.starts_with(canonical_worktree))
+            || self.cwd.starts_with(canonical_worktree)
+            || self
+                .worktree_path
+                .as_deref()
+                .is_some_and(|path| path == canonical_worktree)
+    }
+}
+
 /// Which worktrees a caller's session tree may delete.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RemovalLimit {
     /// The sessions of the caller's tree.
     pub(crate) sessions: HashSet<String>,
-    /// The canonical `worktree_path` of each session outside the tree, with
-    /// that session's id.
-    pub(crate) held: HashMap<PathBuf, String>,
+    /// Checkouts held by sessions outside the caller's tree (managed sessions,
+    /// in-flight launches, and external sessions).
+    pub(crate) held: Vec<HeldCheckout>,
+}
+
+impl RemovalLimit {
+    /// The outside session id holding `canonical_worktree`, if any.
+    #[must_use]
+    pub(crate) fn holder(&self, canonical_worktree: &Path) -> Option<&str> {
+        self.held
+            .iter()
+            .find(|entry| entry.holds(canonical_worktree))
+            .map(|entry| entry.session_id.as_str())
+    }
+
+    /// Whether `id` (or its immediate `spawned_by` parent) belongs to the
+    /// caller's tree.
+    #[must_use]
+    pub(crate) fn allows_session(&self, id: &str, spawned_by: Option<&str>) -> bool {
+        self.sessions.contains(id)
+            || spawned_by.is_some_and(|parent| self.sessions.contains(parent))
+    }
 }
 
 /// Which project a prune removes, and whose worktrees it may delete.
@@ -69,6 +117,8 @@ pub(crate) struct GuardedProjectPrune {
 pub(crate) enum PruneClaim<G> {
     /// Removal may proceed while holding the returned guard.
     Remove(G),
+    /// A session outside the caller's tree holds the worktree; nothing changed.
+    Outside(String),
     /// A live session or arriving move keeps the worktree; carries that
     /// session's id.
     SkipLive(String),
@@ -89,15 +139,15 @@ pub(crate) enum RemoveOne {
 }
 
 /// The session outside `within` that owns one of the worktrees of `bindings`
-/// or records it as its `worktree_path`.
+/// or holds it through its launch directory, current directory, or
+/// `worktree_path`.
 fn outside(bindings: &[WorktreeBinding], within: Option<&RemovalLimit>) -> Option<String> {
     let limit = within?;
     bindings.iter().find_map(|binding| {
         if limit.sessions.contains(&binding.session_id) {
             limit
-                .held
-                .get(&canonical_or_original(&binding.path))
-                .cloned()
+                .holder(&canonical_or_original(&binding.path))
+                .map(str::to_owned)
         } else {
             Some(binding.session_id.clone())
         }
@@ -198,6 +248,10 @@ impl WorktreeManager {
                 .collect();
             let guard = match claim(&same_path, canonical) {
                 PruneClaim::Remove(guard) => guard,
+                PruneClaim::Outside(session_id) => {
+                    outcome.prune.outside = Some(session_id);
+                    break;
+                }
                 PruneClaim::SkipLive(session_id) => {
                     // A live session is using this worktree; leave it and its binding —
                     // and fire NO remove hook for it (the `continue` is before the seams).
@@ -270,7 +324,7 @@ impl WorktreeManager {
         warnings: &mut Vec<SessionWarning>,
     ) -> Result<RemoveOne, ProtocolError> {
         self.remove_one_guarded(path, within, search_path, warnings, |_bindings, _target| {
-            Ok(())
+            Ok(Ok(()))
         })
     }
 
@@ -288,7 +342,7 @@ impl WorktreeManager {
         within: Option<&RemovalLimit>,
         search_path: &crate::runtime::SearchPath,
         warnings: &mut Vec<SessionWarning>,
-        claim: impl FnOnce(&[WorktreeBinding], &Path) -> Result<G, ProtocolError>,
+        claim: impl FnOnce(&[WorktreeBinding], &Path) -> Result<Result<G, String>, ProtocolError>,
     ) -> Result<RemoveOne, ProtocolError> {
         let target = canonical_or_original(path);
         let bindings: Vec<WorktreeBinding> = self
@@ -304,7 +358,10 @@ impl WorktreeManager {
         if bindings.is_empty() {
             return Ok(RemoveOne::NotOwned);
         }
-        let guard = claim(&bindings, &target)?;
+        let guard = match claim(&bindings, &target)? {
+            Ok(guard) => guard,
+            Err(session_id) => return Ok(RemoveOne::Outside(session_id)),
+        };
         let binding = &bindings[0];
         // A remove failure is logged by the closure and the binding is dropped
         // regardless, so `Removed` means "this path was owned".

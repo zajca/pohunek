@@ -400,10 +400,13 @@ among them) keep these methods; `unknown_caller` and `unattributed_caller`
 callers are refused.
 
 `worktree.remove` and `project.remove` with `prune_worktrees` delete a worktree
-for a session caller only when every session that holds it, as its owner or
-through its `worktree_path`, is the caller's own session or one of its descendants; a worktree of the caller's own live session
-stays `worktree_in_use`. A worktree of any other session, or of a session the
-daemon no longer holds, is refused with `reason=not_descendant`. A refused prune
+for a session caller only when every session that holds it — as its owner,
+through its `worktree_path`, or because its launch directory or current
+directory lies inside the worktree (canonical paths compared by component) — is
+the caller's own session or one of its descendants; a worktree of the caller's
+own live session stays `worktree_in_use`. A worktree of any other session
+(including an in-flight launch or external session), or of a session the daemon
+no longer holds, is refused with `reason=not_descendant`. A refused prune
 removes no worktree and keeps the project record.
 
 ### Response

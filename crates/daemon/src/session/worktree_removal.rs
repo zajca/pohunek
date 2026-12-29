@@ -16,7 +16,9 @@ use super::{
     SessionRegistry,
 };
 use crate::store::{MoveRole, WorktreeBinding};
-use crate::worktree::{canonical_or_original, PruneClaim, PruneRequest, RemovalLimit, RemoveOne};
+use crate::worktree::{
+    canonical_or_original, HeldCheckout, PruneClaim, PruneRequest, RemovalLimit, RemoveOne,
+};
 
 /// Why a removal did not happen.
 #[derive(Debug)]
@@ -80,28 +82,68 @@ impl SessionRegistry {
     }
 
     /// What the tree of `caller` may delete: the worktrees of itself and its
-    /// descendants along `spawned_by`, unless a session outside that tree records
-    /// one as its `worktree_path`. A worktree of the caller's own session stays subject to the
-    /// live-session refusal. A session the registry no longer holds is in no
-    /// tree.
+    /// descendants along `spawned_by`, unless a session outside that tree
+    /// (managed, in-flight launch, or external) holds one by `worktree_path`,
+    /// launch directory, or current directory. A worktree of the caller's own
+    /// live session stays subject to the live-session refusal. A session the
+    /// registry no longer holds is in no tree.
     async fn removal_limit(&self, caller: &SessionId) -> RemovalLimit {
-        let sessions = self.inner.sessions.read().await;
         let mut limit = RemovalLimit::default();
-        let mut outside = HashMap::new();
-        for (id, entry) in sessions.iter() {
-            let in_tree = id == caller
-                || descends_from(|id| sessions.get(id).map(|held| &held.info), id, caller);
-            if in_tree {
-                limit.sessions.insert(id.0.clone());
-            } else if let Some(path) = &entry.info.worktree_path {
-                outside.insert(path.clone(), id.0.clone());
+        let mut raw_outside: Vec<RawLiveUser> = Vec::new();
+        {
+            let sessions = self.inner.sessions.read().await;
+            let launching = self
+                .inner
+                .launching
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (id, entry) in sessions.iter() {
+                let in_tree = id == caller
+                    || descends_from(|id| sessions.get(id).map(|held| &held.info), id, caller);
+                if in_tree {
+                    limit.sessions.insert(id.0.clone());
+                } else {
+                    raw_outside.push(RawLiveUser::from_entry(entry));
+                }
+            }
+            for (id, reservation) in launching.iter() {
+                let in_tree = id == caller
+                    || limit.sessions.contains(&id.0)
+                    || reservation.spawned_by.as_ref().is_some_and(|parent| {
+                        parent == caller || limit.sessions.contains(&parent.0)
+                    });
+                if in_tree {
+                    limit.sessions.insert(id.0.clone());
+                } else {
+                    raw_outside.push(RawLiveUser::from_launch(id, reservation));
+                }
             }
         }
-        drop(sessions);
-        limit.held = outside
-            .into_iter()
-            .map(|(path, id)| (canonical_or_original(&path), id))
-            .collect();
+        for info in self.inner.external.list().await {
+            raw_outside.push(RawLiveUser {
+                id: info.id.0,
+                spawned_by: None,
+                launch_dir: None,
+                cwd: info.cwd,
+                worktree_path: info.worktree_path,
+            });
+        }
+        limit.held = tokio::task::spawn_blocking(move || {
+            raw_outside
+                .into_iter()
+                .map(|raw| HeldCheckout {
+                    session_id: raw.id,
+                    launch_dir: raw.launch_dir.as_deref().map(canonical_resolving_ancestors),
+                    cwd: canonical_resolving_ancestors(&raw.cwd),
+                    worktree_path: raw
+                        .worktree_path
+                        .as_deref()
+                        .map(canonical_resolving_ancestors),
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
         limit
     }
 
@@ -166,6 +208,7 @@ impl SessionRegistry {
                 let worktree_path = info.worktree_path.as_deref().map(canonical_or_original);
                 LiveUser {
                     id: info.id.0,
+                    spawned_by: None,
                     launch_dir: None,
                     cwd,
                     worktree_path,
@@ -221,6 +264,7 @@ impl SessionRegistry {
         bindings: &[WorktreeBinding],
         target: &Path,
         holds: &MoveAndExternalHolds,
+        within: Option<&RemovalLimit>,
     ) -> ClaimResult<'a> {
         let owners: HashSet<&str> = bindings
             .iter()
@@ -280,6 +324,11 @@ impl SessionRegistry {
                 .chain(holds.external.iter())
                 .find(|user| user.uses(&owners, target))
             {
+                if let Some(limit) = within {
+                    if !limit.allows_session(&user.id, user.spawned_by.as_deref()) {
+                        return ClaimResult::Outside(user.id.clone());
+                    }
+                }
                 return ClaimResult::InUse(user.id.clone());
             }
             if let Some((_, session_id)) = holds.arriving.iter().find(|(held, _)| held == target) {
@@ -364,10 +413,16 @@ impl SessionRegistry {
                                     },
                                     &search_path,
                                     &mut hook_warnings,
-                                    |bindings, canonical| match registry
-                                        .claim_worktree_removal(bindings, canonical, &holds)
-                                    {
+                                    |bindings, canonical| match registry.claim_worktree_removal(
+                                        bindings,
+                                        canonical,
+                                        &holds,
+                                        within.as_ref(),
+                                    ) {
                                         ClaimResult::Claimed(guard) => PruneClaim::Remove(guard),
+                                        ClaimResult::Outside(session_id) => {
+                                            PruneClaim::Outside(session_id)
+                                        }
                                         ClaimResult::InUse(session_id)
                                         | ClaimResult::Moving(session_id) => {
                                             PruneClaim::SkipLive(session_id)
@@ -449,8 +504,8 @@ impl SessionRegistry {
         let target = canonical_or_original(path);
         // The caller limit is checked first: a refused caller learns nothing
         // about whether the worktree is in use.
-        if let Some(owner) = within.as_ref().and_then(|limit| limit.held.get(&target)) {
-            return Err(RemovalError::Outside(owner.clone()));
+        if let Some(owner) = within.as_ref().and_then(|limit| limit.holder(&target)) {
+            return Err(RemovalError::Outside(owner.to_owned()));
         }
         let holds = self.external_and_move_holds().await?;
         let path = path.to_owned();
@@ -468,10 +523,14 @@ impl SessionRegistry {
                         within.as_ref(),
                         &search_path,
                         &mut warnings,
-                        |bindings, canonical| match registry
-                            .claim_worktree_removal(bindings, canonical, &holds)
-                        {
-                            ClaimResult::Claimed(guard) => Ok(guard),
+                        |bindings, canonical| match registry.claim_worktree_removal(
+                            bindings,
+                            canonical,
+                            &holds,
+                            within.as_ref(),
+                        ) {
+                            ClaimResult::Claimed(guard) => Ok(Ok(guard)),
+                            ClaimResult::Outside(owner) => Ok(Err(owner)),
                             ClaimResult::InUse(_) => Err(ProtocolError::worktree_in_use()),
                             ClaimResult::Moving(_) => Err(ProtocolError::session_moving()),
                             ClaimResult::NewerWork(session) => {
@@ -534,6 +593,7 @@ struct MoveAndExternalHolds {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RawLiveUser {
     id: String,
+    spawned_by: Option<String>,
     launch_dir: Option<PathBuf>,
     cwd: PathBuf,
     worktree_path: Option<PathBuf>,
@@ -543,6 +603,11 @@ impl RawLiveUser {
     fn from_entry(entry: &SessionEntry) -> Self {
         Self {
             id: entry.info.id.0.clone(),
+            spawned_by: entry
+                .info
+                .spawned_by
+                .as_ref()
+                .map(|parent| parent.session_id.0.clone()),
             launch_dir: entry
                 .snapshot
                 .launch_checkout
@@ -556,6 +621,10 @@ impl RawLiveUser {
     fn from_launch(id: &SessionId, reservation: &super::LaunchReservation) -> Self {
         Self {
             id: id.0.clone(),
+            spawned_by: reservation
+                .spawned_by
+                .as_ref()
+                .map(|parent| parent.0.clone()),
             launch_dir: reservation.paths.launch_dir.clone(),
             cwd: reservation.paths.cwd.clone(),
             worktree_path: reservation.paths.worktree_path.clone(),
@@ -564,6 +633,12 @@ impl RawLiveUser {
 
     fn matches_entry(&self, entry: &SessionEntry) -> bool {
         self.id == entry.info.id.0
+            && self.spawned_by.as_deref()
+                == entry
+                    .info
+                    .spawned_by
+                    .as_ref()
+                    .map(|parent| parent.session_id.0.as_str())
             && self.launch_dir.as_deref()
                 == entry
                     .snapshot
@@ -576,6 +651,11 @@ impl RawLiveUser {
 
     fn matches_launch(&self, id: &SessionId, reservation: &super::LaunchReservation) -> bool {
         self.id == id.0
+            && self.spawned_by.as_deref()
+                == reservation
+                    .spawned_by
+                    .as_ref()
+                    .map(|parent| parent.0.as_str())
             && self.launch_dir == reservation.paths.launch_dir
             && self.cwd == reservation.paths.cwd
             && self.worktree_path == reservation.paths.worktree_path
@@ -584,9 +664,16 @@ impl RawLiveUser {
     fn canonicalize(&self) -> LiveUser {
         LiveUser {
             id: self.id.clone(),
-            launch_dir: self.launch_dir.as_deref().map(canonical_or_original),
-            cwd: canonical_or_original(&self.cwd),
-            worktree_path: self.worktree_path.as_deref().map(canonical_or_original),
+            spawned_by: self.spawned_by.clone(),
+            launch_dir: self
+                .launch_dir
+                .as_deref()
+                .map(canonical_resolving_ancestors),
+            cwd: canonical_resolving_ancestors(&self.cwd),
+            worktree_path: self
+                .worktree_path
+                .as_deref()
+                .map(canonical_resolving_ancestors),
         }
     }
 }
@@ -595,6 +682,7 @@ impl RawLiveUser {
 #[derive(Debug)]
 struct LiveUser {
     id: String,
+    spawned_by: Option<String>,
     launch_dir: Option<PathBuf>,
     cwd: PathBuf,
     worktree_path: Option<PathBuf>,
@@ -622,6 +710,7 @@ impl LiveUser {
 #[derive(Debug)]
 enum ClaimResult<'a> {
     Claimed(RemovingWorktree<'a>),
+    Outside(String),
     InUse(String),
     Moving(String),
     NewerWork(Box<SessionInfo>),
@@ -655,6 +744,57 @@ impl Drop for RemovingWorktree<'_> {
     }
 }
 
+/// Canonicalizes `path`, resolving symlinks and existing ancestors even when
+/// the target was just unlinked mid-removal.
+fn canonical_resolving_ancestors(path: &Path) -> PathBuf {
+    canonical_resolving_depth(path, 16)
+}
+
+fn canonical_resolving_depth(path: &Path, depth: u8) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if depth == 0 {
+        return path.to_path_buf();
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cur) {
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = std::fs::read_link(cur) {
+                    let mut next = if target.is_absolute() {
+                        target
+                    } else {
+                        cur.parent()
+                            .map_or_else(|| target.clone(), |parent| parent.join(&target))
+                    };
+                    for part in suffix.into_iter().rev() {
+                        next.push(part);
+                    }
+                    return canonical_resolving_depth(&next, depth - 1);
+                }
+            }
+            let mut resolved = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        let Some(name) = cur.file_name() else {
+            return path.to_path_buf();
+        };
+        suffix.push(name);
+        let Some(parent) = cur.parent() else {
+            return path.to_path_buf();
+        };
+        if parent.as_os_str().is_empty() {
+            return path.to_path_buf();
+        }
+        cur = parent;
+    }
+}
+
 /// Directories a launch targets, held in [`LaunchReservation`] so worktree
 /// removal refuses a worktree the launch is about to occupy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -667,9 +807,15 @@ pub(super) struct LaunchPaths {
 impl LaunchPaths {
     fn canonicalize(&self) -> Self {
         Self {
-            cwd: canonical_or_original(&self.cwd),
-            launch_dir: self.launch_dir.as_deref().map(canonical_or_original),
-            worktree_path: self.worktree_path.as_deref().map(canonical_or_original),
+            cwd: canonical_resolving_ancestors(&self.cwd),
+            launch_dir: self
+                .launch_dir
+                .as_deref()
+                .map(canonical_resolving_ancestors),
+            worktree_path: self
+                .worktree_path
+                .as_deref()
+                .map(canonical_resolving_ancestors),
         }
     }
 
@@ -687,23 +833,144 @@ impl LaunchPaths {
 }
 
 impl SessionRegistry {
-    /// Reserves `id` for a launch in flight, from before its agent starts
-    /// until its entry is installed or the launch fails. While the guard
-    /// lives, a hook report for `id` is judged by `hook_schema`, the schema
-    /// the launch's worker enforces, whether or not the registry holds an
-    /// entry for it, and worktree removal refuses any worktree overlapping
-    /// `paths`.
+    /// Reserves `id` for `create_transaction` before `target_of` validates
+    /// `--cwd` or writes a `WorktreeBinding`.
+    pub(super) async fn reserve_create_launch(
+        &self,
+        id: &SessionId,
+        params: &protocol::SessionNewParams,
+        resolved: &super::ResolvedAgent,
+        fallback_cwd: &Path,
+        spawned_by: Option<&protocol::SpawnedBy>,
+    ) -> Result<LaunchReservationGuard, ProtocolError> {
+        let (initial_cwd, launch_dir, verify_existing) = if params.branch.is_some() {
+            (fallback_cwd.to_path_buf(), None, None)
+        } else {
+            let cwd = params
+                .cwd
+                .clone()
+                .unwrap_or_else(|| fallback_cwd.to_path_buf());
+            let verify = params.cwd.clone();
+            (cwd, verify.clone(), verify)
+        };
+        let agent_base = RuntimeRef::from(resolved.base.clone());
+        self.reserve_launch(
+            id,
+            agent_base,
+            None,
+            LaunchPaths {
+                cwd: initial_cwd,
+                launch_dir,
+                worktree_path: None,
+            },
+            spawned_by.map(|parent| parent.session_id.clone()),
+            verify_existing,
+        )
+        .await
+    }
+
+    /// Updates a create reservation with the resolved target paths without
+    /// dropping coverage. If a newly resolved directory overlaps an active
+    /// removal, waits for that removal and verifies the directory still exists.
+    pub(super) async fn refine_launch_target(
+        &self,
+        id: &SessionId,
+        params: &protocol::SessionNewParams,
+        target: &super::target::TargetResolution,
+    ) -> Result<(), ProtocolError> {
+        let paths = LaunchPaths {
+            cwd: target.launch_cwd.clone(),
+            launch_dir: if params.branch.is_none() {
+                params.cwd.as_ref().map(|_| target.launch_cwd.clone())
+            } else {
+                None
+            },
+            worktree_path: target.worktree_path.clone(),
+        };
+        let verify_existing = if params.sandbox {
+            None
+        } else {
+            Some(target.launch_cwd.clone())
+        };
+        self.apply_launch_paths(id, paths, verify_existing, |launching, paths| {
+            if let Some(reservation) = launching.get_mut(id) {
+                reservation.paths = paths;
+            }
+        })
+        .await
+    }
+
+    /// Updates `hook_schema` on an existing launch reservation, returning
+    /// whether one was already installed for `id`.
+    pub(super) fn set_launch_hook_schema(
+        &self,
+        id: &SessionId,
+        hook_schema: Option<&'static pohunek_worker_protocol::HookSchema>,
+    ) -> bool {
+        let mut launching = self
+            .inner
+            .launching
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(reservation) = launching.get_mut(id) {
+            reservation.hook_schema = hook_schema;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reserves `id` for a launch in flight, from before its target is
+    /// validated/bound or its agent starts until its entry is installed or the
+    /// launch fails. While the guard lives, a hook report for `id` is judged by
+    /// `hook_schema`, and worktree removal refuses any worktree overlapping
+    /// `paths` or owned by `id`.
     ///
     /// Waits for any in-flight removal of an overlapping worktree to finish
-    /// before installing the reservation.
+    /// before installing the reservation; when `verify_existing` is set and a
+    /// removal had to be waited on, fails with `launch_cwd_missing` if the
+    /// directory no longer exists.
     pub(super) async fn reserve_launch(
         &self,
         id: &SessionId,
         agent_base: RuntimeRef,
         hook_schema: Option<&'static pohunek_worker_protocol::HookSchema>,
         paths: LaunchPaths,
-    ) -> LaunchReservationGuard {
+        spawned_by: Option<SessionId>,
+        verify_existing: Option<PathBuf>,
+    ) -> Result<LaunchReservationGuard, ProtocolError> {
+        self.apply_launch_paths(id, paths, verify_existing, move |launching, paths| {
+            launching.insert(
+                id.clone(),
+                LaunchReservation {
+                    agent_base,
+                    hook_schema,
+                    worker_root: None,
+                    paths,
+                    spawned_by,
+                },
+            );
+        })
+        .await?;
+        Ok(LaunchReservationGuard {
+            registry: self.clone(),
+            id: id.clone(),
+        })
+    }
+
+    /// Waits until no active removal overlaps `paths`, optionally checks that
+    /// `verify_existing` still exists after waiting, and runs `commit` while
+    /// holding `launching` and `removing_worktrees`.
+    async fn apply_launch_paths(
+        &self,
+        _id: &SessionId,
+        paths: LaunchPaths,
+        verify_existing: Option<PathBuf>,
+        commit: impl FnOnce(&mut HashMap<SessionId, LaunchReservation>, LaunchPaths),
+    ) -> Result<(), ProtocolError> {
         let mut canonical_paths: Option<LaunchPaths> = None;
+        let mut waited_for_removal = false;
+        let mut verified_after_wait = false;
         loop {
             let notified = self.inner.worktree_removal_done.notified();
             tokio::pin!(notified);
@@ -714,46 +981,25 @@ impl SessionRegistry {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_empty();
-            if !has_removals {
-                let mut launching = self
-                    .inner
-                    .launching
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let removing = self
-                    .inner
-                    .removing_worktrees
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if removing.is_empty() {
-                    launching.insert(
-                        id.clone(),
-                        LaunchReservation {
-                            agent_base,
-                            hook_schema,
-                            worker_root: None,
-                            paths,
-                        },
-                    );
-                    return LaunchReservationGuard {
-                        registry: self.clone(),
-                        id: id.clone(),
-                    };
-                }
-                drop(removing);
-                drop(launching);
-                continue;
-            }
-            let canon = if let Some(canon) = &canonical_paths {
-                canon.clone()
-            } else {
+            if has_removals && canonical_paths.is_none() {
                 let raw = paths.clone();
                 let computed = tokio::task::spawn_blocking(move || raw.canonicalize())
                     .await
                     .unwrap_or_else(|_| paths.clone());
-                canonical_paths = Some(computed.clone());
-                computed
-            };
+                canonical_paths = Some(computed);
+            }
+            if waited_for_removal && !verified_after_wait {
+                if let Some(dir) = &verify_existing {
+                    let check = dir.clone();
+                    let exists = tokio::task::spawn_blocking(move || check.is_dir())
+                        .await
+                        .unwrap_or(false);
+                    if !exists {
+                        return Err(super::target::launch_cwd_missing_error(dir, None));
+                    }
+                }
+                verified_after_wait = true;
+            }
             let overlaps = {
                 let mut launching = self
                     .inner
@@ -765,27 +1011,27 @@ impl SessionRegistry {
                     .removing_worktrees
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if removing.is_empty() {
+                    commit(&mut launching, paths);
+                    return Ok(());
+                }
+                let Some(canon) = &canonical_paths else {
+                    drop(removing);
+                    drop(launching);
+                    continue;
+                };
                 let overlaps = removing
                     .keys()
                     .any(|removed_path| canon.overlaps(removed_path));
                 if !overlaps {
-                    launching.insert(
-                        id.clone(),
-                        LaunchReservation {
-                            agent_base,
-                            hook_schema,
-                            worker_root: None,
-                            paths,
-                        },
-                    );
-                    return LaunchReservationGuard {
-                        registry: self.clone(),
-                        id: id.clone(),
-                    };
+                    commit(&mut launching, paths);
+                    return Ok(());
                 }
                 overlaps
             };
             if overlaps {
+                waited_for_removal = true;
+                verified_after_wait = false;
                 notified.await;
             }
         }

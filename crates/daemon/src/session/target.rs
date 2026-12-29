@@ -1237,19 +1237,30 @@ impl SessionRegistry {
                     .collect()
             });
         // Held until this function returns: the entry is installed by then,
-        // or the launch failed.
-        let _launch_reservation = self
-            .reserve_launch(
-                &id,
-                agent_base.clone(),
-                hook_schema,
-                super::worktree_removal::LaunchPaths {
-                    cwd: cwd.clone(),
-                    launch_dir: snapshot.launch_checkout.as_ref().map(|lc| lc.cwd.clone()),
-                    worktree_path: worktree_path.clone(),
-                },
+        // or the launch failed. Callers in `create_transaction` and `resume`
+        // already hold a reservation installed before target resolution and
+        // binding; update its hook schema (and keep a fallback guard only for
+        // direct callers of `register_pty_session`).
+        let _fallback_reservation = if self.set_launch_hook_schema(&id, hook_schema) {
+            None
+        } else {
+            Some(
+                self.reserve_launch(
+                    &id,
+                    agent_base.clone(),
+                    hook_schema,
+                    super::worktree_removal::LaunchPaths {
+                        cwd: cwd.clone(),
+                        launch_dir: snapshot.launch_checkout.as_ref().map(|lc| lc.cwd.clone()),
+                        worktree_path: worktree_path.clone(),
+                    },
+                    spawned_by.as_ref().map(|s| s.session_id.clone()),
+                    Some(cwd.clone()),
+                )
+                .await
+                .map_err(LaunchFailure::Cleaned)?,
             )
-            .await;
+        };
         let started = match self
             .start_runtime(
                 &lifecycle,
@@ -1879,7 +1890,10 @@ fn sandboxed_command(mut command: LaunchCommand, start: &SandboxStart) -> Launch
 /// The refusal of a launch whose working directory does not exist. The hint
 /// names the directory; the assistant working directory also names the
 /// command that creates it.
-fn launch_cwd_missing_error(cwd: &Path, assistant_workdir: Option<&Path>) -> ProtocolError {
+pub(super) fn launch_cwd_missing_error(
+    cwd: &Path,
+    assistant_workdir: Option<&Path>,
+) -> ProtocolError {
     let mut hint = format!(
         "the working directory {} does not exist; nothing was started",
         cwd.display()
