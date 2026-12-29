@@ -24,6 +24,7 @@ use super::plist::{self, MAX_DEFINITION_BYTES};
 use super::registration::{
     definition_name, fs_error, probe, set_aside_label, DEFINITION_MODE, DEFINITION_SUFFIX,
 };
+use super::retirement::{classify_record, record_label, RecordCheck};
 use super::Presence;
 use crate::filesystem::{FsError, TrustedDir};
 
@@ -35,9 +36,13 @@ use crate::filesystem::{FsError, TrustedDir};
 pub(super) struct Entries {
     /// Workers whose definition parses and whose `Label` names its file.
     pub(super) candidates: Vec<WorkerKey>,
-    /// File names of this namespace that are not a definition this backend
-    /// wrote: unparsable, labeled differently from the file name, or not a
-    /// private regular file. They are never loaded, inspected, or removed.
+    /// Workers that have a valid durable retirement record
+    /// `.<label>.retirement` on disk.
+    pub(super) pending_retirement: Vec<WorkerKey>,
+    /// File names of this namespace that are not a file this backend expects:
+    /// unparsable, labeled differently from the file name, oversized, or not a
+    /// private regular file (covering both `<label>.plist` and
+    /// `.<label>.retirement`). They are never loaded or removed by discovery.
     pub(super) rejected: Vec<String>,
     /// Workers whose only definition is the set-aside file an interrupted
     /// registration left: `.<label>.plist.replaced` is listed and
@@ -47,9 +52,12 @@ pub(super) struct Entries {
 
 /// Classifies the enumerated `names` of the definitions `directory`.
 ///
-/// Names that are not UTF-8, lack the definition suffix, or do not parse as a
+/// Names that are not UTF-8, lack a recognized suffix, or do not parse as a
 /// worker label of `namespace` belong to someone else and are skipped
 /// silently. A file that vanished since enumeration is skipped as retired.
+/// A valid `.<label>.retirement` of a worker of `namespace` is listed in
+/// [`Entries::pending_retirement`]; a corrupt, mismatched, oversized, or
+/// unsafe one is listed in [`Entries::rejected`].
 /// A set-aside name of a worker of `namespace` is listed in
 /// [`Entries::set_aside`] when `names` lacks that worker's `<label>.plist`;
 /// otherwise the definition stands for the job and the set-aside file is
@@ -57,8 +65,8 @@ pub(super) struct Entries {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Operation`] when reading a definition fails for a reason
-/// other than the file being absent or unsafe.
+/// Returns [`Error::Operation`] when reading a definition or retirement record
+/// fails for a reason other than the file being absent or unsafe.
 pub(super) fn classify(
     directory: &TrustedDir,
     names: &[OsString],
@@ -75,6 +83,16 @@ pub(super) fn classify(
             if let Ok(key) = namespace.parse_worker_label(label) {
                 if !listed.contains(OsStr::new(&definition_name(label))) {
                     entries.set_aside.push(key);
+                }
+            }
+            continue;
+        }
+        if let Some(label) = record_label(name) {
+            if let Ok(key) = namespace.parse_worker_label(label) {
+                match classify_record(directory, label, operation)? {
+                    RecordCheck::Valid => entries.pending_retirement.push(key),
+                    RecordCheck::Missing => {}
+                    RecordCheck::Rejected => entries.rejected.push(name.to_owned()),
                 }
             }
             continue;
@@ -226,6 +244,7 @@ mod tests {
             let mut entries = classify(&self.directory, &names, &self.namespace, "discover")
                 .expect("classification succeeds");
             entries.candidates.sort();
+            entries.pending_retirement.sort();
             entries.rejected.sort();
             entries.set_aside.sort();
             entries
@@ -418,5 +437,99 @@ mod tests {
     fn without_set_aside_workers_nothing_is_probed() {
         let loaded = set_aside_loaded_with("exit 1", &[]).expect("no probe runs");
         assert!(!loaded);
+    }
+
+    fn retirement_doc(label: &str) -> Vec<u8> {
+        format!("pohunek-launchd-retirement 1\nlabel {label}\nexit_timeout_ms 50\nmember 42 100\n")
+            .into_bytes()
+    }
+
+    #[test]
+    fn pending_retirement_records_are_listed_and_invalid_ones_are_rejected() {
+        use super::super::retirement::record_name;
+
+        let fixture = Fixture::new();
+        let valid_only = fixture.label("s-1");
+        fixture.plant(
+            &record_name(&valid_only),
+            &retirement_doc(&valid_only),
+            0o600,
+        );
+        let valid_with_plist = fixture.label("s-2");
+        fixture.plant(
+            &format!("{valid_with_plist}.plist"),
+            &document(&valid_with_plist),
+            0o600,
+        );
+        fixture.plant(
+            &record_name(&valid_with_plist),
+            &retirement_doc(&valid_with_plist),
+            0o600,
+        );
+        let corrupt = fixture.label("s-3");
+        fixture.plant(&record_name(&corrupt), b"corrupt\n", 0o600);
+        let mismatched = fixture.label("s-4");
+        fixture.plant(
+            &record_name(&mismatched),
+            &retirement_doc(&fixture.label("s-9")),
+            0o600,
+        );
+        let oversized = fixture.label("s-5");
+        fixture.plant(
+            &record_name(&oversized),
+            &vec![b'a'; 4 * 1024 * 1024 + 1],
+            0o600,
+        );
+        let unsafe_mode = fixture.label("s-6");
+        fixture.plant(
+            &record_name(&unsafe_mode),
+            &retirement_doc(&unsafe_mode),
+            0o644,
+        );
+        let symlinked = fixture.label("s-7");
+        std::os::unix::fs::symlink(
+            fixture.path.join(record_name(&valid_only)),
+            fixture.path.join(record_name(&symlinked)),
+        )
+        .expect("symlink planted");
+
+        // Foreign, daemon, and vanished records are skipped silently.
+        let other = Namespace::parse("ba9876543210").expect("valid namespace");
+        let foreign = other.worker_label(&key("s-8"));
+        fixture.plant(&record_name(&foreign), b"foreign corrupt", 0o644);
+        fixture.plant(
+            &record_name(&fixture.namespace.daemon_label()),
+            b"daemon corrupt",
+            0o600,
+        );
+
+        let entries = fixture.classify();
+        assert_eq!(entries.candidates, vec![key("s-2")]);
+        assert_eq!(entries.pending_retirement, vec![key("s-1"), key("s-2")]);
+        let mut expected: Vec<String> = [corrupt, mismatched, oversized, unsafe_mode, symlinked]
+            .iter()
+            .map(|label| record_name(label))
+            .collect();
+        expected.sort();
+        assert_eq!(entries.rejected, expected);
+        let error = refuse_rejected("discover", &entries.rejected)
+            .expect_err("strict discovery refuses invalid retirement records");
+        assert!(matches!(
+            error,
+            Error::InvalidData {
+                operation: "discover",
+                ..
+            }
+        ));
+
+        let vanished = vec![OsString::from(record_name(&fixture.label("s-10")))];
+        let vanished_entries = classify(
+            &fixture.directory,
+            &vanished,
+            &fixture.namespace,
+            "discover",
+        )
+        .expect("vanished record is skipped");
+        assert_eq!(vanished_entries, Entries::default());
     }
 }

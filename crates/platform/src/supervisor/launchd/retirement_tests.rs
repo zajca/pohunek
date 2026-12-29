@@ -19,7 +19,7 @@ use super::retirement::{self, record_name, EndOutcome, ProcessControl, Timing, R
 use super::{Error, Presence};
 use crate::filesystem::TrustedDir;
 use crate::process::{Pid, ProcessIdentity, StartIdentity};
-use crate::supervisor::Namespace;
+use crate::supervisor::{Namespace, WorkerKey};
 
 const DOMAIN: &str = "gui/501";
 const NAMESPACE: &str = "0123456789ab";
@@ -59,6 +59,8 @@ struct ControlState {
     /// Currently live process at each PID: `(start_identity, behaviour)`.
     live: HashMap<Pid, (StartIdentity, Behaviour)>,
     events: Vec<Event>,
+    /// Optional barrier signalled after a specific `(pid, signal)` is sent.
+    notify_on_signal: Option<(Pid, Signal, Arc<tokio::sync::Notify>)>,
 }
 
 #[derive(Clone, Default)]
@@ -67,6 +69,9 @@ struct FakeControl {
 }
 
 impl FakeControl {
+    fn notify_on_signal(&self, pid: Pid, signal: Signal, notify: Arc<tokio::sync::Notify>) {
+        self.state.lock().expect("lock").notify_on_signal = Some((pid, signal, notify));
+    }
     fn spawn(&self, pid: Pid, start: u64, behaviour: Behaviour) -> ProcessIdentity {
         let identity = ProcessIdentity {
             pid,
@@ -138,27 +143,39 @@ impl ProcessControl for FakeControl {
         signal: Signal,
     ) -> Result<bool, Error> {
         let raw = u32::try_from(pid.as_raw_nonzero().get()).expect("positive pid");
-        let mut state = self.state.lock().expect("lock");
-        state.events.push(Event::Signal(raw, signal));
-        let Some((_, behaviour)) = state.live.get(&raw).copied() else {
-            return Ok(false);
+        let (result, notify) = {
+            let mut state = self.state.lock().expect("lock");
+            state.events.push(Event::Signal(raw, signal));
+            let notify = state
+                .notify_on_signal
+                .as_ref()
+                .filter(|(target, expected, _)| *target == raw && *expected == signal)
+                .map(|(_, _, notify)| Arc::clone(notify));
+            let Some((_, behaviour)) = state.live.get(&raw).copied() else {
+                return Ok(false);
+            };
+            let result = match (behaviour, signal) {
+                (Behaviour::FailSignal, _) => Err(Error::Operation {
+                    operation,
+                    source: Box::new(std::io::Error::from(rustix::io::Errno::PERM)),
+                }),
+                (Behaviour::ExitOnTerm, Signal::TERM)
+                | (Behaviour::ExitOnTerm | Behaviour::ExitOnKill, Signal::KILL) => {
+                    state.live.remove(&raw);
+                    Ok(true)
+                }
+                (Behaviour::ReuseAfterTerm(new_start), Signal::TERM) => {
+                    state.live.insert(raw, (new_start, Behaviour::IgnoreAll));
+                    Ok(true)
+                }
+                _ => Ok(true),
+            };
+            (result, notify)
         };
-        match (behaviour, signal) {
-            (Behaviour::FailSignal, _) => Err(Error::Operation {
-                operation,
-                source: Box::new(std::io::Error::from(rustix::io::Errno::PERM)),
-            }),
-            (Behaviour::ExitOnTerm, Signal::TERM)
-            | (Behaviour::ExitOnTerm | Behaviour::ExitOnKill, Signal::KILL) => {
-                state.live.remove(&raw);
-                Ok(true)
-            }
-            (Behaviour::ReuseAfterTerm(new_start), Signal::TERM) => {
-                state.live.insert(raw, (new_start, Behaviour::IgnoreAll));
-                Ok(true)
-            }
-            _ => Ok(true),
+        if let Some(notify) = notify {
+            notify.notify_one();
         }
+        result
     }
 }
 
@@ -235,6 +252,110 @@ fn loaded_then_absent_script(marker: &Path) -> String {
         marker.display(),
         marker.display(),
     )
+}
+
+#[tokio::test]
+async fn r1_interrupted_after_bootout_before_sigkill_finishes_on_second_retire() {
+    let fixture = Fixture::new();
+    let main = fixture.control.spawn(4_110, 110, Behaviour::ExitOnTerm);
+    let survivor = fixture.control.spawn(4_111, 111, Behaviour::ExitOnKill);
+    let plist_name = format!("{LABEL}.plist");
+    let plist_bytes = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+         <key>Label</key><string>{LABEL}</string>\
+         <key>ProgramArguments</key><array><string>/bin/sh</string></array>\
+         <key>ExitTimeOut</key><integer>1</integer></dict></plist>"
+    );
+    let plist_path = fixture.plant_raw(&plist_name, plist_bytes.as_bytes(), RETIREMENT_MODE);
+    let bootout_marker = fixture.path.join(".bootout-unloaded");
+    let term_sent = Arc::new(tokio::sync::Notify::new());
+    fixture
+        .control
+        .notify_on_signal(survivor.pid, Signal::TERM, Arc::clone(&term_sent));
+
+    // Step 1 persists the record, finishes `bootout`, sends `SIGTERM`, and is
+    // cancelled at the first sleep before escalating to `SIGKILL`.
+    let first_script = loaded_then_absent_script(&bootout_marker);
+    let first_launchctl = launchctl(&first_script);
+    let first_retire = retirement::end_job(
+        &first_launchctl,
+        DOMAIN,
+        "retire",
+        Some(&fixture.directory),
+        LABEL,
+        Some(Duration::from_millis(500)),
+        TEST_TIMING,
+        &fixture.control,
+        || async { Ok(vec![main, survivor]) },
+    );
+    let interrupted = tokio::select! {
+        result = first_retire => panic!("first retire should have been cancelled: {result:?}"),
+        () = term_sent.notified() => true,
+    };
+    assert!(interrupted);
+    assert!(bootout_marker.exists(), "bootout must have completed");
+    assert!(
+        fixture.record_path().exists(),
+        "durable record must survive interruption after bootout"
+    );
+    assert!(
+        plist_path.exists(),
+        "definition plist must remain on disk after interruption"
+    );
+    assert!(!fixture.control.is_pid_alive(main.pid));
+    assert!(
+        fixture.control.is_pid_alive(survivor.pid),
+        "SIGTERM-ignoring survivor must still be alive before SIGKILL"
+    );
+    assert_eq!(
+        fixture.control.signals_for(survivor.pid),
+        vec![Signal::TERM]
+    );
+
+    // Discovery sees the pending retirement record without rejecting it.
+    let namespace = Namespace::parse(NAMESPACE).expect("valid namespace");
+    let expected_key = WorkerKey::new("s-2924", "abcd2345").expect("valid worker key");
+    let names = fixture.directory.entry_names().expect("entry names");
+    let entries = discovery::classify(&fixture.directory, &names, &namespace, "discover")
+        .expect("discovery classifies");
+    assert_eq!(entries.candidates, vec![expected_key.clone()]);
+    assert_eq!(entries.pending_retirement, vec![expected_key]);
+    assert!(entries.rejected.is_empty());
+
+    // Step 2 resumes against the now-absent label, escalates the survivor to
+    // `SIGKILL`, and removes the durable record.
+    let outcome = retirement::end_job(
+        &launchctl(absent_launchctl_script()),
+        DOMAIN,
+        "retire",
+        Some(&fixture.directory),
+        LABEL,
+        None,
+        TEST_TIMING,
+        &fixture.control,
+        || async { panic!("capture must not run without a stored definition") },
+    )
+    .await
+    .expect("second retire finishes survivor");
+    assert_eq!(
+        outcome,
+        EndOutcome {
+            presence: Presence::Absent,
+            had_pending: true,
+        }
+    );
+    assert!(!fixture.control.is_pid_alive(survivor.pid));
+    assert_eq!(
+        fixture.control.signals_for(main.pid),
+        vec![Signal::TERM],
+        "already-exited main process must not be signalled again"
+    );
+    assert_eq!(
+        fixture.control.signals_for(survivor.pid),
+        vec![Signal::TERM, Signal::TERM, Signal::KILL]
+    );
+    fixture.control.assert_every_signal_checked_identity();
+    assert!(!fixture.record_path().exists());
 }
 
 #[tokio::test]
@@ -721,7 +842,7 @@ async fn r4_unsafe_mode_and_symlink_records_fail_closed() {
 }
 
 #[tokio::test]
-async fn r4_leftover_temp_file_and_record_are_ignored_by_discovery_and_retire() {
+async fn r4_leftover_temp_file_is_ignored_and_record_is_discovered_as_pending() {
     let fixture = Fixture::new();
     let temp_name = ".pohunek-launchd-retire-deadbeef00000000.tmp";
     fixture.plant_raw(temp_name, b"partial write garbage", RETIREMENT_MODE);
@@ -729,10 +850,12 @@ async fn r4_leftover_temp_file_and_record_are_ignored_by_discovery_and_retire() 
     fixture.plant_record(50, &[member]);
 
     let namespace = Namespace::parse(NAMESPACE).expect("valid namespace");
+    let expected_key = WorkerKey::new("s-2924", "abcd2345").expect("valid worker key");
     let names = fixture.directory.entry_names().expect("entry names");
     let entries = discovery::classify(&fixture.directory, &names, &namespace, "discover")
         .expect("discovery classifies");
     assert!(entries.candidates.is_empty());
+    assert_eq!(entries.pending_retirement, vec![expected_key]);
     assert!(entries.rejected.is_empty());
     assert!(entries.set_aside.is_empty());
 
@@ -752,4 +875,57 @@ async fn r4_leftover_temp_file_and_record_are_ignored_by_discovery_and_retire() 
     assert!(outcome.had_pending);
     assert!(!fixture.record_path().exists());
     assert!(!fixture.control.is_pid_alive(member.pid));
+    assert!(
+        !retirement::has_pending_record(&fixture.directory, LABEL, "inspect")
+            .expect("missing record checks cleanly")
+    );
+}
+
+#[test]
+fn has_pending_record_reports_valid_and_fails_closed_on_invalid() {
+    let fixture = Fixture::new();
+    let member = fixture.control.spawn(4_502, 901, Behaviour::ExitOnTerm);
+    assert!(
+        !retirement::has_pending_record(&fixture.directory, LABEL, "start")
+            .expect("missing record is false")
+    );
+
+    fixture.plant_record(50, &[member]);
+    assert!(
+        retirement::has_pending_record(&fixture.directory, LABEL, "inspect")
+            .expect("valid record is true")
+    );
+    assert!(
+        retirement::has_pending_record(&fixture.directory, LABEL, "start")
+            .expect("valid record is true for start")
+    );
+
+    fixture.plant_raw(&record_name(LABEL), b"corrupt\n", RETIREMENT_MODE);
+    assert!(matches!(
+        retirement::has_pending_record(&fixture.directory, LABEL, "inspect"),
+        Err(Error::InvalidData {
+            operation: "inspect",
+            ..
+        })
+    ));
+    assert!(matches!(
+        retirement::has_pending_record(&fixture.directory, LABEL, "start"),
+        Err(Error::InvalidData {
+            operation: "start",
+            ..
+        })
+    ));
+
+    std::fs::set_permissions(
+        fixture.record_path(),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .expect("unsafe mode");
+    assert!(matches!(
+        retirement::has_pending_record(&fixture.directory, LABEL, "inspect"),
+        Err(Error::Operation {
+            operation: "inspect",
+            ..
+        })
+    ));
 }

@@ -1,6 +1,6 @@
 //! launchd worker supervisor and daemon agent backends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -160,24 +160,29 @@ impl LaunchdSupervisor {
     /// Discovers this namespace's jobs and reports skipped definition files.
     ///
     /// Enumerates the private definitions directory, keeps only
-    /// `<label>.plist` files whose label parses as a worker of this namespace,
-    /// and inspects each. Files that do not parse, whose `Label` differs from
-    /// the file name, or that are not a private regular file are listed in
-    /// [`Discovery::rejected`]. Jobs that vanish
-    /// are skipped; a job that changes during inspection marks the discovery
-    /// [`Discovery::incomplete`] instead of being dropped, because the job
-    /// still exists and only [`LaunchdSupervisor::discover_strict`] may
-    /// decide what a caller that cannot tolerate an omission does.
+    /// `<label>.plist` files and valid `.<label>.retirement` records whose
+    /// label parses as a worker of this namespace, and inspects each once.
+    /// Files that do not parse, whose `Label` differs from the file name, that
+    /// are oversized, or that are not a private regular file (including
+    /// invalid `.<label>.retirement` records) are listed in
+    /// [`Discovery::rejected`]. Jobs that vanish without a pending retirement
+    /// record are skipped; a job that changes during inspection marks the
+    /// discovery [`Discovery::incomplete`] instead of being dropped, because
+    /// the job still exists and only [`LaunchdSupervisor::discover_strict`]
+    /// may decide what a caller that cannot tolerate an omission does.
     ///
-    /// A worker whose `<label>.plist` is missing while an interrupted
-    /// registration left its `.<label>.plist.replaced` is probed without
-    /// moving either file: a loaded label marks the discovery incomplete, an
-    /// absent one runs nothing. A missing definitions directory is an empty
-    /// result, because every worker is bootstrapped from a definition `start`
-    /// publishes into the directory it creates, and only an uninstall that
-    /// retired every worker removes the directory. launchd lists no labels
-    /// without parsing `launchctl` output, so the directory is the registry
-    /// the systemd backend gets from its manager.
+    /// A worker whose launchd label is absent while a valid
+    /// `.<label>.retirement` remains is reported as [`ServiceState::Stopping`]
+    /// with no process so callers finish retiring it. A worker whose
+    /// `<label>.plist` is missing while an interrupted registration left its
+    /// `.<label>.plist.replaced` is probed without moving either file: a
+    /// loaded label marks the discovery incomplete, an absent one runs
+    /// nothing. A missing definitions directory is an empty result, because
+    /// every worker is bootstrapped from a definition `start` publishes into
+    /// the directory it creates, and only an uninstall that retired every
+    /// worker removes the directory. launchd lists no labels without parsing
+    /// `launchctl` output, so the directory is the registry the systemd
+    /// backend gets from its manager.
     ///
     /// # Errors
     ///
@@ -216,10 +221,19 @@ impl LaunchdSupervisor {
             OPERATION,
         )
         .await?;
-        for key in entries.candidates {
+        let mut seen = HashSet::new();
+        for key in entries
+            .candidates
+            .into_iter()
+            .chain(entries.pending_retirement)
+        {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
             match self.inspect_worker(&key.service_id()).await {
                 Ok(observation) => discovery.observations.push(observation),
-                // The job is not loaded; it cannot reference its version.
+                // The job is not loaded and has no pending retirement record;
+                // it cannot reference its version.
                 Err(Error::NotFound(_)) => {}
                 // The job still exists but its identity is unproven, so a
                 // result omitting it is incomplete; only the strict
@@ -240,6 +254,9 @@ impl LaunchdSupervisor {
         let bytes = plist::render(&label, definition)?;
         let directory = TrustedDir::open_or_create_absolute(&self.definitions, PRIVATE_DIR_MODE)
             .map_err(fs_error(OPERATION))?;
+        if retirement::has_pending_record(&directory, &label, OPERATION)? {
+            return Err(Error::AlreadyRegistered(id.clone()));
+        }
         TrustedDir::open_or_create_absolute(&self.logs, PRIVATE_DIR_MODE)
             .map_err(fs_error(OPERATION))?;
         self.jobs
@@ -280,7 +297,13 @@ impl LaunchdSupervisor {
             generation: key.generation().to_owned(),
         };
         let definitions = &self.definitions;
-        self.jobs
+        // Fail closed on a corrupt, mismatched, oversized, or unsafe
+        // retirement record even while the label is still loaded.
+        if let Some(directory) = open_private(definitions, OPERATION)? {
+            let _ = retirement::has_pending_record(&directory, &label, OPERATION)?;
+        }
+        match self
+            .jobs
             .observe(OPERATION, id, &label, rule, || {
                 match open_private(definitions, OPERATION)? {
                     Some(directory) => read_stored(&directory, &definition_name(&label), OPERATION),
@@ -288,6 +311,38 @@ impl LaunchdSupervisor {
                 }
             })
             .await
+        {
+            Err(Error::NotFound(_)) => {
+                // Check again after observing absence so a retirement that
+                // persisted its record and booted out during `observe` is
+                // reported as stopping, while one that already finished stays
+                // NotFound.
+                let directory = open_private(definitions, OPERATION)?;
+                let pending = match &directory {
+                    Some(directory) => {
+                        retirement::has_pending_record(directory, &label, OPERATION)?
+                    }
+                    None => false,
+                };
+                if !pending {
+                    return Err(Error::NotFound(id.clone()));
+                }
+                let definition = directory
+                    .as_ref()
+                    .and_then(|directory| {
+                        usable_stored(directory, &definition_name(&label), OPERATION)
+                    })
+                    .filter(|stored| stored.label == label)
+                    .map(|stored| stored.facts);
+                Ok(ServiceObservation {
+                    id: id.clone(),
+                    state: ServiceState::Stopping,
+                    process: None,
+                    definition,
+                })
+            }
+            other => other,
+        }
     }
 
     fn exit_records(
@@ -405,9 +460,11 @@ impl LaunchdSupervisor {
 impl Supervisor for LaunchdSupervisor {
     /// Writes `<label>.plist` and bootstraps it.
     ///
-    /// The label is probed with `print` first; a loaded label is
-    /// [`Error::AlreadyRegistered`] and its definition file is left untouched.
-    /// A leftover file of an absent label is moved aside and the label probed
+    /// The label is probed with `print` first; a loaded label or one with a
+    /// pending `.<label>.retirement` record is [`Error::AlreadyRegistered`]
+    /// and its files are left untouched. A corrupt, mismatched, oversized, or
+    /// unsafe retirement record fails closed. A leftover file of an absent
+    /// label is moved aside and the label probed
     /// again before the new definition is published without replacing any
     /// file, so a job loaded concurrently keeps the definition it was loaded
     /// from. The leftover is discarded only once the new definition is kept;
@@ -457,6 +514,10 @@ impl Supervisor for LaunchdSupervisor {
     ///
     /// A loaded job with a matching process is [`ServiceState::Running`]; a
     /// loaded job without one is [`ServiceState::Unknown`] with no process.
+    /// An absent label with a valid `.<label>.retirement` record is
+    /// [`ServiceState::Stopping`] with no process (using a usable stored
+    /// definition when present), so callers finish retiring it; a corrupt,
+    /// mismatched, oversized, or unsafe record fails closed.
     /// launchd keeps a `RunAtLoad` job without `KeepAlive` loaded after its
     /// process exits and exposes no further state without parsing `print`
     /// output, so that one observation covers a job not spawned yet, a

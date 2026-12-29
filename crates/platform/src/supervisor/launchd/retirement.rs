@@ -41,7 +41,8 @@ pub(super) const RETIREMENT_MODE: u32 = 0o600;
 /// File-name suffix of a job's durable retirement record.
 ///
 /// The record is `.<label>.retirement`: hidden and never ending in `.plist`
-/// or `.replaced`, so discovery and launchd both ignore it.
+/// or `.replaced`, so launchd ignores it while discovery recognizes valid
+/// records as pending retirements and rejects invalid ones.
 const RETIREMENT_SUFFIX: &str = ".retirement";
 
 /// Prefix of the temporary file an atomic retirement-record write uses.
@@ -147,9 +148,74 @@ struct Record {
     members: Vec<ProcessIdentity>,
 }
 
+/// Classification of a durable retirement record file on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordCheck {
+    /// The record file is absent.
+    Missing,
+    /// The record is a private regular file and parses for the expected label.
+    Valid,
+    /// The record is corrupt, mismatched, oversized, or not a private regular
+    /// file.
+    Rejected,
+}
+
 /// Returns the durable retirement record file name for `label`.
 pub(super) fn record_name(label: &str) -> String {
     format!(".{label}{RETIREMENT_SUFFIX}")
+}
+
+/// Returns the label whose durable retirement record waits under `name`, or
+/// `None` when `name` is not a retirement record name.
+pub(super) fn record_label(name: &str) -> Option<&str> {
+    name.strip_prefix('.')?.strip_suffix(RETIREMENT_SUFFIX)
+}
+
+/// Classifies `.<label>.retirement` without modifying it.
+///
+/// # Errors
+///
+/// Returns [`Error::Operation`] when reading fails for a reason other than
+/// the file being absent or unsafe.
+pub(super) fn classify_record(
+    directory: &TrustedDir,
+    label: &str,
+    operation: &'static str,
+) -> Result<RecordCheck, Error> {
+    let file_name = record_name(label);
+    match directory.read_file(&file_name, RETIREMENT_MODE, MAX_RECORD_BYTES) {
+        Ok(bytes) => Ok(if parse_record(&bytes, label).is_ok() {
+            RecordCheck::Valid
+        } else {
+            RecordCheck::Rejected
+        }),
+        Err(error) if error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+            Ok(RecordCheck::Missing)
+        }
+        Err(
+            FsError::UnsafeType { .. }
+            | FsError::UnsafeOwner { .. }
+            | FsError::UnsafeMode { .. }
+            | FsError::UnsafeAcl { .. }
+            | FsError::UnsafeLinkCount { .. }
+            | FsError::FileTooLarge { .. },
+        ) => Ok(RecordCheck::Rejected),
+        Err(error) => Err(fs_error(operation)(error)),
+    }
+}
+
+/// Returns whether a valid durable retirement record exists for `label`.
+///
+/// # Errors
+///
+/// Fails closed with [`Error::InvalidData`] for a corrupt, mismatched, or
+/// oversized record, and [`Error::Operation`] for an unsafe file or I/O error.
+pub(super) fn has_pending_record(
+    directory: &TrustedDir,
+    label: &str,
+    operation: &'static str,
+) -> Result<bool, Error> {
+    Ok(read_record(directory, label, operation)?.is_some())
 }
 
 /// Boots `label` out and waits until `print` reports it absent.

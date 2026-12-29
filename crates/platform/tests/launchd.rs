@@ -412,6 +412,31 @@ async fn retire_finishes_a_durably_recorded_survivor_skips_reused_pids_and_rejec
             survivor.start_identity.get()
         ),
     );
+    let interrupted_obs = fixture
+        .supervisor
+        .inspect(&interrupted_id)
+        .await
+        .expect("pending retirement is visible as stopping");
+    assert_eq!(interrupted_obs.id, interrupted_id);
+    assert_eq!(interrupted_obs.state, ServiceState::Stopping);
+    assert_eq!(interrupted_obs.process, None);
+    assert_eq!(interrupted_obs.definition, None);
+    let discovered = fixture
+        .supervisor
+        .discover_strict()
+        .await
+        .expect("strict discovery includes pending retirement");
+    assert!(discovered
+        .iter()
+        .any(|obs| obs.id == interrupted_id && obs.state == ServiceState::Stopping));
+    let interrupted_def = fixture.worker(&interrupted, SLEEPING_WORKER, Duration::from_secs(5));
+    assert!(matches!(
+        fixture
+            .supervisor
+            .start(&interrupted_id, &interrupted_def)
+            .await,
+        Err(Error::AlreadyRegistered(registered)) if registered == interrupted_id
+    ));
     fixture
         .supervisor
         .retire(&interrupted_id)
@@ -419,6 +444,10 @@ async fn retire_finishes_a_durably_recorded_survivor_skips_reused_pids_and_rejec
         .expect("resumed retirement finishes recorded survivor");
     let _status = survivor_child.0.wait().expect("reap survivor");
     assert!(!record_path.exists(), "durable record removed after exit");
+    assert!(matches!(
+        fixture.supervisor.inspect(&interrupted_id).await,
+        Err(Error::NotFound(missing)) if missing == interrupted_id
+    ));
 
     // R2: a live process whose PID matches but start identity differs is skipped.
     let reused = key("s-2924", "aaaa2343");
@@ -457,10 +486,33 @@ async fn retire_finishes_a_durably_recorded_survivor_skips_reused_pids_and_rejec
     assert!(!reused_record.exists(), "record removed after skipping");
     drop(bystander_child);
 
-    // R4: a corrupt record fails closed without removing the record.
+    // R4: a corrupt record fails closed across inspect, start, strict
+    // discovery, and retire without removing the record.
     let corrupt = key("s-2924", "aaaa2344");
     let corrupt_id = corrupt.service_id();
+    let corrupt_def = fixture.worker(&corrupt, SLEEPING_WORKER, Duration::from_secs(5));
     let corrupt_record = write_record(&corrupt, "not a retirement record\n");
+    assert!(matches!(
+        fixture.supervisor.inspect(&corrupt_id).await,
+        Err(Error::InvalidData {
+            operation: "inspect",
+            ..
+        })
+    ));
+    assert!(matches!(
+        fixture.supervisor.start(&corrupt_id, &corrupt_def).await,
+        Err(Error::InvalidData {
+            operation: "start",
+            ..
+        })
+    ));
+    assert!(matches!(
+        fixture.supervisor.discover_strict().await,
+        Err(Error::InvalidData {
+            operation: "discover",
+            ..
+        })
+    ));
     assert!(matches!(
         fixture.supervisor.retire(&corrupt_id).await,
         Err(Error::InvalidData {
@@ -470,6 +522,160 @@ async fn retire_finishes_a_durably_recorded_survivor_skips_reused_pids_and_rejec
     ));
     assert!(corrupt_record.exists(), "corrupt record stays in place");
     std::fs::remove_file(&corrupt_record).expect("cleanup corrupt record");
+}
+
+/// Sends `SIGKILL` to `identity` on drop if it is still running so a failed
+/// assertion never leaks a detached test child.
+struct KillIdentity(ProcessIdentity);
+
+impl Drop for KillIdentity {
+    fn drop(&mut self) {
+        let inspector = HostInspector::new();
+        if inspector.is_running(self.0).unwrap_or(false) {
+            if let Ok(pid) = i32::try_from(self.0.pid) {
+                let _killed = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_retire_after_bootout_stays_stopping_until_next_retire_kills_survivor() {
+    let fixture = Fixture::new();
+    let key = key("s-2924", "aaab2345");
+    let id = key.service_id();
+    let label = fixture.namespace.worker_label(&key);
+    let ready = fixture.root.join("child-ready");
+    // The main process exits immediately on `SIGTERM` so `bootout` completes
+    // promptly while the child (inheriting `SIG_IGN` across `exec`) stays
+    // alive until `ExitTimeOut` elapses and `end_group` sends `SIGKILL`.
+    let script = format!(
+        r#"/bin/sh -c "trap '' TERM; printf ok > '{}.tmp' && mv '{}.tmp' '{}'; exec /bin/sleep 600" & wait"#,
+        ready.display(),
+        ready.display(),
+        ready.display()
+    );
+    let exit_timeout = Duration::from_secs(4);
+    let definition = fixture.worker(&key, &script, exit_timeout);
+    fixture
+        .supervisor
+        .start(&id, &definition)
+        .await
+        .expect("worker starts");
+    let main = wait_for(|| fixture.supervisor.inspect(&id), running)
+        .await
+        .process
+        .expect("running worker has a process");
+    let inspector = HostInspector::new();
+    let deadline = Instant::now() + SPAWN_WAIT;
+    let child = loop {
+        if ready.exists() {
+            let children = inspector.descendants(main.pid).expect("descendants");
+            if let Some(child) = children.first() {
+                assert_eq!(
+                    child.pgid, main.pid,
+                    "the child shares the job's process group"
+                );
+                break child.identity();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker child never armed SIGTERM trap"
+        );
+        tokio::time::sleep(POLL).await;
+    };
+    let _child_guard = KillIdentity(child);
+
+    let domain_target = format!("gui/{}/{label}", uid());
+    let first_retire = fixture.supervisor.retire(&id);
+    let interrupted = tokio::select! {
+        result = first_retire => {
+            panic!("first retire completed before interruption: {result:?}");
+        }
+        () = async {
+            let wait_deadline = Instant::now() + exit_timeout + SPAWN_WAIT;
+            loop {
+                if launchctl(&["print", &domain_target]).code() == Some(113) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < wait_deadline,
+                    "bootout never unloaded {label}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        } => true,
+    };
+    assert!(interrupted);
+
+    let record_path = fixture.definitions.join(format!(".{label}.retirement"));
+    let definition_path = fixture.definition_path(&key);
+    assert!(
+        inspector.is_running(child).expect("child liveness"),
+        "SIGTERM-ignoring survivor must stay alive after interrupted retire"
+    );
+    assert!(record_path.exists(), "durable retirement record remains");
+    assert!(definition_path.exists(), "definition plist remains");
+
+    let observation = fixture
+        .supervisor
+        .inspect(&id)
+        .await
+        .expect("interrupted retire stays visible");
+    assert_eq!(observation.id, id);
+    assert_eq!(observation.state, ServiceState::Stopping);
+    assert_eq!(observation.process, None);
+    assert_eq!(observation.definition, Some(definition.facts()));
+    let discovered = fixture
+        .supervisor
+        .discover()
+        .await
+        .expect("lenient discovery includes stopping worker");
+    assert!(discovered
+        .iter()
+        .any(|obs| obs.id == id && obs.state == ServiceState::Stopping));
+    let strict = fixture
+        .supervisor
+        .discover_strict()
+        .await
+        .expect("strict discovery includes stopping worker");
+    assert!(strict
+        .iter()
+        .any(|obs| obs.id == id && obs.state == ServiceState::Stopping));
+    assert!(matches!(
+        fixture.supervisor.start(&id, &definition).await,
+        Err(Error::AlreadyRegistered(registered)) if registered == id
+    ));
+
+    // The second retire reads the durable record, kills the survivor with
+    // `SIGKILL`, and removes the record, plist, and logs.
+    fixture
+        .supervisor
+        .retire(&id)
+        .await
+        .expect("second retire finishes survivor");
+    wait_gone(&[main, child], Instant::now() + ABSENCE_MARGIN).await;
+    assert!(!record_path.exists(), "durable retirement record removed");
+    assert!(!definition_path.exists(), "definition plist removed");
+    let logs = fixture.supervisor.worker_logs(&key);
+    assert!(
+        !logs.stdout.exists() && !logs.stderr.exists(),
+        "logs removed"
+    );
+    assert!(matches!(
+        fixture.supervisor.inspect(&id).await,
+        Err(Error::NotFound(missing)) if missing == id
+    ));
+    assert!(fixture
+        .supervisor
+        .discover_strict()
+        .await
+        .expect("strict discovery is empty after retirement")
+        .is_empty());
 }
 
 #[tokio::test]
