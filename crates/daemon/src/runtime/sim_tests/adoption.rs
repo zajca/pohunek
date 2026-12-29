@@ -13,6 +13,7 @@
 
 // Rust guideline compliant 2026-06-26
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -111,21 +112,28 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ForwardFailedLog {
 }
 
 struct SimRegistryFixture {
-    _root: tempfile::TempDir,
+    registry: Option<SessionRegistry>,
+    launcher: Arc<SimWorkerLauncher>,
+    network: SimNetwork,
     root: PathBuf,
     runtime_root: PathBuf,
     state_root: PathBuf,
     agents_dir: PathBuf,
-    network: SimNetwork,
-    launcher: Arc<SimWorkerLauncher>,
-    registry: Option<SessionRegistry>,
+    /// Declared last so `ScopeReaper` ends any surviving `hold` process after
+    /// `registry` and `launcher` drop, while the directory still exists.
+    _root: crate::test_support::ScopedDir,
+}
+
+impl Drop for SimRegistryFixture {
+    fn drop(&mut self) {
+        self.launcher.abort_all();
+    }
 }
 
 impl SimRegistryFixture {
     fn new(seed: u64, plan: FaultPlan) -> Self {
-        let root_dir = pohunek_test_support::tempdir_with_prefix("ps-")
-            .expect("create short sim registry tempdir");
-        let root = root_dir.path().to_path_buf();
+        let root_dir = crate::test_support::scoped_dir("ps-");
+        let root = root_dir.to_path_buf();
         let runtime_root = root.join("r");
         let state_root = root.join("s");
         let agents_dir = root.join("agents");
@@ -155,14 +163,14 @@ impl SimRegistryFixture {
             &launcher,
         );
         Self {
-            _root: root_dir,
+            registry: Some(registry),
+            launcher,
+            network,
             root,
             runtime_root,
             state_root,
             agents_dir,
-            network,
-            launcher,
-            registry: Some(registry),
+            _root: root_dir,
         }
     }
 
@@ -184,6 +192,7 @@ impl SimRegistryFixture {
     }
 
     async fn create_codex_session(&self) -> SessionInfo {
+        let trace_start = self.network.trace_len();
         let inhibitor = AutoAdvanceInhibitor::new();
         let created = guard(
             "create simulated codex session",
@@ -197,8 +206,86 @@ impl SimRegistryFixture {
         )
         .await
         .expect("create simulated codex session");
+        // Park open_detector_output's FrameKind::Open frame and the watcher's
+        // initial post-open inspect_ordered() before releasing auto-advance so
+        // every scenario starts with the watcher parked at WORKER_CONNECT_RETRY.
+        let socket_path = self
+            .launcher
+            .socket_path_for(&created.id.0)
+            .await
+            .expect("worker socket");
+        let control_link = self
+            .network
+            .last_control_link_id(&socket_path)
+            .expect("control link");
+        self.await_post_open_park(self.registry(), &created.id, trace_start, control_link)
+            .await;
         inhibitor.release().await;
         created
+    }
+
+    /// Waits for `open_detector_output`'s initial `FrameKind::Open` data frame
+    /// and the watcher's first `resp:inspected` after `resp:data_stream_opened`
+    /// on `control_link`, then settles `registry`.
+    async fn await_post_open_park(
+        &self,
+        registry: &SessionRegistry,
+        id: &SessionId,
+        trace_start: usize,
+        control_link: u64,
+    ) {
+        let _ = guard(
+            "detector data stream open frame",
+            self.network.wait_frame_complete_since(
+                trace_start,
+                None,
+                Direction::ClientToServer,
+                "data_frame",
+            ),
+        )
+        .await;
+        let opened_at = self
+            .network
+            .trace()
+            .iter()
+            .enumerate()
+            .skip(trace_start)
+            .find(|(_, entry)| {
+                entry.link_id == control_link
+                    && entry.dir == Direction::ServerToClient
+                    && entry.frame_label == "resp:data_stream_opened"
+                    && entry.action == pohunek_worker_protocol::sim::TraceAction::FrameComplete
+            })
+            .map(|(idx, _)| idx + 1)
+            .expect("resp:data_stream_opened in trace");
+        let _ = guard(
+            "watcher initial inspect after data stream open",
+            self.network.wait_frame_complete_since(
+                opened_at,
+                Some(control_link),
+                Direction::ServerToClient,
+                "resp:inspected",
+            ),
+        )
+        .await;
+        registry.settled(id).await;
+    }
+
+    /// Waits for every data link created before `cut_trace_len` to close so
+    /// asynchronous `StreamMode::Detector` teardown completes before trace capture.
+    async fn await_prior_data_links_closed(&self, cut_trace_len: usize) {
+        let data_links: BTreeSet<u64> = self.network.trace()[..cut_trace_len]
+            .iter()
+            .filter(|entry| entry.frame_label == "data_frame")
+            .map(|entry| entry.link_id)
+            .collect();
+        for data_link in data_links {
+            guard(
+                "prior data link closed",
+                self.network.wait_closed(data_link),
+            )
+            .await;
+        }
     }
 
     async fn stop_and_retire(&self, registry: &SessionRegistry, id: &SessionId) {
@@ -561,16 +648,17 @@ async fn run_r5_once(seed: u64, plan: FaultPlan) -> (FrameTrace, String) {
         .expect("load metadata store");
     assert_eq!(stored.len(), 1);
 
-    let mut trace = fixture.network.trace();
-    // Truncate after the adopted session's `data_frame` handshake so the
-    // background watcher's unsolicited post-adoption `inspect` does not race
-    // trace capture.
-    if let Some(end) = trace.iter().rposition(|entry| {
-        entry.frame_label == "data_frame"
-            && entry.action == pohunek_worker_protocol::sim::TraceAction::FrameComplete
-    }) {
-        trace.truncate(end + 1);
-    }
+    // Wait for the adopted detector stream and initial watcher inspect so the
+    // full post-adoption trace is deterministic without truncating.
+    let adopted_control_link = fixture
+        .network
+        .last_control_link_id(&socket_path)
+        .expect("adopted control link");
+    fixture
+        .await_post_open_park(&restarted, &created.id, trace_start, adopted_control_link)
+        .await;
+    fixture.await_prior_data_links_closed(trace_start).await;
+    let trace = fixture.network.trace();
     fixture.stop_and_retire(&restarted, &created.id).await;
     (trace, "adopted:live".to_owned())
 }
@@ -674,6 +762,7 @@ async fn run_r6_case(seed: u64, plan: FaultPlan, journaled: bool) -> (FrameTrace
     }
 
     // Cut the link mid-forward so the reply is lost (AnswerLost) and the watcher reconnects.
+    let cut_trace_len = fixture.network.trace_len();
     fixture.network.cut_link(link_id, CutMode::Reset);
     let result = guard("forward returns after cut", forward_task)
         .await
@@ -681,6 +770,7 @@ async fn run_r6_case(seed: u64, plan: FaultPlan, journaled: bool) -> (FrameTrace
     assert_eq!(result.recorded, journaled);
 
     wait_until_no_tracked(fixture.registry(), &created.id).await;
+    fixture.await_prior_data_links_closed(cut_trace_len).await;
     let inspected = fixture
         .registry()
         .inspect(&created.id)
@@ -871,6 +961,11 @@ async fn release_forward_lost_in_transit_logs_one_event() {
 async fn run_r8_once(seed: u64, plan: FaultPlan) -> (FaultPlan, FrameTrace, String) {
     let fixture = SimRegistryFixture::new(seed, plan.clone());
     let created = fixture.create_codex_session().await;
+    let instance_before = created
+        .runtime
+        .as_ref()
+        .and_then(|rt| rt.worker_instance_id.clone())
+        .expect("created session has worker_instance_id");
     let socket_path = fixture
         .launcher
         .socket_path_for(&created.id.0)
@@ -880,28 +975,53 @@ async fn run_r8_once(seed: u64, plan: FaultPlan) -> (FaultPlan, FrameTrace, Stri
         .network
         .last_control_link_id(&socket_path)
         .expect("active control link");
-    let trace_start = fixture.network.trace_len();
+    let mut events = fixture.registry().subscribe();
+    let cut_trace_len = fixture.network.trace_len();
 
-    // Cut the active link and let the watcher reconnect over WorkerDialer::Sim.
+    // Cut the active link and wait until the watcher emits SESSION_RUNTIME_RECONNECTED.
     fixture.network.cut_link(link_id, CutMode::Reset);
-    let _reconnected = guard(
-        "watcher reconnects on new link",
+    guard("SESSION_RUNTIME_RECONNECTED event", async {
+        loop {
+            let event = events.recv().await.expect("receive session event");
+            if event.event() == protocol::event::SESSION_RUNTIME_RECONNECTED
+                && event.payload()["session"]["id"].as_str() == Some(created.id.0.as_str())
+            {
+                break;
+            }
+        }
+    })
+    .await;
+    fixture.registry().settled(&created.id).await;
+    let reconnected_control_link = fixture
+        .network
+        .last_control_link_id(&socket_path)
+        .expect("reconnected control link");
+    let _ = guard(
+        "watcher initial inspect after reconnect",
         fixture.network.wait_frame_complete_since(
-            trace_start,
-            None,
-            Direction::ClientToServer,
-            "acquire_controller",
+            cut_trace_len,
+            Some(reconnected_control_link),
+            Direction::ServerToClient,
+            "resp:inspected",
         ),
     )
     .await;
     fixture.registry().settled(&created.id).await;
+    fixture.await_prior_data_links_closed(cut_trace_len).await;
 
     let inspected = fixture
         .registry()
         .inspect(&created.id)
         .await
         .expect("inspect after reconnect");
-    let verdict = format!("{:?}", inspected.runtime.as_ref().map(|rt| rt.state));
+    let runtime = inspected.runtime.as_ref().expect("reconnected runtime");
+    assert_eq!(runtime.state, RuntimeState::Live);
+    assert_eq!(
+        runtime.worker_instance_id.as_deref(),
+        Some(instance_before.as_str()),
+        "reconnect must keep the same worker_instance_id"
+    );
+    let verdict = format!("{:?}", runtime.state);
     let recorded_plan = fixture.network.plan();
     let trace = fixture.network.trace();
     fixture
@@ -910,39 +1030,55 @@ async fn run_r8_once(seed: u64, plan: FaultPlan) -> (FaultPlan, FrameTrace, Stri
     (recorded_plan, trace, verdict)
 }
 
-/// Strips byte-level delivery lengths so R8 compares exact frame-boundary
-/// ordering and cut events even when OS-assigned child PIDs change digit count.
-fn frame_boundary_trace(
-    trace: &FrameTrace,
-) -> Vec<(u64, Direction, u64, &'static str, &'static str)> {
-    trace
+type BoundaryStep = (Direction, u64, &'static str, &'static str);
+
+#[derive(Debug, PartialEq, Eq)]
+struct BoundaryTrace {
+    per_link: BTreeMap<u64, Vec<BoundaryStep>>,
+    control_sequence: Vec<(u64, BoundaryStep)>,
+}
+
+fn boundary_step(entry: &pohunek_worker_protocol::sim::TraceEntry) -> Option<BoundaryStep> {
+    let kind = match entry.action {
+        pohunek_worker_protocol::sim::TraceAction::Deliver { .. } => return None,
+        pohunek_worker_protocol::sim::TraceAction::FrameComplete => "complete",
+        pohunek_worker_protocol::sim::TraceAction::Paused => "paused",
+        pohunek_worker_protocol::sim::TraceAction::Cut { mode: CutMode::Eof } => "cut:eof",
+        pohunek_worker_protocol::sim::TraceAction::Cut {
+            mode: CutMode::Reset,
+        } => "cut:reset",
+        pohunek_worker_protocol::sim::TraceAction::Closed => "closed",
+    };
+    Some((entry.dir, entry.frame_index, entry.frame_label, kind))
+}
+
+/// Groups frame-boundary entries per link and also returns the global sequence
+/// restricted to control links (those that exchange a `negotiate` frame).
+///
+/// This verifies exact request/response/cut ordering within every link and
+/// across sequential control handshakes without failing when an independent
+/// `StreamMode::Detector` data link finishes chunked teardown concurrently
+/// with a `spawn_blocking` journal scan.
+fn frame_boundary_trace(trace: &FrameTrace) -> BoundaryTrace {
+    let mut per_link: BTreeMap<u64, Vec<BoundaryStep>> = BTreeMap::new();
+    let mut control_links = BTreeSet::new();
+    for entry in trace {
+        if entry.frame_label == "negotiate" {
+            control_links.insert(entry.link_id);
+        }
+        if let Some(step) = boundary_step(entry) {
+            per_link.entry(entry.link_id).or_default().push(step);
+        }
+    }
+    let control_sequence = trace
         .iter()
-        .filter(|entry| {
-            !matches!(
-                entry.action,
-                pohunek_worker_protocol::sim::TraceAction::Deliver { .. }
-            )
-        })
-        .map(|entry| {
-            let kind = match entry.action {
-                pohunek_worker_protocol::sim::TraceAction::Deliver { .. } => "deliver",
-                pohunek_worker_protocol::sim::TraceAction::FrameComplete => "complete",
-                pohunek_worker_protocol::sim::TraceAction::Paused => "paused",
-                pohunek_worker_protocol::sim::TraceAction::Cut { mode: CutMode::Eof } => "cut:eof",
-                pohunek_worker_protocol::sim::TraceAction::Cut {
-                    mode: CutMode::Reset,
-                } => "cut:reset",
-                pohunek_worker_protocol::sim::TraceAction::Closed => "closed",
-            };
-            (
-                entry.link_id,
-                entry.dir,
-                entry.frame_index,
-                entry.frame_label,
-                kind,
-            )
-        })
-        .collect()
+        .filter(|entry| control_links.contains(&entry.link_id))
+        .filter_map(|entry| boundary_step(entry).map(|step| (entry.link_id, step)))
+        .collect();
+    BoundaryTrace {
+        per_link,
+        control_sequence,
+    }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]

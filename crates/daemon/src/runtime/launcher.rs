@@ -950,6 +950,24 @@ mod test_support {
                 sim.worker.retire().await;
             }
         }
+
+        /// Synchronously unregisters every endpoint and aborts all remaining
+        /// in-process worker tasks (used on fixture/launcher drop so panics
+        /// and timeouts never leave detached `serve()` tasks holding leases).
+        pub fn abort_all(&self) {
+            if let Ok(mut tasks) = self.tasks.try_lock() {
+                for (_, sim) in tasks.drain() {
+                    self.network.unregister_endpoint(&sim.socket_path);
+                    sim.worker.serve.abort();
+                }
+            }
+        }
+    }
+
+    impl Drop for SimWorkerLauncher {
+        fn drop(&mut self) {
+            self.abort_all();
+        }
     }
 
     async fn bind_test_server(
