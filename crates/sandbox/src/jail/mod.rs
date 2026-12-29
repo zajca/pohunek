@@ -15,11 +15,11 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd as _, RawFd};
+use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -29,8 +29,8 @@ use nix::unistd::Uid;
 
 mod start;
 
-use start::Held;
-pub use start::JailCommand;
+use start::{inner, Held};
+pub use start::{JailCommand, RunningJail};
 
 /// Where distributions install bubblewrap. A fixed list, because the `PATH` of
 /// a session must not choose the program that jails it.
@@ -166,7 +166,7 @@ impl Bubblewrap {
         command.stderr(Stdio::piped());
         let Output { status, stderr, .. } = command
             .spawn()
-            .and_then(Child::wait_with_output)
+            .and_then(RunningJail::wait_with_output)
             .map_err(JailError::Spawn)?;
         if status.success() {
             Ok(())
@@ -350,19 +350,18 @@ impl Jail {
         if let Some(file) = &self.keep_open {
             command.args(["--sync-fd", &file.as_raw_fd().to_string()]);
         }
-        let held = if expected.is_empty() {
-            None
-        } else {
-            let info = io::pipe().map_err(JailError::Spawn)?;
-            let release = io::pipe().map_err(JailError::Spawn)?;
-            command
-                .args(["--info-fd", &info.1.as_raw_fd().to_string()])
-                .args(["--block-fd", &release.0.as_raw_fd().to_string()]);
-            Some(Held {
-                info,
-                release,
-                expected,
-            })
+        // Always pass --info-fd and --block-fd so spawn() can pin bubblewrap's
+        // inner PID 1 monitor before it leaves this process group or skips
+        // PR_SET_PDEATHSIG on an early kill.
+        let info = io::pipe().map_err(JailError::Spawn)?;
+        let release = io::pipe().map_err(JailError::Spawn)?;
+        command
+            .args(["--info-fd", &info.1.as_raw_fd().to_string()])
+            .args(["--block-fd", &release.0.as_raw_fd().to_string()]);
+        let held = Held {
+            info,
+            release,
+            expected,
         };
         command
             .args(["--remount-ro", "/", "--chdir", "/", "--"])
@@ -422,7 +421,7 @@ fn check_path(path: &Path) -> Result<(), JailError> {
     }
 }
 
-type SpawnRequest = (JailCommand, Sender<io::Result<Child>>);
+type SpawnRequest = (JailCommand, Sender<io::Result<RunningJail>>);
 
 /// Starts jails from one thread that lives as long as this value.
 ///
@@ -446,10 +445,24 @@ impl JailKeeper {
         let thread = thread::Builder::new()
             .name("jail-keeper".to_owned())
             .spawn(move || {
+                let mut tracked: Vec<Arc<OwnedFd>> = Vec::new();
                 for (command, answer) in incoming {
+                    tracked.retain(|pidfd| inner::is_live(pidfd));
+                    let spawned = command.spawn();
+                    if let Ok(jail) = &spawned {
+                        if let Some(pidfd) = jail.inner_pidfd() {
+                            tracked.push(pidfd);
+                        }
+                    }
                     // A caller that stopped waiting drops the child handle,
                     // and the jail still ends with this thread.
-                    let _ = answer.send(command.spawn());
+                    let _ = answer.send(spawned);
+                }
+                // Signal every pinned inner monitor before this thread exits
+                // (which triggers PDEATHSIG on outer bubblewrap), so dropping
+                // the keeper cannot race bubblewrap's pre-PDEATHSIG window.
+                for pidfd in tracked {
+                    let _ = inner::kill(Some(&pidfd));
                 }
             })?;
         Ok(Self {
@@ -463,7 +476,7 @@ impl JailKeeper {
     /// # Errors
     ///
     /// Returns the spawn error, or an error when the keeper thread is gone.
-    pub fn spawn(&self, command: JailCommand) -> io::Result<Child> {
+    pub fn spawn(&self, command: JailCommand) -> io::Result<RunningJail> {
         let gone = || io::Error::other("the jail keeper thread is gone");
         let (answer, child) = mpsc::channel();
         self.requests

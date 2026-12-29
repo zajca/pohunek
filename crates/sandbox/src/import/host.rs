@@ -8,7 +8,7 @@ use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use super::{
 use crate::artifact::io_error;
 use crate::firecracker::HOST_ROOT;
 use crate::host::{bubblewrap_could_not_jail, jail_refusal};
-use crate::jail::{Access, Bubblewrap, Jail, JailKeeper, Mount, Network, Source};
+use crate::jail::{Access, Bubblewrap, Jail, JailKeeper, Mount, Network, RunningJail, Source};
 use crate::SandboxError;
 
 /// Where the jail shows this program.
@@ -159,7 +159,7 @@ fn run_importer(request: &Request<'_>) -> Result<Option<String>, SandboxError> {
 /// Waits for the jail, killing it after `patience`. Returns why when the time
 /// or another limit ended it.
 fn finish(
-    jail: &mut Child,
+    jail: &mut RunningJail,
     patience: Duration,
     output: &Path,
 ) -> Result<Option<String>, SandboxError> {
@@ -180,7 +180,7 @@ fn finish(
         return Ok(None);
     }
     let mut said = String::new();
-    if let Some(stderr) = jail.stderr.take() {
+    if let Some(stderr) = jail.take_stderr() {
         stderr
             .take(MAX_TEXT_BYTES as u64)
             .read_to_string(&mut said)

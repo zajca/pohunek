@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver as Events, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use super::refusals;
 use crate::control::{send, GuestUser, HostMessage, Program, Size, MAX_HOST_MESSAGE_BYTES};
 use crate::egress;
 use crate::import::EXPORT_DEADLINE;
-use crate::jail::{JailCommand, JailKeeper};
+use crate::jail::{JailCommand, JailKeeper, RunningJail};
 use crate::relay::{hand_over, Connections, Status};
 use crate::tools::ToolFolders;
 use crate::Checkout;
@@ -187,8 +187,8 @@ pub(super) struct Guest<'a> {
 /// run the program or ended without saying how it did.
 pub(super) fn serve(
     guest: Guest<'_>,
-    terminal: impl FnOnce(&mut Child) -> Result<UnixStream, String>,
-    machine: &mut Child,
+    terminal: impl FnOnce(&mut RunningJail) -> Result<UnixStream, String>,
+    machine: &mut RunningJail,
     program: Program,
     work: (Option<Checkout>, Option<GuestUser>, Vec<ToolFolders>),
     files: Vec<crate::control::GuestFile>,
@@ -309,15 +309,14 @@ fn start_egress(
     mut command: JailCommand,
     listener: &UnixListener,
     record: PathBuf,
-) -> io::Result<(Child, refusals::Keeper)> {
+) -> io::Result<(RunningJail, refusals::Keeper)> {
     let (handover, stdin) = UnixStream::pair()?;
     command
         .stdin(Stdio::from(OwnedFd::from(stdin)))
         .stdout(Stdio::piped());
     let mut egress = keeper.spawn(command)?;
     let reports = egress
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| io::Error::other("egress has no standard output"))?;
     let refusals = refusals::keep(reports, record);
     egress::hand_over(&handover, listener)?;
@@ -330,7 +329,11 @@ fn start_egress(
 fn start_login(
     keeper: &JailKeeper,
     prepared: PreparedLogin,
-) -> io::Result<(Child, super::login::LoginWatcher, super::login::UsageKeeper)> {
+) -> io::Result<(
+    RunningJail,
+    super::login::LoginWatcher,
+    super::login::UsageKeeper,
+)> {
     let PreparedLogin {
         mut command,
         listener,
@@ -345,8 +348,7 @@ fn start_login(
         .stdout(Stdio::piped());
     let mut child = keeper.spawn(command)?;
     let reports = child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| io::Error::other("the login proxy has no standard output"))?;
     let usage = super::login::keep_usage(reports, usage);
     let (mut parent_control, child_control) = UnixStream::pair()?;
@@ -393,7 +395,7 @@ fn watch_signals(events: Sender<Event>) {
 fn follow(
     control: &mut UnixStream,
     incoming: &Events<Event>,
-    machine: &mut Child,
+    machine: &mut RunningJail,
     stop_grace: Duration,
     exporting: Duration,
     waiting: Option<&Sender<(u32, UnixStream)>>,
@@ -462,7 +464,7 @@ fn follow(
 }
 
 /// Waits for `process` to end, and kills it after `patience`.
-fn end(process: &mut Child, patience: Duration) -> io::Result<()> {
+fn end(process: &mut RunningJail, patience: Duration) -> io::Result<()> {
     let deadline = Instant::now() + patience;
     while process.try_wait()?.is_none() {
         if Instant::now() >= deadline {
