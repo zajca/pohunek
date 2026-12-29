@@ -646,7 +646,7 @@ fn operation(
 }
 
 #[cfg(test)]
-pub use test_support::InProcessWorkerLauncher;
+pub use test_support::{InProcessWorkerLauncher, SimWorkerLauncher};
 
 #[cfg(test)]
 mod test_support {
@@ -809,21 +809,12 @@ mod test_support {
                         .join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME),
                     config: WorkerConfig::new(),
                 };
-                let deadline = tokio::time::Instant::now() + FORKED_LOCK_RELEASE_BOUND;
-                let server = loop {
-                    match Server::bind(args.clone()).await {
-                        Ok(server) => break server,
-                        // With no generation of this session left running, only a
-                        // fork elsewhere in this process still holds the lock.
-                        Err(WorkerError::TrustedFilesystem(FsError::LockContended { .. }))
-                            if !session_running(&tasks, session_id)
-                                && tokio::time::Instant::now() < deadline =>
-                        {
-                            tokio::time::sleep(FORKED_LOCK_RELEASE_POLL).await;
-                        }
-                        Err(error) => return Err(operation("start_test_worker", error)),
-                    }
-                };
+                let server = bind_test_server(
+                    args,
+                    session_running(&tasks, session_id),
+                    "start_test_worker",
+                )
+                .await?;
                 let handle = server.handle();
                 tasks.insert(
                     id.clone(),
@@ -873,6 +864,217 @@ mod test_support {
                 // Awaiting the retired worker drops the server and its socket
                 // lease, so the session's next generation can bind the path.
                 worker.retire().await;
+                Ok(())
+            })
+        }
+    }
+
+    /// Unit-test supervisor running the real worker server in-process over a
+    /// simulated [`pohunek_worker_protocol::sim::SimNetwork`].
+    ///
+    /// Like [`InProcessWorkerLauncher`], each generation binds a real socket
+    /// path, advisory lock, and durable journal on disk so startup discovery
+    /// and reconciliation run unchanged. Control and data streams are routed
+    /// through `network` via [`ServerHandle::serve_simulated`] instead of
+    /// accepting real Unix socket connections.
+    #[derive(Debug)]
+    pub struct SimWorkerLauncher {
+        runtime_root: PathBuf,
+        state_root: PathBuf,
+        daemon_socket: PathBuf,
+        network: pohunek_worker_protocol::sim::SimNetwork,
+        tasks: Arc<Mutex<HashMap<ServiceId, SimWorker>>>,
+    }
+
+    #[derive(Debug)]
+    struct SimWorker {
+        socket_path: PathBuf,
+        worker: InProcessWorker,
+    }
+
+    impl SimWorkerLauncher {
+        /// Creates a simulated launcher rooted in one owner-private test directory.
+        #[must_use]
+        pub fn new(
+            runtime_root: PathBuf,
+            state_root: PathBuf,
+            network: pohunek_worker_protocol::sim::SimNetwork,
+        ) -> Self {
+            Self {
+                daemon_socket: runtime_root.join("test-daemon.sock"),
+                runtime_root,
+                state_root,
+                network,
+                tasks: Arc::new(Mutex::new(HashMap::new())),
+            }
+        }
+
+        /// Returns the simulated network backing this launcher.
+        #[must_use]
+        pub fn network(&self) -> &pohunek_worker_protocol::sim::SimNetwork {
+            &self.network
+        }
+
+        /// Returns the running worker's socket path for `session_id`, if any.
+        pub async fn socket_path_for(&self, session_id: &str) -> Option<PathBuf> {
+            let tasks = self.tasks.lock().await;
+            tasks
+                .iter()
+                .find(|(id, worker)| {
+                    !worker.worker.serve.is_finished()
+                        && WorkerKey::from_service_id(id)
+                            .is_ok_and(|key| key.session_id() == session_id)
+                })
+                .map(|(_, worker)| worker.socket_path.clone())
+        }
+
+        /// Returns the running worker's [`ServerHandle`] for `session_id`, if any.
+        pub async fn server_handle_for(&self, session_id: &str) -> Option<ServerHandle> {
+            let tasks = self.tasks.lock().await;
+            tasks
+                .iter()
+                .find(|(id, worker)| {
+                    !worker.worker.serve.is_finished()
+                        && WorkerKey::from_service_id(id)
+                            .is_ok_and(|key| key.session_id() == session_id)
+                })
+                .map(|(_, worker)| worker.worker.server.clone())
+        }
+
+        /// Retires all remaining workers cleanly (unregisters endpoints, cuts
+        /// open links, and terminates every server task).
+        pub async fn retire_all(&self) {
+            let drained: Vec<SimWorker> = self.tasks.lock().await.drain().map(|(_, w)| w).collect();
+            for sim in drained {
+                self.network.unregister_endpoint(&sim.socket_path);
+                sim.worker.retire().await;
+            }
+        }
+    }
+
+    async fn bind_test_server(
+        args: ServerArgs,
+        session_already_running: bool,
+        op_name: &'static str,
+    ) -> Result<Server, WorkerLaunchError> {
+        let deadline = tokio::time::Instant::now() + FORKED_LOCK_RELEASE_BOUND;
+        loop {
+            match Server::bind(args.clone()).await {
+                Ok(server) => return Ok(server),
+                // With no generation of this session left running, only a fork
+                // elsewhere in this process still holds the lock.
+                Err(WorkerError::TrustedFilesystem(FsError::LockContended { .. }))
+                    if !session_already_running && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(FORKED_LOCK_RELEASE_POLL).await;
+                }
+                Err(error) => return Err(operation(op_name, error)),
+            }
+        }
+    }
+
+    fn sim_session_running(tasks: &HashMap<ServiceId, SimWorker>, session_id: &str) -> bool {
+        tasks.iter().any(|(id, worker)| {
+            !worker.worker.serve.is_finished()
+                && WorkerKey::from_service_id(id).is_ok_and(|key| key.session_id() == session_id)
+        })
+    }
+
+    impl Supervisor for SimWorkerLauncher {
+        fn start<'a>(
+            &'a self,
+            id: &'a ServiceId,
+            _definition: &'a JobDefinition,
+        ) -> WorkerLaunchFuture<'a, ()> {
+            Box::pin(async move {
+                let key = WorkerKey::from_service_id(id)?;
+                let mut tasks = self.tasks.lock().await;
+                if tasks.contains_key(id) {
+                    return Err(WorkerLaunchError::AlreadyRegistered(id.clone()));
+                }
+                let session_id = key.session_id();
+                let socket_path = self
+                    .runtime_root
+                    .join(session_id)
+                    .join(pohunek_platform::paths::WORKER_SOCKET_NAME);
+                let sequence = WORKER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                let worker_id = format!("worker-sim-{sequence}");
+                let state_dir = self.state_root.join(session_id);
+                let args = ServerArgs {
+                    session_id: session_id.to_owned(),
+                    worker_id: worker_id.clone(),
+                    generation: key.generation().to_owned(),
+                    socket_path: socket_path.clone(),
+                    journal_path: state_dir.join(format!("{worker_id}.json")),
+                    daemon_socket_path: self.daemon_socket.clone(),
+                    hook_trace_path: state_dir
+                        .join(pohunek_platform::logging::config::HOOK_TRACE_FILE_NAME),
+                    config: WorkerConfig::new(),
+                };
+                let server = bind_test_server(
+                    args,
+                    sim_session_running(&tasks, session_id),
+                    "start_sim_worker",
+                )
+                .await?;
+                let handle = server.handle();
+                let endpoint_handle = handle.clone();
+                self.network.register_endpoint(
+                    socket_path.clone(),
+                    Arc::new(move |stream| {
+                        let _ = endpoint_handle.serve_simulated(stream);
+                    }),
+                );
+                tasks.insert(
+                    id.clone(),
+                    SimWorker {
+                        socket_path,
+                        worker: InProcessWorker {
+                            serve: tokio::spawn(async move {
+                                let _ = server.serve().await;
+                            }),
+                            server: handle,
+                        },
+                    },
+                );
+                Ok(())
+            })
+        }
+
+        fn discover(&self) -> WorkerLaunchFuture<'_, Vec<ServiceObservation>> {
+            Box::pin(async move {
+                let mut observations = self
+                    .tasks
+                    .lock()
+                    .await
+                    .iter()
+                    .map(|(id, worker)| observe(id, &worker.worker))
+                    .collect::<Vec<_>>();
+                observations.sort_by(|left, right| left.id.cmp(&right.id));
+                Ok(observations)
+            })
+        }
+
+        fn inspect<'a>(&'a self, id: &'a ServiceId) -> WorkerLaunchFuture<'a, ServiceObservation> {
+            Box::pin(async move {
+                let tasks = self.tasks.lock().await;
+                let worker = tasks
+                    .get(id)
+                    .ok_or_else(|| WorkerLaunchError::NotFound(id.clone()))?;
+                Ok(observe(id, &worker.worker))
+            })
+        }
+
+        fn retire<'a>(&'a self, id: &'a ServiceId) -> WorkerLaunchFuture<'a, ()> {
+            Box::pin(async move {
+                let sim = self
+                    .tasks
+                    .lock()
+                    .await
+                    .remove(id)
+                    .ok_or_else(|| WorkerLaunchError::NotFound(id.clone()))?;
+                self.network.unregister_endpoint(&sim.socket_path);
+                sim.worker.retire().await;
                 Ok(())
             })
         }

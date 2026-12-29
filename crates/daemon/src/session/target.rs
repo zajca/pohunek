@@ -769,6 +769,7 @@ impl SessionRegistry {
                     connect_deadline: config.worker_connect_deadline,
                     exchange_deadlines: config.worker_exchange_deadlines,
                     inspector: self.inner.inspector.as_ref(),
+                    dialer: self.worker_dialer(),
                 })
             }
             _ => Err(runtime_error(

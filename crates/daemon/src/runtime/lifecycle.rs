@@ -707,6 +707,8 @@ pub struct Lifecycle<'a> {
     pub exchange_deadlines: super::ExchangeDeadlines,
     /// Process observer used to prove a previous worker ended.
     pub inspector: &'a dyn ProcessInspector,
+    /// Connector selecting real Unix sockets or a simulated network.
+    pub dialer: &'a super::WorkerDialer,
 }
 
 impl Lifecycle<'_> {
@@ -1220,7 +1222,12 @@ impl Lifecycle<'_> {
         let worker = loop {
             let attempt = tokio::time::timeout_at(
                 until,
-                Worker::connect(&socket, generation.session_id(), self.daemon_instance_id),
+                Worker::connect_via(
+                    self.dialer.clone(),
+                    &socket,
+                    generation.session_id(),
+                    self.daemon_instance_id,
+                ),
             )
             .await
             .inspect(|connected| {

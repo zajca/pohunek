@@ -23,6 +23,8 @@ use pohunek_worker_protocol::ControlCode;
 use super::client::{ExchangeDeadlines, ExchangePhase, Worker, WorkerError};
 use super::transport::WorkerDialer;
 
+mod adoption;
+
 const SESSION_ID: &str = "s-2640";
 const WORKER_ID: &str = "worker-sim";
 const DAEMON_ID: &str = "daemon-sim";

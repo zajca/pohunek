@@ -6,16 +6,86 @@
 
 // Rust guideline compliant 2026-12-25
 
+#[cfg(test)]
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
 use crate::runtime::SupervisionConfig;
+#[cfg(test)]
 use crate::session::SessionRegistryConfig;
+
+/// Test-only hold on the start of the initial-input readiness deadline
+/// (M-TEST-UTIL). Take-once: only the first create with a pending initial
+/// input parks and waits for [`Self::release`]; later creates skip the
+/// hold, so a second session in an armed registry can never wedge on it.
+/// The test waits for the readiness verdict while no deadline runs, then
+/// releases the hold so the parked deadline decides. Equality is by shared
+/// gate: two holds are equal while they park the same create.
+#[cfg(feature = "test-util")]
+#[derive(Debug, Clone)]
+pub struct ReadinessDeadlineHold {
+    pub(super) gate: std::sync::Arc<tokio::sync::Notify>,
+    taken: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(feature = "test-util")]
+impl ReadinessDeadlineHold {
+    /// Arms the hold: only the first create with a pending initial input
+    /// parks, until [`Self::release`] is called.
+    #[must_use]
+    pub fn armed() -> Self {
+        Self {
+            gate: std::sync::Arc::new(tokio::sync::Notify::new()),
+            taken: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Marks the hold taken; only the first create wins the park.
+    pub(super) fn take(&self) -> bool {
+        !self.taken.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Releases the parked create, so its readiness deadline starts.
+    pub fn release(&self) {
+        self.gate.notify_one();
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl PartialEq for ReadinessDeadlineHold {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.gate, &other.gate)
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl Eq for ReadinessDeadlineHold {}
+
+#[cfg(test)]
+impl crate::session::SessionRegistry {
+    /// Returns the number of unacknowledged and accepted forwarded identity
+    /// operations currently tracked for `id`.
+    pub(crate) async fn tracked_operations_for_test(
+        &self,
+        id: &crate::session::SessionId,
+    ) -> usize {
+        let sessions = self.inner.sessions.read().await;
+        let Some(entry) = sessions.get(id) else {
+            return 0;
+        };
+        usize::from(entry.pending_activity.is_some())
+            + usize::from(entry.pending_release.is_some())
+            + entry.displaced_pending.len()
+    }
+}
 
 /// Resolves the worker roots of a test registry.
 ///
 /// Roots the config does not name are fresh directories; the third value owns
 /// them and must live as long as the registry.
+#[cfg(test)]
 pub(crate) fn owned_test_worker_roots(
     config: &SessionRegistryConfig,
 ) -> (PathBuf, PathBuf, Vec<tempfile::TempDir>) {
@@ -64,6 +134,7 @@ pub(crate) fn owned_test_worker_roots(
 /// Supervision retry delay of the scenarios that wait for a background retry
 /// pass. Other scenarios keep `SUPERVISION_RETRY_INITIAL`, so a retry cannot
 /// run inside their explicit steps.
+#[cfg(test)]
 pub(crate) const TEST_SUPERVISION_RETRY_INITIAL: Duration = Duration::from_millis(25);
 
 /// Supervision inputs for the in-process test launcher.
@@ -71,6 +142,7 @@ pub(crate) const TEST_SUPERVISION_RETRY_INITIAL: Duration = Duration::from_milli
 /// The in-process launcher serves the generation named by the service ID and
 /// never runs the definition's executable, so the definition only has to
 /// satisfy the job contract.
+#[cfg(test)]
 pub(crate) fn test_supervision(runtime_root: &Path, state_root: &Path) -> SupervisionConfig {
     /// Sweep grace of the unit-test fixtures.
     ///

@@ -727,10 +727,14 @@ impl AsyncWrite for SimWriteHalf {
             return Poll::Pending;
         }
         let take = buf.len().min(free);
+        let has_newline = buf[..take].contains(&b'\n');
         pipe.tx_buf.extend(&buf[..take]);
         drop(inner);
         if let Some(net) = self.link.network.upgrade() {
             net.wake_driver.notify_one();
+            if has_newline {
+                net.wake_observer.notify_waiters();
+            }
         }
         Poll::Ready(Ok(take))
     }
@@ -855,6 +859,168 @@ impl SimNetwork {
         };
         for link in links_to_close {
             SimCloser { link }.shut_down();
+        }
+    }
+
+    /// Appends a fault to the active plan and wakes the driver.
+    pub fn add_fault(&self, fault: Fault) {
+        lock(&self.state.inner).plan.faults.push(fault);
+        self.state.wake_driver.notify_one();
+        self.state.wake_observer.notify_waiters();
+    }
+
+    /// Cuts a single simulated link immediately with `mode` and wakes waiters.
+    pub fn cut_link(&self, link_id: u64, mode: CutMode) {
+        let maybe_link = {
+            let inner = lock(&self.state.inner);
+            inner
+                .links
+                .iter()
+                .find(|(_, l)| l.link_id == link_id)
+                .map(|(_, l)| Arc::clone(l))
+        };
+        let Some(link) = maybe_link else {
+            return;
+        };
+        let (wakers, frame_index) = {
+            let mut inner = lock(&link.inner);
+            if inner.closed {
+                return;
+            }
+            let mut wakers = Vec::new();
+            apply_link_cut(&mut inner, mode, &mut wakers);
+            let frame_index = inner.pipes[Direction::ServerToClient.index()].frame_index;
+            (wakers, frame_index)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+        lock(&self.state.inner).trace.push(TraceEntry {
+            link_id,
+            dir: Direction::ServerToClient,
+            frame_index,
+            frame_label: "cut",
+            action: TraceAction::Cut { mode },
+        });
+        self.state.wake_observer.notify_waiters();
+    }
+
+    /// Returns the most recently opened link id for `socket_path`, if any.
+    #[must_use]
+    pub fn last_link_id(&self, socket_path: &Path) -> Option<u64> {
+        lock(&self.state.inner)
+            .links
+            .iter()
+            .rev()
+            .find(|(path, _)| path == socket_path)
+            .map(|(_, link)| link.link_id)
+    }
+
+    /// Returns the most recently opened control-protocol link id for `socket_path`, if any.
+    #[must_use]
+    pub fn last_control_link_id(&self, socket_path: &Path) -> Option<u64> {
+        let candidates: Vec<Arc<LinkState>> = lock(&self.state.inner)
+            .links
+            .iter()
+            .rev()
+            .filter(|(path, _)| path == socket_path)
+            .map(|(_, link)| Arc::clone(link))
+            .collect();
+        for link in candidates {
+            if lock(&link.inner).protocol == LinkProtocol::Control {
+                return Some(link.link_id);
+            }
+        }
+        None
+    }
+
+    /// Returns the number of trace entries recorded so far.
+    #[must_use]
+    pub fn trace_len(&self) -> usize {
+        lock(&self.state.inner).trace.len()
+    }
+
+    /// Returns the current zero-based frame index for `dir` on `link_id`.
+    #[must_use]
+    pub fn next_frame_index(&self, link_id: u64, dir: Direction) -> Option<u64> {
+        let link = {
+            let inner = lock(&self.state.inner);
+            inner
+                .links
+                .iter()
+                .find(|(_, l)| l.link_id == link_id)
+                .map(|(_, l)| Arc::clone(l))
+        }?;
+        let idx = lock(&link.inner).pipes[dir.index()].frame_index;
+        Some(idx)
+    }
+
+    /// Waits until a `TraceAction::FrameComplete` entry matching `(link_id, dir, frame_label)`
+    /// appears in the trace at or after `start_index`, returning `(matched_link_id, frame_index)`.
+    pub async fn wait_frame_complete_since(
+        &self,
+        start_index: usize,
+        link_id: Option<u64>,
+        dir: Direction,
+        frame_label: &str,
+    ) -> (u64, u64) {
+        let mut cursor = start_index;
+        loop {
+            let notified = self.state.wake_observer.notified();
+            {
+                let inner = lock(&self.state.inner);
+                if cursor < inner.trace.len() {
+                    for entry in &inner.trace[cursor..] {
+                        if entry.action == TraceAction::FrameComplete
+                            && entry.dir == dir
+                            && entry.frame_label == frame_label
+                            && link_id.is_none_or(|id| id == entry.link_id)
+                        {
+                            return (entry.link_id, entry.frame_index);
+                        }
+                    }
+                    cursor = inner.trace.len();
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits until a `TraceAction::FrameComplete` entry matching `(link_id, dir, frame_label)`
+    /// appears in the trace, returning `(matched_link_id, frame_index)`.
+    pub async fn wait_frame_complete(
+        &self,
+        link_id: Option<u64>,
+        dir: Direction,
+        frame_label: &str,
+    ) -> (u64, u64) {
+        self.wait_frame_complete_since(0, link_id, dir, frame_label)
+            .await
+    }
+
+    /// Waits until a complete newline-terminated control line sits queued in
+    /// `tx_buf` for `link_id` / `dir` (typically while held by a partition).
+    pub async fn wait_control_line_queued(&self, link_id: u64, dir: Direction) {
+        loop {
+            let notified = self.state.wake_observer.notified();
+            let queued = {
+                let maybe_link = {
+                    let inner = lock(&self.state.inner);
+                    inner
+                        .links
+                        .iter()
+                        .find(|(_, l)| l.link_id == link_id)
+                        .map(|(_, l)| Arc::clone(l))
+                };
+                maybe_link.is_some_and(|link| {
+                    let inner = lock(&link.inner);
+                    inner.pipes[dir.index()].tx_buf.contains(&b'\n')
+                })
+            };
+            if queued {
+                return;
+            }
+            notified.await;
         }
     }
 
