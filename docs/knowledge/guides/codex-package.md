@@ -16,12 +16,19 @@ to 0.34.x compiled in. Its compatibility lock and the screens captured from a re
 are in `compat/codex/`. See [runtime packages](runtime-packages.md) for the
 generic commands and [Pi](pi-package.md) for the package this one mirrors.
 
-Its `sandbox-recipe-v1` recipe (package `1.14.0`) requires
+Its `sandbox-recipe-v1` recipe (package `1.15.0`) requires
 `codex-code-mode-host` beside `codex` and writes `sandbox/config.toml` with
-`requires_openai_auth = false` and `supports_websockets = false`. Global npm
-install roots are not listed until the locked `0.164.0` npm layout is verified
-on disk, and `{model}` is not forced unconditionally so model-free `api-key`
-logins continue to work.
+`requires_openai_auth = false` and `supports_websockets = false`. It covers
+both system native installs (`/usr/lib/openai-codex`,
+`/usr/local/lib/openai-codex`, `/opt/openai-codex`,
+`~/.codex/packages/standalone`) and the global npm install layouts verified
+against `@openai/codex@0.164.0`
+(`/usr/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-{x64,arm64}`
+and `/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-{x64,arm64}`,
+invoking `vendor/{x86_64,aarch64}-unknown-linux-musl/bin/codex` directly
+without requiring Node in the guest).
+`gateway` logins pass `args = ["--model", "{model}"]`, while `api-key` logins
+remain model-free.
 
 ## Status: official package in the release catalog; no built-in
 

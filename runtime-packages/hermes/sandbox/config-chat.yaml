@@ -38,6 +38,9 @@ auxiliary:
   approval:
     provider: custom:pohunek
     model: "{model}"
+plugins:
+  enabled:
+    - pohunek
 telemetry:
   shared_metrics:
     enabled: false
