@@ -1801,9 +1801,13 @@ fn codex_sandbox_recipe_declares_global_npm_layouts_and_gateway_model_forwarding
                 && format!("{:?}", rule.protocol()) == "Some(Responses)"
         })
         .expect("gateway responses rule");
-    assert_eq!(gateway_rule.args(), ["--model", "{model}"]);
     assert!(
-        recipe.needs_model(gateway_rule),
-        "gateway rule forwards {{model}} via --model"
+        gateway_rule.args().is_empty(),
+        "gateway rule must not require {{model}} unconditionally"
+    );
+    assert_eq!(gateway_rule.model_args(), ["--model", "{model}"]);
+    assert!(
+        !recipe.needs_model(gateway_rule),
+        "gateway rule forwards {{model}} only when the login declares a model"
     );
 }

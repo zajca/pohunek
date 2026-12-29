@@ -17,6 +17,7 @@ Resolved the three P3b follow-ups from [#2967](https://github.com/zajca/pohunek/
   adds the verified `@openai/codex@0.164.0` global npm install layouts under
   `/usr/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-{x64,arm64}`
   and `/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-{x64,arm64}`
-  (direct native musl binaries with required `codex-code-mode-host` sibling) and sets `args = ["--model", "{model}"]` on
-  `gateway` logins while keeping `api-key` logins model-free (see
+  (direct native musl binaries with required `codex-code-mode-host` sibling) and sets optional `model_args = ["--model", "{model}"]` on
+  `gateway` logins (appended only when a model is declared, so model-free
+  `gateway` logins continue to work) while keeping `api-key` logins model-free (see
   [Codex runtime package](guides/codex-package.md)).

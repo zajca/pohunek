@@ -36,6 +36,19 @@ def _start_identity(pid: int) -> int | None:
         return None
 
 
+def _local_socket(value: str) -> str | None:
+    return value if value.startswith("/") and "\x00" not in value else None
+
+
+def _monotonic_ns() -> int:
+    if hasattr(time, "CLOCK_MONOTONIC"):
+        try:
+            return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        except (AttributeError, OSError):
+            pass
+    return time.monotonic_ns()
+
+
 def _native_id(args: dict[str, Any] | None, kwargs: dict[str, Any]) -> str | None:
     for source in (args, kwargs):
         if isinstance(source, dict):
@@ -50,19 +63,14 @@ class _SandboxReporter:
         env = os.environ
         self._active = env.get("POHUNEK_ENV") == "1"
         self._worker_instance_id = env.get("POHUNEK_WORKER_INSTANCE_ID", "")
-        self._worker_socket = env.get("POHUNEK_WORKER_SOCKET_PATH", "")
+        self._worker_socket = _local_socket(env.get("POHUNEK_WORKER_SOCKET_PATH", ""))
         self._pid = os.getpid()
         self._start = _start_identity(self._pid)
         self._seq = 0
         self._deadline = _deadline()
 
     def _send(self, payload: dict[str, Any]) -> None:
-        if (
-            not self._active
-            or not self._worker_instance_id
-            or not self._worker_socket
-            or self._start is None
-        ):
+        if not self._active or not self._worker_instance_id or not self._worker_socket:
             return
         encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
         if len(encoded) > _REQUEST_BYTES:
@@ -83,7 +91,7 @@ class _SandboxReporter:
                     response.extend(chunk)
                     if b"\n" in chunk:
                         break
-        except OSError:
+        except (OSError, ValueError):
             return
 
     @staticmethod
@@ -94,7 +102,7 @@ class _SandboxReporter:
         return remaining
 
     def _next_seq(self) -> int:
-        self._seq += 1
+        self._seq = max(self._seq + 1, _monotonic_ns())
         return self._seq
 
     def _expiry(self) -> str:
@@ -104,31 +112,38 @@ class _SandboxReporter:
     def identity(self, reference: str | None) -> None:
         if not reference:
             return
-        self._send(
-            dict(
-                type="identity_report",
-                runtime_id=self._worker_instance_id,
-                provider="hermes",
-                pid=self._pid,
-                start_identity=self._start,
-                sequence=self._next_seq(),
-                expires_at=self._expiry(),
-                reference_kind="id",
-                native_reference=reference,
-            )
+        payload: dict[str, Any] = dict(
+            type="identity_report",
+            runtime_id=self._worker_instance_id,
+            provider="hermes",
+            pid=self._pid,
+            sequence=self._next_seq(),
+            expires_at=self._expiry(),
+            reference_kind="id",
+            native_reference=reference,
         )
+        if self._start is not None:
+            payload["start_identity"] = self._start
+        self._send(payload)
 
     def release(self) -> None:
-        self._send(
-            dict(
-                type="identity_release",
-                runtime_id=self._worker_instance_id,
-                provider="hermes",
-                pid=self._pid,
-                start_identity=self._start,
-                sequence=self._next_seq(),
-            )
+        payload: dict[str, Any] = dict(
+            type="identity_release",
+            runtime_id=self._worker_instance_id,
+            provider="hermes",
+            pid=self._pid,
+            sequence=self._next_seq(),
         )
+        if self._start is not None:
+            payload["start_identity"] = self._start
+        self._send(payload)
+
+
+def _safe(callback: Any, *args: Any, **kwargs: Any) -> None:
+    try:
+        callback(*args, **kwargs)
+    except Exception:
+        return
 
 
 def register(ctx: Any) -> None:
@@ -138,17 +153,17 @@ def register(ctx: Any) -> None:
     reporter = _SandboxReporter()
 
     def on_session_start(args: dict[str, Any] | None = None, **kwargs: Any) -> None:
-        reporter.identity(_native_id(args, kwargs))
+        _safe(lambda: reporter.identity(_native_id(args, kwargs)))
 
     def pre_llm_call(args: dict[str, Any] | None = None, **kwargs: Any) -> None:
-        reporter.identity(_native_id(args, kwargs))
+        _safe(lambda: reporter.identity(_native_id(args, kwargs)))
 
     def noop(args: dict[str, Any] | None = None, **kwargs: Any) -> None:
         del args, kwargs
 
     def on_session_finalize(args: dict[str, Any] | None = None, **kwargs: Any) -> None:
         del args, kwargs
-        reporter.release()
+        _safe(reporter.release)
 
     for name, callback in (
         ("on_session_start", on_session_start),

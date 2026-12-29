@@ -1003,7 +1003,9 @@ beside `exec`'s parent directory, such as `codex-code-mode-host`), and a
 Python virtualenv executable (`<root>/.../venv/bin/...` beside `pyvenv.cfg`)
 must resolve both its interpreter and `pyvenv.cfg` `home` inside the program
 root. `[[sandbox.login]]` may declare per-login `args` (rendered with the same
-placeholders as `env`), and `[[sandbox.file]]` may declare an optional
+placeholders as `env`) and optional `model_args` (excluded from the required
+`{model}` check and appended only when the selected login declares a model), and
+`[[sandbox.file]]` may declare an optional
 `protocol` so a runtime supporting multiple wire protocols ships one guest
 config file per protocol. Bare `{<ident>}` placeholders inside static guest
 files are checked against the allowed four while structural braces in JSON,

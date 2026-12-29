@@ -145,6 +145,7 @@ pub struct SandboxLoginRule {
     protocol: Option<Protocol>,
     base: SandboxBase,
     args: Vec<String>,
+    model_args: Vec<String>,
     env: BTreeMap<String, String>,
 }
 
@@ -155,6 +156,7 @@ impl std::fmt::Debug for SandboxLoginRule {
             .field("protocol", &self.protocol)
             .field("base", &self.base)
             .field("args_len", &self.args.len())
+            .field("model_args_len", &self.model_args.len())
             .field("env_entries", &self.env.len())
             .finish()
     }
@@ -184,6 +186,13 @@ impl SandboxLoginRule {
     #[must_use]
     pub fn args(&self) -> &[String] {
         &self.args
+    }
+
+    /// Optional launch argument templates appended only when the selected
+    /// login declares a model.
+    #[must_use]
+    pub fn model_args(&self) -> &[String] {
+        &self.model_args
     }
 
     /// Environment variable templates applied for this login rule.
@@ -465,6 +474,8 @@ pub(super) struct RawSandboxLogin {
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
+    model_args: Vec<String>,
+    #[serde(default)]
     env: BTreeMap<String, String>,
 }
 
@@ -659,6 +670,13 @@ fn validate_logins(raw: &[RawSandboxLogin]) -> Result<Vec<SandboxLoginRule>, Def
             validate_token(arg, "sandbox.login.args")?;
             validate_placeholders(arg, "sandbox.login.args")?;
         }
+        if entry.model_args.len() > MAX_SANDBOX_ARGS {
+            return Err(field("sandbox.login.model_args", "has too many arguments"));
+        }
+        for arg in &entry.model_args {
+            validate_token(arg, "sandbox.login.model_args")?;
+            validate_placeholders(arg, "sandbox.login.model_args")?;
+        }
         if entry.env.len() > MAX_SANDBOX_ENV_ENTRIES {
             return Err(field("sandbox.login.env", "has too many entries"));
         }
@@ -672,6 +690,7 @@ fn validate_logins(raw: &[RawSandboxLogin]) -> Result<Vec<SandboxLoginRule>, Def
             protocol,
             base,
             args: entry.args.clone(),
+            model_args: entry.model_args.clone(),
             env: entry.env.clone(),
         });
     }

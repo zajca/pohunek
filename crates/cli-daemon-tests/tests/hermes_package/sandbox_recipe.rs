@@ -47,6 +47,23 @@ for rel in ("models_dev_cache.json", "cache/model_catalog.json", "auth.json"):
 import hermes_cli.config as hc
 loaded = hc.load_config()
 assert loaded["model"]["provider"] == "custom:pohunek", loaded.get("model")
+from hermes_cli.plugins import PluginManager
+manager = PluginManager()
+manager.discover_and_load(force=True)
+matches = [
+    entry for entry in manager._plugins.values()
+    if getattr(getattr(entry, "manifest", None), "name", None) == "pohunek"
+]
+assert len(matches) == 1, list(manager._plugins)
+plugin = matches[0]
+assert plugin.enabled is True and plugin.error is None, (plugin.enabled, plugin.error)
+assert set(plugin.tools_registered) == set(), plugin.tools_registered
+expected_hooks = {
+    "on_session_start", "pre_llm_call", "pre_approval_request",
+    "post_approval_response", "post_llm_call", "on_session_end",
+    "on_session_finalize",
+}
+assert set(plugin.hooks_registered) == expected_hooks, plugin.hooks_registered
 print("HERMES_SANDBOX_CONFIG_OK")
 "#;
 
@@ -152,6 +169,95 @@ fn check_protocol_config(
     );
 }
 
+const HOOK_PLUGIN_CHECK_SCRIPT: &str = r#"
+import importlib.util, json, os, socket, sys, threading
+plugin_path, sock_path = sys.argv[1], sys.argv[2]
+received = []
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(4)
+def accept_loop():
+    for _ in range(5):
+        conn, _ = srv.accept()
+        data = conn.recv(4096)
+        received.append(json.loads(data.decode("utf-8").strip()))
+        conn.sendall(b'{"ok":true}\n')
+        conn.close()
+thread = threading.Thread(target=accept_loop, daemon=True)
+thread.start()
+spec = importlib.util.spec_from_file_location("pohunek_hermes_sandbox_test", plugin_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+hooks = {}
+class Ctx:
+    def register_hook(self, name, cb):
+        hooks[name] = cb
+mod.register(Ctx())
+expected_hooks = {
+    "on_session_start", "pre_llm_call", "pre_approval_request",
+    "post_approval_response", "post_llm_call", "on_session_end",
+    "on_session_finalize",
+}
+assert set(hooks) == expected_hooks, sorted(hooks)
+hooks["on_session_start"](session_id="sess-123", model="test", platform="cli")
+hooks["pre_llm_call"]({"session_id": "sess-123"})
+hooks["on_session_finalize"](session_id="sess-123")
+reloaded = {}
+class ReloadCtx:
+    def register_hook(self, name, cb):
+        reloaded[name] = cb
+mod.register(ReloadCtx())
+reloaded["on_session_start"](session_id="sess-456", model="test", platform="cli")
+real_start_identity = mod._start_identity
+mod._start_identity = lambda _pid: None
+nostart_hooks = {}
+class NoStartCtx:
+    def register_hook(self, name, cb):
+        nostart_hooks[name] = cb
+mod.register(NoStartCtx())
+nostart_hooks["on_session_start"](session_id="sess-macos")
+mod._start_identity = real_start_identity
+thread.join(timeout=5)
+srv.close()
+assert len(received) == 5, received
+assert received[0]["type"] == "identity_report"
+assert received[0]["provider"] == "hermes"
+assert received[0]["runtime_id"] == "inst-42"
+assert received[0]["reference_kind"] == "id"
+assert received[0]["native_reference"] == "sess-123"
+assert received[1]["type"] == "identity_report"
+assert received[2]["type"] == "identity_release"
+assert received[3]["type"] == "identity_report"
+assert received[3]["native_reference"] == "sess-456"
+assert received[4]["type"] == "identity_report"
+assert received[4]["native_reference"] == "sess-macos"
+assert "start_identity" not in received[4], received[4]
+seqs = [msg["sequence"] for msg in received]
+assert all(isinstance(seq, int) and seq > 1000 for seq in seqs), seqs
+assert seqs == sorted(seqs) and len(set(seqs)) == 5, seqs
+for msg in received[:4]:
+    if sys.platform.startswith("linux"):
+        assert isinstance(msg.get("start_identity"), int), msg
+    else:
+        assert "start_identity" not in msg or isinstance(msg["start_identity"], int), msg
+real_environ = mod.os.environ
+for bad_socket in ("relative.sock", "/tmp/bad\x00.sock"):
+    fake_env = dict(real_environ)
+    fake_env["POHUNEK_WORKER_SOCKET_PATH"] = bad_socket
+    mod.os.environ = fake_env
+    bad_hooks = {}
+    class BadCtx:
+        def register_hook(self, name, cb):
+            bad_hooks[name] = cb
+    mod.register(BadCtx())
+    bad_hooks["on_session_start"](session_id="sess-bad")
+    bad_hooks["pre_llm_call"]({"session_id": "sess-bad"})
+    bad_hooks["on_session_finalize"](session_id="sess-bad")
+mod.os.environ = real_environ
+assert len(received) == 5, received
+print("HERMES_SANDBOX_HOOK_PLUGIN_OK")
+"#;
+
 /// Verifies the built Hermes archive enables the hook-only sandbox reporter
 /// plugin via `plugins.enabled: [pohunek]` in both protocol configs and that
 /// the plugin delivers `identity_report` and `identity_release` frames over a
@@ -192,57 +298,9 @@ fn hermes_sandbox_hook_plugin_reports_identity_and_release_over_unix_socket() {
             .expect("plugin __init__.py"),
     )
     .expect("write plugin");
-    let script = r#"
-import importlib.util, json, os, socket, sys, threading
-plugin_path, sock_path = sys.argv[1], sys.argv[2]
-received = []
-srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-srv.bind(sock_path)
-srv.listen(4)
-def accept_loop():
-    for _ in range(3):
-        conn, _ = srv.accept()
-        data = conn.recv(4096)
-        received.append(json.loads(data.decode("utf-8").strip()))
-        conn.sendall(b'{"ok":true}\n')
-        conn.close()
-thread = threading.Thread(target=accept_loop, daemon=True)
-thread.start()
-spec = importlib.util.spec_from_file_location("pohunek_hermes_sandbox_test", plugin_path)
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-hooks = {}
-class Ctx:
-    def register_hook(self, name, cb):
-        hooks[name] = cb
-mod.register(Ctx())
-expected_hooks = {
-    "on_session_start", "pre_llm_call", "pre_approval_request",
-    "post_approval_response", "post_llm_call", "on_session_end",
-    "on_session_finalize",
-}
-assert set(hooks) == expected_hooks, sorted(hooks)
-hooks["on_session_start"](session_id="sess-123", model="test", platform="cli")
-hooks["pre_llm_call"]({"session_id": "sess-123"})
-hooks["on_session_finalize"](session_id="sess-123")
-thread.join(timeout=5)
-srv.close()
-assert len(received) == 3, received
-assert received[0]["type"] == "identity_report"
-assert received[0]["provider"] == "hermes"
-assert received[0]["runtime_id"] == "inst-42"
-assert received[0]["reference_kind"] == "id"
-assert received[0]["native_reference"] == "sess-123"
-assert received[0]["sequence"] == 1
-assert received[1]["type"] == "identity_report"
-assert received[1]["sequence"] == 2
-assert received[2]["type"] == "identity_release"
-assert received[2]["sequence"] == 3
-print("HERMES_SANDBOX_HOOK_PLUGIN_OK")
-"#;
     let sock_path = root.path().join("h.sock");
     let output = std::process::Command::new("python3")
-        .args(["-B", "-c", script])
+        .args(["-B", "-c", HOOK_PLUGIN_CHECK_SCRIPT])
         .arg(&plugin_path)
         .arg(&sock_path)
         .env("POHUNEK_ENV", "1")

@@ -1514,6 +1514,10 @@ async fn sandbox_recipe_validates_siblings_login_args_and_file_protocol() {
             "[[sandbox.login]]\nsource = \"api-key\"\nprotocol = \"responses\"\nargs = [\"{token}\"]\n",
         ),
         (
+            "login-model-arg-token",
+            "[[sandbox.login]]\nsource = \"gateway\"\nprotocol = \"responses\"\nmodel_args = [\"{token}\"]\n",
+        ),
+        (
             "file-bad-protocol",
             "[[sandbox.file]]\npath = \".a/cfg.yaml\"\nsource = \"sandbox/cfg.yaml\"\nprotocol = \"unknown\"\n",
         ),
@@ -1585,6 +1589,11 @@ protocol = "chat"
 [[sandbox.login]]
 source = "api-key"
 protocol = "responses"
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "responses"
+model_args = ["--model", "{model}"]
 
 [[sandbox.login]]
 source = "claude-subscription"
@@ -1663,6 +1672,17 @@ protocol = "anthropic"
     assert!(
         !scoped_recipe.needs_model(responses_rule),
         "responses file does not contain {{model}}"
+    );
+    let gateway_rule = scoped_recipe
+        .login_rule(
+            pohunek_sandbox::login::Source::Gateway,
+            pohunek_sandbox::login::Protocol::Responses,
+        )
+        .expect("gateway rule");
+    assert_eq!(gateway_rule.model_args(), ["--model", "{model}"]);
+    assert!(
+        !scoped_recipe.needs_model(gateway_rule),
+        "model_args must not force a model on model-free gateway logins"
     );
     assert!(
         scoped_recipe.needs_model(sub_rule),

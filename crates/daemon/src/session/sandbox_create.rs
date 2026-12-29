@@ -224,10 +224,10 @@ fn base_url_for(rule: &SandboxLoginRule, protocol: Protocol) -> String {
     }
 }
 
-struct RenderedLogin {
-    env: Vec<(String, String)>,
-    args: Vec<String>,
-    base_url: String,
+pub(super) struct RenderedLogin {
+    pub(super) env: Vec<(String, String)>,
+    pub(super) args: Vec<String>,
+    pub(super) base_url: String,
 }
 
 /// Renders the environment pairs and extra arguments of a recipe's matching
@@ -237,7 +237,7 @@ struct RenderedLogin {
 ///
 /// Returns `sandbox_login_refused` when no rule matches or when the rule needs
 /// `{model}` and the login has none.
-fn render_recipe_login(
+pub(super) fn render_recipe_login(
     recipe: &SandboxRecipe,
     login: &SandboxLoginContext,
     workdir: &Path,
@@ -271,11 +271,18 @@ fn render_recipe_login(
             )
         })
         .collect();
-    let args = rule
+    let mut args: Vec<String> = rule
         .args()
         .iter()
         .map(|arg| render_placeholders(arg, &base_url, login.model.as_deref(), workdir))
         .collect();
+    if let Some(model) = login.model.as_deref() {
+        args.extend(
+            rule.model_args()
+                .iter()
+                .map(|arg| render_placeholders(arg, &base_url, Some(model), workdir)),
+        );
+    }
     Ok(RenderedLogin {
         env,
         args,

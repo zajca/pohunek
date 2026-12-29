@@ -27,8 +27,9 @@ against `@openai/codex@0.164.0`
 and `/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-{x64,arm64}`,
 invoking `vendor/{x86_64,aarch64}-unknown-linux-musl/bin/codex` directly
 without requiring Node in the guest).
-`gateway` logins pass `args = ["--model", "{model}"]`, while `api-key` logins
-remain model-free.
+`gateway` logins declare optional `model_args = ["--model", "{model}"]`, which
+are appended only when the login declares a model (model-free `gateway` logins
+continue to work), while `api-key` logins remain model-free.
 
 ## Status: official package in the release catalog; no built-in
 

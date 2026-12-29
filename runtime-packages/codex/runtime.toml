@@ -172,7 +172,7 @@ env = { CODEX_PROXY_API_KEY = "{placeholder}" }
 source = "gateway"
 protocol = "responses"
 base = "api"
-args = ["--model", "{model}"]
+model_args = ["--model", "{model}"]
 env = { CODEX_PROXY_API_KEY = "{placeholder}" }
 
 [[sandbox.file]]

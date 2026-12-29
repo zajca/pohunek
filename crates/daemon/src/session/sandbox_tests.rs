@@ -264,3 +264,80 @@ async fn the_login_use_of_a_sandboxed_session_is_listed() {
         })
     );
 }
+
+#[test]
+fn gateway_model_args_are_optional_on_render() {
+    let manifest = b"[[rules]]\nid = \"idle_prompt\"\nstate = \"idle\"\npriority = 100\nregion = \"whole_recent\"\nany = [{ contains = \"ready\" }]\n";
+    let descriptor = r#"schema = 1
+id = "acme.runtime.gw"
+version = "1.0.0"
+runtime_api = 1
+requires = ["sandbox-recipe-v1"]
+
+[runtime]
+id = "gw"
+name = "GatewayTest"
+program = "gw"
+args = []
+detect_manifest = "detect.toml"
+
+[input]
+bracketed_paste = false
+submit_delay_ms = 0
+text_policy = "unrestricted"
+
+[resume]
+supported = false
+
+[native_reference]
+strategy = "none"
+
+[sandbox]
+args = []
+
+[[sandbox.login]]
+source = "gateway"
+protocol = "responses"
+base = "api"
+args = ["--fixed"]
+model_args = ["--model", "{model}"]
+env = { CODEX_PROXY_API_KEY = "{placeholder}" }
+"#;
+    let entries = [
+        package::ArchiveEntry {
+            path: "runtime.toml".to_owned(),
+            executable: false,
+            contents: descriptor.as_bytes().to_vec(),
+        },
+        package::ArchiveEntry {
+            path: "detect.toml".to_owned(),
+            executable: false,
+            contents: manifest.to_vec(),
+        },
+    ];
+    let digest = package::PackageDigest::parse(&format!("sha256:{}", "7".repeat(64)))
+        .expect("synthetic digest");
+    let definition =
+        crate::agent::host::definition_from_archive(&entries, &digest).expect("definition parses");
+    let recipe = definition.sandbox().expect("sandbox recipe");
+    let workdir = PathBuf::from("/work");
+
+    let without_model = super::super::sandbox_create::SandboxLoginContext {
+        source: pohunek_sandbox::login::Source::Gateway,
+        protocol: pohunek_sandbox::login::Protocol::Responses,
+        model: None,
+    };
+    let rendered =
+        super::super::sandbox_create::render_recipe_login(recipe, &without_model, &workdir)
+            .expect("model-free gateway login succeeds");
+    assert_eq!(rendered.args, vec!["--fixed"]);
+
+    let with_model = super::super::sandbox_create::SandboxLoginContext {
+        source: pohunek_sandbox::login::Source::Gateway,
+        protocol: pohunek_sandbox::login::Protocol::Responses,
+        model: Some("gpt-5".to_owned()),
+    };
+    let rendered = super::super::sandbox_create::render_recipe_login(recipe, &with_model, &workdir)
+        .expect("model-bearing gateway login succeeds");
+    assert_eq!(rendered.args, vec!["--fixed", "--model", "gpt-5"]);
+}
