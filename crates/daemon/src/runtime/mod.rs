@@ -14,6 +14,9 @@ mod launcher;
 pub mod lifecycle;
 pub mod manager_path;
 pub(crate) mod retirement;
+#[cfg(test)]
+mod sim_tests;
+mod transport;
 
 pub use client::{
     DataStream, DimensionUpdate, ExchangeDeadlines, ExchangeOrder, ExchangePhase, SentAt,
@@ -31,3 +34,4 @@ pub(crate) use manager_path::SearchPath;
 pub use manager_path::{
     FollowGate, ManagerEnvironment, ManagerFuture, ManagerPath, ManagerReadError,
 };
+pub use transport::{WorkerDialer, WorkerReadHalf, WorkerStream, WorkerWriteHalf};
