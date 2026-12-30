@@ -387,7 +387,11 @@ impl SessionRegistry {
         loop {
             let attempt = tokio::time::timeout_at(
                 deadline,
-                Worker::connect_discovered(socket_path, self.daemon_instance_id()),
+                Worker::connect_discovered_via(
+                    self.worker_dialer().clone(),
+                    socket_path,
+                    self.daemon_instance_id(),
+                ),
             )
             .await
             .inspect(|connected| {

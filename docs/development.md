@@ -735,6 +735,26 @@ CLI test build through mold on a development host measured slower (8.4-9.2 s
 against 7.4-7.9 s), so the local loop leaves the choice to the toolchain and a
 machine without mold needs no change.
 
+### Deterministic transport simulation
+
+Protocol-level races between `pohunekd` and `pohunek-sessiond` are exercised over an in-memory duplex transport (`pohunek_worker_protocol::sim`, gated behind `test-util` and compiled out of release binaries). All simulation scenarios run with `retries = 0` under a paused current-thread Tokio runtime and verify double-run determinism of the normalized `FrameTrace`.
+
+- Fast protocol scenarios (`runtime::sim_tests::`, no PTY children) run in `profile.fast`:
+  ```bash
+  cargo nextest run -p pohunek-daemon --lib -E 'test(/^runtime::sim_tests::/) and not test(/^runtime::sim_tests::adoption::/)'
+  ```
+- Adoption and reconnect scenarios (`runtime::sim_tests::adoption::`, real idle `hold` PTY child) run in `profile.heavy` with `retries = 0`:
+  ```bash
+  cargo nextest run --profile heavy -p pohunek-daemon --lib -E 'test(/^runtime::sim_tests::adoption::/)'
+  ```
+- Reproducing a failure: every failure prints `PHSIM_SEED=0x...` (also accepted via the `SEED=` alias), the serialized JSON `FaultPlan`, and the tail of the normalized `FrameTrace`:
+  ```bash
+  PHSIM_SEED=0x2640cafe cargo nextest run -p pohunek-daemon --lib -E 'test(=runtime::sim_tests::lease_is_released_after_mid_frame_controller_cut)'
+  ```
+- Manual seed exploration (not run in PR CI): set `PHSIM_SEEDS=<N>` to sweep `N` derived seeds.
+
+A seed guarantees the same `FaultPlan`, the same frame-indexed chunking and scheduling decisions (`step_hash`), the same normalized `FrameTrace`, and the same pass/fail verdict. Real kernel socket buffers, `SIGSTOP`/`SIGCONT` process stops, cross-version N-1 worker binaries, OS process-identity proofs (`/proc`, `SO_PEERCRED`), and systemd/launchd supervision remain on real processes and sockets outside `SimNetwork`.
+
 ### Heavy runs
 
 The full-suite nextest gate above runs through `scripts/heavy-run`, a

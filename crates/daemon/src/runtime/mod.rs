@@ -25,7 +25,7 @@ pub use client::{
 pub(crate) use client::{SearchedOutput, WriteReservation};
 pub use environment::{EnvironmentSource, LaunchEnvironment};
 #[cfg(test)]
-pub use launcher::InProcessWorkerLauncher;
+pub use launcher::{InProcessWorkerLauncher, SimWorkerLauncher};
 pub use launcher::{
     SubprocessWorkerLauncher, WorkerLaunchError, WorkerLaunchFuture, WorkerLauncher,
 };

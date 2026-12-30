@@ -226,7 +226,7 @@ mod settle;
 mod supervision;
 mod target;
 mod terminal_ack;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 mod test_support;
 #[cfg(test)]
 pub(crate) use test_support::{
@@ -246,6 +246,8 @@ pub use crate::packages::HostTrustAnchor;
 pub use attach::{RedeemedAttach, RedeemedRuntime};
 pub use background::ShutdownReport;
 pub use retention::{spawn_session_retention, POLICY_FILE_NAME as RETENTION_POLICY_NAME};
+#[cfg(feature = "test-util")]
+pub use test_support::ReadinessDeadlineHold;
 
 pub(crate) use observation::{observation_worker_error, runtime_identity};
 
@@ -822,54 +824,11 @@ pub struct SessionRegistryConfig {
     /// value. Never read from `service.toml`.
     #[cfg(feature = "test-util")]
     pub detection_startup_grace: Option<Duration>,
+    /// Test-only connector selecting real Unix sockets or a simulated network
+    /// (M-TEST-UTIL). Defaults to [`crate::runtime::WorkerDialer::Unix`].
+    #[cfg(feature = "test-util")]
+    pub worker_dialer: crate::runtime::WorkerDialer,
 }
-
-/// Test-only hold on the start of the initial-input readiness deadline
-/// (M-TEST-UTIL). Take-once: only the first create with a pending initial
-/// input parks and waits for [`Self::release`]; later creates skip the
-/// hold, so a second session in an armed registry can never wedge on it.
-/// The test waits for the readiness verdict while no deadline runs, then
-/// releases the hold so the parked deadline decides. Equality is by shared
-/// gate: two holds are equal while they park the same create.
-#[cfg(feature = "test-util")]
-#[derive(Debug, Clone)]
-pub struct ReadinessDeadlineHold {
-    gate: std::sync::Arc<tokio::sync::Notify>,
-    taken: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-#[cfg(feature = "test-util")]
-impl ReadinessDeadlineHold {
-    /// Arms the hold: only the first create with a pending initial input
-    /// parks, until [`Self::release`] is called.
-    #[must_use]
-    pub fn armed() -> Self {
-        Self {
-            gate: std::sync::Arc::new(tokio::sync::Notify::new()),
-            taken: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        }
-    }
-
-    /// Marks the hold taken; only the first create wins the park.
-    fn take(&self) -> bool {
-        !self.taken.swap(true, std::sync::atomic::Ordering::AcqRel)
-    }
-
-    /// Releases the parked create, so its readiness deadline starts.
-    pub fn release(&self) {
-        self.gate.notify_one();
-    }
-}
-
-#[cfg(feature = "test-util")]
-impl PartialEq for ReadinessDeadlineHold {
-    fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.gate, &other.gate)
-    }
-}
-
-#[cfg(feature = "test-util")]
-impl Eq for ReadinessDeadlineHold {}
 
 impl Default for SessionRegistryConfig {
     fn default() -> Self {
@@ -962,6 +921,8 @@ impl Default for SessionRegistryConfig {
             readiness_deadline_hold: None,
             #[cfg(feature = "test-util")]
             detection_startup_grace: None,
+            #[cfg(feature = "test-util")]
+            worker_dialer: crate::runtime::WorkerDialer::Unix,
         }
     }
 }
@@ -3504,6 +3465,21 @@ impl SessionRegistry {
     #[must_use]
     pub fn daemon_instance_id(&self) -> &str {
         &self.inner.daemon_instance_id
+    }
+
+    #[cfg_attr(
+        not(feature = "test-util"),
+        expect(clippy::unused_self, reason = "reads config under test-util")
+    )]
+    pub(super) fn worker_dialer(&self) -> &crate::runtime::WorkerDialer {
+        #[cfg(feature = "test-util")]
+        {
+            &self.inner.config.worker_dialer
+        }
+        #[cfg(not(feature = "test-util"))]
+        {
+            &crate::runtime::WorkerDialer::Unix
+        }
     }
 
     /// The turn-event journal of this registry.
@@ -8423,7 +8399,12 @@ impl SessionRegistry {
                 () = cancel.cancelled() => return None,
                 attempt = tokio::time::timeout_at(
                     deadline,
-                    Worker::connect(socket_path, &id.0, self.daemon_instance_id()),
+                    Worker::connect_via(
+                        self.worker_dialer().clone(),
+                        socket_path,
+                        &id.0,
+                        self.daemon_instance_id(),
+                    ),
                 ) => attempt.inspect(|connected| {
                     if let Ok(worker) = connected {
                         worker.set_exchange_deadlines(self.inner.config.worker_exchange_deadlines);

@@ -113,7 +113,7 @@ inherits = "ci"
 default-filter = '''
 not (
   (package(=pohunek-daemon) and
-    (kind(test) or test(/^(api::handler::tests::|session::|runtime::client::|governance::owner_path_tests::|capabilities::|external::)/)))
+    (kind(test) or test(/^(api::handler::tests::|session::|runtime::client::|runtime::sim_tests::adoption::|governance::owner_path_tests::|capabilities::|external::)/)))
   or (package(=pohunek-session-worker) and (kind(test) or test(/^(pty|server)::/)))
   or (package(=pohunek-cli) and
     (test(/^hermes_integration::/) or (binary(=all) and test(/^hermes_plugin_/)) or (binary(=all) and test(/^session_process_api::/)) or (binary(=all) and test(/^plugin_catalog_install::/)) or (binary(=all) and test(/^overlay_tailscale_daemon::/))))
@@ -138,6 +138,12 @@ test-threads = 4
 retries = { backoff = "fixed", count = 2, delay = "1s" }
 # The heavy filter is the exact complement of profile.fast, supplied by
 # scripts/test-partitions. Keep `ci` and `local` unfiltered full-suite profiles.
+
+# Deterministic sim adoption scenarios run with a real `hold` PTY child (hence
+# heavy, not fast) but never retry: every failure reproduces from PHSIM_SEED.
+[[profile.heavy.overrides]]
+filter = 'package(=pohunek-daemon) and test(/^runtime::sim_tests::adoption::/)'
+retries = 0
 
 # Runtime package jobs of ci.yml (`pi-package`, `codex-package`,
 # `claude-package`, `hermes-package`): one `<runtime>_package` test binary with
@@ -261,3 +267,9 @@ filter = 'package(=pohunek-cli) and binary(=all) and test(/^assistant_package_up
 # Scoped to this override: the rest of the lane keeps the default.
 failure-output = 'immediate-final'
 test-group = 'assistant-case-table'
+
+# Deterministic sim transport scenarios never retry on macOS either: every
+# failure reproduces from PHSIM_SEED.
+[[profile.macos.overrides]]
+filter = 'package(=pohunek-daemon) and test(/^runtime::sim_tests::/)'
+retries = 0
