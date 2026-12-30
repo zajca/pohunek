@@ -288,6 +288,46 @@ impl SimRegistryFixture {
         }
     }
 
+    /// Waits after a control-link cut for `SESSION_RUNTIME_RECONNECTED`, the
+    /// watcher's initial post-reconnect `resp:inspected` on the new control
+    /// link, registry settlement, and closure of all prior data links.
+    async fn await_reconnect_park(
+        &self,
+        id: &SessionId,
+        socket_path: &Path,
+        events: &mut tokio::sync::broadcast::Receiver<Arc<protocol::Event>>,
+        cut_trace_len: usize,
+    ) {
+        guard("SESSION_RUNTIME_RECONNECTED event", async {
+            loop {
+                let event = events.recv().await.expect("receive session event");
+                if event.event() == protocol::event::SESSION_RUNTIME_RECONNECTED
+                    && event.payload()["session"]["id"].as_str() == Some(id.0.as_str())
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        self.registry().settled(id).await;
+        let reconnected_control_link = self
+            .network
+            .last_control_link_id(socket_path)
+            .expect("reconnected control link");
+        let _ = guard(
+            "watcher initial inspect after reconnect",
+            self.network.wait_frame_complete_since(
+                cut_trace_len,
+                Some(reconnected_control_link),
+                Direction::ServerToClient,
+                "resp:inspected",
+            ),
+        )
+        .await;
+        self.registry().settled(id).await;
+        self.await_prior_data_links_closed(cut_trace_len).await;
+    }
+
     async fn stop_and_retire(&self, registry: &SessionRegistry, id: &SessionId) {
         let inhibitor = AutoAdvanceInhibitor::new();
         let _ = guard("stop simulated session", Box::pin(registry.stop(id))).await;
@@ -882,6 +922,13 @@ async fn run_r7_case(seed: u64, plan: FaultPlan, journaled: bool) -> (FrameTrace
     )
     .await;
 
+    let socket_path = fixture
+        .launcher
+        .socket_path_for(&created.id.0)
+        .await
+        .expect("worker socket");
+    let mut events = fixture.registry().subscribe();
+    let cut_trace_len = fixture.network.trace_len();
     fixture.network.cut_link(link_id, CutMode::Reset);
     let released = guard("release_agent completes after cut", release_task)
         .await
@@ -920,6 +967,11 @@ async fn run_r7_case(seed: u64, plan: FaultPlan, journaled: bool) -> (FrameTrace
         )
     );
 
+    // Park the background reconnect and prior detector data-link teardown before
+    // capturing the replay trace so OS spawn_blocking latency cannot shift it.
+    fixture
+        .await_reconnect_park(&created.id, &socket_path, &mut events, cut_trace_len)
+        .await;
     let trace = fixture.network.trace();
     fixture
         .stop_and_retire(fixture.registry(), &created.id)
@@ -980,34 +1032,9 @@ async fn run_r8_once(seed: u64, plan: FaultPlan) -> (FaultPlan, FrameTrace, Stri
 
     // Cut the active link and wait until the watcher emits SESSION_RUNTIME_RECONNECTED.
     fixture.network.cut_link(link_id, CutMode::Reset);
-    guard("SESSION_RUNTIME_RECONNECTED event", async {
-        loop {
-            let event = events.recv().await.expect("receive session event");
-            if event.event() == protocol::event::SESSION_RUNTIME_RECONNECTED
-                && event.payload()["session"]["id"].as_str() == Some(created.id.0.as_str())
-            {
-                break;
-            }
-        }
-    })
-    .await;
-    fixture.registry().settled(&created.id).await;
-    let reconnected_control_link = fixture
-        .network
-        .last_control_link_id(&socket_path)
-        .expect("reconnected control link");
-    let _ = guard(
-        "watcher initial inspect after reconnect",
-        fixture.network.wait_frame_complete_since(
-            cut_trace_len,
-            Some(reconnected_control_link),
-            Direction::ServerToClient,
-            "resp:inspected",
-        ),
-    )
-    .await;
-    fixture.registry().settled(&created.id).await;
-    fixture.await_prior_data_links_closed(cut_trace_len).await;
+    fixture
+        .await_reconnect_park(&created.id, &socket_path, &mut events, cut_trace_len)
+        .await;
 
     let inspected = fixture
         .registry()
