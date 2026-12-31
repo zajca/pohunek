@@ -1,4 +1,0 @@
----
-kind: fixed
----
-Resolved the remaining daemon sandbox LOW follow-ups from #2955: `setup` and `resume` now refuse a rejected `[sandbox]` section before invoking the provider; `status` no longer asks to run `pohunek sandbox setup` for project-pinned Rust toolchain disks (`rust-pinned-<digest>.ext4`); `added_folders` now enforces `part_deadline` directly instead of waiting up to twice as long; documented that resuming a sandboxed session keeps its original network policy; deduplicated the bare-repository detection helper; restored the provisional launch-directory note on `create_intent_record`; and hardened the sandbox test suite against `ETXTBSY`, tight real-time budgets, simulated `ENOSPC`, and simulated missing-library loader output. ([#2956](https://github.com/zajca/pohunek/issues/2956))

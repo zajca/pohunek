@@ -5,6 +5,207 @@ Each change records its entry as its own fragment under `log.d/`, named
 `## Unreleased` sections, and `scripts/release` files them under the release
 heading. Entries are newest first.
 
+## 0.51.0
+
+### 2026-12-29, durable launchd retirement records, #2924
+
+The macOS launchd worker backend now persists captured process-group members
+(PID and same-boot start identity) and `ExitTimeOut` atomically in
+`<definitions>/.<label>.retirement` (`0o600`) before running `bootout`
+(`crates/platform/src/supervisor/launchd/retirement.rs`). If retirement is
+interrupted after `bootout` or fails before group teardown finishes, the next
+`retire` of the same job loads that record, merges any live matching members,
+ends surviving members while verifying start identity immediately before every
+signal so a reused PID is never signalled, and removes the record only once
+every member is confirmed gone. A corrupt, partial, mismatched, oversized, or
+unsafe record fails closed before `bootout` or any signal. While a valid
+`.<label>.retirement` exists for an absent label, `inspect` and
+`discover`/`discover_strict` report the worker as `ServiceState::Stopping`
+(using any usable stored definition) and `start` refuses registration;
+`discovery::classify` puts invalid retirement records in `rejected`, and
+`inspect`/`start`/`retire` fail closed on them.
+
+### 2026-12-29, Sandbox Core 2 follow-ups, #2946
+
+Resolved all five verified follow-ups deferred from [#2945](https://github.com/zajca/pohunek/pull/2945):
+
+- **Bounded `session.diff` notes:** `not shown for its size` note lines now shorten paths longer than 512 bytes (omitting the shell `git diff` command for shortened paths) and cap the total JSON-escaped note size at 64 KiB so responses stay within the 1 MiB control line limit.
+- **Credential files outside tool homes in `[sandbox] read`:** `.npmrc`, `.netrc`, `.pypirc`, `.git-credentials`, and `.docker/config.json` are excluded by default wherever they appear inside a named `[sandbox] read` folder (including outside known tool homes).
+- **Ordinary top-level `credentials/` directory in `[sandbox] read`:** an ordinary top-level `credentials/` directory inside a named `[sandbox] read` folder is allowed (matching deeper levels), while `uv/credentials/`, `credentials/` directories containing `credentials.toml`, and top-level `credentials` files remain excluded.
+- **Symlink-aware `..` handling in `leads_to_what_stays`:** symlinks are resolved component by component before collapsing `..` when checking whether a link leaves a tool folder into `$HOME`, fixing both missed notes and false positives on links like `sym/../secret`.
+- **Remote host named in `no_capable_agent` hint:** `pohunek assistant --host <host>` now rewrites the `no_capable_agent` recovery step through `for_host` so the install command explicitly names `on <host>`.
+
+### 2026-12-29, Claude sandbox first-run theme defaults, #2968
+
+Resolved item 4 of #2968 (Claude Code interactive TUI first-run theme prompt in
+sandbox):
+
+- **First-run defaults (`sandbox-recipe-v1`):** `[[sandbox.first_run]]` now
+  accepts an optional `defaults` table of safe scalar fallbacks (booleans or
+  plain printable ASCII strings of at most 64 bytes) restricted to keys listed
+  in `keys`. When a declared key is absent on the host — or when the host file
+  is missing, unreadable, a symlink, oversized, or not a JSON object — the
+  default is written on session create; valid host values still win (see
+  [Runtime packages](guides/runtime-packages.md)).
+- **Claude package `2.6.1`:** verified against Claude Code `2.1.358` that
+  interactive launches show `Choose the text style that looks best with your
+  terminal` whenever `.claude.json` lacks `hasCompletedOnboarding: true`
+  (even when `.claude/settings.json` has `theme`). The Claude sandbox recipe
+  now sets `defaults = { hasCompletedOnboarding = true, theme = "dark" }` for
+  `.claude.json` and copies only `theme` from `.claude/settings.json` so
+  migrated non-default themes (`light`, `auto`, `dark-ansi`) are preserved
+  without leaking hooks or credentials.
+
+### 2026-12-29, Sandbox Core 3 P3b follow-ups, #2968
+
+Resolved the three P3b follow-ups from [#2967](https://github.com/zajca/pohunek/pull/2967):
+
+- **Sandbox login model validation:** `sandbox.login.add` now validates every
+  entry in `models` before calculating the proposal digest or storing it
+  (non-empty, at most 256 bytes, no leading `-`, no whitespace, control
+  characters, quotes, backticks, backslashes, or braces), escaping control
+  characters in refusal messages.
+- **Hermes `0.20.0` sandbox hook plugin enablement:** enabled the hook-only
+  `pohunek` sandbox reporter plugin statically in Hermes `1.5.0` via
+  `plugins.enabled: [pohunek]` in both `config-chat.yaml` and
+  `config-responses.yaml`, restoring sandbox native resume/hook reporting
+  without exposing host CLI tools inside the guest (see
+  [Hermes runtime package](guides/hermes-package.md)).
+- **Codex global npm layouts and gateway `{model}` forwarding:** Codex `1.15.0`
+  adds the verified `@openai/codex@0.164.0` global npm install layouts under
+  `/usr/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-{x64,arm64}`
+  and `/usr/local/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-{x64,arm64}`
+  (direct native musl binaries with required `codex-code-mode-host` sibling) and sets optional `model_args = ["--model", "{model}"]` on
+  `gateway` logins (appended only when a model is declared, so model-free
+  `gateway` logins continue to work) while keeping `api-key` logins model-free (see
+  [Codex runtime package](guides/codex-package.md)).
+
+### 2026-12-28, Codex hook review and resume directory blockers, #2922
+
+Added `hooks_review_prompt` and `resume_directory_prompt` (`state = "blocked"`,
+`priority = 1000`, `visible_blocker = true`) to
+`runtime-packages/codex/detect.toml`, with sanitized Codex 0.180.0 PTY captures
+in `compat/codex/screens/regressions/`. Neither screen sets an OSC title:
+the hook review screen emits OSC 7501 with `id=startup/hooks` (parsed as a
+child record and ignored for root state), and the resume directory question
+emits no OSC 7501 record. At 20 columns Codex truncates the hook review
+heading to `Hooks need revie`, so `hooks_review_prompt` covers 30 columns and
+wider; `resume_directory_prompt` covers 20 columns and wider. See
+[guides/codex-package.md](guides/codex-package.md).
+
+### 2026-12-28, live session worktree-in-use checks, #2927
+
+`worktree.remove` and `project.remove` with `prune_worktrees` count a live
+session (or a session stopped only because a move is running) as a user of a
+worktree when it owns the worktree's binding, when its launch directory or
+current directory lies inside the worktree (canonical paths compared by
+component), or when its recorded `worktree_path` matches. The check is
+re-verified atomically against live sessions and in-flight launches right
+before each removal starts, so a session that changed directory out of its
+worktree or started with `session new --cwd` inside an existing worktree is
+refused with `worktree_in_use` and skipped by a prune. See
+[concepts/worktrees.md](concepts/worktrees.md).
+
+### 2026-12-28, sandbox switch-on, #2949
+
+- Enabled sandboxed sessions on `x86_64` Linux daemons by filling the sandbox
+  slot from `[sandbox]` in `service.toml` (defaults when absent) and resolving
+  `pohunek-sandbox` and `pohunek-sandbox-guest` beside `pohunekd`. Other
+  targets (`aarch64` Linux, macOS) continue to answer `off` and refuse
+  `--sandbox`.
+- Removed `test-util` gating from runtime sandbox plumbing (`enable_sandbox`,
+  `enable_sandbox_host`, `follow`, and `idle_export_interval`) so ended and
+  idle sandboxed sessions export and import work in release builds.
+- Unhid `pohunek sandbox`, `session new --sandbox`, `session new --login`, and
+  `session rm --discard-work` in the CLI and generated shell completions.
+- Added the [sandboxed sessions guide](guides/sandboxed-sessions.md) covering
+  setup, logins, what remains possible, known limits, and the exact security
+  claim.
+
+### 2026-12-27, sandbox-recipe-v1 and Claude recipe, #2949
+
+Added the `sandbox-recipe-v1` runtime feature, descriptor parser and
+install-time guards for running agent runtimes inside isolated VM sandboxes
+(see [Runtime packages](guides/runtime-packages.md#sandbox-recipe)). Raised
+`MAX_TOOL_DISKS` from 6 to 7 to carry an agent program disk built from allowed
+system directories or core's fixed home `PROGRAM_ROOTS` (`.local/share/claude`,
+`.codex/packages/standalone`, `.hermes/hermes-agent`) with credential and `.env`
+exclusions. Added `guest-files.json` (mode `0600`), `Start.files` with base64
+encoding (`MAX_HOST_MESSAGE_BYTES` 512 KiB, guest files at most 192 KiB), and a
+symlink-safe guest writer (`O_NOFOLLOW` on every path component). Wired recipe
+command, environment, launch hook contribution (`private_dir =
+/run/pohunek/launch`, `config_home = None`), native resume, and guest
+reference validation (preserving the first launch identity against nested
+reports). Added the `[sandbox]` recipe to `runtime-packages/claude` (bumped to
+`2.6.0`). `session_new_sandbox_supported` remains `false` and the store schema
+stays at `27` (unchanged from `main`).
+
+### 2026-12-27, Codex, Pi, and Hermes sandbox recipes, #2949
+
+Added `sandbox-recipe-v1` `[sandbox]` recipes to the official Codex
+(`1.14.0`), Pi (`1.7.0`), and Hermes (`1.4.0`) runtime packages (see
+[Runtime packages](guides/runtime-packages.md#sandbox-recipe)). Added three
+optional descriptor fields under `sandbox-recipe-v1`:
+`sandbox.program[].siblings` (required sibling executables beside `exec`, used
+to enforce `codex-code-mode-host`), `sandbox.login[].args` (per-login launch
+argument templates, used by Pi to select the provider and model per protocol),
+and `sandbox.file[].protocol` (protocol-scoped static guest files, used by
+Hermes for `chat_completions` vs `codex_responses`). Fixed duplicate path
+collision checks across unscoped and protocol-scoped guest files, scoped
+`needs_model` to matching protocol files, and tightened guest-file placeholder
+validation to reject whitespace-padded tokens while allowing structural braces
+in JSON, YAML, and source files. Added a generic Python virtualenv
+self-containment check refusing venvs whose interpreter or `pyvenv.cfg` `home`
+points outside the resolved program root. Hermes configures
+`provider: custom:pohunek` with `context_length: 64000`, `codex_responses` for
+Responses logins, and offline metadata/Copilot-suppression seed files; sandbox
+native resume is not enabled for Hermes `0.20.0` because materialized user
+plugins start `"not enabled"` without `hermes plugins enable`.
+`session_new_sandbox_supported` remains `false` and the store schema stays at
+`27`.
+
+### 2026-12-26, supervision retry isolation and startup sweep budget, #2925
+
+The background supervision retry serves up to eight pending sessions at once
+(one pass per session), so a stuck worker job holding its supervisor settle
+bound no longer delays healthy sessions waiting behind it. During daemon
+startup, lost-runtime process sweeps and surveys share the existing 15 s
+startup budget with worker job retirements; a sweep the budget does not cover
+defers its session as `reconnecting` (`runtime_supervision_unavailable`)
+without retiring its job or publishing it as ended, and the background retry
+finishes it with no budget. See [concepts/sessions.md](concepts/sessions.md)
+and [runbooks/debug-session-runtime.md](runbooks/debug-session-runtime.md).
+
+### 2026-12-25, sandbox logins in the CLI, #2949
+
+- `pohunek sandbox login add|list|rm` and its alias `pohunek sandbox logout`,
+  hidden from help like the other sandbox commands. A login holds the
+  credential a sandboxed session uses to reach a model provider; the daemon
+  keeps it and the client never holds it.
+- The credential is never an argument: `--key` and `--secret` are a usage
+  error and their value is never echoed. The key is read from stdin with
+  `--key-stdin` or typed at a terminal that does not echo it.
+- A login is confirmed in two steps: the first call proposes it and names the
+  digest of the proposal, the second names that digest with `--expect` and
+  carries the key. A terminal asks between the two.
+- `pohunek session new --login <name>` names the login a sandboxed session
+  may use. It needs `--sandbox`.
+
+### 2026-12-24, taking sandboxed work again after an earlier take, #2949
+
+A `sandbox.take` after a `take --uncommitted` replaces the branch when it
+names exactly the snapshot that take wrote, the commit taken then is an
+ancestor of the new tip, and nothing holds the branch. The outcome is
+`replaced`; the old snapshot id is in `state.branch_at` and in a note. A take
+without `--uncommitted` while those files are still loose replaces the
+snapshot too and says they left the branch, which `--uncommitted` brings.
+The branch is replaced by one compare-and-swap `update-ref --stdin`
+transaction after the commit is fetched without a destination ref, so no
+repository hook runs and a lost race is `sandbox_result_changed`. A branch
+that a worktree holds in any way, including a bisect or a rebase's
+`--update-refs`, is `sandbox_branch_checked_out`
+(`crates/daemon/src/session/sandbox/take.rs`).
+
 ## 0.50.0
 
 ### 2026-12-23, session move commands and waits, #1563
