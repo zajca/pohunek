@@ -589,6 +589,10 @@ async fn run_r5_once(seed: u64, plan: FaultPlan) -> (FrameTrace, String) {
         .server_handle_for(&created.id.0)
         .await
         .expect("running worker handle");
+    let initial_control_link = fixture
+        .network
+        .last_control_link_id(&socket_path)
+        .expect("initial control link");
 
     // Shut down and drop registry 1 without retiring the simulated worker so
     // its controller connection closes and releases the worker lease.
@@ -597,6 +601,15 @@ async fn run_r5_once(seed: u64, plan: FaultPlan) -> (FrameTrace, String) {
     let _report = guard("shutdown registry 1", Box::pin(old_registry.shutdown())).await;
     drop(old_registry);
     inhibitor.release().await;
+    // Bound the old link's Closed boundary before dialing the stand-in
+    // controller: its ServerToClient EOF is emitted asynchronously by the
+    // worker task, and racing that against the stand-in's negotiate frames
+    // reorders the global control-link trace across runs.
+    guard(
+        "initial registry control link closed",
+        fixture.network.wait_closed(initial_control_link),
+    )
+    .await;
     guard(
         "old registry lease released",
         server_handle.wait_controller_released(),
