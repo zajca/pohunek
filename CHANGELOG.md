@@ -2,6 +2,10 @@
 
 User-facing changes of pohunek.
 
+## 0.51.1 - 2027-01-01
+
+No user-facing changes.
+
 ## 0.51.0 - 2026-12-31
 
 ### Added
