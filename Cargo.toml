@@ -147,7 +147,7 @@ criterion = { version = "0.8", default-features = false, features = ["cargo_benc
 plist = { version = "1.10", default-features = false }
 # `default-rt` is zbus's own runtime: a connection builds without a Tokio runtime
 # or an explicit runtime argument (xtask's dependency_policy test pins it).
-zbus = { version = "6.10", default-features = false, features = ["proxy", "default-rt"] }
+zbus = { version = "6.12", default-features = false, features = ["proxy", "default-rt"] }
 pulldown-cmark = "0.12"
 # Session identifiers need durable, globally collision-resistant generation.
 ulid = "1"
